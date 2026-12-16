@@ -1,0 +1,55 @@
+name: Build IPA (unsigned, untuk AltStore/SideStore)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decode app icon (dikirim sebagai base64)
+        run: |
+          base64 -D -i MandyAgent/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o MandyAgent/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          ls -lh MandyAgent/Assets.xcassets/AppIcon.appiconset/
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned .app (arm64, device)
+        run: |
+          xcodebuild build \
+            -project MandyAgent.xcodeproj \
+            -scheme MandyAgent \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package .ipa
+        run: |
+          rm -rf Payload MandyAgent-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/MandyAgent.app Payload/
+          codesign --force --sign - --timestamp=none Payload/MandyAgent.app || true
+          zip -qry MandyAgent-unsigned.ipa Payload
+          ls -lh MandyAgent-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MandyAgent-unsigned-ipa
+          path: MandyAgent-unsigned.ipa
+          retention-days: 30
