@@ -1,0 +1,843 @@
+import Foundation
+
+enum StreamEvent {
+    case text(String)
+    case reasoning(String)
+    case toolCall(ToolCallRecord)
+    case thinkingBlock(ThinkingBlock)
+    case thoughtSignature(String)
+}
+
+struct LLMError: LocalizedError {
+    let message: String
+    var statusCode: Int? = nil
+    var errorDescription: String? { message }
+}
+
+enum PayloadBuilder {
+    static func endpoint(profile: ProviderProfile, stream: Bool = true) -> String {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if !profile.customPath.isEmpty {
+            let path = profile.customPath.hasPrefix("/") ? profile.customPath : "/" + profile.customPath
+            return base + path.replacingOccurrences(of: "{model}", with: profile.model)
+        }
+        switch profile.kind {
+        case .openAI: return base + "/chat/completions"
+        case .anthropic: return base + "/messages"
+        case .gemini: return base + "/models/\(profile.model):\(stream ? "streamGenerateContent?alt=sse" : "generateContent")"
+        }
+    }
+
+    static func enabledTools(settings: AppSettings) -> [ToolSpec] {
+        guard settings.toolsEnabled else { return [] }
+        return LocalTools.all.filter { !settings.disabledTools.contains($0.name) }
+    }
+
+    static func jsonObject(_ string: String) -> [String: Any] {
+        guard let data = string.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return obj
+    }
+
+    static func isOpenAIReasoningModel(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        let leaf = lower.split(separator: "/").last.map(String.init) ?? lower
+        return leaf.hasPrefix("o1") || leaf.hasPrefix("o3") || leaf.hasPrefix("o4") || leaf.hasPrefix("gpt-5")
+    }
+
+    static func buildRequest(settings: AppSettings, profile: ProviderProfile, apiKey: String,
+                             systemPrompt: String, messages: [Message]) throws -> (URLRequest, String) {
+        guard let url = URL(string: endpoint(profile: profile, stream: settings.streamEnabled)) else {
+            throw LLMError(message: "Base URL / endpoint tidak valid.")
+        }
+        var body: [String: Any]
+        switch profile.kind {
+        case .openAI: body = openAIBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
+        case .anthropic: body = anthropicBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
+        case .gemini: body = geminiBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
+        }
+        // Extra body JSON user menimpa field apa pun (override terakhir).
+        for (k, v) in jsonObject(settings.extraBodyJSON) { body[k] = v }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = settings.timeoutSeconds
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        // Hanya serialize debug payload bila mode debug aktif
+        let debug: String
+        if settings.debugShowRawPayload {
+            let debugData = (try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+            debug = "POST \(url.absoluteString)\nModel: \(profile.model)\n\n" + String(decoding: debugData, as: UTF8.self)
+        } else {
+            debug = ""
+        }
+        return (req, debug)
+    }
+
+    static func applyAuthAndCustomHeaders(to req: inout URLRequest, settings: AppSettings,
+                                          profile: ProviderProfile, apiKey: String) {
+        let adv = settings.advanced
+        switch profile.kind {
+        case .openAI:
+            if !apiKey.isEmpty {
+                let header = adv.authHeaderName.isEmpty ? "Authorization" : adv.authHeaderName
+                let scheme = adv.authScheme.isEmpty ? "Bearer" : adv.authScheme
+                req.setValue(scheme == "-" ? apiKey : "\(scheme) \(apiKey)", forHTTPHeaderField: header)
+            }
+            if !adv.organizationID.isEmpty { req.setValue(adv.organizationID, forHTTPHeaderField: "OpenAI-Organization") }
+            if !adv.projectID.isEmpty { req.setValue(adv.projectID, forHTTPHeaderField: "OpenAI-Project") }
+        case .anthropic:
+            if !apiKey.isEmpty {
+                let header = adv.authHeaderName.isEmpty ? "x-api-key" : adv.authHeaderName
+                req.setValue(apiKey, forHTTPHeaderField: header)
+            }
+            req.setValue(settings.anthropicVersion, forHTTPHeaderField: "anthropic-version")
+        case .gemini:
+            if !apiKey.isEmpty {
+                let header = adv.authHeaderName.isEmpty ? "x-goog-api-key" : adv.authHeaderName
+                req.setValue(apiKey, forHTTPHeaderField: header)
+            }
+        }
+        for (k, v) in jsonObject(settings.customHeadersJSON) {
+            req.setValue("\(v)", forHTTPHeaderField: k)
+        }
+    }
+
+    // MARK: OpenAI-compatible
+
+    private static func openAIBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
+        var msgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        for m in messages {
+            switch m.role {
+            case .system: continue
+            case .user:
+                let images = m.attachments.filter { $0.kind == "image" && $0.imageBase64 != nil }
+                var text = m.content
+                for a in m.attachments where a.kind == "text" {
+                    text += "\n\n[Lampiran \(a.fileName)]\n\(a.textContent ?? "")"
+                }
+                if images.isEmpty {
+                    msgs.append(["role": "user", "content": text])
+                } else {
+                    var parts: [[String: Any]] = []
+                    if !text.isEmpty {
+                        parts.append(["type": "text", "text": text])
+                    }
+                    for img in images {
+                        parts.append(["type": "image_url",
+                                      "image_url": ["url": "data:image/jpeg;base64,\(img.imageBase64 ?? "")"]])
+                    }
+                    msgs.append(["role": "user", "content": parts])
+                }
+            case .assistant:
+                var msg: [String: Any] = ["role": "assistant", "content": m.content]
+                if !m.toolCalls.isEmpty {
+                    msg["tool_calls"] = m.toolCalls.map { tc in
+                        let cleanArgs = tc.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return [
+                            "id": tc.id,
+                            "type": "function",
+                            "function": [
+                                "name": tc.name,
+                                "arguments": cleanArgs.isEmpty ? "{}" : tc.argumentsJSON,
+                            ],
+                        ] as [String: Any]
+                    }
+                    if m.content.isEmpty { msg["content"] = NSNull() }
+                }
+                msgs.append(msg)
+            case .tool:
+                msgs.append(["role": "tool", "tool_call_id": m.toolCallID ?? "", "content": m.content])
+            }
+        }
+        let isReasoning = isOpenAIReasoningModel(profile.model)
+        var body: [String: Any] = [
+            "model": profile.model,
+            "messages": msgs,
+            "stream": settings.streamEnabled,
+        ]
+        if isReasoning {
+            if settings.useMaxTokens { body["max_completion_tokens"] = settings.maxTokens }
+        } else {
+            if settings.useTemperature { body["temperature"] = settings.temperature }
+            if settings.useTopP { body["top_p"] = settings.topP }
+            if settings.useMaxTokens { body["max_tokens"] = settings.maxTokens }
+        }
+        if settings.usePenalties {
+            body["frequency_penalty"] = settings.frequencyPenalty
+            body["presence_penalty"] = settings.presencePenalty
+        }
+        if !settings.reasoningEffort.isEmpty { body["reasoning_effort"] = settings.reasoningEffort }
+        let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        if !stops.isEmpty { body["stop"] = stops }
+        if let seed = Int(settings.seed) { body["seed"] = seed }
+        let adv = settings.advanced
+        if adv.useTopK { body["top_k"] = adv.topK }
+        if adv.useMinP { body["min_p"] = adv.minP }
+        if adv.useRepetitionPenalty { body["repetition_penalty"] = adv.repetitionPenalty }
+        let logitBias = jsonObject(adv.logitBiasJSON)
+        if !logitBias.isEmpty { body["logit_bias"] = logitBias }
+        if !adv.responseFormatJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let rf = jsonObject(adv.responseFormatJSON)
+            if !rf.isEmpty { body["response_format"] = rf }
+        }
+        let tools = enabledTools(settings: settings)
+        if !tools.isEmpty {
+            body["tools"] = tools.map { t in
+                ["type": "function",
+                 "function": ["name": t.name, "description": t.description,
+                              "parameters": jsonObject(t.parametersJSON)]] as [String: Any]
+            }
+            body["tool_choice"] = adv.toolChoice
+            body["parallel_tool_calls"] = adv.parallelToolCalls
+        }
+        return body
+    }
+
+    // MARK: Anthropic
+
+    private static func anthropicBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
+        var rawMsgs: [[String: Any]] = []
+        var pendingToolResults: [[String: Any]] = []
+        func flushToolResults() {
+            if !pendingToolResults.isEmpty {
+                rawMsgs.append(["role": "user", "content": pendingToolResults])
+                pendingToolResults = []
+            }
+        }
+        for m in messages {
+            switch m.role {
+            case .system: continue
+            case .tool:
+                pendingToolResults.append([
+                    "type": "tool_result",
+                    "tool_use_id": m.toolCallID ?? "",
+                    "content": m.content,
+                    "is_error": m.isError,
+                ])
+            case .user:
+                flushToolResults()
+                var blocks: [[String: Any]] = []
+                for img in m.attachments where img.kind == "image" && img.imageBase64 != nil {
+                    blocks.append(["type": "image",
+                                   "source": ["type": "base64", "media_type": "image/jpeg", "data": img.imageBase64 ?? ""]])
+                }
+                var text = m.content
+                for a in m.attachments where a.kind == "text" {
+                    text += "\n\n[Lampiran \(a.fileName)]\n\(a.textContent ?? "")"
+                }
+                if !text.isEmpty || blocks.isEmpty {
+                    blocks.append(["type": "text", "text": text.isEmpty ? "(kosong)" : text])
+                }
+                rawMsgs.append(["role": "user", "content": blocks])
+            case .assistant:
+                flushToolResults()
+                var blocks: [[String: Any]] = []
+                // Kirim balik blok thinking bertanda tangan asli sebelum text / tool_use
+                if let tBlocks = m.thinkingBlocks {
+                    for tb in tBlocks {
+                        if tb.type == "redacted_thinking", let d = tb.data, !d.isEmpty {
+                            blocks.append(["type": "redacted_thinking", "data": d])
+                        } else if tb.type == "thinking", let sig = tb.signature, !sig.isEmpty {
+                            blocks.append([
+                                "type": "thinking",
+                                "thinking": tb.thinking ?? "",
+                                "signature": sig,
+                            ])
+                        }
+                    }
+                }
+                if !m.content.isEmpty { blocks.append(["type": "text", "text": m.content]) }
+                for tc in m.toolCalls {
+                    blocks.append(["type": "tool_use", "id": tc.id, "name": tc.name,
+                                   "input": jsonObject(tc.argumentsJSON)])
+                }
+                if blocks.isEmpty { blocks.append(["type": "text", "text": "(kosong)"]) }
+                rawMsgs.append(["role": "assistant", "content": blocks])
+            }
+        }
+        flushToolResults()
+
+        // Gabung pesan same-role berurutan agar valid menurut protokol Anthropic
+        var msgs: [[String: Any]] = []
+        for item in rawMsgs {
+            let role = item["role"] as? String ?? ""
+            let blocks = item["content"] as? [[String: Any]] ?? []
+            if let lastRole = msgs.last?["role"] as? String, lastRole == role,
+               var prevBlocks = msgs.last?["content"] as? [[String: Any]] {
+                prevBlocks.append(contentsOf: blocks)
+                msgs[msgs.count - 1]["content"] = prevBlocks
+            } else {
+                msgs.append(item)
+            }
+        }
+
+        let adv = settings.advanced
+        var body: [String: Any] = [
+            "model": profile.model,
+            "max_tokens": settings.maxTokens,
+            "system": systemPrompt,
+            "messages": msgs,
+            "stream": settings.streamEnabled,
+        ]
+        let thinkingBudget: Int? = ["low": 2048, "medium": 8192, "high": 16384][settings.reasoningEffort]
+        if let budget = thinkingBudget {
+            body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+            if settings.maxTokens <= budget { body["max_tokens"] = budget + 4096 }
+        } else {
+            // Jangan kirim temperature dan top_p bersamaan (prioritaskan temperature)
+            if settings.useTemperature {
+                body["temperature"] = settings.temperature
+            } else if settings.useTopP {
+                body["top_p"] = settings.topP
+            }
+            if adv.useTopK {
+                body["top_k"] = adv.topK
+            }
+        }
+        let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        if !stops.isEmpty { body["stop_sequences"] = stops }
+        let tools = enabledTools(settings: settings)
+        if !tools.isEmpty {
+            body["tools"] = tools.map { t in
+                ["name": t.name, "description": t.description,
+                 "input_schema": jsonObject(t.parametersJSON)] as [String: Any]
+            }
+            switch adv.toolChoice {
+            case "none":
+                body["tool_choice"] = ["type": "none"]
+            case "required":
+                // Anthropic melarang forced tool_choice "any" saat thinking aktif
+                let choiceType = (thinkingBudget != nil) ? "auto" : "any"
+                body["tool_choice"] = [
+                    "type": choiceType,
+                    "disable_parallel_tool_use": !adv.parallelToolCalls,
+                ]
+            default:
+                body["tool_choice"] = [
+                    "type": "auto",
+                    "disable_parallel_tool_use": !adv.parallelToolCalls,
+                ]
+            }
+        }
+        return body
+    }
+
+    // MARK: Gemini
+
+    private static func geminiBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
+        // Peta callID lokal -> providerCallID asli dari Gemini bila ada
+        var providerIDByCallID: [String: String] = [:]
+        for m in messages where m.role == .assistant {
+            for tc in m.toolCalls {
+                if let pid = tc.providerCallID, !pid.isEmpty {
+                    providerIDByCallID[tc.id] = pid
+                }
+            }
+        }
+
+        var rawContents: [[String: Any]] = []
+        var pendingFunctionResponses: [[String: Any]] = []
+
+        func flushFunctionResponses() {
+            if !pendingFunctionResponses.isEmpty {
+                rawContents.append(["role": "user", "parts": pendingFunctionResponses])
+                pendingFunctionResponses = []
+            }
+        }
+
+        for m in messages {
+            switch m.role {
+            case .system: continue
+            case .tool:
+                var fr: [String: Any] = [
+                    "name": m.toolName ?? "tool",
+                    "response": ["result": m.content],
+                ]
+                if let cid = m.toolCallID, let pid = providerIDByCallID[cid], !pid.isEmpty {
+                    fr["id"] = pid
+                }
+                pendingFunctionResponses.append(["functionResponse": fr])
+            case .user:
+                flushFunctionResponses()
+                var parts: [[String: Any]] = []
+                var text = m.content
+                for a in m.attachments where a.kind == "text" {
+                    text += "\n\n[Lampiran \(a.fileName)]\n\(a.textContent ?? "")"
+                }
+                if !text.isEmpty { parts.append(["text": text]) }
+                for img in m.attachments where img.kind == "image" && img.imageBase64 != nil {
+                    parts.append(["inlineData": ["mimeType": "image/jpeg", "data": img.imageBase64 ?? ""]])
+                }
+                if parts.isEmpty { parts.append(["text": "(kosong)"]) }
+                rawContents.append(["role": "user", "parts": parts])
+            case .assistant:
+                flushFunctionResponses()
+                var parts: [[String: Any]] = []
+                if !m.content.isEmpty {
+                    var textPart: [String: Any] = ["text": m.content]
+                    if m.toolCalls.isEmpty, let sig = m.thoughtSignature, !sig.isEmpty {
+                        textPart["thoughtSignature"] = sig
+                    }
+                    parts.append(textPart)
+                }
+                for tc in m.toolCalls {
+                    var fc: [String: Any] = [
+                        "name": tc.name,
+                        "args": jsonObject(tc.argumentsJSON),
+                    ]
+                    if let pid = tc.providerCallID, !pid.isEmpty {
+                        fc["id"] = pid
+                    }
+                    var part: [String: Any] = ["functionCall": fc]
+                    if let sig = tc.thoughtSignature, !sig.isEmpty {
+                        part["thoughtSignature"] = sig
+                    }
+                    parts.append(part)
+                }
+                if parts.isEmpty { parts.append(["text": "(kosong)"]) }
+                rawContents.append(["role": "model", "parts": parts])
+            }
+        }
+        flushFunctionResponses()
+
+        // Gabung pesan same-role berurutan agar giliran user/model selalu selang-seling
+        var contents: [[String: Any]] = []
+        for item in rawContents {
+            let role = item["role"] as? String ?? ""
+            let parts = item["parts"] as? [[String: Any]] ?? []
+            if let lastRole = contents.last?["role"] as? String, lastRole == role,
+               var prevParts = contents.last?["parts"] as? [[String: Any]] {
+                prevParts.append(contentsOf: parts)
+                contents[contents.count - 1]["parts"] = prevParts
+            } else {
+                contents.append(item)
+            }
+        }
+
+        let adv = settings.advanced
+        var gen: [String: Any] = [:]
+        if settings.useTemperature { gen["temperature"] = settings.temperature }
+        if settings.useTopP { gen["topP"] = settings.topP }
+        if adv.useTopK { gen["topK"] = adv.topK }
+        if settings.useMaxTokens { gen["maxOutputTokens"] = settings.maxTokens }
+        if settings.usePenalties {
+            gen["frequencyPenalty"] = settings.frequencyPenalty
+            gen["presencePenalty"] = settings.presencePenalty
+        }
+        let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        if !stops.isEmpty { gen["stopSequences"] = stops }
+        if let seed = Int(settings.seed) { gen["seed"] = seed }
+
+        if !settings.reasoningEffort.isEmpty {
+            let ml = profile.model.lowercased()
+            if ml.contains("gemini-3") || ml.contains("gemini-4") {
+                let level: String
+                switch settings.reasoningEffort {
+                case "low": level = "LOW"
+                case "high": level = "HIGH"
+                default: level = "MEDIUM"
+                }
+                gen["thinkingConfig"] = ["includeThoughts": true, "thinkingLevel": level]
+            } else if ml.contains("2.5") || ml.contains("thinking") {
+                let budget: Int
+                switch settings.reasoningEffort {
+                case "low": budget = 1024
+                case "high": budget = 16384
+                default: budget = 8192
+                }
+                gen["thinkingConfig"] = ["includeThoughts": true, "thinkingBudget": budget]
+            }
+        }
+
+        let rfTrimmed = adv.responseFormatJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rfTrimmed.isEmpty {
+            let rfObj = jsonObject(rfTrimmed)
+            if rfObj["type"] as? String != "text" {
+                gen["responseMimeType"] = (rfObj["responseMimeType"] as? String) ?? "application/json"
+                if let schema = rfObj["responseJsonSchema"] as? [String: Any] {
+                    gen["responseJsonSchema"] = schema
+                } else if let schema = rfObj["schema"] as? [String: Any] {
+                    gen["responseJsonSchema"] = schema
+                }
+            }
+        }
+
+        var body: [String: Any] = [
+            "contents": contents,
+            "systemInstruction": ["parts": [["text": systemPrompt]]],
+            "generationConfig": gen,
+        ]
+        let tools = enabledTools(settings: settings)
+        if !tools.isEmpty {
+            body["tools"] = [[
+                "functionDeclarations": tools.map { t in
+                    ["name": t.name, "description": t.description,
+                     "parametersJsonSchema": jsonObject(t.parametersJSON)] as [String: Any]
+                },
+            ]]
+            let mode: String
+            switch adv.toolChoice {
+            case "none": mode = "NONE"
+            case "required": mode = "ANY"
+            default: mode = "AUTO"
+            }
+            body["toolConfig"] = ["functionCallingConfig": ["mode": mode]]
+        }
+        return body
+    }
+}
+
+// MARK: - Streaming client
+
+enum LLMClient {
+    static func stream(settings: AppSettings, profile: ProviderProfile, apiKey: String,
+                       systemPrompt: String, messages: [Message],
+                       onDebugPayload: @escaping (String) -> Void,
+                       onRawStreamLine: ((String) -> Void)? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let (req, debug) = try PayloadBuilder.buildRequest(
+                        settings: settings, profile: profile, apiKey: apiKey,
+                        systemPrompt: systemPrompt, messages: messages)
+                    if settings.debugShowRawPayload {
+                        onDebugPayload(debug)
+                    }
+                    let rawLogger: ((String) -> Void)? = settings.showRawStreamLog ? onRawStreamLine : nil
+                    if settings.streamEnabled {
+                        try await streamRequest(req: req, kind: profile.kind,
+                                                continuation: continuation, onRawLine: rawLogger)
+                    } else {
+                        try await singleRequest(req: req, kind: profile.kind,
+                                                continuation: continuation, onRawLine: rawLogger)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish(throwing: CancellationError())
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private static func streamRequest(req: URLRequest, kind: ProviderKind,
+                                      continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
+                                      onRawLine: ((String) -> Void)?) async throws {
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status) {
+            var body = ""
+            for try await line in bytes.lines {
+                body += line + "\n"
+                if body.count > 4000 { break }
+            }
+            throw LLMError(message: "HTTP \(status)\n\(String(body.prefix(2000)))", statusCode: status)
+        }
+        var openAIToolCalls: [Int: ToolCallRecord] = [:]
+        var anthropicBlocks: [Int: ToolCallRecord] = [:]
+        var anthropicThinking: [Int: ThinkingBlock] = [:]
+        var pendingGeminiSig: String?
+        var currentEvent = ""
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if !line.isEmpty { onRawLine?(String(line.prefix(600))) }
+            if line.hasPrefix("event:") {
+                currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            guard line.hasPrefix("data:") else { continue }
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            if let err = obj["error"] as? [String: Any] {
+                let errCode = (err["code"] as? NSNumber)?.intValue
+                throw LLMError(message: "Error dari provider: \(err["message"] as? String ?? "\(err)")",
+                               statusCode: errCode)
+            }
+            switch kind {
+            case .openAI:
+                guard let choices = obj["choices"] as? [[String: Any]],
+                      let delta = choices.first?["delta"] as? [String: Any] else { continue }
+                if let text = delta["content"] as? String, !text.isEmpty {
+                    continuation.yield(.text(text))
+                }
+                for key in ["reasoning_content", "reasoning"] {
+                    if let r = delta[key] as? String, !r.isEmpty {
+                        continuation.yield(.reasoning(r))
+                        break
+                    }
+                }
+                if let calls = delta["tool_calls"] as? [[String: Any]] {
+                    for call in calls {
+                        let idx = (call["index"] as? NSNumber)?.intValue ?? 0
+                        var rec = openAIToolCalls[idx] ?? ToolCallRecord(
+                            id: call["id"] as? String ?? "call_\(idx)", name: "", argumentsJSON: "")
+                        if let id = call["id"] as? String, !id.isEmpty { rec.id = id }
+                        if let fn = call["function"] as? [String: Any] {
+                            if let n = fn["name"] as? String, !n.isEmpty { rec.name += n }
+                            if let a = fn["arguments"] as? String { rec.argumentsJSON += a }
+                        }
+                        openAIToolCalls[idx] = rec
+                    }
+                }
+            case .anthropic:
+                let type = obj["type"] as? String ?? currentEvent
+                switch type {
+                case "content_block_start":
+                    let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
+                    if let block = obj["content_block"] as? [String: Any] {
+                        switch block["type"] as? String {
+                        case "tool_use":
+                            anthropicBlocks[idx] = ToolCallRecord(
+                                id: block["id"] as? String ?? "toolu_\(idx)",
+                                name: block["name"] as? String ?? "", argumentsJSON: "")
+                        case "thinking":
+                            let initialThinking = block["thinking"] as? String ?? ""
+                            let initialSig = block["signature"] as? String ?? ""
+                            anthropicThinking[idx] = ThinkingBlock(
+                                type: "thinking",
+                                thinking: initialThinking,
+                                signature: initialSig)
+                            if !initialThinking.isEmpty {
+                                continuation.yield(.reasoning(initialThinking))
+                            }
+                        case "redacted_thinking":
+                            anthropicThinking[idx] = ThinkingBlock(
+                                type: "redacted_thinking",
+                                data: block["data"] as? String ?? "")
+                        default:
+                            break
+                        }
+                    }
+                case "content_block_delta":
+                    let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
+                    guard let delta = obj["delta"] as? [String: Any] else { continue }
+                    switch delta["type"] as? String {
+                    case "text_delta":
+                        if let t = delta["text"] as? String, !t.isEmpty { continuation.yield(.text(t)) }
+                    case "thinking_delta":
+                        if let t = delta["thinking"] as? String, !t.isEmpty {
+                            var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
+                            tb.thinking = (tb.thinking ?? "") + t
+                            anthropicThinking[idx] = tb
+                            continuation.yield(.reasoning(t))
+                        }
+                    case "signature_delta":
+                        if let sig = delta["signature"] as? String, !sig.isEmpty {
+                            var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
+                            tb.signature = (tb.signature ?? "") + sig
+                            anthropicThinking[idx] = tb
+                        }
+                    case "input_json_delta":
+                        if var rec = anthropicBlocks[idx] {
+                            rec.argumentsJSON += delta["partial_json"] as? String ?? ""
+                            anthropicBlocks[idx] = rec
+                        }
+                    default: break
+                    }
+                case "error":
+                    throw LLMError(message: "Error Anthropic: \(obj)")
+                default: break
+                }
+            case .gemini:
+                guard let candidates = obj["candidates"] as? [[String: Any]],
+                      let content = candidates.first?["content"] as? [String: Any],
+                      let parts = content["parts"] as? [[String: Any]] else { continue }
+                for part in parts {
+                    let partSig = part["thoughtSignature"] as? String
+                    if let text = part["text"] as? String, !text.isEmpty {
+                        if (part["thought"] as? Bool) == true {
+                            continuation.yield(.reasoning(text))
+                            if let sig = partSig, !sig.isEmpty { pendingGeminiSig = sig }
+                        } else {
+                            continuation.yield(.text(text))
+                            if let sig = partSig ?? pendingGeminiSig, !sig.isEmpty {
+                                continuation.yield(.thoughtSignature(sig))
+                                pendingGeminiSig = nil
+                            }
+                        }
+                    } else if part["functionCall"] == nil, let sig = partSig, !sig.isEmpty {
+                        if (part["thought"] as? Bool) == true {
+                            pendingGeminiSig = sig
+                        } else {
+                            continuation.yield(.thoughtSignature(sig))
+                            pendingGeminiSig = nil
+                        }
+                    }
+                    if let fc = part["functionCall"] as? [String: Any] {
+                        let args = fc["args"] as? [String: Any] ?? [:]
+                        let argsData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
+                        let rawID = fc["id"] as? String
+                        let providerID = (rawID?.isEmpty == false) ? rawID : nil
+                        let callID = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
+                        let effectiveSig = partSig ?? pendingGeminiSig
+                        pendingGeminiSig = nil
+                        continuation.yield(.toolCall(ToolCallRecord(
+                            id: callID,
+                            name: fc["name"] as? String ?? "",
+                            argumentsJSON: String(decoding: argsData, as: UTF8.self),
+                            providerCallID: providerID,
+                            thoughtSignature: effectiveSig)))
+                    }
+                }
+            }
+        }
+        for (_, tb) in anthropicThinking.sorted(by: { $0.key < $1.key }) {
+            if tb.type == "redacted_thinking", !(tb.data ?? "").isEmpty {
+                continuation.yield(.thinkingBlock(tb))
+            } else if tb.type == "thinking", !(tb.signature ?? "").isEmpty {
+                continuation.yield(.thinkingBlock(tb))
+            }
+        }
+        for (_, rec) in openAIToolCalls.sorted(by: { $0.key < $1.key }) where !rec.name.isEmpty {
+            var r = rec
+            if r.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                r.argumentsJSON = "{}"
+            }
+            continuation.yield(.toolCall(r))
+        }
+        for (_, rec) in anthropicBlocks.sorted(by: { $0.key < $1.key }) where !rec.name.isEmpty {
+            var r = rec
+            if r.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                r.argumentsJSON = "{}"
+            }
+            continuation.yield(.toolCall(r))
+        }
+    }
+
+    private static func singleRequest(req: URLRequest, kind: ProviderKind,
+                                      continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
+                                      onRawLine: ((String) -> Void)?) async throws {
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let rawText = String(decoding: data, as: UTF8.self)
+        if !rawText.isEmpty { onRawLine?(String(rawText.prefix(1000))) }
+        guard (200...299).contains(status) else {
+            throw LLMError(message: "HTTP \(status)\n\(String(rawText.prefix(2000)))", statusCode: status)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LLMError(message: "Respons bukan JSON valid.")
+        }
+        switch kind {
+        case .openAI:
+            let msg = (obj["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
+            for key in ["reasoning_content", "reasoning"] {
+                if let r = msg?[key] as? String, !r.isEmpty {
+                    continuation.yield(.reasoning(r))
+                    break
+                }
+            }
+            if let text = msg?["content"] as? String, !text.isEmpty {
+                continuation.yield(.text(text))
+            }
+            for call in (msg?["tool_calls"] as? [[String: Any]]) ?? [] {
+                let fn = call["function"] as? [String: Any]
+                let rawArgs = (fn?["arguments"] as? String) ?? ""
+                let cleanArgs = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rawArgs
+                continuation.yield(.toolCall(ToolCallRecord(
+                    id: call["id"] as? String ?? UUID().uuidString,
+                    name: fn?["name"] as? String ?? "",
+                    argumentsJSON: cleanArgs)))
+            }
+        case .anthropic:
+            for block in (obj["content"] as? [[String: Any]]) ?? [] {
+                switch block["type"] as? String {
+                case "text":
+                    if let t = block["text"] as? String, !t.isEmpty { continuation.yield(.text(t)) }
+                case "thinking":
+                    let t = block["thinking"] as? String ?? ""
+                    let sig = block["signature"] as? String ?? ""
+                    if !t.isEmpty { continuation.yield(.reasoning(t)) }
+                    if !sig.isEmpty {
+                        continuation.yield(.thinkingBlock(ThinkingBlock(type: "thinking", thinking: t, signature: sig)))
+                    }
+                case "redacted_thinking":
+                    if let d = block["data"] as? String, !d.isEmpty {
+                        continuation.yield(.thinkingBlock(ThinkingBlock(type: "redacted_thinking", data: d)))
+                    }
+                case "tool_use":
+                    let input = block["input"] as? [String: Any] ?? [:]
+                    let d = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
+                    continuation.yield(.toolCall(ToolCallRecord(
+                        id: block["id"] as? String ?? UUID().uuidString,
+                        name: block["name"] as? String ?? "",
+                        argumentsJSON: String(decoding: d, as: UTF8.self))))
+                default: break
+                }
+            }
+        case .gemini:
+            let parts = ((obj["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+            var pendingGeminiSig: String?
+            for part in parts {
+                let partSig = part["thoughtSignature"] as? String
+                if let t = part["text"] as? String, !t.isEmpty {
+                    if (part["thought"] as? Bool) == true {
+                        continuation.yield(.reasoning(t))
+                        if let sig = partSig, !sig.isEmpty { pendingGeminiSig = sig }
+                    } else {
+                        continuation.yield(.text(t))
+                        if let sig = partSig ?? pendingGeminiSig, !sig.isEmpty {
+                            continuation.yield(.thoughtSignature(sig))
+                            pendingGeminiSig = nil
+                        }
+                    }
+                } else if part["functionCall"] == nil, let sig = partSig, !sig.isEmpty {
+                    if (part["thought"] as? Bool) == true {
+                        pendingGeminiSig = sig
+                    } else {
+                        continuation.yield(.thoughtSignature(sig))
+                        pendingGeminiSig = nil
+                    }
+                }
+                if let fc = part["functionCall"] as? [String: Any] {
+                    let args = fc["args"] as? [String: Any] ?? [:]
+                    let d = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
+                    let rawID = fc["id"] as? String
+                    let providerID = (rawID?.isEmpty == false) ? rawID : nil
+                    let callID = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
+                    let effectiveSig = partSig ?? pendingGeminiSig
+                    pendingGeminiSig = nil
+                    continuation.yield(.toolCall(ToolCallRecord(
+                        id: callID,
+                        name: fc["name"] as? String ?? "",
+                        argumentsJSON: String(decoding: d, as: UTF8.self),
+                        providerCallID: providerID,
+                        thoughtSignature: effectiveSig)))
+                }
+            }
+        }
+    }
+
+    /// Ambil daftar model dari provider (GET /models).
+    static func fetchModels(settings: AppSettings, profile: ProviderProfile, apiKey: String) async throws -> [String] {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/models") else { throw LLMError(message: "Base URL tidak valid.") }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw LLMError(message: "HTTP \(status): \(String(String(decoding: data, as: UTF8.self).prefix(500)))",
+                           statusCode: status)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LLMError(message: "Respons /models bukan JSON.")
+        }
+        if let arr = obj["data"] as? [[String: Any]] {
+            return arr.compactMap { $0["id"] as? String }.sorted()
+        }
+        if let arr = obj["models"] as? [[String: Any]] {
+            return arr.compactMap { ($0["name"] as? String)?.replacingOccurrences(of: "models/", with: "") }.sorted()
+        }
+        return []
+    }
+}

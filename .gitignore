@@ -1,0 +1,6 @@
+build/
+Payload/
+*.ipa
+MandyAgent.xcodeproj/
+.DS_Store
+xcuserdata/

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>id</string>
+	<key>CFBundleDisplayName</key>
+	<string>BAYYBAYS AI Agent</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UILaunchStoryboardName</key>
+	<string></string>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<!-- Full akses data sendiri lewat aplikasi Files -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<!-- Izin -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mandy Agent memakai mikrofon untuk dikte suara ke kolom chat.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Mandy Agent mengubah suaramu menjadi teks untuk pesan chat.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Mandy Agent hanya mengakses foto yang kamu pilih untuk dilampirkan ke chat.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Mandy Agent dapat memakai kamera bila kamu memilih mengambil foto untuk chat.</string>
+	<!-- Izinkan endpoint lokal (Ollama/LM Studio di jaringan rumah) + custom API -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Mandy Agent menghubungi server model lokalmu (Ollama/LM Studio) di jaringan rumah.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Mandy Agent memakai lokasi hanya saat kamu/agent memintanya lewat tool lokasi.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Mandy Agent mencari kontak hanya saat diminta lewat tool kontak.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Mandy Agent membaca/membuat acara kalender hanya saat diminta.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Mandy Agent membuat reminder hanya saat diminta.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Mandy Agent membaca/membuat acara kalender hanya saat diminta.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Mandy Agent membuat reminder hanya saat diminta.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.bayybays.mandyagent</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mandyagent</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
