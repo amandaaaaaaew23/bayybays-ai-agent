@@ -247,7 +247,7 @@ struct SettingsView: View {
                     } header: { Text("Browser Mises, Memori, Skills & Tools") }
                 }
 
-                if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP", "Jobs", "Cron", "Browser", "Search") {
+                if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP", "Jobs", "Cron", "Browser", "Search", "Remote", "Test", "Mandy", "MQTT") {
                     Section {
                         if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP") {
                             NavigationLink { ConnectorsHubView() } label: {
@@ -259,6 +259,12 @@ struct SettingsView: View {
                             NavigationLink { MCPServerSettingsView() } label: {
                                 settingRow("antenna.radiowaves.left.and.right", "Dikontrol AI Lain (MCP Server iPhone)",
                                            store.mcpServer.isListening ? "Aktif di port \(store.settings.mcpServer.port)" : "Nonaktif · QR, Token, Relay")
+                            }
+                        }
+                        if matches("Remote", "Test", "Mandy", "Kontrol", "MQTT", "Pairing") {
+                            NavigationLink { RemoteTestSettingsView() } label: {
+                                settingRow("antenna.radiowaves.left.and.right.circle", "Remote Test Mandy",
+                                           store.remoteTest.isEnabled ? store.remoteTest.statusLabel : "Mati · kode pairing untuk uji jarak jauh")
                             }
                         }
                         if matches("Jobs", "Automation", "Cron", "24/7", "ntfy", "Telegram") {

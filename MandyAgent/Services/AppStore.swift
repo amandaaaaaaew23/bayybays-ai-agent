@@ -67,6 +67,7 @@ final class AppStore {
     let evalService = EvaluationService()
     let voiceCall = VoiceCallEngine()
     let browser = BrowserSessionStore()
+    let remoteTest = RemoteTestService()
 
     var memoriesV3: [MemoryItem] = [] {
         didSet {
@@ -204,6 +205,7 @@ final class AppStore {
         }
         self.selectedChatID = nil // Cold start masuk ke draft kosong tunggal siap ketik (0 chat kosong baru)
         browser.syncConfiguration(from: loadedSettings)
+        remoteTest.attach(store: self)
         wireServices()
         scheduleAsyncHistoryLoad()
     }
