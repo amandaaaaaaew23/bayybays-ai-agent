@@ -8,6 +8,12 @@ struct MandyAgentApp: App {
 
     var body: some Scene {
         WindowGroup {
+            rootContent
+        }
+    }
+
+    @ViewBuilder
+    private var rootContent: some View {
             ZStack {
                 RootSplitView()
                     .environment(store)
@@ -156,7 +162,6 @@ struct MandyAgentApp: App {
                 MCPApprovalSheet(approval: approval)
                     .environment(store)
             }
-        }
     }
 
     private func consumePendingShortcutPrompt() {
