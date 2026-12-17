@@ -24,7 +24,8 @@ enum RateLimitHeaders {
         guard let resp else { return (nil, nil, nil) }
         var parts: [String] = []
         var resetAt: Date? = nil
-        let retryAfter = resp.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+        let retryAfterRaw = resp.value(forHTTPHeaderField: "Retry-After")
+        let retryAfter = retryAfterRaw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         let keys = [
             "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
             "x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
@@ -49,15 +50,32 @@ enum RateLimitHeaders {
         if resetAt == nil, let retryAfter, retryAfter > 0 {
             resetAt = Date().addingTimeInterval(TimeInterval(retryAfter))
         }
+        if resetAt == nil, let retryAfterRaw, let d = parseReset(retryAfterRaw) {
+            resetAt = d
+        }
         return (parts.isEmpty ? nil : parts.joined(separator: " "), resetAt, retryAfter)
     }
 
     private static func parseReset(_ raw: String) -> Date? {
         let v = raw.trimmingCharacters(in: .whitespaces)
         if let epoch = Double(v), epoch > 1_000_000_000 {
-            return Date(timeIntervalSince1970: epoch)
+            // Epoch bisa detik, milidetik, atau mikrodetik tergantung provider.
+            var seconds = epoch
+            if seconds > 100_000_000_000_000 { seconds /= 1_000_000 }
+            else if seconds > 100_000_000_000 { seconds /= 1_000 }
+            let date = Date(timeIntervalSince1970: seconds)
+            // Tolak nilai di luar jendela wajar agar tidak tampil tahun ngawur.
+            let now = Date()
+            guard date > now.addingTimeInterval(-86_400),
+                  date < now.addingTimeInterval(366 * 86_400) else { return nil }
+            return date
         }
         if let d = ISO8601DateFormatter().date(from: v) { return d }
+        let httpDate = DateFormatter()
+        httpDate.locale = Locale(identifier: "en_US_POSIX")
+        httpDate.timeZone = TimeZone(secondsFromGMT: 0)
+        httpDate.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let d = httpDate.date(from: v) { return d }
         // Format durasi OpenAI: "6m0s", "1h2m3s", "30s", "500ms"
         var total: Double = 0
         var num = ""
@@ -223,7 +241,7 @@ enum PayloadBuilder {
         }
     }
 
-    static func enabledTools(settings: AppSettings, activeSkills: [AgentSkill] = []) -> [ToolSpec] {
+    static func enabledTools(settings: AppSettings, activeSkills: [AgentSkill] = [], focusText: String = "") -> [ToolSpec] {
         guard settings.toolsEnabled else { return [] }
         let allSpecs = LocalTools.allAvailableSpecs(settings: settings)
         var filtered = allSpecs.filter { !settings.disabledTools.contains($0.name) }
@@ -237,6 +255,38 @@ enum PayloadBuilder {
             }
         }
 
+        // Pruning overhead: kirim tool relevan saja berdasarkan maksud pesan
+        // terakhir + tool yang sudah dipakai di riwayat. Tanpa sinyal domain
+        // yang jelas, semua tool tetap dikirim (aman).
+        let focus = focusText.lowercased()
+        if !focus.isEmpty {
+            let domainTools: [(keywords: [String], tools: [String])] = [
+                (["browser", "buka situs", "website", "gemini", "hacker news", "wikipedia", "klik", "login", "halaman web"],
+                 ["browser_open","browser_navigate","browser_snapshot","browser_read_dom","browser_click","browser_type","browser_select","browser_fill_form","browser_scroll","browser_find","browser_wait","browser_screenshot","browser_tabs"]),
+                (["file", "terminal", "shell", "javascript", "js_eval", "plugin", "tool baru", "install tool", "workspace", "kode", "script"],
+                 ["file_list","file_read","file_write","shell_exec","js_eval"]),
+                (["memori", "ingat", "memory"], ["memory"]),
+                (["job", "rutinitas", "pengingat", "jadwal", "otomasi", "cron"],
+                 ["job_create","job_list","job_delete","reminder_create","calendar_events","calendar_create","notify"]),
+                (["kalender", "kontak", "lokasi", "clipboard", "notifikasi"],
+                 ["calendar_events","calendar_create","contacts_search","location_current","clipboard_read","clipboard_write","notify","open_url","device_info"]),
+                (["konektor", "github", "telegram", "discord", "notion", "mcp"],
+                 ["connector_request","mcp_call"]),
+                (["pc ", "ubuntu", "vm", "docker", "gmail"],
+                 ["pc_list","pc_status","pc_exec","pc_file","pc_screenshot","vm_list","vm_action","vm_sandbox_exec","gmail_pc"]),
+                (["tema", "model", "persona", "skill", "pengaturan", "setting", "nav bar", "suara", "avatar"],
+                 ["app_control","app_knowledge"]),
+            ]
+            let matched = domainTools.filter { entry in entry.keywords.contains { focus.contains($0) } }
+            if !matched.isEmpty {
+                var keep: Set<String> = ["get_datetime","calculator","agent_plan","app_control","app_knowledge","memory","web_search","web_fetch"]
+                for entry in matched { keep.formUnion(entry.tools) }
+                keep.formUnion(settings.customJSTools.filter(\.enabled).map(\.sanitizedName))
+                for spec in filtered where focus.contains(spec.name) { keep.insert(spec.name) }
+                filtered = filtered.filter { keep.contains($0.name) }
+            }
+        }
+
         // Pembatasan tool dari skill aktif (bila ada skill dengan restrictTools = true)
         let restrictingSkills = activeSkills.filter { $0.restrictTools && !$0.allowedTools.isEmpty }
         if !restrictingSkills.isEmpty {
@@ -244,6 +294,20 @@ enum PayloadBuilder {
             filtered = filtered.filter { allowedUnion.contains($0.name) }
         }
         return filtered
+    }
+
+
+    /// Teks fokus untuk pruning tool: pesan user terakhir + nama tool di riwayat.
+    static func focusText(_ messages: [Message]) -> String {
+        var parts: [String] = []
+        if let lastUser = messages.last(where: { $0.role == .user }) {
+            parts.append(lastUser.content)
+        }
+        for m in messages.suffix(12) {
+            if let name = m.toolName { parts.append(name) }
+            for tc in m.toolCalls { parts.append(tc.name) }
+        }
+        return parts.joined(separator: " ")
     }
 
     static func jsonObject(_ string: String) -> [String: Any] {
@@ -446,7 +510,7 @@ enum PayloadBuilder {
             }
         }
         if !forceDisableTools {
-            let tools = enabledTools(settings: settings, activeSkills: activeSkills)
+            let tools = enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
             if !tools.isEmpty {
                 body["tools"] = tools.map { t in
                     ["type": "function",
@@ -569,7 +633,7 @@ enum PayloadBuilder {
         }
         let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
         if !stops.isEmpty { body["stop_sequences"] = stops }
-        let tools = enabledTools(settings: settings, activeSkills: activeSkills)
+        let tools = enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
         if !tools.isEmpty {
             body["tools"] = tools.map { t in
                 ["name": t.name, "description": t.description,
@@ -741,7 +805,7 @@ enum PayloadBuilder {
             "systemInstruction": ["parts": [["text": systemPrompt]]],
             "generationConfig": gen,
         ]
-        let tools = enabledTools(settings: settings, activeSkills: activeSkills)
+        let tools = enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
         if !tools.isEmpty {
             body["tools"] = [[
                 "functionDeclarations": tools.map { t in

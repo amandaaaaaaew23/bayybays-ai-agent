@@ -461,7 +461,24 @@ struct ThemeConfig: Codable, Equatable {
         hacker.composerStyle = "docked"
         hacker.composerCornerRadius = 10
 
+        var hermes = ThemeConfig()
+        hermes.useCustomColors = true
+        hermes.accentHex = "#3B82F6"
+        hermes.backgroundHex = "#05051A"
+        hermes.surfaceHex = "#17172B"
+        hermes.userBubbleHex = "#23233F"
+        hermes.assistantBubbleHex = "#12122A"
+        hermes.textHex = "#F5F5FA"
+        hermes.mutedTextHex = "#9A9AB0"
+        hermes.backgroundMode = "gradient"
+        hermes.gradientStartHex = "#04041A"
+        hermes.gradientEndHex = "#0D0D33"
+        hermes.gradientAngle = 160
+        hermes.bubbleCornerRadius = 22
+        hermes.composerCornerRadius = 28
+
         return [
+            SavedThemePreset(id: UUID(uuidString: "10000000-0000-0000-0000-000000000007")!, name: "Hermes Navy", theme: hermes),
             SavedThemePreset(id: UUID(uuidString: "10000000-0000-0000-0000-000000000001")!, name: "Muse Adaptive", theme: adaptive),
             SavedThemePreset(id: UUID(uuidString: "10000000-0000-0000-0000-000000000002")!, name: "AMOLED Midnight", theme: amoled),
             SavedThemePreset(id: UUID(uuidString: "10000000-0000-0000-0000-000000000003")!, name: "Cyber Neon", theme: cyber),

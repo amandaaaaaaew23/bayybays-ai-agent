@@ -1,0 +1,226 @@
+import Foundation
+
+/// Katalog skill gaya Hermes: skill prompt nyata yang saat di-Install masuk ke
+/// settings.skills dan langsung diaktifkan (disuntikkan ke system prompt).
+struct HermesSkillCatalogEntry: Identifiable {
+    let id: UUID
+    let name: String          // nama tampilan gaya Hermes, mis. SYSTEMATIC-DEBUGGING
+    let category: String
+    let summary: String
+    let instruction: String
+    let allowedTools: [String]
+
+    func makeSkill() -> AgentSkill {
+        AgentSkill(id: id, name: name, emoji: "🧩", summary: summary,
+                   instruction: instruction, allowedTools: allowedTools,
+                   restrictTools: false, isBuiltIn: true)
+    }
+}
+
+enum HermesSkillCatalog {
+    private static func entry(_ n: Int, _ name: String, _ cat: String, _ summary: String,
+                              _ instruction: String, _ tools: [String]) -> HermesSkillCatalogEntry {
+        let suffix = String(format: "%012d", n)
+        return HermesSkillCatalogEntry(
+            id: UUID(uuidString: "30000000-0000-0000-0000-\(suffix)")!,
+            name: name, category: cat, summary: summary,
+            instruction: "[SKILL: \(name)]\n\(instruction)", allowedTools: tools)
+    }
+
+    static let entries: [HermesSkillCatalogEntry] = [
+        entry(1, "SYSTEMATIC-DEBUGGING", "coding", "Debug 4 fase: reproduksi, isolasi, akar masalah, verifikasi.",
+              "Jangan menebak perbaikan. Reproduksi bug dulu, isolasi komponen terkecil yang gagal, buktikan akar masalah dengan bukti (log/output tes), perbaiki seminimal mungkin, lalu verifikasi perbaikan dan regresi terkait.",
+              ["file_list", "file_read", "shell_exec", "js_eval", "web_search"]),
+        entry(2, "TEST-DRIVEN-DEVELOPMENT", "coding", "TDD: tes gagal dulu, implementasi minimal, refactor.",
+              "Tulis tes yang gagal untuk perilaku yang diminta, implementasikan kode seminimal mungkin sampai tes lulus, lalu refactor tanpa mengubah perilaku. Laporkan hasil tes nyata.",
+              ["file_read", "file_write", "shell_exec", "js_eval"]),
+        entry(3, "CODEBASE-INSPECTION", "coding", "Bedah codebase: struktur, LOC, dependensi, titik rawan.",
+              "Petakan struktur repo, bahasa, entry point, modul terbesar, dan dependensi sebelum menyimpulkan. Bedakan fakta dari file vs dugaan.",
+              ["file_list", "file_read", "shell_exec"]),
+        entry(4, "REQUESTING-CODE-REVIEW", "coding", "Review kode: keamanan, kualitas, gerbang sebelum merge.",
+              "Review diff secara kritis: bug logika, keamanan, error handling, performa, dan tes yang hilang. Urutkan temuan dari paling parah dengan lokasi file/baris.",
+              ["file_read", "shell_exec", "web_search"]),
+        entry(5, "SIMPLIFY-CODE", "coding", "Sederhanakan kode tanpa mengubah perilaku.",
+              "Cari duplikasi, abstraksi berlebih, dan cabang mati. Usulkan penyederhanaan terkecil yang aman dan buktikan perilaku tidak berubah.",
+              ["file_read", "file_write", "shell_exec"]),
+        entry(6, "SPIKE", "coding", "Eksperimen sekali pakai untuk memvalidasi ide sebelum build.",
+              "Buat prototipe terkecil yang menjawab pertanyaan teknis, ukur hasilnya dengan angka, lalu rekomendasikan lanjut/buang berdasarkan bukti.",
+              ["shell_exec", "js_eval", "file_write", "web_search"]),
+        entry(7, "GITHUB", "devops", "GitHub via konektor/browser: repo, PR, issue, rilis.",
+              "Gunakan konektor GitHub bila terkonfigurasi atau browser untuk repo, PR, dan issue. Jangan mengarang status CI; cek halaman/run nyata.",
+              ["connector_request", "browser_navigate", "browser_read_dom", "web_fetch"]),
+        entry(8, "ARCHITECTURE-DIAGRAM", "creative", "Diagram arsitektur SVG/HTML tema gelap.",
+              "Buat diagram arsitektur sebagai HTML/SVG mandiri di workspace: kotak komponen, panah aliran data, label jelas, tema gelap premium.",
+              ["file_write", "js_eval"]),
+        entry(9, "ARXIV", "research", "Cari paper arXiv berdasarkan kata kunci, penulis, kategori, ID.",
+              "Cari paper lewat web_search/web_fetch ke arxiv.org, ringkas abstrak, metode, hasil, dan batasan; sertakan ID dan URL paper.",
+              ["web_search", "web_fetch"]),
+        entry(10, "GROUNDED-CITATIONS", "research", "Jawaban berdasar sumber terverifikasi dengan sitasi.",
+              "Setiap klaim penting harus punya sumber yang benar-benar dibuka. Pisahkan fakta, inferensi, dan yang belum pasti; jangan mengarang URL.",
+              ["web_search", "web_fetch", "browser_read_dom"]),
+        entry(11, "COMPETITOR-NEWS-MONITOR", "research", "Pantau berita kompetitor, ringkasan bersumber.",
+              "Cari berita terbaru kompetitor dari sumber primer/terpercaya, ringkas dampaknya, tandai tanggal dan URL tiap item.",
+              ["web_search", "web_fetch", "memory"]),
+        entry(12, "BLOCKED-PAGE-RECOVERY", "web", "Pulihkan fetch gagal: 403/429, paywall, bot wall.",
+              "Bila fetch gagal, coba jalur lain berurutan: browser interaktif, versi AMP/cache, sumber alternatif resmi. Laporkan jujur bila tetap terblokir, jangan mengarang isi halaman.",
+              ["web_fetch", "browser_navigate", "browser_read_dom", "browser_wait"]),
+        entry(13, "BROWSER-AUTOMATION", "web", "Operasikan browser berbasis ref sampai tugas selesai.",
+              "Gunakan snapshot ref, klik/ketik per ref, browser_wait untuk streaming, verifikasi hasil di halaman. Login/OTP/CAPTCHA: minta Ambil Alih, jangan isi kredensial.",
+              ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_read_dom"]),
+        entry(14, "DOCUMENT-TO-ACTION-ITEMS", "productivity", "Ekstrak kewajiban, tenggat, keputusan dari dokumen.",
+              "Baca dokumen, keluarkan daftar aksi: pemilik, tenggat, keputusan, dan risiko. Kutip bagian sumbernya, jangan menambah kewajiban yang tidak tertulis.",
+              ["file_read", "memory", "reminder_create", "calendar_create"]),
+        entry(15, "MEETING-ACTION-ITEMS", "productivity", "Catatan rapat jadi keputusan, pemilik, tiket.",
+              "Ubah transkrip/catatan rapat menjadi ringkasan keputusan dan action item berpemilik + tenggat; tandai yang belum diputuskan.",
+              ["memory", "reminder_create", "calendar_create", "file_write"]),
+        entry(16, "WEEKLY-REVIEW-PLANNING", "productivity", "Review mingguan: hasil, hambatan, rencana minggu depan.",
+              "Susun review dari memori, kalender, dan aktivitas: yang selesai, yang tertunda + sebab, prioritas minggu depan maksimal 3.",
+              ["memory", "calendar_events", "get_datetime"]),
+        entry(17, "EMAIL-INBOX-TRIAGE", "email", "Triage inbox: prioritas, draft balasan aman.",
+              "Kelompokkan email: mendesak, perlu balas, info saja, sampah. Draft balasan singkat; jangan kirim tanpa persetujuan user.",
+              ["connector_request", "memory"]),
+        entry(18, "HUMANIZER", "writing", "Hilangkan gaya AI, beri suara manusia asli.",
+              "Tulis ulang teks agar natural: kalimat bervariasi, konkret, tanpa frasa klise AI, tetap menjaga fakta dan maksud asli.",
+              ["clipboard_read", "clipboard_write"]),
+        entry(19, "YOUTUBE-CONTENT", "content", "Transkrip YouTube jadi ringkasan, thread, blog.",
+              "Ambil isi video dari halaman/transkrip yang tersedia, ringkas poin utama dengan timestamp bila ada, jangan mengarang ucapan.",
+              ["browser_navigate", "browser_read_dom", "web_fetch"]),
+        entry(20, "SONGWRITING-AND-AI-MUSIC", "creative", "Lirik lagu dan prompt musik AI (Suno).",
+              "Susun struktur lagu, lirik, dan prompt gaya musik yang spesifik: genre, tempo, instrumen, mood, vokal.",
+              ["file_write", "memory"]),
+        entry(21, "PDF", "documents", "Buat, baca, gabung, isi, OCR, edit teks PDF.",
+              "Kerjakan PDF di workspace dengan tool yang tersedia; verifikasi hasil file benar-benar terbentuk sebelum melaporkan.",
+              ["file_list", "file_read", "file_write", "shell_exec", "js_eval"]),
+        entry(22, "MICROSOFT-OFFICE", "documents", "Buat/baca/edit Word, PowerPoint, Excel.",
+              "Hasilkan dokumen Office lewat workspace; jaga format tabel/judul rapi dan verifikasi file hasil.",
+              ["file_write", "shell_exec", "js_eval"]),
+        entry(23, "OBSIDIAN", "notes", "Baca, cari, buat, edit catatan vault Obsidian.",
+              "Perlakukan catatan sebagai file Markdown di workspace: cari dulu sebelum membuat duplikat, jaga tautan [[wikilink]] konsisten.",
+              ["file_list", "file_read", "file_write", "shell_exec"]),
+        entry(24, "MAPS", "geo", "Geocode, POI, rute, zona waktu via OpenStreetMap.",
+              "Cari lokasi/rute dari sumber peta terbuka, laporkan jarak dan estimasi waktu dengan sumbernya; jangan mengarang koordinat.",
+              ["web_search", "web_fetch", "location_current"]),
+        entry(25, "PRODUCT-PRICE-MONITOR", "shopping", "Pantau harga produk, alert saat target tercapai.",
+              "Cek harga dari halaman produk nyata, catat tanggal/sumber, bandingkan total termasuk ongkir; jangan klaim stok tanpa bukti halaman.",
+              ["web_search", "browser_navigate", "browser_read_dom", "memory", "job_create"]),
+        entry(26, "DOGFOOD", "qa", "QA eksploratori web app: cari bug, bukti, laporan.",
+              "Uji aplikasi seperti user nakal: alur utama, input ekstrem, error state. Laporkan bug dengan langkah reproduksi dan bukti halaman.",
+              ["browser_navigate", "browser_click", "browser_type", "browser_read_dom", "browser_screenshot"]),
+        entry(27, "ADVERSARIAL-UX-TEST", "qa", "Roleplay user hostile untuk menemukan masalah UX.",
+              "Serang alur UX: klik ganda, back di tengah proses, input kosong/aneh, jaringan lambat. Nilai keparahan tiap temuan.",
+              ["browser_navigate", "browser_click", "browser_type", "browser_read_dom"]),
+        entry(28, "SECURITY-AUDIT", "security", "Audit keamanan: secret, injeksi, auth, permukaan serangan.",
+              "Periksa kebocoran secret, validasi input, auth/session, dan dependensi. Jangan pernah menampilkan nilai secret; laporkan lokasi dan perbaikan.",
+              ["file_read", "shell_exec", "web_search"]),
+        entry(29, "DATA-ANALYSIS", "data", "Analisis data akurat dengan JS/kalkulator, tabel rapi.",
+              "Jangan hitung mental: pakai calculator/js_eval untuk agregasi dan statistik, tampilkan tabel dan metode hitungnya.",
+              ["calculator", "js_eval", "file_read", "file_write"]),
+        entry(30, "FINANCIAL-MODEL", "finance", "Model keuangan: arus kas, skenario, sensitivitas.",
+              "Bangun model dengan asumsi eksplisit, hitung dengan tool, tampilkan skenario dasar/optimis/pesimis dan asumsi paling sensitif.",
+              ["calculator", "js_eval", "file_write"]),
+        entry(31, "XURL", "social", "X/Twitter via browser/konektor: cari, posting, DM, media.",
+              "Cari dan baca konten X dari halaman nyata. Posting/DM hanya atas perintah eksplisit user dan verifikasi terkirim.",
+              ["browser_navigate", "browser_read_dom", "connector_request"]),
+        entry(32, "P5JS", "creative", "Sketsa p5.js: seni generatif, shader, interaktif, 3D.",
+              "Buat sketsa p5.js mandiri di workspace sebagai HTML, jelaskan parameter yang bisa diubah user.",
+              ["file_write", "js_eval"]),
+        entry(33, "MANIM-VIDEO", "creative", "Animasi Manim: matematika/algoritma jadi video.",
+              "Susun naskah adegan Manim per langkah visual; bila render tidak tersedia di iPhone, serahkan kode siap render dan katakan jujur.",
+              ["file_write", "shell_exec"]),
+        entry(34, "ASCII-VIDEO", "creative", "Video/audio jadi ASCII berwarna MP4/GIF.",
+              "Jelaskan pipeline konversi dan hasilkan artefak yang bisa dibuat di workspace; jangan klaim render selesai tanpa file bukti.",
+              ["shell_exec", "js_eval", "file_write"]),
+        entry(35, "BAOYU-INFOGRAPHIC", "creative", "Infografik: layout x gaya visual terstruktur.",
+              "Rancang infografik HTML mandiri: hierarki judul, angka kunci besar, ikon sederhana, palet konsisten.",
+              ["file_write", "js_eval"]),
+        entry(36, "AGENT-ORCHESTRATION", "agents", "Orkestrasi sub-agent: pecah tugas, gabung hasil.",
+              "Pecah tugas besar menjadi sub-tugas independen, jalankan terstruktur, verifikasi dan gabungkan hasil tanpa duplikasi.",
+              ["agent_plan", "app_control", "memory"]),
+        entry(37, "MEMORY-CURATION", "agents", "Rawat memori: simpan fakta penting, buang basi.",
+              "Simpan hanya fakta tahan lama ke memori 5 lapis dengan kategori tepat; tandai yang berubah/digantikan, jangan simpan secret.",
+              ["memory"]),
+        entry(38, "ROUTINE-BUILDER", "automation", "Buat rutinitas/jadwal otomatis dari perintah natural.",
+              "Ubah permintaan berulang menjadi job lokal dengan jadwal jelas, uji sekali, laporkan kapan jalan berikutnya dan batas latar belakang iOS.",
+              ["job_create", "job_list", "get_datetime", "notify"]),
+        entry(39, "WEB3-SCREENING", "web3", "Screening proyek Web3/airdrop, keamanan wallet.",
+              "Nilai proyek dari sumber resmi: tim, tokenomics, syarat tugas, risiko. Jangan pernah minta seed/private key; ingatkan verifikasi domain.",
+              ["web_search", "web_fetch", "calculator", "memory"]),
+        entry(40, "CONTENT-STRATEGY", "content", "Strategi konten: pilar, kalender, hook, distribusi.",
+              "Susun pilar konten, kalender realistis, hook per format, dan metrik evaluasi; sesuaikan dengan niche dan waktu user.",
+              ["web_search", "memory", "file_write"]),
+    ]
+}
+
+/// Definisi plugin gaya Hermes. Toggle dipetakan ke kemampuan nyata di
+/// HermesPluginsView (tool disabledTools, setting browser/MCP/voice/memory/jobs).
+struct HermesPluginDefinition: Identifiable {
+    let id: String
+    let name: String
+    let summary: String
+    let version: String
+    /// Tool yang dimatikan/dinyalakan bersama plugin ini (boleh kosong bila
+    /// plugin murni setting, mis. userscript/adblock/MCP server).
+    let toolNames: [String]
+}
+
+enum HermesPluginCatalog {
+    static let definitions: [HermesPluginDefinition] = [
+        .init(id: "browser-agent", name: "BROWSER-AGENT",
+              summary: "Agent mengoperasikan browser berbasis ref: navigasi, klik, ketik, tunggu streaming, screenshot.",
+              version: "1.0.0 · bundled",
+              toolNames: ["browser_open", "browser_navigate", "browser_snapshot", "browser_read_dom",
+                          "browser_click", "browser_type", "browser_select", "browser_fill_form",
+                          "browser_scroll", "browser_find", "browser_wait", "browser_screenshot", "browser_tabs"]),
+        .init(id: "browser-userscript", name: "BROWSER-USERSCRIPT",
+              summary: "Userscript GM_* gaya Mises/Tampermonkey di browser bawaan.",
+              version: "1.0.0 · bundled", toolNames: []),
+        .init(id: "browser-adblock", name: "BROWSER-ADBLOCK",
+              summary: "Pemblokir iklan & tracker di browser bawaan.",
+              version: "1.0.0 · bundled", toolNames: []),
+        .init(id: "web-search", name: "WEB-SEARCH",
+              summary: "Pencarian web, fetch halaman, dan HTTP request bebas untuk agent.",
+              version: "1.0.0 · bundled",
+              toolNames: ["web_search", "web_fetch", "http_request"]),
+        .init(id: "connectors", name: "CONNECTORS",
+              summary: "Konektor HTTP/webhook (GitHub, Telegram, Discord, Notion) via connector_request.",
+              version: "1.0.0 · bundled", toolNames: ["connector_request"]),
+        .init(id: "mcp-client", name: "MCP-CLIENT",
+              summary: "Client MCP: panggil tool server MCP eksternal yang terdaftar.",
+              version: "1.0.0 · bundled", toolNames: ["mcp_call"]),
+        .init(id: "mcp-server", name: "MCP-SERVER",
+              summary: "Server MCP inbound: iPhone dikontrol AI lain (loopback, token Keychain).",
+              version: "1.0.0 · bundled", toolNames: []),
+        .init(id: "memory", name: "MEMORY",
+              summary: "Memori sejati 5 lapis: simpan, cari, dan suntik konteks ke agent.",
+              version: "1.0.0 · bundled", toolNames: ["memory"]),
+        .init(id: "voice", name: "VOICE",
+              summary: "Suara: balasan dibacakan otomatis (auto-speak) + panggilan suara 2 arah.",
+              version: "1.0.0 · bundled", toolNames: []),
+        .init(id: "jobs", name: "JOBS-ROUTINES",
+              summary: "Rutinitas/job lokal terjadwal yang dibuat dan dikelola agent.",
+              version: "1.0.0 · bundled", toolNames: ["job_create", "job_list", "job_delete"]),
+        .init(id: "terminal", name: "TERMINAL-WORKSPACE",
+              summary: "Mini-shell, JavaScriptCore, dan file workspace sandbox untuk agent.",
+              version: "1.0.0 · bundled",
+              toolNames: ["shell_exec", "js_eval", "file_list", "file_read", "file_write"]),
+        .init(id: "js-plugins", name: "JS-PLUGINS",
+              summary: "Tool/plugin JavaScript custom buatan user/agent (install lewat prompt).",
+              version: "1.0.0 · user", toolNames: []),
+        .init(id: "pc-vm", name: "PC-VM-REMOTE",
+              summary: "Remote PC Ubuntu & VM/container: exec, file, screenshot, sandbox.",
+              version: "1.0.0 · bundled",
+              toolNames: ["pc_list", "pc_status", "pc_exec", "pc_file", "pc_screenshot",
+                          "vm_list", "vm_action", "vm_sandbox_exec", "gmail_pc"]),
+        .init(id: "device", name: "DEVICE-IOS",
+              summary: "Kemampuan iOS: kalender, kontak, reminder, lokasi, clipboard, notifikasi.",
+              version: "1.0.0 · bundled",
+              toolNames: ["calendar_events", "calendar_create", "contacts_search", "reminder_create",
+                          "location_current", "clipboard_read", "clipboard_write", "notify", "open_url", "device_info"]),
+        .init(id: "app-control", name: "APP-CONTROL",
+              summary: "Agent mengontrol bays.Ai sendiri: tema, model, skill, plugin, rencana tugas.",
+              version: "1.0.0 · bundled", toolNames: ["app_control", "agent_plan", "app_knowledge"]),
+        .init(id: "remote-test", name: "REMOTE-TEST",
+              summary: "Remote Test Mandy via MQTT: uji agent jarak jauh dengan kode pairing.",
+              version: "1.0.0 · user", toolNames: []),
+    ]
+}

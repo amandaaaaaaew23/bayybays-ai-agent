@@ -75,7 +75,8 @@ struct ModelUsageRecord: Codable, Identifiable {
     static func timeLabel(_ date: Date) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "id_ID")
-        f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "d MMM HH:mm"
+        let sameYear = Calendar.current.component(.year, from: date) == Calendar.current.component(.year, from: Date())
+        f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : (sameYear ? "d MMM HH:mm" : "d MMM yyyy HH:mm")
         return f.string(from: date)
     }
 }

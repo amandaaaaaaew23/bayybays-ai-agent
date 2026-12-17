@@ -1674,8 +1674,12 @@ final class AppStore {
 
             let readOnlyNames: Set<String> = ["browser_read_dom", "browser_snapshot", "browser_find", "browser_wait", "browser_tabs", "web_fetch", "web_search"]
             let allReadOnly = toolCalls.allSatisfy { readOnlyNames.contains($0.name) }
-            let dupBlockThreshold = allReadOnly ? 6 : 2
-            let dupBreakThreshold = allReadOnly ? 8 : 3
+            // Aksi browser boleh diulang dengan pendekatan beda (fallback
+            // execCommand/direct click di dalam tool) sebelum breaker trip.
+            let browserActionNames: Set<String> = ["browser_type", "browser_click", "browser_fill_form", "browser_select"]
+            let allBrowserAction = toolCalls.allSatisfy { browserActionNames.contains($0.name) }
+            let dupBlockThreshold = allReadOnly ? 6 : (allBrowserAction ? 4 : 2)
+            let dupBreakThreshold = allReadOnly ? 8 : (allBrowserAction ? 6 : 3)
             if seenCount >= dupBlockThreshold {
                 var dupResults: [Message] = []
                 for var tc in toolCalls {
@@ -1739,7 +1743,18 @@ final class AppStore {
 
                 let mandatoryConfirm = LocalTools.requiresMandatoryConfirmation(
                     name: call.name, argumentsJSON: call.argumentsJSON)
-                if mandatoryConfirm || (settings.confirmMutatingTools && spec?.isMutating == true) {
+                let lowRiskSandboxTools: Set<String> = [
+                    "file_write", "shell_exec", "js_eval", "memory",
+                    "job_create", "job_delete", "notify", "clipboard_write",
+                ]
+                let isCustomToolCall = settings.customJSTools.contains {
+                    $0.sanitizedName == call.name
+                }
+                let needsConfirm = mandatoryConfirm
+                    || (settings.confirmMutatingTools && spec?.isMutating == true
+                        && !lowRiskSandboxTools.contains(call.name)
+                        && !isCustomToolCall)
+                if needsConfirm {
                     toolStatus = "Menunggu izin: \(spec?.label ?? call.name)"
                     let banner = buildTargetBanner(for: call)
                     let waitStart = Date()

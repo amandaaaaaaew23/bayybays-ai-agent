@@ -42,7 +42,7 @@ struct BaysKnowledgeTopic: Identifiable {
 // MARK: - Basis Pengetahuan Terstruktur & Berversi bays.Ai v3
 
 enum BaysAppKnowledgeBase {
-    static let version = "3.3.0"
+    static let version = "3.5.0"
     static let updatedAt = "2026-12-17"
     /// Batas aman maksimum karakter suntikan (~2.400 token pada ~4 chars/token) sesuai target < 2.500 token.
     static let maxInjectedChars = 9_600
@@ -53,7 +53,7 @@ enum BaysAppKnowledgeBase {
     [1. IDENTITAS & NAVIGASI]
     - Nama: bays.Ai v3, AI Agent pribadi Bayu di iOS. Folder data: Files > Di iPhone Saya > MandyAgent.
     - Nav Bar Bawah (4 Tab Kapsul iOS 27 Liquid Glass):
-      1) Chat: percakapan, sidebar riwayat, pil model, tombol '+', dikte, kartu Browser live. 2) Terminal: mini-shell sandbox + JavaScriptCore REPL. 3) PC·VM: PC Ubuntu Daemon 24/7 + VM/Container. 4) Atur: pengaturan berfitur pencarian.
+      1) Chat: percakapan, sidebar riwayat, pil model, tombol '+', dikte, kartu Browser live. 2) Terminal: mini-shell sandbox + JavaScriptCore REPL. 3) PC·VM: PC Ubuntu Daemon 24/7 + VM/Container. 4) Atur: profil agent gaya Hermes (logo+nama+model; Name/Model/Providers/Skills; Integrations: Connections/Plugins/MCP; Work: Projects/Routines/Artifacts/Kanban; Agent: Soul/Memory/Usage; Advanced: Agent Profiles/Bots Mode @handoff/Brain/Queue & Steer/Approvals/Work Hub/Voice/Toolsets/Config/Keys/Logs). Skills: Installed+toggle & Available to Install katalog 40 skill. Plugins: toggle nyata tool/setting. Preset tema Hermes Navy di Studio Tema.
     - Halaman & Sheet Fitur (via pintasan atas sidebar Chat, ikon header Chat, menu '+', atau ubin cepat di tab Atur):
       • Aktivitas: sub-tab Aktivitas/Izin/Perangkat/Riwayat/Privasi. Browser Rasa Mises: multi-tab, Adblock, Userscript GM_*, Reader, Download, Web3 Wallet, Ambil Alih.
       • Suara 2-arah + Avatar lip-sync; Memori Sejati 5 lapis + Markdown; 8 skill bawaan + skill/tool JS custom.
@@ -83,20 +83,20 @@ enum BaysAppKnowledgeBase {
     - PC Ubuntu & VM (OPSIONAL — JANGAN panggil tool `pc_*`/`vm_*`/`gmail_pc` kecuali user meminta operasi di PC/VM/Gmail PC): `pc_list`, `pc_status`, `pc_exec`, `pc_file`, `pc_screenshot`, `vm_list`, `vm_action`, `vm_sandbox_exec` (sandbox sekali pakai), `gmail_pc`.
 
     [4. JALUR PENGATURAN PERSIS]
-    - Ganti model / Mode Gratis / Free-Key: ketuk Pil Model di tengah atas Chat, atau tab Atur > Pilih Model & Mode Gratis.
-    - Penggunaan & Limit Model: tab Atur > Penggunaan & Limit Model. Request/token per model dicatat dari usage respons API; limit hanya diketahui dari header provider/HTTP 429 (+retry-after/reset), selebihnya tidak diketahui dan tidak boleh dikarang. Ringkas tampil di pil model dan app_control get_state; statistik bisa direset manual.
-    - Pasang API key custom & izin Secret: tab Atur > Provider & API Key Custom > [pilih profil] > isi API key (& aktifkan "Izinkan profil ini untuk Chat Mode Secret" bila perlu).
+    - Ganti model / Mode Gratis / Free-Key: ketuk Pil Model di tengah atas Chat, atau tab Atur > Model.
+    - Penggunaan & Limit Model: tab Atur > Usage. Request/token per model dicatat dari usage respons API; limit hanya diketahui dari header provider/HTTP 429 (+retry-after/reset), selebihnya tidak diketahui dan tidak boleh dikarang. Ringkas tampil di pil model dan app_control get_state; statistik bisa direset manual.
+    - Pasang API key custom & izin Secret: tab Atur > Providers > [pilih profil] > isi API key (& aktifkan "Izinkan profil ini untuk Chat Mode Secret" bila perlu).
     - Privasi chat, Persona, Tim Agent (Riset+Coder+Reviewer), & Skills per chat: tombol '+' di kiri kolom ketik Chat > Mode, Persona & Skills… (atau tahan lama Pil Model atas).
-    - Tema, warna hex, wallpaper & font: tab Atur > Tampilan, atau Atur > Studio Tema & Geometri Chat.
-    - Kustomisasi kapsul Nav Bar 4 tab: tab Atur > Nav Bar (iOS 27 Liquid Glass).
-    - Izin sistem iOS: tab Atur > Izin iOS.
-    - Batas iterasi tool (default 25), izin mutasi, on/off per tool: tab Atur > Agent Loop & Semua Tools (atau Aktivitas > tab Izin).
-    - Memori 5 lapis & Markdown: pintasan Memori di sidebar/menu '+', atau tab Atur > Memori Sejati (5 Lapis + Markdown).
-    - Konektor & MCP Server Inbound: tab Atur > Katalog Konektor 1-Klik & MCP Hub, dan Atur > Dikontrol AI Lain (MCP Server iPhone).
-    - Remote Test Mandy (kode pairing + MQTT untuk Mandy menguji agent): tab Atur > Remote Test Mandy.
-    - Latar Belakang & Dynamic Island Live Activity: tab Atur > Latar Belakang & Dynamic Island.
-    - Backup AES-256-GCM, Outbox Offline & Sideload: tab Atur > Sinkronisasi, Offline & Backup PC.
-    - Pengaturan Pengetahuan Bawaan / Override System Prompt: tab Atur > System (Full Akses).
+    - Tema, warna hex, wallpaper & font: tab Atur > Advanced > Config > Tampilan/Studio Tema.
+    - Kustomisasi kapsul Nav Bar 4 tab: tab Atur > Advanced > Config > Nav Bar.
+    - Izin sistem iOS: tab Atur > Advanced > Config > Izin iOS.
+    - Batas iterasi tool (default 25), izin mutasi, on/off per tool: tab Atur > Advanced > Toolsets (atau Aktivitas > tab Izin).
+    - Memori 5 lapis & Markdown: pintasan Memori di sidebar/menu '+', atau tab Atur > Memory.
+    - Konektor & MCP Server Inbound: tab Atur > Connections, dan Atur > MCP.
+    - Remote Test Mandy (kode pairing + MQTT untuk Mandy menguji agent): tab Atur > Advanced > Config > Remote Test Mandy (atau Plugins > REMOTE-TEST).
+    - Latar Belakang & Dynamic Island Live Activity: tab Atur > Advanced > Config > Latar Belakang & Dynamic Island.
+    - Backup AES-256-GCM, Outbox Offline & Sideload: tab Atur > Advanced > Config > Sinkronisasi, Offline & Backup.
+    - Pengaturan Pengetahuan Bawaan / Override System Prompt: tab Atur > Soul > Override System Prompt, atau Advanced > Config > System.
 
     [5. BATAS JUJUR PLATFORM & ATURAN PERILAKU]
     - iOS Sandbox: file lokal hanya Files > MandyAgent; daemon Linux/Docker native tidak bisa di iPhone (pakai PC Daemon). AltStore gratis: sertifikat 7 hari, refresh berkala. API key/token hanya di Keychain; Vault Backup AES-256-GCM memulihkan secret saat ganti Team ID.

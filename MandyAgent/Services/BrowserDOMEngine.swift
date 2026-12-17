@@ -32,7 +32,7 @@ extension BrowserTabController {
         timeoutSeconds: Double = 10
     ) async -> String {
         let wv = self.webView
-        let clamped = min(max(timeoutSeconds, 2.0), 20.0)
+        let clamped = min(max(timeoutSeconds, 2.0), 45.0)
         return await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
             let box = AsyncJSOnceBox(cont)
             Task { @MainActor in
@@ -855,7 +855,19 @@ enum BrowserDOMEngine {
 
         function setNativeValue(el, nextVal) {
           if (el.isContentEditable) {
-            el.innerText = nextVal;
+            let inserted = false;
+            try {
+              el.focus({ preventScroll: true });
+              const sel = window.getSelection();
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              sel.removeAllRanges();
+              sel.addRange(range);
+              inserted = document.execCommand('insertText', false, nextVal);
+            } catch (_) { inserted = false; }
+            if (!inserted || String(el.innerText || '').trim() !== String(nextVal).trim()) {
+              el.innerText = nextVal;
+            }
           } else {
             const proto = el.tagName === 'TEXTAREA'
               ? window.HTMLTextAreaElement.prototype
@@ -910,6 +922,21 @@ enum BrowserDOMEngine {
               blocker: detectBlockers(),
               rev: state.rev,
               scrollBucket: Math.floor((window.scrollY || 0) / 200)
+            };
+          }
+
+          if (spec.fallback === true) {
+            try { el.focus && el.focus({ preventScroll: true }); } catch (_) {}
+            el.click();
+            const fbSettle = await waitForReadyAndSettle(350, 1500);
+            return {
+              ok: true,
+              urlChanged: (location.href || '') !== beforeUrl,
+              domChanged: true,
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_click\n  ok: true\n  strategy: fallback_direct_click\n  verify:\n    settle_ms: ' + fbSettle + '\n    url: ' + (location.href || '')
             };
           }
 
@@ -1061,10 +1088,21 @@ enum BrowserDOMEngine {
             }
           }
 
-          const settleMs = await waitForReadyAndSettle(spec.submit ? 480 : 240, spec.submit ? 2800 : 1200);
+          if (spec.submit === true && spec.fallback === true) {
+            const sendBtn = Array.from(document.querySelectorAll('button'))
+              .find(b => isElementVisible(b) && !b.disabled &&
+                /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || '')));
+            if (sendBtn) sendBtn.click();
+          }
+          const isFallback = spec.fallback === true;
+          const settleMs = await waitForReadyAndSettle(
+            isFallback ? 300 : (spec.submit ? 480 : 240),
+            isFallback ? 1500 : (spec.submit ? 2800 : 1200));
           const afterUrl = location.href || '';
           const urlChanged = (afterUrl !== beforeUrl);
-          const snap = collectSnapshot({ mode: 'interactive', maxElements: 75 });
+          const snap = isFallback
+            ? { text: '', diffText: '', prevRev: state.rev, rev: state.rev, domChanged: true, blocker: detectBlockers(), scrollBucket: Math.floor((window.scrollY || 0) / 200) }
+            : collectSnapshot({ mode: 'interactive', maxElements: 75 });
 
           const out = [
             'ACTION_RESULT:',
@@ -1080,7 +1118,7 @@ enum BrowserDOMEngine {
             '    blockers: ' + snap.blocker
           ];
 
-          if (urlChanged || spec.submit === true) {
+          if ((urlChanged || spec.submit === true) && snap.text) {
             out.push('', snap.text);
           } else {
             out.push('  diff_since: r' + snap.prevRev + ' -> r' + snap.rev, '  changes:', snap.diffText);
@@ -1670,7 +1708,11 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actClick(spec));
             """
-            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 12)
+            var raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            if raw.contains("JS_TIMEOUT") {
+                specDict["fallback"] = true
+                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+            }
             // Bila klik memicu navigasi halaman penuh WebKit, tunggu halaman baru siap lalu ambil snapshot segar
             if tab.isLoading {
                 await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
@@ -1708,7 +1750,11 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actType(spec));
             """
-            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 12)
+            var raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            if raw.contains("JS_TIMEOUT") {
+                specDict["fallback"] = true
+                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+            }
             if shouldSubmit && tab.isLoading {
                 await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
                 _ = await tab.captureSnapshot(width: 320)
