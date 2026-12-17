@@ -42,7 +42,7 @@ struct BaysKnowledgeTopic: Identifiable {
 // MARK: - Basis Pengetahuan Terstruktur & Berversi bays.Ai v3
 
 enum BaysAppKnowledgeBase {
-    static let version = "3.2.0"
+    static let version = "3.3.0"
     static let updatedAt = "2026-12-17"
     /// Batas aman maksimum karakter suntikan (~2.400 token pada ~4 chars/token) sesuai target < 2.500 token.
     static let maxInjectedChars = 9_600
@@ -73,7 +73,7 @@ enum BaysAppKnowledgeBase {
     [3. KATALOG TOOL AGENT & KAPAN MEMAKAINYA]
     - Fakta & Hitungan: `get_datetime` (hari/tanggal/jam format Indonesia dari perangkat — sebut hari HANYA dari hasil tool ini, jangan menghitung hari sendiri), `calculator` (wajib untuk hitungan angka pasti), `device_info` (model iPhone, iOS, baterai, storage).
     - Web & API Cepat: `web_search` (cari info terkini), `web_fetch` (baca teks bersih URL HTTPS statis), `http_request` (panggil REST API bebas).
-    - Kontrol Diri & Rencana: `app_control` (get_state/self_analyze membaca mode+model aktif vs profil tersimpan & status konektor; set_theme/set_navbar/set_model/set_persona/dll mengubah aplikasi sendiri), `agent_plan` (plan/update/handoff todo tugas multi-langkah).
+    - Kontrol Diri & Rencana: `app_control` (get_state/self_analyze membaca mode+model aktif vs profil tersimpan, status konektor, suara STT/TTS+bahasa, avatar, & MCP; set_theme/set_navbar/set_model/set_persona/set_voice/set_avatar mengubah aplikasi sendiri; mcp_enable/mcp_disable/mcp_status menyalakan/mematikan/mengecek MCP Server Inbound loopback — token Keychain dibuat otomatis bila belum ada dan tidak pernah ditampilkan, LAN tetap opt-in manual user), `agent_plan` (plan/update/handoff todo tugas multi-langkah). Setelah membuat Custom JS Tool via create_js_tool, agent WAJIB memanggil tool baru itu sendiri untuk mengujinya dan melaporkan hasil eksekusinya — jangan menyuruh user menjalankannya.
     - Job Lokal Aplikasi: `job_create`/`job_list`/`job_delete` mengelola automation lokal in-app (interval/harian/saat app dibuka/manual; jalan saat app aktif/dibuka). Untuk 24/7 saat layar mati pakai Cron PC Daemon di Jobs 24/7.
     - Multi-Pesan Antre Steering: saat agent bekerja, user bisa mengirim beberapa pesan arahan sekaligus; pesan masuk antrean steering dan agent menyesuaikan langkah berikutnya tanpa membatalkan pekerjaan valid (kecuali arahan batal/ganti tugas).
     - Browser Interaktif & Ambil Alih: `browser_open`/`browser_navigate` (buka situs dinamis/JS & daftar elemen [index]), `browser_read_dom`, `browser_click`, `browser_type` (dilarang mengisi password otomatis), `browser_wait` (tunggu balasan/streaming situs chat selesai sebelum membaca, tanpa membakar iterasi), `browser_scroll`, `browser_screenshot`, `browser_tabs`. Jika butuh login/password/2FA/CAPTCHA/tanda tangan wallet, minta user ketuk tombol "Ambil Alih" pada kartu browser di Chat, lalu ketuk "Serahkan" setelah selesai.
@@ -145,7 +145,8 @@ enum BaysAppKnowledgeBase {
             detailPrompt: """
             [DETAIL KONTEKSTUAL: MCP SERVER, MCP CLIENT & KONEKTOR]
             - MCP Server Inbound (Atur > Dikontrol AI Lain): mengekspos tool iPhone terpilih melalui Streamable HTTP `POST /mcp` (dual-era `2026-07-28` & `2025-11-25`) + Bearer token 256-bit di Keychain.
-              • Keamanan default: bind ketat ke loopback `127.0.0.1` (akses Wi-Fi/Tailscale LAN hanya aktif jika toggle "Izinkan Akses LAN / Tailscale" dinyalakan), validasi header `Origin` (403 bila tidak diizinkan), izin 3 tingkat per tool (Bebas / Konfirmasi 60 dtk di layar iPhone / Dilarang), serta tombol merah PANIC KILL SWITCH (matikan server & rotasi token).
+              • Keamanan default: bind ketat ke loopback `127.0.0.1` (akses Wi-Fi/Tailscale LAN hanya aktif jika toggle "Izinkan Akses LAN / Tailscale" dinyalakan manual oleh user), validasi header `Origin` (403 bila tidak diizinkan), izin 3 tingkat per tool (Bebas / Konfirmasi 60 dtk di layar iPhone / Dilarang), serta tombol merah PANIC KILL SWITCH (matikan server & rotasi token).
+              • Agent bisa menyalakan/mematikan/mengecek server ini sendiri lewat `app_control` action `mcp_enable`/`mcp_disable`/`mcp_status`: token Keychain dibuat otomatis bila belum ada, endpoint dilaporkan tanpa token, LAN tidak diubah agent.
               • Batas foreground iOS: server TCP lokal aktif saat app di depan (tersedia Keep-Awake + layar Redup Hitam OLED; ketuk 2x layar untuk keluar redup). Untuk koneksi dari server luar tersedia opsi Outbound WebSocket Relay (`wss://...`). Tombol salin JSON config OpenCode & Claude Desktop tersedia langsung di halaman pengaturan MCP Server.
             - MCP Client Hub & Konektor (Atur > Katalog Konektor 1-Klik & MCP Hub): hubungkan server MCP eksternal lalu ketuk Discover `tools/list` agar tool remote otomatis masuk ke agent sebagai `mcp_<server>_<tool>`, atau gunakan konektor HTTP/Webhook (GitHub PAT, Telegram Bot, Discord, Notion) dengan token aman di Keychain. Preset yang belum diisi token/URL nyata user berstatus "belum diatur" — bukan rusak dan tidak boleh dipanggil `connector_request` (tidak ada lagi 401/404 dari token contoh); hanya konektor bertoken/URL nyata yang aktif.
             """
@@ -164,6 +165,7 @@ enum BaysAppKnowledgeBase {
               • `http`: `http.get(url, hdrs)`, `http.post(url, body, hdrs)`, `http.getJSON(url, hdrs)`.
               • `crypto`: `crypto.sha256(str)`, `crypto.base64Encode(str)`, `crypto.base64Decode(str)`, `crypto.uuid()`.
             - Skills & Marketplace: 8 skill bawaan dapat diaktifkan per chat/persona atau ditambah skill custom (mendukung pembatasan `restrictTools`). Marketplace (Atur > Marketplace Skill & Tool Lokal) menyediakan instalasi 1-tap dengan verifikasi integritas checksum SHA-256 & manifest izin transparan.
+            - Tool JS kustom buatan agent (`app_control` create_js_tool): langsung aktif dan bisa dipanggil agent pada iterasi berikutnya; panggilan pertama tidak kena duplicate circuit breaker dan hasil eksekusinya masuk konteks berlabel eksplisit. Agent wajib mengujinya sendiri, bukan menyuruh user.
             """
         ),
         BaysKnowledgeTopic(
@@ -175,7 +177,7 @@ enum BaysAppKnowledgeBase {
             [DETAIL KONTEKSTUAL: MEMORI, TIM AGENT, SUARA, JOBS & EVALUASI]
             - Memori Sejati 5 Lapis: Fakta (`fact`), Orang (`person`), Proyek (`project`), Preferensi (`preference`), Episode (`episode`). Tiap memori punya sensitivitas (`Publik`/`Personal`/`Secret`) dan status Pin. Mendukung impor `MEMORY.md`/`USER.md` dengan sensor pola secret otomatis serta sync FTS5 ke PC Daemon.
             - Tim Agent: aktifkan dari menu '+' Chat > Aktifkan Tim Agent (atau Atur > Tim Agent) untuk menjalankan 3 sub-agent paralel (Riset + Coder + Reviewer) yang disintesis oleh Koordinator.
-            - Panggilan Suara & Avatar 60fps: mendukung STT On-Device iOS (`requiresOnDeviceRecognition` privat), Groq Whisper Turbo, atau Gemini Audio; TTS On-Device Bahasa Indonesia atau Gemini/OpenAI Cloud TTS; dilengkapi Barge-In suara/ketuk dan rotasi otomatis pengenalan suara tiap 50 detik agar bicara > 1 menit tidak terputus.
+            - Panggilan Suara & Avatar 60fps: mendukung STT On-Device iOS (`requiresOnDeviceRecognition` privat), Groq Whisper Turbo, atau Gemini Audio; TTS On-Device Bahasa Indonesia atau Gemini/OpenAI Cloud TTS; dilengkapi Barge-In suara/ketuk dan rotasi otomatis pengenalan suara tiap 50 detik agar bicara > 1 menit tidak terputus. Agent membaca/mengubahnya lewat `app_control`: get_state mengekspos STT/TTS engine + bahasa + avatar on/off, `set_voice` (stt_mode/tts_mode/language/rate/pitch/autoSpeak) dan `set_avatar` (enabled/preset orb|visor|minimal/hex/ukuran) mengubahnya langsung.
             - Jobs & Automation: rule in-app berjalan saat aplikasi aktif/dibuka/via Apple Shortcuts ("Tanya bays.Ai" & "Shell Workspace"); agent mengelola rule lokal itu langsung lewat tool `job_create`/`job_list`/`job_delete`. Untuk jadwal 24/7 saat layar iPhone mati, buat Cron Job di halaman `Jobs 24/7` yang dieksekusi PC Ubuntu Daemon dengan laporan push ke iPhone lewat Telegram Bot atau ntfy.
             - Evaluasi: beri rating 👍/👎 di bawah pesan AI, lalu buka `Evaluasi` untuk meminta auditor AI menyusun proposal perbaikan prompt persona/skill yang bisa disetujui atau di-rollback 1-tap.
             """

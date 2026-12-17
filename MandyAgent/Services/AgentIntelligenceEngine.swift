@@ -492,12 +492,32 @@ enum AgentVerifierGate {
         let claimsLimit = limitClaimPhrases.contains(where: { lower.contains($0) })
         let farBelowLimit = state.executedToolCount < max(3, state.maxIterations / 2)
             && state.iteration < state.maxIterations - 2
-        if claimsLimit && farBelowLimit && taskUnachieved && state.handoffRejectionCount < 4 {
+        if claimsLimit && farBelowLimit && state.handoffRejectionCount < 4 {
             state.handoffRejectionCount += 1
             return NoToolGateDecision(
                 rejectAndRetry: true,
-                correctionPrompt: "DITOLAK OLEH VERIFIER: Klaim batas iterasi tercapai itu SALAH. Kamu baru mengeksekusi \(state.executedToolCount) tool dari batas \(state.maxIterations) iterasi. DILARANG berhenti dan DILARANG bertanya mau dilanjutkan. Lanjutkan SEKARANG: baca teks balasan nyata dari CHAT_MESSAGES/MAIN_CONTENT lewat browser_read_dom mode read, kirim putaran berikutnya, browser_wait, baca lagi, lalu laporkan isi nyatanya.",
+                correctionPrompt: "DITOLAK OLEH VERIFIER: Klaim batas iterasi tercapai itu SALAH. Kamu baru mengeksekusi \(state.executedToolCount) tool dari batas \(state.maxIterations) iterasi. DILARANG berhenti, DILARANG bertanya mau dilanjutkan, dan DILARANG menyuruh user menjalankan tool sendiri. Lanjutkan SEKARANG dengan tool yang relevan (termasuk memanggil tool JS kustom yang baru kamu buat dan membaca hasil eksekusinya di konteks), atau bila tugas sudah selesai tulis laporan akhir dari hasil tool nyata tanpa klaim batas.",
                 reasonLog: "Klaim batas iterasi palsu ditolak (tool=\(state.executedToolCount)/\(state.maxIterations))"
+            )
+        }
+        // 1c2. Gate Serah-Tangan Menjalankan Tool: menyuruh user menjalankan/
+        // mencoba tool (termasuk tool JS kustom buatan agent) padahal agent
+        // bisa memanggilnya sendiri sekarang.
+        let toolHandoffPhrases = [
+            "silakan jalankan tool", "silakan coba jalankan", "anda bisa menjalankan tool",
+            "kamu bisa menjalankan tool", "jalankan tool tersebut sendiri",
+            "jalankan tool ini sendiri", "coba jalankan sendiri", "silakan panggil tool",
+            "anda dapat memanggil tool", "sekarang anda bisa mencoba tool",
+            "tool sudah siap anda gunakan", "silakan gunakan tool tersebut"
+        ]
+        if toolHandoffPhrases.contains(where: { lower.contains($0) })
+            && state.handoffRejectionCount < 4
+            && state.iteration < state.maxIterations - 1 {
+            state.handoffRejectionCount += 1
+            return NoToolGateDecision(
+                rejectAndRetry: true,
+                correctionPrompt: "DITOLAK OLEH VERIFIER: DILARANG menyerahkan menjalankan tool ke user. Tool itu bisa kamu panggil sendiri SEKARANG — panggil tool tersebut (mis. tool JS kustom yang baru dibuat) dengan argumen contoh yang relevan, baca hasil eksekusinya dari konteks, lalu laporkan hasil nyatanya ke user.",
+                reasonLog: "Serah-tangan menjalankan tool ditolak"
             )
         }
         // 1d. Gate Diskusi Ketat: klaim 2 putaran DITOLAK bila kiriman nyata

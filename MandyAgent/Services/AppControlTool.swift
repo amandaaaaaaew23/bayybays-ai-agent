@@ -76,7 +76,10 @@ extension AppStore {
                 "Skills: \(s.skills.count) (aktif \(s.activeSkillIDs.count)); JS tools: \(s.customJSTools.count); PC: \(s.pcProfiles.count); job lokal: \(s.automations.count)",
                 "Konektor (\(s.connectors.count)): \(connectorStatus). Yang berstatus belum diatur bukan rusak dan tidak boleh dipanggil.",
                 "Chat: \(chats.count) tersimpan; aktivitas tercatat: \(activityItems.count); generating=\(isGenerating)",
-                "Browser: tab=\(browser.tabs.count) aktif=\(browser.activeTab.title) \(browser.activeTab.urlString)"
+                "Browser: tab=\(browser.tabs.count) aktif=\(browser.activeTab.title) \(browser.activeTab.urlString)",
+                "Suara: STT engine=\(s.voiceCallConfig.sttMode) TTS engine=\(s.voiceCallConfig.ttsMode) bahasa=\(s.voiceCallConfig.language) ttsBahasa=\(s.ttsLanguage) dikteBahasa=\(s.dictationLanguage) rate=\(s.voiceCallConfig.rate) pitch=\(s.voiceCallConfig.pitch) bargeIn=\(s.voiceCallConfig.bargeInEnabled) autoSpeak=\(s.advanced.autoSpeakReplies) cloudVoice=\(s.voiceCallConfig.cloudTTSVoice)",
+                "Avatar: tampilDiHeaderChat=\(s.avatarConfig.showInChatHeader) gaya=\(s.avatarConfig.faceStyle) ukuran=\(Int(s.avatarConfig.size)) warna=\(s.avatarConfig.primaryColorHex)/\(s.avatarConfig.secondaryColorHex)",
+                "MCP Server Inbound: enabled=\(s.mcpServer.enabled) listening=\(mcpServer.isListening) status=\(mcpServer.serverStatusText) endpoint=\(mcpServer.primaryEndpointURL(port: s.mcpServer.port)) port=\(s.mcpServer.port) LAN=\(s.mcpServer.allowLANAccess) (LAN opt-in manual user) relay=\(s.mcpServer.relayEnabled) keepAwake=\(s.mcpServer.keepAwake). Token tidak pernah ditampilkan."
             ]
             return (lines.joined(separator: "\n"), false)
         case "set_theme":
@@ -209,13 +212,82 @@ extension AppStore {
             }
             if let idx = s.customJSTools.firstIndex(where: { $0.name == toolName }) {
                 s.customJSTools[idx].code = code; s.customJSTools[idx].enabled = true
-                return commit("JS tool diperbarui: \(toolName).")
+                return commit("JS tool diperbarui: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
             }
             s.customJSTools.append(CustomJSTool(
                 name: toolName, label: toolName,
                 description: (args["description"] as? String) ?? "Tool JS buatan agent",
                 parameters: [], code: code, enabled: true))
-            return commit("JS tool baru dibuat & aktif: \(toolName).")
+            return commit("JS tool baru dibuat & aktif: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya; jangan suruh user menjalankannya.")
+        case "set_voice":
+            let v = (value.isEmpty ? name : value).lowercased()
+            if v.contains("groq") || v.contains("whisper") { s.voiceCallConfig.sttMode = "groqWhisper" }
+            else if v.contains("gemini") && (v.contains("stt") || v.contains("dengar") || v.contains("audio")) { s.voiceCallConfig.sttMode = "geminiAudio" }
+            else if v.contains("gemini") { s.voiceCallConfig.ttsMode = "geminiTTS" }
+            else if v.contains("openai") { s.voiceCallConfig.ttsMode = "openAITTS" }
+            else if v.contains("ondevice") || v.contains("on-device") || v.contains("lokal") || v.contains("perangkat") {
+                s.voiceCallConfig.sttMode = "onDevice"; s.voiceCallConfig.ttsMode = "onDevice"
+            }
+            if let stt = args["stt_mode"] as? String, ["onDevice", "groqWhisper", "geminiAudio"].contains(stt) {
+                s.voiceCallConfig.sttMode = stt
+            }
+            if let tts = args["tts_mode"] as? String, ["onDevice", "geminiTTS", "openAITTS"].contains(tts) {
+                s.voiceCallConfig.ttsMode = tts
+            }
+            if let lang = args["language"] as? String, !lang.isEmpty {
+                s.voiceCallConfig.language = lang; s.ttsLanguage = lang; s.dictationLanguage = lang
+            } else if v.contains("id-id") || v.contains("indonesia") {
+                s.voiceCallConfig.language = "id-ID"; s.ttsLanguage = "id-ID"; s.dictationLanguage = "id-ID"
+            } else if v.contains("en-us") || v.contains("inggris") || v.contains("english") {
+                s.voiceCallConfig.language = "en-US"; s.ttsLanguage = "en-US"; s.dictationLanguage = "en-US"
+            }
+            if let rate = (args["number"] as? NSNumber)?.doubleValue {
+                s.voiceCallConfig.rate = min(max(rate, 0.30), 0.70); s.ttsRate = s.voiceCallConfig.rate
+            }
+            if let pitch = (args["pitch"] as? NSNumber)?.doubleValue {
+                s.voiceCallConfig.pitch = min(max(pitch, 0.65), 1.45)
+            }
+            if let cloudVoice = args["voice"] as? String, !cloudVoice.isEmpty {
+                s.voiceCallConfig.cloudTTSVoice = cloudVoice
+            }
+            if let en = args["enabled"] as? Bool { s.advanced.autoSpeakReplies = en }
+            return commit("Suara diatur: STT=\(s.voiceCallConfig.sttMode) TTS=\(s.voiceCallConfig.ttsMode) bahasa=\(s.voiceCallConfig.language) rate=\(s.voiceCallConfig.rate) pitch=\(s.voiceCallConfig.pitch) autoSpeak=\(s.advanced.autoSpeakReplies).")
+        case "set_avatar":
+            let v = (value.isEmpty ? name : value).lowercased()
+            if let en = args["enabled"] as? Bool { s.avatarConfig.showInChatHeader = en }
+            else if v.contains("nyala") || v.contains("tampil") || v == "on" || v.contains("aktifkan") { s.avatarConfig.showInChatHeader = true }
+            else if v.contains("mati") || v.contains("sembunyi") || v == "off" || v.contains("nonaktif") { s.avatarConfig.showInChatHeader = false }
+            if v.contains("visor") { s.avatarConfig.faceStyle = "visor" }
+            else if v.contains("minimal") { s.avatarConfig.faceStyle = "minimal" }
+            else if v.contains("orb") { s.avatarConfig.faceStyle = "orb" }
+            if let style = args["preset"] as? String, ["orb", "visor", "minimal"].contains(style.lowercased()) {
+                s.avatarConfig.faceStyle = style.lowercased()
+            }
+            if !hex.isEmpty { s.avatarConfig.primaryColorHex = hex.hasPrefix("#") ? hex : "#\(hex)" }
+            if let size = (args["number"] as? NSNumber)?.doubleValue {
+                s.avatarConfig.size = min(max(size, 80), 320)
+            }
+            return commit("Avatar diatur: tampilDiHeaderChat=\(s.avatarConfig.showInChatHeader) gaya=\(s.avatarConfig.faceStyle) ukuran=\(Int(s.avatarConfig.size)) warna=\(s.avatarConfig.primaryColorHex)/\(s.avatarConfig.secondaryColorHex).")
+        case "mcp_enable", "mcp_disable", "mcp_status":
+            if action == "mcp_enable" {
+                s.mcpServer.enabled = true
+                // LAN tetap apa adanya (opt-in manual user), agent tidak mengubahnya.
+                settings = s
+                _ = mcpServer.ensureToken() // generate token Keychain bila belum ada; nilai tidak dilaporkan
+                mcpServer.applyConfig(settings.mcpServer)
+                logActivity("app_control mcp_enable: endpoint \(mcpServer.primaryEndpointURL(port: settings.mcpServer.port))")
+                showToast("MCP Server dinyalakan", icon: "antenna.radiowaves.left.and.right")
+                return ("MCP Server Inbound dinyalakan. Endpoint: \(mcpServer.primaryEndpointURL(port: settings.mcpServer.port)) (loopback default; LAN=\(settings.mcpServer.allowLANAccess), hanya berubah bila user menyalakan manual di Atur > Dikontrol AI Lain). Token Bearer tersimpan di Keychain dan tidak ditampilkan; user menyalin config/token dari halaman MCP Server. Status: \(mcpServer.serverStatusText).", false)
+            }
+            if action == "mcp_disable" {
+                s.mcpServer.enabled = false
+                settings = s
+                mcpServer.applyConfig(settings.mcpServer)
+                logActivity("app_control mcp_disable")
+                showToast("MCP Server dimatikan", icon: "antenna.radiowaves.left.and.right.slash")
+                return ("MCP Server Inbound dimatikan. Endpoint terakhir: \(mcpServer.primaryEndpointURL(port: settings.mcpServer.port)).", false)
+            }
+            return ("MCP Server Inbound: enabled=\(s.mcpServer.enabled) listening=\(mcpServer.isListening) status=\(mcpServer.serverStatusText) endpoint=\(mcpServer.primaryEndpointURL(port: s.mcpServer.port)) port=\(s.mcpServer.port) LAN=\(s.mcpServer.allowLANAccess) relay=\(s.mcpServer.relayEnabled) keepAwake=\(s.mcpServer.keepAwake). Token tidak ditampilkan.", false)
         case "open_page":
             let page = (value.isEmpty ? name : value).lowercased()
             settings = s
@@ -236,7 +308,7 @@ extension AppStore {
             logActivity("app_control open_page: \(page)")
             return ("Halaman dibuka: \(page).", false)
         default:
-            return ("action app_control tidak dikenal: \(action). Pakai get_state/set_theme/set_navbar/set_model/set_persona/set_system_prompt/set_privacy/set_agent_limits/toggle_tool/create_skill/create_js_tool/open_page/self_analyze.", true)
+            return ("action app_control tidak dikenal: \(action). Pakai get_state/set_theme/set_navbar/set_model/set_persona/set_system_prompt/set_privacy/set_agent_limits/toggle_tool/create_skill/create_js_tool/set_voice/set_avatar/mcp_enable/mcp_disable/mcp_status/open_page/self_analyze.", true)
         }
     }
 

@@ -1237,6 +1237,11 @@ final class AppStore {
         var accumulatedToolOutputChars: Int = 0
         var callFrequency: [String: Int] = [:]
         var consecutiveToolErrorTurns = 0
+        // Tool JS kustom yang sudah benar-benar dieksekusi di run ini.
+        // Panggilan pertama tool kustom tidak boleh kena duplicate breaker
+        // (mis. agent baru membuat pembalik_teks lalu langsung memanggilnya,
+        // atau batch yang sama terulang karena model mengira belum jalan).
+        var executedCustomToolNames: Set<String> = []
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1567,11 +1572,19 @@ final class AppStore {
             let usedModelLabel = assistant.modelUsed ?? initialModelBadge
 
             // Gate Circuit Breaker Deterministik: hash kanonik (tool, sortedArgs) menangkap duplikat & ping-pong loop
+            let customToolNames = Set(settings.customJSTools.filter(\.enabled).map(\.sanitizedName))
+            let hasFirstCustomCall = toolCalls.contains {
+                customToolNames.contains($0.name) && !executedCustomToolNames.contains($0.name)
+            }
             let signature = toolCalls
                 .map { LocalTools.canonicalCallSignature(name: $0.name, argumentsJSON: $0.argumentsJSON) }
                 .joined(separator: "||")
-            let seenCount = (callFrequency[signature] ?? 0) + 1
-            callFrequency[signature] = seenCount
+            // Batch berisi panggilan pertama tool kustom: lewati penghitungan
+            // duplikat sepenuhnya agar eksekusi pertama tidak pernah terblokir.
+            let seenCount = hasFirstCustomCall ? 1 : (callFrequency[signature] ?? 0) + 1
+            if !hasFirstCustomCall {
+                callFrequency[signature] = seenCount
+            }
 
             let readOnlyNames: Set<String> = ["browser_read_dom", "browser_snapshot", "browser_find", "browser_wait", "browser_tabs", "web_fetch", "web_search"]
             let allReadOnly = toolCalls.allSatisfy { readOnlyNames.contains($0.name) }
@@ -1686,7 +1699,18 @@ final class AppStore {
                     return
                 }
 
-                call.result = output
+                let isCustomTool = settings.customJSTools.contains {
+                    $0.enabled && $0.sanitizedName == call.name
+                }
+                if isCustomTool {
+                    executedCustomToolNames.insert(call.name)
+                }
+                // Hasil tool kustom diberi label eksplisit agar wajib terbaca
+                // model pada iterasi berikutnya sebagai bukti eksekusi nyata.
+                let contextOutput = isCustomTool
+                    ? "[Hasil eksekusi tool kustom `\(call.name)` — sudah dijalankan agent, laporkan hasil ini ke user, jangan suruh user menjalankan sendiri]\n\(output)"
+                    : output
+                call.result = contextOutput
                 call.isError = isError
                 call.status = "done"
                 AgentVerifierGate.recordToolOutcome(
@@ -1697,7 +1721,7 @@ final class AppStore {
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
                 updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
                 recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: toolMs, persistNow: true)
-                results.append(Message(role: .tool, content: output,
+                results.append(Message(role: .tool, content: contextOutput,
                                        toolCallID: call.id, toolName: call.name, isError: isError))
                 logActivity("Tool \(call.name) selesai (\(output.count) chars, error=\(isError))")
             }
