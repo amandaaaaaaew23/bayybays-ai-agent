@@ -11,12 +11,23 @@ struct HermesPalette: Equatable {
     var accentBlue: Color
     var text: Color
 
-    init(theme: ThemeConfig = ThemeConfig()) {
-        navy = ColorHex.color(theme.backgroundHex)
-        card = ColorHex.color(theme.surfaceHex)
-        text = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
-        muted = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.mutedTextHex, autoContrast: theme.autoContrastText)
-        accentBlue = ColorHex.color(theme.accentHex)
+    init(theme: ThemeConfig = ThemeConfig(), appearance: String = "system", systemDark: Bool = true) {
+        // Tema custom: hormati hex user. Tema adaptif: ikut mode terang/gelap aktif,
+        // jangan selalu gelap saat chat sudah terang.
+        if theme.useCustomColors {
+            navy = ColorHex.color(theme.backgroundHex)
+            card = ColorHex.color(theme.surfaceHex)
+            text = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
+            muted = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.mutedTextHex, autoContrast: theme.autoContrastText)
+            accentBlue = ColorHex.color(theme.accentHex)
+        } else {
+            let dark = appearance == "dark" || (appearance != "light" && systemDark)
+            navy = dark ? ColorHex.color("#05051A") : ColorHex.color("#F2F2F7")
+            card = dark ? ColorHex.color("#17172B") : Color.white
+            text = dark ? ColorHex.color("#F3F4F6") : ColorHex.color("#111827")
+            muted = dark ? ColorHex.color("#9CA3AF") : ColorHex.color("#6B7280")
+            accentBlue = ColorHex.color(theme.accentHex == "#FFFFFF" && !dark ? "#3B82F6" : theme.accentHex)
+        }
         cardStroke = text.opacity(0.09)
     }
 }
@@ -133,7 +144,8 @@ struct BaysLogoMark: View {
 
 struct HermesProfileView: View {
     @Environment(AppStore.self) private var store
-    private var palette: HermesPalette { HermesPalette(theme: store.settings.theme) }
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: HermesPalette { HermesPalette(theme: store.settings.theme, appearance: store.settings.appearance, systemDark: colorScheme == .dark) }
     @Environment(\.dismiss) private var dismiss
     var isEmbeddedInTab: Bool = false
     @State private var searchQuery: String = ""

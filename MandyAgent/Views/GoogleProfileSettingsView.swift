@@ -75,7 +75,7 @@ struct GoogleProfileSettingsView: View {
                     Task { await google.restoreFromDrive(store: store) }
                 } label: { Label("Restore dari Drive", systemImage: "icloud.and.arrow.down") }
                 .disabled(!google.isLoggedIn || google.isBusy)
-                Text("Backup berisi settings, chat, memori, skills, jobs. API key/token tidak ikut. Data utama tetap di iPhone.")
+                Text("Backup mirror seluruh folder Documents/bays: file asli dengan subfolder sama. API key/token Keychain tidak ikut. Data utama tetap di iPhone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -115,7 +115,7 @@ struct GoogleProfileSettingsView: View {
             get: { google.showRestoreConfirmation },
             set: { google.showRestoreConfirmation = $0 })) {
             Button("Tetap Restore", role: .destructive) { google.confirmPendingRestore(store: store) }
-            Button("Batal", role: .cancel) { google.pendingRestoreBundle = nil }
+            Button("Batal", role: .cancel) { google.pendingRestore = false }
         } message: {
             Text("Backup Drive lebih lama dari data di iPhone. Restore akan menimpa data lokal.")
         }

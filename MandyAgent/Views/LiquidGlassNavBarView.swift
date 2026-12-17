@@ -96,7 +96,7 @@ struct LiquidGlassNavBar: View {
         config.activeColorHex.uppercased() == "#0A84FF" ? theme.accentHex : config.activeColorHex
     }
     private var capsuleHex: String {
-        config.capsuleColorHex.uppercased() == "#141824" ? theme.surfaceHex : config.capsuleColorHex
+        config.capsuleColorHex.uppercased() == "#141824" ? (theme.useCustomColors ? theme.surfaceHex : (colorScheme == .dark ? "#17172B" : "#FFFFFF")) : config.capsuleColorHex
     }
     private var activeColor: Color { ColorHex.color(activeHex) }
     private var activeForeground: Color {

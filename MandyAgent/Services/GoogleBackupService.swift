@@ -22,7 +22,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     var statusText: String = UserDefaults.standard.string(forKey: "bays_google_status") ?? "Belum login"
     var lastBackupAt: Date? = UserDefaults.standard.object(forKey: "bays_google_last_backup") as? Date
     var lastRestoreAt: Date? = UserDefaults.standard.object(forKey: "bays_google_last_restore") as? Date
-    var pendingRestoreBundle: FullAppBackupBundle?
+    var pendingRestore = false
     var showRestoreConfirmation = false
 
     var autoBackupEnabled: Bool {
@@ -172,7 +172,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         UserDefaults.standard.set(profilePictureURL, forKey: "bays_google_picture")
     }
 
-    // MARK: - Drive
+    // MARK: - Drive mirror folder Documents/bays (file asli, struktur sama)
+
+    private struct DriveItem {
+        var id: String; var name: String; var isFolder: Bool
+        var modified: Date?; var md5: String
+    }
 
     private func driveJSON(_ urlString: String, access: String) async throws -> [String: Any] {
         var req = URLRequest(url: URL(string: urlString)!)
@@ -185,141 +190,233 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     }
 
-    private func ensureFolder(access: String) async throws -> String {
-        let q = "name='\(Self.folderName)' and mimeType='application/vnd.google-apps.folder' and trashed=false"
-        let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-        let list = try await driveJSON("https://www.googleapis.com/drive/v3/files?q=\(encoded)&fields=files(id,name)", access: access)
-        if let files = list["files"] as? [[String: Any]], let id = files.first?["id"] as? String { return id }
+    private func listChildren(folderID: String, access: String) async throws -> [DriveItem] {
+        var items: [DriveItem] = []
+        var pageToken: String?
+        repeat {
+            var q = "'\(folderID)' in parents and trashed=false"
+            q = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+            var url = "https://www.googleapis.com/drive/v3/files?q=\(q)&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum)"
+            if let pageToken { url += "&pageToken=\(pageToken)" }
+            let list = try await driveJSON(url, access: access)
+            for f in (list["files"] as? [[String: Any]] ?? []) {
+                guard let id = f["id"] as? String, let name = f["name"] as? String else { continue }
+                items.append(DriveItem(
+                    id: id, name: name,
+                    isFolder: (f["mimeType"] as? String) == "application/vnd.google-apps.folder",
+                    modified: (f["modifiedTime"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
+                    md5: f["md5Checksum"] as? String ?? ""))
+            }
+            pageToken = list["nextPageToken"] as? String
+        } while pageToken != nil
+        return items
+    }
+
+    /// Peta path relatif -> item Drive untuk seluruh isi folder backup.
+    private func remoteTree(rootID: String, access: String) async throws -> [String: DriveItem] {
+        var map: [String: DriveItem] = [:]
+        func walk(folderID: String, prefix: String) async throws {
+            for item in try await listChildren(folderID: folderID, access: access) {
+                let path = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                map[path] = item
+                if item.isFolder { try await walk(folderID: item.id, prefix: path) }
+            }
+        }
+        try await walk(folderID: rootID, prefix: "")
+        return map
+    }
+
+    private func createDriveFolder(name: String, parentID: String, access: String) async throws -> String {
         var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files")!)
         req.httpMethod = "POST"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "name": Self.folderName, "mimeType": "application/vnd.google-apps.folder",
+            "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
         ])
         let (data, _) = try await URLSession.shared.data(for: req)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard let id = json["id"] as? String else {
-            throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(Self.folderName)"])
+            throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
         }
         return id
     }
 
-    private func findBackupFile(folderID: String, access: String) async throws -> (id: String, modified: Date?)? {
-        let q = "name='\(Self.backupFileName)' and '\(folderID)' in parents and trashed=false"
+    private func ensureRootFolder(access: String) async throws -> String {
+        let q = "name='\(Self.folderName)' and mimeType='application/vnd.google-apps.folder' and trashed=false"
         let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-        let list = try await driveJSON("https://www.googleapis.com/drive/v3/files?q=\(encoded)&fields=files(id,name,modifiedTime)", access: access)
-        guard let files = list["files"] as? [[String: Any]], let first = files.first,
-              let id = first["id"] as? String else { return nil }
-        var modified: Date?
-        if let s = first["modifiedTime"] as? String {
-            modified = ISO8601DateFormatter().date(from: s)
-        }
-        return (id, modified)
+        let list = try await driveJSON("https://www.googleapis.com/drive/v3/files?q=\(encoded)&fields=files(id,name)", access: access)
+        if let files = list["files"] as? [[String: Any]], let id = files.first?["id"] as? String { return id }
+        return try await createDriveFolder(name: Self.folderName, parentID: "root", access: access)
     }
 
-    /// Backup tanpa API key/token: keychainVault kosong, header custom dibersihkan.
-    func makeBackupData(store: AppStore) -> Data? {
-        var settings = store.settings
-        settings.customHeadersJSON = "{}"
-        settings.extraBodyJSON = "{}"
-        settings.connectors = settings.connectors.map { c in
-            var copy = c; copy.headersJSON = "{}"; return copy
+    /// Seluruh file asli Documents/bays dengan path relatifnya.
+    private func localFiles() -> [(relative: String, url: URL)] {
+        let root = PersistenceStore.root
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return [] }
+        var out: [(String, URL)] = []
+        for case let url as URL in en {
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+            let rel = String(url.path.dropFirst(root.path.count + 1))
+            if rel.hasPrefix(".") || rel.contains("/.") { continue }
+            out.append((rel, url))
         }
-        let bundle = FullAppBackupBundle(
-            settings: settings, chats: store.chats, memories: store.memoriesV3,
-            evalLogs: PersistenceStore.loadEvalLogs(),
-            proposals: PersistenceStore.loadProposals(),
-            outbox: PersistenceStore.loadOutbox(), keychainVault: nil)
-        return PersistenceStore.exportFullBundle(bundle)
+        return out.sorted { $0.0 < $1.0 }
     }
 
+    private func localMD5(_ url: URL) -> String {
+        guard let data = try? Data(contentsOf: url) else { return "" }
+        return Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func uploadFile(local: URL, name: String, parentID: String, existingID: String?, access: String) async throws {
+        let data = try Data(contentsOf: local)
+        let boundary = "bays-\(UUID().uuidString)"
+        var body = Data()
+        let meta: [String: Any] = existingID == nil ? ["name": name, "parents": [parentID]] : ["name": name]
+        body.append("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".data(using: .utf8)!)
+        body.append(try JSONSerialization.data(withJSONObject: meta))
+        body.append("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--".data(using: .utf8)!)
+        let urlString = existingID == nil
+            ? "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+            : "https://www.googleapis.com/upload/drive/v3/files/\(existingID!)?uploadType=multipart"
+        var req = URLRequest(url: URL(string: urlString)!)
+        req.httpMethod = existingID == nil ? "POST" : "PATCH"
+        req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let (respData, resp) = try await URLSession.shared.upload(for: req, from: body)
+        guard [200, 201].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
+            throw NSError(domain: "bays.google", code: 9,
+                          userInfo: [NSLocalizedDescriptionKey: "Upload \(name) gagal: \(String(decoding: respData, as: UTF8.self).prefix(160))"])
+        }
+    }
+
+    private func deleteDriveItem(id: String, access: String) async {
+        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(id)")!)
+        req.httpMethod = "DELETE"
+        req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    /// Mirror: upload/update tiap file asli Documents/bays ke Drive/data bays.Ai
+    /// dengan subfolder sama; file Drive yang sudah tidak ada lokal dihapus.
+    /// Token/API key di Keychain tidak pernah ikut.
     func backupNow(store: AppStore) async {
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
         do {
-            guard let data = makeBackupData(store: store) else { throw NSError(domain: "bays.google", code: 8, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat file backup"]) }
             let access = try await validAccessToken()
-            let folderID = try await ensureFolder(access: access)
-            let existing = try await findBackupFile(folderID: folderID, access: access)
-            let boundary = "bays-\(UUID().uuidString)"
-            var body = Data()
-            let meta: [String: Any] = existing == nil
-                ? ["name": Self.backupFileName, "parents": [folderID]]
-                : ["name": Self.backupFileName]
-            body.append("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".data(using: .utf8)!)
-            body.append(try JSONSerialization.data(withJSONObject: meta))
-            body.append("\r\n--\(boundary)\r\nContent-Type: application/json\r\n\r\n".data(using: .utf8)!)
-            body.append(data)
-            body.append("\r\n--\(boundary)--".data(using: .utf8)!)
-            let urlString = existing == nil
-                ? "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
-                : "https://www.googleapis.com/upload/drive/v3/files/\(existing!.id)?uploadType=multipart"
-            var req = URLRequest(url: URL(string: urlString)!)
-            req.httpMethod = existing == nil ? "POST" : "PATCH"
-            req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-            req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-            let (respData, resp) = try await URLSession.shared.data(for: req)
-            guard [200, 201].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
-                throw NSError(domain: "bays.google", code: 9,
-                              userInfo: [NSLocalizedDescriptionKey: "Upload gagal: \(String(decoding: respData, as: UTF8.self).prefix(160))"])
+            let rootID = try await ensureRootFolder(access: access)
+            var remote = try await remoteTree(rootID: rootID, access: access)
+            let files = localFiles()
+            var folderIDs: [String: String] = ["": rootID]
+            for (path, item) in remote where item.isFolder { folderIDs[path] = item.id }
+
+            func ensureFolderPath(_ dir: String) async throws -> String {
+                if let id = folderIDs[dir] { return id }
+                let parent = (dir as NSString).deletingLastPathComponent
+                let parentID = try await ensureFolderPath(parent == "." ? "" : parent)
+                let id = try await createDriveFolder(name: (dir as NSString).lastPathComponent, parentID: parentID, access: access)
+                folderIDs[dir] = id
+                return id
             }
+
+            var uploaded = 0
+            for file in files {
+                let dir = (file.relative as NSString).deletingLastPathComponent
+                let parentID = try await ensureFolderPath(dir == "." ? "" : dir)
+                if let existing = remote[file.relative], !existing.isFolder,
+                   !existing.md5.isEmpty, existing.md5 == localMD5(file.url) {
+                    continue // tidak berubah
+                }
+                try await uploadFile(local: file.url, name: (file.relative as NSString).lastPathComponent,
+                                     parentID: parentID, existingID: remote[file.relative]?.id, access: access)
+                uploaded += 1
+            }
+            // Hapus sisa Drive yang tidak ada lagi lokal (termasuk bays-backup.json lama).
+            let localPaths = Set(files.map(\.relative))
+            let localDirs = Set(files.map { ($0.relative as NSString).deletingLastPathComponent })
+            for (path, item) in remote.sorted(by: { $0.key.count > $1.key.count }) {
+                if item.isFolder {
+                    if !localDirs.contains(path) { await deleteDriveItem(id: item.id, access: access) }
+                } else if !localPaths.contains(path) {
+                    await deleteDriveItem(id: item.id, access: access)
+                }
+            }
+            remote = [:]
             lastBackupAt = Date()
             UserDefaults.standard.set(lastBackupAt, forKey: "bays_google_last_backup")
-            setStatus("Backup tersimpan ke Drive/\(Self.folderName)/\(Self.backupFileName)")
+            setStatus("Backup mirror \(files.count) file (\(uploaded) berubah) ke Drive/\(Self.folderName)")
         } catch {
             setStatus("Backup gagal: \(error.localizedDescription)")
         }
     }
 
-    /// Ambil backup Drive. Bila lebih baru dari data lokal -> langsung restore.
-    /// Bila data lokal lebih baru -> minta konfirmasi user.
+    /// Restore seluruh struktur Drive/data bays.Ai kembali ke Documents/bays.
     func restoreFromDrive(store: AppStore, force: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
         do {
             let access = try await validAccessToken()
-            let folderID = try await ensureFolder(access: access)
-            guard let file = try await findBackupFile(folderID: folderID, access: access) else {
+            let rootID = try await ensureRootFolder(access: access)
+            let remote = try await remoteTree(rootID: rootID, access: access)
+            let remoteFiles = remote.filter { !$0.value.isFolder }
+            guard !remoteFiles.isEmpty else {
                 setStatus("Belum ada backup di Drive/\(Self.folderName)"); return
             }
-            var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(file.id)?alt=media")!)
-            req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-            let (data, _) = try await URLSession.shared.data(for: req)
-            guard let bundle = PersistenceStore.importFullBundle(data: data) else {
-                setStatus("File backup Drive tidak terbaca"); return
-            }
+            let remoteNewest = remoteFiles.values.compactMap(\.modified).max() ?? .distantPast
             let localNewest = store.chats.map(\.updatedAt).max() ?? .distantPast
-            if !force && localNewest > bundle.exportedAt && !store.chats.isEmpty {
-                pendingRestoreBundle = bundle
+            if !force && localNewest > remoteNewest && !store.chats.isEmpty {
+                pendingRestore = true
                 showRestoreConfirmation = true
                 setStatus("Data lokal lebih baru dari backup Drive. Konfirmasi restore?")
                 return
             }
-            apply(bundle: bundle, store: store)
+            // Unduh ke folder staging dulu; data lokal hanya diganti bila semua sukses.
+            let fm = FileManager.default
+            let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let staging = docs.appendingPathComponent("bays-restore-staging", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
+                var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(item.id)?alt=media")!)
+                req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw NSError(domain: "bays.google", code: 10,
+                                  userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])
+                }
+                let dest = staging.appendingPathComponent(path)
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: dest, options: .atomic)
+            }
+            let root = PersistenceStore.root
+            for item in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+                try? fm.removeItem(at: root.appendingPathComponent(item))
+            }
+            for item in (try? fm.contentsOfDirectory(atPath: staging.path)) ?? [] {
+                try fm.moveItem(at: staging.appendingPathComponent(item), to: root.appendingPathComponent(item))
+            }
+            try? fm.removeItem(at: staging)
+            store.settings = PersistenceStore.loadSettings()
+            store.chats = PersistenceStore.loadChats()
+            store.memoriesV3 = PersistenceStore.loadMemoriesV3()
+            lastRestoreAt = Date()
+            UserDefaults.standard.set(lastRestoreAt, forKey: "bays_google_last_restore")
+            setStatus("Restore mirror \(remoteFiles.count) file selesai dari Google Drive")
         } catch {
             setStatus("Restore gagal: \(error.localizedDescription)")
         }
     }
 
     func confirmPendingRestore(store: AppStore) {
-        guard let bundle = pendingRestoreBundle else { return }
-        pendingRestoreBundle = nil
+        pendingRestore = false
         showRestoreConfirmation = false
-        apply(bundle: bundle, store: store)
-    }
-
-    private func apply(bundle: FullAppBackupBundle, store: AppStore) {
-        store.settings = bundle.settings
-        store.chats = bundle.chats
-        store.memoriesV3 = bundle.memories
-        for chat in bundle.chats { PersistenceStore.saveChat(chat) }
-        PersistenceStore.saveSettings(bundle.settings)
-        PersistenceStore.saveMemoriesV3(bundle.memories)
-        lastRestoreAt = Date()
-        UserDefaults.standard.set(lastRestoreAt, forKey: "bays_google_last_restore")
-        setStatus("Restore selesai dari Google Drive")
+        Task { await restoreFromDrive(store: store, force: true) }
     }
 
     // MARK: - Jadwal auto backup

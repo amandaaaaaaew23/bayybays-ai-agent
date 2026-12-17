@@ -3,6 +3,7 @@ import SwiftUI
 struct RootSplitView: View {
     @Environment(AppStore.self) private var store
     @State private var keyboardObserver = KeyboardStateObserver()
+    @Environment(\.colorScheme) private var colorScheme
 
     private var activeFourTab: AppTabKind {
         if AppTabKind.primaryFourTabs.contains(store.selectedTab) {
@@ -65,7 +66,7 @@ struct RootSplitView: View {
             .animation(.spring(response: 0.28, dampingFraction: 0.82), value: store.toast?.id)
         }
         .tint(store.accentColor)
-        .environment(\.hermesPalette, HermesPalette(theme: store.settings.theme))
+        .environment(\.hermesPalette, HermesPalette(theme: store.settings.theme, appearance: store.settings.appearance, systemDark: colorScheme == .dark))
         .onAppear {
             if !AppTabKind.primaryFourTabs.contains(store.selectedTab) {
                 store.selectedTab = (store.selectedTab == .vm) ? .pc : .chat
