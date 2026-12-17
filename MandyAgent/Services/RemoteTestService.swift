@@ -22,6 +22,10 @@ final class RemoteTestService {
     private var reconnectTask: Task<Void, Never>?
     private var packetID: UInt16 = 1
     private var runningPromptID: String?
+    private var generation = 0
+    private var isSocketOpen = false
+    private var reconnectScheduled = false
+    private var socketDelegate: RemoteSocketDelegate?
 
     private let brokerURL = URL(string: "wss://broker.hivemq.com:8884/mqtt")!
 
@@ -58,80 +62,144 @@ final class RemoteTestService {
     // MARK: - Koneksi
 
     private func connect() {
-        guard isEnabled, task == nil else { return }
+        guard isEnabled, task == nil, !reconnectScheduled else { return }
+        generation += 1
+        let gen = generation
+        isSocketOpen = false
         statusLabel = "Menghubungkan ke broker…"
         var req = URLRequest(url: brokerURL)
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
-        let s = URLSession(configuration: .default)
+        let delegate = RemoteSocketDelegate(
+            onOpen: { [weak self] in
+                Task { @MainActor in self?.socketDidOpen(gen: gen) }
+            },
+            onClose: { [weak self] code, reason in
+                Task { @MainActor in
+                    self?.socketDidFail(gen: gen, reason: "tutup kode \(code.rawValue) \(reason)")
+                }
+            },
+            onComplete: { [weak self] error in
+                guard let error else { return }
+                Task { @MainActor in
+                    self?.socketDidFail(gen: gen, reason: Self.describe(error))
+                }
+            }
+        )
+        socketDelegate = delegate
+        let s = URLSession(configuration: .default, delegate: delegate, delegateQueue: .main)
         session = s
         let t = s.webSocketTask(with: req)
         task = t
         t.resume()
-        sendRaw(Self.connectPacket(clientID: "baysai-\(pairingCode.prefix(8))-\(Int.random(in: 1000...9999))"))
-        receiveLoop()
-        startPing()
+        // CONNECT MQTT hanya dikirim di socketDidOpen, setelah WebSocket benar-benar open.
+    }
+
+    private func socketDidOpen(gen: Int) {
+        guard gen == generation, isEnabled, task != nil, !isSocketOpen else { return }
+        isSocketOpen = true
+        sendRaw(Self.connectPacket(clientID: "baysai-\(pairingCode.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
+        receiveLoop(gen: gen)
+        startPing(gen: gen)
+    }
+
+    private func socketDidFail(gen: Int, reason: String) {
+        guard gen == generation, isEnabled else { return }
+        log("Putus: \(reason)")
+        scheduleReconnect(gen: gen)
     }
 
     private func disconnect(reason: String) {
+        generation += 1 // batalkan callback task lama
         pingTask?.cancel(); pingTask = nil
         reconnectTask?.cancel(); reconnectTask = nil
-        if let t = task { sendRaw(Data([0xE0, 0x00])); t.cancel(with: .normalClosure, reason: nil) }
+        reconnectScheduled = false
+        if let t = task, isSocketOpen {
+            t.send(.data(Data([0xE0, 0x00]))) { _ in }
+            t.cancel(with: .normalClosure, reason: nil)
+        } else {
+            task?.cancel(with: .goingAway, reason: nil)
+        }
         task = nil
         session?.invalidateAndCancel(); session = nil
+        socketDelegate = nil
+        isSocketOpen = false
         isConnected = false
         statusLabel = reason
     }
 
-    private func scheduleReconnect() {
-        guard isEnabled else { return }
-        task = nil; isConnected = false
+    private func scheduleReconnect(gen: Int) {
+        guard isEnabled, gen == generation, !reconnectScheduled else { return }
+        reconnectScheduled = true
+        pingTask?.cancel(); pingTask = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        session?.invalidateAndCancel(); session = nil
+        socketDelegate = nil
+        isSocketOpen = false
+        isConnected = false
         reconnectAttempt += 1
         let delay = min(60.0, pow(2.0, Double(min(reconnectAttempt, 6))))
         statusLabel = "Terputus, coba lagi \(Int(delay)) dtk…"
-        reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled, self.isEnabled else { return }
+            self.reconnectScheduled = false
             self.connect()
         }
     }
 
-    private func startPing() {
+    private func startPing(gen: Int) {
         pingTask?.cancel()
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                guard let self, !Task.isCancelled, self.isEnabled else { return }
-                self.sendRaw(Data([0xC0, 0x00])) // PINGREQ
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, !Task.isCancelled, self.isEnabled,
+                      gen == self.generation, self.isSocketOpen else { return }
+                self.sendRaw(Data([0xC0, 0x00]), gen: gen) // PINGREQ tiap 10 dtk
             }
         }
     }
 
-    private func receiveLoop() {
-        task?.receive { [weak self] result in
+    private func receiveLoop(gen: Int) {
+        guard gen == generation, let current = task else { return }
+        current.receive { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, gen == self.generation else { return }
                 switch result {
-                case .failure:
-                    if self.isEnabled { self.scheduleReconnect() }
+                case .failure(let error):
+                    if self.isEnabled {
+                        self.log("Receive gagal: \(Self.describe(error))")
+                        self.scheduleReconnect(gen: gen)
+                    }
                 case .success(let msg):
                     switch msg {
                     case .data(let d): self.ingest(d)
                     case .string(let str): self.ingest(Data(str.utf8))
                     @unknown default: break
                     }
-                    if self.task != nil { self.receiveLoop() }
+                    if gen == self.generation, self.task != nil { self.receiveLoop(gen: gen) }
                 }
             }
         }
     }
 
-    private func sendRaw(_ data: Data) {
-        task?.send(.data(data)) { [weak self] err in
-            if err != nil {
-                Task { @MainActor in self?.scheduleReconnect() }
+    private func sendRaw(_ data: Data, gen: Int? = nil) {
+        let g = gen ?? generation
+        guard g == generation, isSocketOpen, let current = task else { return }
+        current.send(.data(data)) { [weak self] err in
+            guard let err else { return }
+            Task { @MainActor in
+                guard let self, g == self.generation, self.isSocketOpen,
+                      !self.reconnectScheduled, self.isEnabled else { return }
+                self.log("Kirim gagal: \(Self.describe(err))")
+                self.scheduleReconnect(gen: g)
             }
         }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        return "\(ns.domain) \(ns.code) \(ns.localizedDescription)"
     }
 
     // MARK: - Paket MQTT 3.1.1 minimal
@@ -162,7 +230,7 @@ final class RemoteTestService {
 
     private static func connectPacket(clientID: String) -> Data {
         var body = utf8Field("MQTT")
-        body.append(contentsOf: [0x04, 0x02, 0x00, 0x3C]) // v3.1.1, clean session, keepalive 60
+        body.append(contentsOf: [0x04, 0x02, 0x00, 0x1E]) // v3.1.1, clean session, keepalive 30
         body.append(utf8Field(clientID))
         return packet(type: 0x10, body: body)
     }
@@ -214,8 +282,9 @@ final class RemoteTestService {
                 sendRaw(subscribePacket(topic: cmdTopic))
                 log("Terhubung ke broker")
             } else {
+                log("Broker menolak koneksi kode \(body.count >= 2 ? Int(body[1]) : -1)")
                 statusLabel = "Broker menolak koneksi"
-                scheduleReconnect()
+                scheduleReconnect(gen: generation)
             }
         case 0x30: // PUBLISH masuk
             let qos = (firstByte >> 1) & 0x03
@@ -334,5 +403,35 @@ final class RemoteTestService {
                        "toolCount": toolCount,
                        "durationMs": Int(Date().timeIntervalSince(start) * 1000),
                        "error": ok ? "" : (store.errorBanner ?? "jawaban kosong")])
+    }
+}
+
+
+/// Delegate WebSocket: memberi tahu saat socket benar-benar open / tertutup / selesai error.
+final class RemoteSocketDelegate: NSObject, URLSessionWebSocketDelegate {
+    private let onOpen: () -> Void
+    private let onClose: (URLSessionWebSocketTask.CloseCode, String) -> Void
+    private let onComplete: (Error?) -> Void
+
+    init(onOpen: @escaping () -> Void,
+         onClose: @escaping (URLSessionWebSocketTask.CloseCode, String) -> Void,
+         onComplete: @escaping (Error?) -> Void) {
+        self.onOpen = onOpen
+        self.onClose = onClose
+        self.onComplete = onComplete
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didOpenWithProtocol protocol: String?) {
+        onOpen()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        onClose(closeCode, reason.flatMap { String(data: $0, encoding: .utf8) } ?? "")
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        onComplete(error)
     }
 }
