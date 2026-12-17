@@ -490,7 +490,7 @@ struct ParameterSettingsView: View {
             }
             Section {
                 jsonEditor(title: "Custom headers (JSON)", text: $store.settings.customHeadersJSON,
-                           hint: "Contoh: {\"HTTP-Referer\": \"https://…\", \"X-Title\": \"Mandy\"}")
+                           hint: "Contoh: {\"HTTP-Referer\": \"https://…\", \"X-Title\": \"bays\"}")
                 jsonEditor(title: "Extra body (JSON, menimpa field apa pun)", text: $store.settings.extraBodyJSON,
                            hint: "Contoh: {\"provider\": {\"order\": [\"Groq\"]}} untuk OpenRouter, atau parameter provider mana pun.")
             } header: { Text("Override bebas") }
@@ -598,7 +598,7 @@ struct AgentSettingsView: View {
                     }
                 }
             } header: { Text("Tools lokal di iPhone") }
-            footer: { Text("Tool file hanya bisa menyentuh Documents/MandyAgent/AgentWorkspace (terlihat di aplikasi Files). iOS tidak mengizinkan aplikasi mana pun mengakses sistem di luar sandbox-nya tanpa jailbreak — ini batas Apple, bukan batas aplikasi ini.") }
+            footer: { Text("Tool file hanya bisa menyentuh Documents/bays/AgentWorkspace (terlihat di aplikasi Files). iOS tidak mengizinkan aplikasi mana pun mengakses sistem di luar sandbox-nya tanpa jailbreak — ini batas Apple, bukan batas aplikasi ini.") }
         }
         .navigationTitle("Agent & tools")
     }
@@ -1037,8 +1037,8 @@ struct SystemSettingsView: View {
             }
 
             Section("Sandbox & file aplikasi") {
-                LabeledContent("Folder data", value: "Files > MandyAgent")
-                LabeledContent("Workspace agent", value: "MandyAgent/AgentWorkspace")
+                LabeledContent("Folder data", value: "Files > bays")
+                LabeledContent("Workspace agent", value: "bays/AgentWorkspace")
                 LabeledContent("File di workspace", value: "\(workspaceFiles.count)")
                 ForEach(workspaceFiles.prefix(20), id: \.self) { name in
                     Label(name, systemImage: "doc").font(.caption.monospaced())

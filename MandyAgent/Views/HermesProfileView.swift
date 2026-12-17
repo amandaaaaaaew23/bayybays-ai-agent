@@ -410,7 +410,7 @@ struct HermesProfileView: View {
     }
 
     private var footerNote: some View {
-        Text("bays.Ai v3.0 — agent pribadi Bayu. API key & token hanya di Keychain. Data di Files > MandyAgent.")
+        Text("bays.Ai v3.0 — agent pribadi Bayu. API key & token hanya di Keychain. Data di Files > bays.")
             .font(.caption)
             .foregroundStyle(HermesStyle.muted)
             .multilineTextAlignment(.center)
@@ -477,7 +477,7 @@ struct HermesConfigView: View {
                 NavigationLink { JSToolsSettingsView() } label: { Label("Tool Custom JavaScript", systemImage: "curlybraces.square") }
             }
             Section("Sistem") {
-                NavigationLink { RemoteTestSettingsView() } label: { Label("Remote Test Mandy", systemImage: "antenna.radiowaves.left.and.right.circle") }
+                NavigationLink { RemoteTestSettingsView() } label: { Label("Remote Test bays", systemImage: "antenna.radiowaves.left.and.right.circle") }
                 NavigationLink { BackgroundSettingsView() } label: { Label("Latar Belakang & Dynamic Island", systemImage: "moon.zzz.fill") }
                 NavigationLink { SyncBackupView() } label: { Label("Sinkronisasi, Offline & Backup", systemImage: "arrow.triangle.2.circlepath.icloud") }
                 NavigationLink { DeepSettingsView() } label: { Label("Lanjutan (Sampling & Konteks)", systemImage: "slider.horizontal.2.square.on.square") }

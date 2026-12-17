@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// Remote Test/Kontrol Mandy: MQTT 3.1.1 minimal over WebSocket (broker publik),
-/// nol dependensi. Default mati; Bayu menyalakan manual dan memberi kode pairing ke Mandy.
+/// Remote Test/Kontrol bays: MQTT 3.1.1 minimal over WebSocket (broker publik),
+/// nol dependensi. Default mati; Bayu menyalakan manual dan memberi kode pairing ke penguji.
 /// Topik: baysai/<kode>/cmd (masuk) dan baysai/<kode>/result (keluar).
 @Observable
 @MainActor
@@ -288,7 +288,7 @@ final class RemoteTestService {
             if body.count >= 2, body[1] == 0 {
                 isConnected = true
                 reconnectAttempt = 0
-                statusLabel = "Terhubung, menunggu perintah Mandy"
+                statusLabel = "Terhubung, menunggu perintah penguji"
                 sendRaw(subscribePacket(topic: cmdTopic))
                 log("Terhubung ke broker")
             } else {
@@ -366,6 +366,20 @@ final class RemoteTestService {
                 publishResult(last)
             } else {
                 publishResult(["id": id, "ok": false, "type": "last_result", "error": "belum ada hasil prompt remote"])
+            }
+        case "smoke":
+            promptTask?.cancel()
+            promptTask = Task { [weak self] in
+                let started = Date()
+                let checks = await SmokeHarness.run()
+                let passed = checks.filter(\.ok).count
+                self?.publishResult([
+                    "id": id, "ok": passed == checks.count, "type": "smoke",
+                    "answer": checks.map { "\($0.ok ? "PASS" : "FAIL") \($0.name) (\($0.durationMs)ms): \($0.detail)" }.joined(separator: "\n"),
+                    "toolCount": checks.count,
+                    "durationMs": Int(Date().timeIntervalSince(started) * 1000),
+                    "error": passed == checks.count ? "" : "\(checks.count - passed) smoke check gagal",
+                ])
             }
         case "prompt":
             let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

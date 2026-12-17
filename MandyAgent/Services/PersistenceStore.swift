@@ -57,14 +57,30 @@ enum ImageThumbnailCache {
     }
 }
 
-/// Penyimpanan lokal: settings.json + satu file per chat di Documents/MandyAgent/
+/// Penyimpanan lokal: settings.json + satu file per chat di Documents/bays/ (migrasi aman dari MandyAgent)
 /// Folder ini terekspos ke aplikasi Files (UIFileSharingEnabled) supaya user
 /// punya akses penuh ke datanya sendiri.
 enum PersistenceStore {
     static var root: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("MandyAgent", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = docs.appendingPathComponent("bays", isDirectory: true)
+        let legacy = docs.appendingPathComponent("MandyAgent", isDirectory: true)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path), fm.fileExists(atPath: legacy.path) {
+            // Migrasi aman: pindah folder lama utuh, data tidak hilang.
+            try? fm.moveItem(at: legacy, to: dir)
+        }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: legacy.path) {
+            // Keduanya ada: salin file lama yang belum ada di folder baru, jangan timpa.
+            if let items = try? fm.contentsOfDirectory(atPath: legacy.path) {
+                for item in items {
+                    let src = legacy.appendingPathComponent(item)
+                    let dst = dir.appendingPathComponent(item)
+                    if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+                }
+            }
+        }
         return dir
     }
     static var chatsDir: URL {
@@ -500,8 +516,7 @@ enum PersistenceStore {
     // MARK: - Log Aktivitas Persisten (Halaman Aktivitas Ala Muse)
 
     nonisolated static func loadActivityItems() -> [AgentActivityItem] {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url = docs.appendingPathComponent("MandyAgent/activity_items.json")
+        let url = root.appendingPathComponent("activity_items.json")
         guard let data = try? Data(contentsOf: url),
               let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
         return list

@@ -527,7 +527,7 @@ struct FullPermissionSettingsView: View {
                 } label: { Label("Minta semua izin sekaligus", systemImage: "lock.open") }
             }
             Section("Akses data penuh") {
-                Text("Files > Di iPhone Saya > MandyAgent: settings.json, chats/, AgentWorkspace/. Clipboard, URL scheme aplikasi lain, jaringan lokal (Ollama), dan HTTP bebas tersedia lewat tools agent.")
+                Text("Files > Di iPhone Saya > bays: settings.json, chats/, AgentWorkspace/. Clipboard, URL scheme aplikasi lain, jaringan lokal (Ollama), dan HTTP bebas tersedia lewat tools agent.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

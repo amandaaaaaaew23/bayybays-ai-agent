@@ -107,7 +107,7 @@ final class MiniShellEngine {
         entries.append(TerminalEntry(
             prompt: "system",
             command: "",
-            output: "\u{001B}[32mbays.Ai Local Terminal v3.0\u{001B}[0m — Sandbox: Files > MandyAgent > AgentWorkspace\nKetik \u{001B}[36mhelp\u{001B}[0m untuk daftar perintah, atau \u{001B}[33mjs\u{001B}[0m untuk masuk mode JavaScript REPL.",
+            output: "\u{001B}[32mbays.Ai Local Terminal v3.0\u{001B}[0m — Sandbox: Files > bays > AgentWorkspace\nKetik \u{001B}[36mhelp\u{001B}[0m untuk daftar perintah, atau \u{001B}[33mjs\u{001B}[0m untuk masuk mode JavaScript REPL.",
             isError: false,
             mode: "shell"
         ))

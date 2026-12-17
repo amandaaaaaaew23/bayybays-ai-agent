@@ -215,13 +215,13 @@ extension AppStore {
         case "create_js_tool", "edit_js_tool":
             let toolName = (name.isEmpty ? value : name)
                 .lowercased().replacingOccurrences(of: " ", with: "_")
-            let code = (args["code"] as? String) ?? ""
+            let code = JSToolSanitizer.sanitize((args["code"] as? String) ?? "")
             guard !toolName.isEmpty, !code.isEmpty else {
                 return ("Isi name + code JavaScript.", true)
             }
             if let idx = s.customJSTools.firstIndex(where: { $0.name == toolName }) {
                 s.customJSTools[idx].code = code; s.customJSTools[idx].enabled = true
-                return commit("JS tool diperbarui: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
+                return commit("JS tool diperbarui: \(toolName) (export/module dibersihkan otomatis). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
             }
             s.customJSTools.append(CustomJSTool(
                 name: toolName, label: toolName,
@@ -339,6 +339,7 @@ extension AppStore {
             var line = "- [\(rule.id.uuidString)] \(rule.name) | \(rule.enabled ? "aktif" : "nonaktif") | \(trigger) | aksi \(rule.actionKind)"
             if rule.actionKind == "toolCall" { line += " (\(rule.toolName))" }
             if !rule.payload.isEmpty { line += " | payload: \(String(rule.payload.prefix(80)))" }
+            if !rule.wakeGateJS.isEmpty { line += " | wakeGate JS aktif" }
             if let last = rule.lastRunAt {
                 let f = DateFormatter()
                 f.locale = Locale(identifier: "id_ID")
@@ -391,7 +392,8 @@ extension AppStore {
                 actionKind: actionKind,
                 toolName: toolName,
                 payload: payload,
-                notifyOnFinish: (args["notify_on_finish"] as? Bool) ?? true
+                notifyOnFinish: (args["notify_on_finish"] as? Bool) ?? true,
+                wakeGateJS: str("wake_gate_js")
             )
             settings.automations.append(rule) // didSet settings: tersimpan + dibaca AutomationService
             automation.startForegroundScheduler()

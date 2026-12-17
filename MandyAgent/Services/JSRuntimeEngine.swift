@@ -32,7 +32,8 @@ final class JSRuntimeEngine {
         timeoutSeconds: Double = 8,
         outputLimit: Int = 32_000,
         blockPrivateHosts: Bool = true,
-        maxFetchKB: Int = 512
+        maxFetchKB: Int = 512,
+        requireOutput: Bool = false
     ) async -> JSEvalResult {
         stuckLock.lock()
         let currentStuck = activeStuckWorkers
@@ -64,7 +65,8 @@ final class JSRuntimeEngine {
                     deadline: deadline,
                     outputLimit: outputLimit,
                     blockPrivateHosts: blockPrivateHosts,
-                    maxFetchKB: maxFetchKB
+                    maxFetchKB: maxFetchKB,
+                    requireOutput: requireOutput
                 )
                 var shouldResume = false
                 var wasStuck = false
@@ -216,7 +218,8 @@ final class JSRuntimeEngine {
         deadline: Date,
         outputLimit: Int,
         blockPrivateHosts: Bool,
-        maxFetchKB: Int
+        maxFetchKB: Int,
+        requireOutput: Bool = false
     ) -> JSEvalResult {
         guard let ctx = JSContext() else {
             return JSEvalResult(output: "Error: Gagal membuat JSContext.", logs: [], isError: true)
@@ -230,27 +233,39 @@ final class JSRuntimeEngine {
             jsException = exc?.toString() ?? "JavaScript Error"
         }
 
+        let cleanCode = JSToolSanitizer.sanitize(code)
         let scriptToRun: String
         if let argsRaw = argumentsJSON {
             let trimmed = argsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
             let safeArgs = trimmed.isEmpty ? "{}" : trimmed
+            // Bila kode mengembalikan fungsi (export default/module.exports),
+            // panggil fungsi itu dengan args agar output wajib kembali.
             scriptToRun = """
-            (function() {
-                const args = \(safeArgs);
-                \(code)
-            })()
+            (function(args) {
+                const __result = (function() {
+                \(cleanCode)
+                })();
+                return (typeof __result === 'function') ? __result(args) : __result;
+            })(\(safeArgs))
             """
         } else {
             // Jika kode memakai 'return ...' di level atas, bungkus IIFE; jika ekspresi biasa, jalankan langsung
-            if code.contains("return ") {
-                scriptToRun = "(function() {\n\(code)\n})()"
+            if cleanCode.contains("return ") {
+                scriptToRun = "(function() {\n\(cleanCode)\n})()"
             } else {
-                scriptToRun = code
+                scriptToRun = cleanCode
             }
         }
 
         let val = ctx.evaluateScript(scriptToRun)
-        return formatOutput(value: val, exception: jsException, logs: collector.logs, limit: outputLimit)
+        let formatted = formatOutput(value: val, exception: jsException, logs: collector.logs, limit: outputLimit)
+        if requireOutput && !formatted.isError
+            && formatted.output.trimmingCharacters(in: .whitespacesAndNewlines) == "(selesai tanpa output)" {
+            return JSEvalResult(
+                output: "Error: tool JS selesai TANPA output. Wajib return nilai. Template benar:\n" + JSToolSanitizer.templateExample,
+                logs: formatted.logs, isError: true)
+        }
+        return formatted
     }
 
     private static func formatOutput(value: JSValue?, exception: String?, logs: [String], limit: Int) -> JSEvalResult {

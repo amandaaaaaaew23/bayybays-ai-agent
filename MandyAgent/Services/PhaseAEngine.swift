@@ -1,0 +1,345 @@
+import Foundation
+
+// MARK: - Fase A: Subagent spesialis, checkpoint Kanban, wakeGate,
+// Local Sentinel, procedural skill, smoke harness, sanitasi plugin JS.
+
+// MARK: 1. Profil SOUL spesialis + subset tools
+
+struct SpecialistProfile: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    var emoji: String
+    var soul: String
+    var allowedTools: [String]
+    var maxSteps: Int
+
+    static let defaults: [SpecialistProfile] = [
+        SpecialistProfile(
+            id: "coder", name: "Coder", emoji: "💻",
+            soul: "Kamu subagent CODER bays.Ai. Tulis kode lengkap siap jalan, uji dengan js_eval/shell_exec/file, laporkan bukti hasil uji. Jangan mengarang output.",
+            allowedTools: ["file_list", "file_read", "file_write", "shell_exec", "js_eval", "calculator", "app_control"],
+            maxSteps: 6),
+        SpecialistProfile(
+            id: "researcher", name: "Riset", emoji: "🔎",
+            soul: "Kamu subagent RISET bays.Ai. Cari sumber nyata via web_search/web_fetch/browser, bedakan fakta/inferensi/dugaan, sebut URL sumber.",
+            allowedTools: ["web_search", "web_fetch", "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find", "get_datetime"],
+            maxSteps: 6),
+        SpecialistProfile(
+            id: "browser", name: "Browser", emoji: "🌐",
+            soul: "Kamu subagent BROWSER bays.Ai. Operasikan browser sampai tugas selesai: buka, ketik, kirim, tunggu, baca balasan. Jangan berhenti di halaman terbuka dan jangan menyuruh user mengetik. Login/OTP/CAPTCHA = minta Ambil Alih.",
+            allowedTools: ["browser_navigate", "browser_read_dom", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_find", "browser_scroll", "browser_tabs"],
+            maxSteps: 8),
+        SpecialistProfile(
+            id: "data", name: "Data", emoji: "📊",
+            soul: "Kamu subagent DATA bays.Ai. Hitung dengan calculator/js_eval, jangan hitung mental. Tampilkan tabel, metode, dan angka persis.",
+            allowedTools: ["calculator", "js_eval", "file_list", "file_read", "file_write", "shell_exec"],
+            maxSteps: 5),
+        SpecialistProfile(
+            id: "security", name: "Keamanan", emoji: "🛡️",
+            soul: "Kamu subagent KEAMANAN bays.Ai. Audit izin, secret, egress, dan risiko. Secret tidak pernah ditampilkan; pakai placeholder {{SECRET:nama}}.",
+            allowedTools: ["app_knowledge", "app_control", "device_info", "file_list", "file_read"],
+            maxSteps: 4),
+        SpecialistProfile(
+            id: "writer", name: "Penulis", emoji: "✍️",
+            soul: "Kamu subagent PENULIS bays.Ai. Tulis ringkas, tajam, Bahasa Indonesia, langsung inti, tanpa filler.",
+            allowedTools: ["memory", "web_search", "web_fetch", "get_datetime"],
+            maxSteps: 4),
+    ]
+
+    static func resolve(_ raw: String) -> SpecialistProfile {
+        let key = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hit = defaults.first(where: { $0.id == key || $0.name.lowercased() == key }) { return hit }
+        if key.contains("cod") || key.contains("program") { return defaults[0] }
+        if key.contains("riset") || key.contains("research") || key.contains("cari") { return defaults[1] }
+        if key.contains("browser") || key.contains("web") { return defaults[2] }
+        if key.contains("data") || key.contains("hitung") { return defaults[3] }
+        if key.contains("aman") || key.contains("secur") { return defaults[4] }
+        if key.contains("tulis") || key.contains("writ") { return defaults[5] }
+        return defaults[1]
+    }
+}
+
+/// Runner subagent ringan: satu profil SOUL, subset tools, batas langkah.
+/// Eksekusi model/tool disuntik AppStore agar tidak ada duplikasi loop.
+enum SubagentRunner {
+    struct Outcome {
+        var profile: SpecialistProfile
+        var text: String
+        var toolTrace: [String]
+        var steps: Int
+    }
+}
+
+// MARK: 2. Checkpoint Kanban (resume per langkah tool)
+
+struct AgentCheckpoint: Codable, Equatable {
+    var chatID: UUID
+    var goal: String
+    var iteration: Int
+    var toolTrace: [String]
+    var lastToolName: String
+    var lastToolSummary: String
+    var status: String          // running | suspended | done
+    var updatedAt: Date
+}
+
+enum CheckpointStore {
+    private static var fileURL: URL {
+        PersistenceStore.root.appendingPathComponent("agent_checkpoint.json")
+    }
+
+    static func save(_ checkpoint: AgentCheckpoint) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(checkpoint) else { return }
+        PersistenceStore.writeProtectedAtomic(data, to: fileURL)
+    }
+
+    static func load() -> AgentCheckpoint? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(AgentCheckpoint.self, from: data)
+    }
+
+    static func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Checkpoint layak dilanjutkan: belum done, tidak basi (>24 jam), ada langkah tool.
+    static func resumable(now: Date = Date()) -> AgentCheckpoint? {
+        guard let cp = load(), cp.status != "done", !cp.toolTrace.isEmpty,
+              now.timeIntervalSince(cp.updatedAt) < 24 * 3600 else { return nil }
+        return cp
+    }
+}
+
+// MARK: 3. wakeGate JS untuk jobs
+
+enum WakeGate {
+    /// Evaluasi gate JS lokal. true = bangunkan LLM/aksi, false = skip tanpa biaya model.
+    /// Gate kosong = selalu jalan. Output diterima: true/1/"yes"/"wake"/{"wake":true}.
+    static func shouldWake(gateJS: String, blockPrivateHosts: Bool) async -> (wake: Bool, detail: String) {
+        let code = gateJS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code.isEmpty { return (true, "tanpa wakeGate") }
+        let res = await JSRuntimeEngine.shared.evaluateIsolated(
+            code: code, timeoutSeconds: 6, outputLimit: 2_000,
+            blockPrivateHosts: blockPrivateHosts)
+        if res.isError {
+            // Gate error tidak boleh mematikan job selamanya: jalan, tapi catat.
+            return (true, "wakeGate error, job tetap jalan: \(res.output.prefix(160))")
+        }
+        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if out == "false" || out == "0" || out == "no" || out == "skip" || out.contains("\"wake\":false") || out.contains("\"wake\": false") {
+            return (false, "wakeGate=false, LLM tidak dibangunkan")
+        }
+        return (true, "wakeGate lolos: \(String(out.prefix(120)))")
+    }
+}
+
+// MARK: 3b. Procedural skill dari trace sukses
+
+enum ProceduralSkillBuilder {
+    /// Bangun skill prosedural dari urutan tool yang terbukti sukses.
+    /// nil bila trace terlalu pendek / hanya tool trivial.
+    static func makeSkill(goal: String, toolTrace: [String]) -> AgentSkill? {
+        let meaningful = toolTrace.filter { !["get_datetime", "agent_plan"].contains($0) }
+        guard meaningful.count >= 3 else { return nil }
+        var sequence: [String] = []
+        for name in meaningful where sequence.last != name { sequence.append(name) }
+        guard sequence.count >= 2 else { return nil }
+        let slug = sequence.prefix(3).joined(separator: "-")
+        let name = "Prosedur: \(slug)"
+        let steps = sequence.enumerated()
+            .map { "\($0.offset + 1). Panggil `\($0.element)` lalu verifikasi hasilnya sebelum lanjut." }
+            .joined(separator: "\n")
+        return AgentSkill(
+            name: name,
+            emoji: "🧭",
+            summary: "Skill prosedural otomatis dari trace sukses: \(sequence.joined(separator: " → "))",
+            instruction: """
+            Prosedur terbukti sukses untuk tugas sejenis: "\(String(goal.prefix(160)))".
+            Ikuti urutan tool ini, sesuaikan argumen dengan konteks, jangan lewati verifikasi:
+            \(steps)
+            Bila satu langkah gagal, coba pendekatan berbeda sekali sebelum menyerah; jangan ulangi panggilan identik.
+            """,
+            allowedTools: Array(Set(sequence)).sorted(),
+            restrictTools: false,
+            isBuiltIn: false)
+    }
+}
+
+// MARK: 4. Local Sentinel: {{SECRET:nama}} -> Keychain saat request, sensor output
+
+enum LocalSentinel {
+    private static let lock = NSLock()
+    private static var injectedValues: Set<String> = []
+
+    /// Akun Keychain untuk secret sentinel. Nilai tidak pernah masuk prompt/chat/log.
+    static func keychainAccount(for name: String) -> String {
+        "sentinel.\(name.lowercased())"
+    }
+
+    static func saveSecret(name: String, value: String) {
+        KeychainStore.save(value, account: keychainAccount(for: name))
+    }
+
+    /// Suntik nilai Keychain menggantikan placeholder, hanya di salinan request keluar.
+    /// Placeholder tanpa secret tersimpan dibiarkan apa adanya (terlihat sebagai belum diatur).
+    static func inject(into text: String) -> String {
+        guard text.contains("{{SECRET:") else { return text }
+        var result = text
+        let pattern = #"\{\{SECRET:([A-Za-z0-9_\-\.]+)\}\}"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = result as NSString
+        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+        for match in matches.reversed() {
+            guard match.numberOfRanges > 1 else { continue }
+            let name = ns.substring(with: match.range(at: 1))
+            let value = KeychainStore.load(account: keychainAccount(for: name))
+            guard !value.isEmpty else { continue }
+            lock.lock(); injectedValues.insert(value); lock.unlock()
+            result = (result as NSString).replacingCharacters(in: match.range, with: value)
+        }
+        return result
+    }
+
+    /// Sensor nilai secret yang pernah disuntik dari output model/tool sebelum tampil/tersimpan.
+    static func censor(_ text: String) -> String {
+        if text.isEmpty { return text }
+        lock.lock(); let values = injectedValues; lock.unlock()
+        var result = text
+        for value in values where value.count >= 4 && result.contains(value) {
+            result = result.replacingOccurrences(of: value, with: "{{SECRET:•••}}")
+        }
+        return result
+    }
+}
+
+// MARK: 6. Sanitasi plugin JS (export/module/main) + template benar
+
+enum JSToolSanitizer {
+    static let templateExample = """
+    // Template tool JS bays.Ai yang benar (tanpa export/module):
+    const teks = String(args.text || "");
+    return teks.split("").reverse().join("");
+    """
+
+    /// Bersihkan sintaks modul yang tidak didukung JavaScriptCore polos dan
+    /// normalisasi bentuk umum buatan model menjadi badan fungsi (args) -> return.
+    static func sanitize(_ rawCode: String) -> String {
+        var code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Buang pagar markdown bila model membungkus kode.
+        if code.hasPrefix("```") {
+            code = code.replacingOccurrences(of: "```javascript", with: "")
+                .replacingOccurrences(of: "```js", with: "")
+                .replacingOccurrences(of: "```", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let replacements: [(String, String)] = [
+            (#"(?m)^\s*export\s+default\s+function\s*\("#, "return (function("),
+            (#"(?m)^\s*export\s+default\s+async\s+function\s*\("#, "return (async function("),
+            (#"(?m)^\s*export\s+default\s+"#, "return "),
+            (#"(?m)^\s*export\s+(?=(const|let|var|function|class)\b)"#, ""),
+            (#"(?m)^\s*export\s*\{[^}]*\}\s*;?\s*$"#, ""),
+            (#"(?m)^\s*module\.exports\s*=\s*"#, "return "),
+            (#"(?m)^\s*exports\.(\w+)\s*=\s*"#, "const $1 = "),
+            (#"(?m)^\s*import\s+[^;]+;?\s*$"#, ""),
+        ]
+        for (pattern, template) in replacements {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                code = regex.stringByReplacingMatches(
+                    in: code, range: NSRange(code.startIndex..., in: code),
+                    withTemplate: template)
+            }
+        }
+        // export default function(args){...} -> return (function(args){...})(args);
+        if code.hasPrefix("return (function(") || code.hasPrefix("return (async function(") {
+            if !code.hasSuffix(")(args);") && !code.hasSuffix(")(args)") {
+                code += "\n)(args);"
+            }
+            return code
+        }
+        // function main/run/handler/execute/tool(args){...} tanpa return di level atas:
+        // panggil otomatis agar output wajib kembali.
+        let hasTopReturn = code.contains("\nreturn ") || code.hasPrefix("return ")
+        if !hasTopReturn {
+            for fn in ["main", "run", "handler", "execute", "tool"] {
+                if code.contains("function \(fn)(") || code.contains("const \(fn) =") || code.contains("const \(fn)=") {
+                    code += "\nreturn \(fn)(args);"
+                    break
+                }
+            }
+        }
+        return code
+    }
+}
+
+// MARK: 5. Remote Test smoke harness in-app
+
+enum SmokeHarness {
+    struct Check: Codable {
+        var name: String
+        var ok: Bool
+        var detail: String
+        var durationMs: Int
+    }
+
+    /// Smoke test lokal tanpa model: plugin pembalik, sentinel, wakeGate,
+    /// checkpoint, sanitasi export, profil spesialis.
+    static func run() async -> [Check] {
+        var checks: [Check] = []
+        func record(_ name: String, _ started: Date, _ ok: Bool, _ detail: String) {
+            checks.append(Check(name: name, ok: ok, detail: detail,
+                                durationMs: Int(Date().timeIntervalSince(started) * 1000)))
+        }
+
+        var start = Date()
+        let reverse = await JSRuntimeEngine.shared.evaluateIsolated(
+            code: JSToolSanitizer.sanitize("export default function(args) { return String(args.text).split('').reverse().join(''); }"),
+            argumentsJSON: #"{"text":"baysai"}"#, timeoutSeconds: 5)
+        record("plugin_pembalik_export", start,
+               !reverse.isError && reverse.output.contains("iasyab"),
+               reverse.output)
+
+        start = Date()
+        let mainFn = await JSRuntimeEngine.shared.evaluateIsolated(
+            code: JSToolSanitizer.sanitize("function main(args) { return String(args.text).toUpperCase(); }"),
+            argumentsJSON: #"{"text":"bays"}"#, timeoutSeconds: 5)
+        record("plugin_main_autocall", start,
+               !mainFn.isError && mainFn.output.contains("BAYS"), mainFn.output)
+
+        start = Date()
+        let gateOff = await WakeGate.shouldWake(gateJS: "return false;", blockPrivateHosts: true)
+        let gateOn = await WakeGate.shouldWake(gateJS: "return true;", blockPrivateHosts: true)
+        record("wake_gate", start, !gateOff.wake && gateOn.wake,
+               "off=\(gateOff.wake) on=\(gateOn.wake)")
+
+        start = Date()
+        let censored = LocalSentinel.censor("teks bersih tanpa secret")
+        record("sentinel_censor", start, censored == "teks bersih tanpa secret", censored)
+
+        start = Date()
+        let cp = AgentCheckpoint(chatID: UUID(), goal: "smoke", iteration: 1,
+                                 toolTrace: ["js_eval"], lastToolName: "js_eval",
+                                 lastToolSummary: "ok", status: "running", updatedAt: Date())
+        CheckpointStore.save(cp)
+        let loaded = CheckpointStore.load()
+        CheckpointStore.clear()
+        record("checkpoint_roundtrip", start, loaded?.goal == "smoke",
+               loaded.map { "\($0.goal) iterasi \($0.iteration)" } ?? "gagal muat")
+
+        start = Date()
+        let profile = SpecialistProfile.resolve("browser")
+        record("specialist_profile", start,
+               profile.allowedTools.contains("browser_type") && !profile.allowedTools.contains("pc_exec"),
+               "\(profile.name): \(profile.allowedTools.count) tools")
+
+        start = Date()
+        let skill = ProceduralSkillBuilder.makeSkill(
+            goal: "tes", toolTrace: ["browser_navigate", "browser_type", "browser_wait", "browser_read_dom"])
+        record("procedural_skill", start, skill != nil, skill?.name ?? "nil")
+
+        return checks
+    }
+}

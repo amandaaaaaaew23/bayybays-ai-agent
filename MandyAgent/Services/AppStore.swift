@@ -192,6 +192,15 @@ final class AppStore {
             loadedSettings.sideloadLastRefreshedAt = syncedRefresh
             PersistenceStore.saveSettings(loadedSettings)
         }
+        // Migrasi nama tampil: persona default lama "Mandy" -> "bays" (id persona tidak berubah).
+        var personaRenamed = false
+        for i in loadedSettings.personas.indices where loadedSettings.personas[i].name == "Mandy" {
+            loadedSettings.personas[i].name = "bays"
+            loadedSettings.personas[i].systemPrompt = loadedSettings.personas[i].systemPrompt
+                .replacingOccurrences(of: "Kamu adalah Mandy,", with: "Kamu adalah bays,")
+            personaRenamed = true
+        }
+        if personaRenamed { PersistenceStore.saveSettings(loadedSettings) }
         MemoryManager.prewarmIndexInBackground(items: loadedMems)
 
         self.settings = loadedSettings
@@ -237,6 +246,7 @@ final class AppStore {
                 }
                 self.activityItems = mergedActs
                 self.backfillActivityItemsFromExistingHistory()
+                self.resumeCheckpointIfNeeded()
             }
         }
     }
@@ -1269,6 +1279,8 @@ final class AppStore {
         // tidak membakar iterasi tool. Mode gratis: fallback kandidat sudah
         // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
         var emptyResponseRetryCount = 0
+        var checkpointTrace: [String] = []
+        CheckpointStore.save(AgentCheckpoint(chatID: targetChatID, goal: lastUserText, iteration: 0, toolTrace: [], lastToolName: "", lastToolSummary: "mulai", status: "running", updatedAt: Date()))
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1364,7 +1376,7 @@ final class AppStore {
                         if toolStatus?.hasPrefix("Beralih ke") == true { toolStatus = nil }
                         switch event {
                         case .text(let chunk):
-                            assistant.content += chunk
+                            assistant.content += LocalSentinel.censor(chunk)
                             hasUnflushedText = true
                             if Date().timeIntervalSince(lastTextFlush) >= 0.045 {
                                 updateStreamingMessage(assistant, in: targetChatID)
@@ -1439,7 +1451,7 @@ final class AppStore {
                         for try await event in stream {
                             switch event {
                             case .text(let chunk):
-                                assistant.content += chunk
+                                assistant.content += LocalSentinel.censor(chunk)
                                 hasUnflushedText = true
                                 if Date().timeIntervalSince(lastTextFlush) >= 0.045 {
                                     updateStreamingMessage(assistant, in: targetChatID)
@@ -1828,6 +1840,12 @@ final class AppStore {
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
+            checkpointTrace.append(contentsOf: results.compactMap(\.toolName))
+            CheckpointStore.save(AgentCheckpoint(
+                chatID: targetChatID, goal: lastUserText, iteration: iteration,
+                toolTrace: checkpointTrace, lastToolName: results.last?.toolName ?? "",
+                lastToolSummary: String((results.last?.content ?? "").prefix(240)),
+                status: "running", updatedAt: Date()))
 
             accumulatedToolOutputChars += results.reduce(0) { $0 + $1.content.count }
             if accumulatedToolOutputChars >= maxRunToolCharsBudget {
@@ -1847,6 +1865,12 @@ final class AppStore {
             }
         }
 
+        CheckpointStore.clear()
+        if let skill = ProceduralSkillBuilder.makeSkill(goal: lastUserText, toolTrace: checkpointTrace),
+           !settings.skills.contains(where: { $0.name == skill.name }) {
+            settings.skills.append(skill)
+            logActivity("Skill prosedural dibuat dari trace sukses: \(skill.name)")
+        }
         AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: "")
         activeAgentRun = runState
         if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -1876,12 +1900,93 @@ final class AppStore {
         return nil
     }
 
+
+    // MARK: Fase A — Subagent spesialis & resume checkpoint Kanban
+
+    private var checkpointResumeAttempted = false
+
+    /// Lanjutkan tugas dari checkpoint Kanban setelah app suspend/dibunuh iOS.
+    func resumeCheckpointIfNeeded() {
+        guard !checkpointResumeAttempted, !isGenerating,
+              let cp = CheckpointStore.resumable(),
+              chats.contains(where: { $0.id == cp.chatID }) else { return }
+        checkpointResumeAttempted = true
+        CheckpointStore.clear()
+        selectedChatID = cp.chatID
+        selectedTab = .chat
+        logActivity("Resume checkpoint Kanban: iterasi \(cp.iteration), tool terakhir \(cp.lastToolName)")
+        send(text: "[Lanjut otomatis dari checkpoint Kanban] Tugas sebelumnya terputus (app suspend). Tujuan: \(cp.goal)\nLangkah tool yang sudah selesai: \(cp.toolTrace.joined(separator: " → ")). Hasil terakhir (\(cp.lastToolName)): \(cp.lastToolSummary)\nLanjutkan dari langkah berikutnya sampai selesai, jangan ulangi langkah yang sudah terbukti selesai.",
+             attachments: [], bypassSecretWarning: true)
+    }
+
+    /// SubagentRunner ringan: profil SOUL spesialis + subset tools + batas langkah.
+    func runSpecialistSubagent(args: [String: Any]) async -> (String, Bool) {
+        let profile = SpecialistProfile.resolve(args["profile"] as? String ?? "")
+        let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty else { return ("task subagent wajib diisi.", true) }
+        let chatPrivacy = activeChat.privacyLevel
+        let routeDecision = PrivacyGate.evaluateRoute(
+            chatPrivacy: chatPrivacy, settings: settings, pcHasOnlineOllama: pcHasOnlineOllama)
+        if case .blockedSecret(let reason) = routeDecision { return (reason, true) }
+
+        var workerSettings = settings
+        let allNames = LocalTools.allAvailableSpecs(settings: settings).map(\.name)
+        workerSettings.disabledTools = allNames.filter { !profile.allowedTools.contains($0) }
+        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(profile.allowedTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool."
+        var msgs: [Message] = [Message(role: .user, content: task)]
+        var trace: [String] = []
+        var finalText = ""
+        logActivity("Subagent \(profile.name) mulai: \(String(task.prefix(80)))")
+
+        for step in 1...max(profile.maxSteps, 1) {
+            if Task.isCancelled { break }
+            let managed = makeManagedStream(
+                for: routeDecision, chatPrivacy: chatPrivacy, overrideProfileID: nil,
+                customSettings: workerSettings, systemPrompt: soul, messages: msgs)
+            var stepText = ""
+            var stepCalls: [ToolCallRecord] = []
+            do {
+                for try await ev in managed.stream {
+                    switch ev {
+                    case .text(let c): stepText += c
+                    case .toolCall(let tc): stepCalls.append(tc)
+                    default: break
+                    }
+                }
+            } catch {
+                return ("Subagent \(profile.name) gagal langkah \(step): \(error.localizedDescription)", true)
+            }
+            if !stepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { finalText = stepText }
+            let allowedCalls = stepCalls.filter { profile.allowedTools.contains($0.name) }
+            if allowedCalls.isEmpty || step == profile.maxSteps { break }
+            msgs.append(Message(role: .assistant, content: stepText, toolCalls: allowedCalls))
+            for tc in allowedCalls.prefix(3) {
+                trace.append(tc.name)
+                let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
+                                    toolCallID: tc.id, toolName: tc.name, isError: isErr))
+            }
+        }
+        let clean = LocalSentinel.censor(finalText.trimmingCharacters(in: .whitespacesAndNewlines))
+        logActivity("Subagent \(profile.name) selesai, trace: \(trace.joined(separator: " → "))")
+        if clean.isEmpty {
+            return ("Subagent \(profile.name) selesai tanpa laporan teks. Trace tool: \(trace.joined(separator: " → "))", trace.isEmpty)
+        }
+        return ("[Subagent \(profile.emoji) \(profile.name) | tools: \(trace.isEmpty ? "-" : trace.joined(separator: " → "))]\n\(clean)", false)
+    }
+
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
         if name == "app_control" || name == "agent_plan" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
                 return ("Argumen \(name) bukan JSON valid.", true)
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
+        }
+        if name == "subagent_run" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
+                return ("Argumen subagent_run bukan JSON valid.", true)
+            }
+            return await runSpecialistSubagent(args: args)
         }
         if name == "job_create" || name == "job_list" || name == "job_delete" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
@@ -2119,7 +2224,12 @@ final class AppStore {
     // MARK: - Automation Executor
 
     private func executeAutomationRule(_ rule: AutomationRule) async -> String {
-        logActivity("Automation jalan: \(rule.name) (\(rule.actionKind))")
+        let gate = await WakeGate.shouldWake(gateJS: rule.wakeGateJS, blockPrivateHosts: settings.advanced.blockPrivateHosts)
+        if !gate.wake {
+            logActivity("Automation \(rule.name) dilewati: \(gate.detail)")
+            return "Dilewati wakeGate: kondisi belum terpenuhi, LLM tidak dibangunkan."
+        }
+        logActivity("Automation jalan: \(rule.name) (\(rule.actionKind)) — \(gate.detail)")
         let started = Date()
         let finalOutput: String
         var isErr = false
@@ -2663,7 +2773,7 @@ final class AppStore {
             var lastFlush = Date.distantPast
             for try await ev in stream {
                 if case .text(let chunk) = ev {
-                    assistant.content += chunk
+                    assistant.content += LocalSentinel.censor(chunk)
                     if Date().timeIntervalSince(lastFlush) >= 0.045 {
                         updateStreamingMessage(assistant, in: targetChatID)
                         lastFlush = Date()

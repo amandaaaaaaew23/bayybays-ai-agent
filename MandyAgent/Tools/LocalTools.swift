@@ -40,7 +40,7 @@ enum LocalTools {
                  description: "Tanggal, jam, dan zona waktu perangkat saat ini.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
         ToolSpec(name: "app_knowledge", label: "Panduan & fitur bays.Ai",
-                 description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, Remote Test Mandy, Latar Belakang/Dynamic Island, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|remote|terminal|memory|backup|tools|all.",
+                 description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, Remote Test bays, Latar Belakang/Dynamic Island, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|remote|terminal|memory|backup|tools|all.",
                  parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
                  description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|set_voice|set_avatar|mcp_enable|mcp_disable|mcp_status|open_page|self_analyze. get_state juga mengekspos suara (STT/TTS engine, bahasa) + avatar + status MCP. set_voice: stt_mode onDevice|groqWhisper|geminiAudio, tts_mode onDevice|geminiTTS|openAITTS, language, number=rate, pitch, enabled=autoSpeak. set_avatar: enabled=tampil di header, preset orb|visor|minimal, hex, number=ukuran. mcp_enable menyalakan MCP Server Inbound loopback (token Keychain dibuat bila belum ada, tidak ditampilkan; LAN tetap opt-in manual user). Setelah create_js_tool, panggil tool baru itu sendiri untuk mengujinya. API key/token tidak pernah dibaca.",
@@ -48,6 +48,9 @@ enum LocalTools {
         ToolSpec(name: "agent_plan", label: "Rencana tugas agent",
                  description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+        ToolSpec(name: "subagent_run", label: "Subagent spesialis",
+                 description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
+                 parametersJSON: #"{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"}},\"required\":[\"task\"]}"#, isMutating: false),
         ToolSpec(name: "calculator", label: "Kalkulator",
                  description: "Hitung ekspresi matematika. Mendukung + - * / % ^ kurung, sqrt, sin, cos, tan, log, ln, abs, pi, e.",
                  parametersJSON: #"{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}"#, isMutating: false),
@@ -61,7 +64,7 @@ enum LocalTools {
                  description: "Kelola memori 5 lapis tentang user. action: save|list|search|delete. category opsional: fact|person|project|preference|episode. sensitivity opsional: public|personal|secret. pinned opsional: boolean.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"text":{"type":"string"},"category":{"type":"string"},"sensitivity":{"type":"string"},"pinned":{"type":"boolean"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "file_list", label: "Lihat file workspace",
-                 description: "Daftar file di workspace agent (Documents/MandyAgent/AgentWorkspace).",
+                 description: "Daftar file di workspace agent (Documents/bays/AgentWorkspace).",
                  parametersJSON: #"{"type":"object","properties":{"path":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "file_read", label: "Baca file workspace",
                  description: "Baca file teks di workspace agent. path relatif dari workspace.",
@@ -85,8 +88,8 @@ enum LocalTools {
                  description: "Model iPhone, versi iOS, baterai, sisa storage.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
         ToolSpec(name: "job_create", label: "Buat job lokal aplikasi",
-                 description: "Buat job/automation lokal in-app (jalan saat app aktif/dibuka, bukan cron 24/7 PC). name wajib; trigger_kind: interval|daily|onLaunch|manual; interval_minutes untuk interval; daily_hour+daily_minute untuk daily; action_kind: agentPrompt|shellCommand|jsCode|toolCall; payload = prompt/perintah/kode/JSON argumen tool; tool_name untuk toolCall; enabled & notify_on_finish opsional.",
-                 parametersJSON: #"{"type":"object","properties":{"name":{"type":"string"},"trigger_kind":{"type":"string"},"interval_minutes":{"type":"number"},"daily_hour":{"type":"number"},"daily_minute":{"type":"number"},"action_kind":{"type":"string"},"tool_name":{"type":"string"},"payload":{"type":"string"},"enabled":{"type":"boolean"},"notify_on_finish":{"type":"boolean"}},"required":["name"]}"#, isMutating: true),
+                 description: "Buat job/automation lokal in-app (jalan saat app aktif/dibuka, bukan cron 24/7 PC). name wajib; trigger_kind: interval|daily|onLaunch|manual; interval_minutes untuk interval; daily_hour+daily_minute untuk daily; action_kind: agentPrompt|shellCommand|jsCode|toolCall; payload = prompt/perintah/kode/JSON argumen tool; tool_name untuk toolCall; wake_gate_js opsional = JS lokal, LLM/aksi hanya jalan bila return true; enabled & notify_on_finish opsional.",
+                 parametersJSON: #"{"type":"object","properties":{"name":{"type":"string"},"trigger_kind":{"type":"string"},"interval_minutes":{"type":"number"},"daily_hour":{"type":"number"},"daily_minute":{"type":"number"},"action_kind":{"type":"string"},"tool_name":{"type":"string"},"payload":{"type":"string"},"enabled":{"type":"boolean"},"notify_on_finish":{"type":"boolean"},"wake_gate_js":{"type":"string"}},"required":["name"]}"#, isMutating: true),
         ToolSpec(name: "job_list", label: "Daftar job lokal aplikasi",
                  description: "Daftar semua job/automation lokal in-app beserta id, trigger, aksi, status aktif, dan hasil terakhir.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
@@ -494,7 +497,8 @@ enum LocalTools {
                         timeoutSeconds: customTool.timeoutSeconds,
                         outputLimit: context.outputLimit,
                         blockPrivateHosts: context.blockPrivateHosts,
-                        maxFetchKB: context.maxFetchKB
+                        maxFetchKB: context.maxFetchKB,
+                        requireOutput: true
                     )
                     return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
                 }
@@ -665,7 +669,7 @@ enum LocalTools {
         let url = try safeURL(path: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)
-        return "Tertulis: \(path) (\(content.count) karakter). File bisa dibuka di aplikasi Files > MandyAgent > AgentWorkspace."
+        return "Tertulis: \(path) (\(content.count) karakter). File bisa dibuka di aplikasi Files > bays > AgentWorkspace."
     }
 
     // MARK: - Misc

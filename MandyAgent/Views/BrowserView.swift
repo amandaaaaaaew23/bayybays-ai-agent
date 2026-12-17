@@ -1584,7 +1584,7 @@ struct BrowserDownloadsSheet: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Semua file unduhan tersimpan langsung di aplikasi Files > Di iPhone Saya > MandyAgent > Downloads.")
+                    Text("Semua file unduhan tersimpan langsung di aplikasi Files > Di iPhone Saya > bays > Downloads.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -7,7 +7,7 @@ struct RemoteTestSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Aktifkan Remote Test Mandy", isOn: Binding(
+                Toggle("Aktifkan Remote Test bays", isOn: Binding(
                     get: { store.remoteTest.isEnabled },
                     set: { store.remoteTest.setEnabled($0) }
                 ))
@@ -21,7 +21,7 @@ struct RemoteTestSettingsView: View {
             } header: {
                 Text("Status")
             } footer: {
-                Text("Mandy bisa mengirim perintah uji (prompt, ping, state, stop) ke aplikasi ini lewat broker MQTT publik dan menerima hasilnya. Aplikasi harus terbuka di layar.")
+                Text("Penguji bisa mengirim perintah uji (prompt, ping, state, stop) ke aplikasi ini lewat broker MQTT publik dan menerima hasilnya. Aplikasi harus terbuka di layar.")
             }
 
             Section("Kode Pairing") {
@@ -42,7 +42,7 @@ struct RemoteTestSettingsView: View {
             }
 
             Section {
-                Text("Siapa pun yang punya kode pairing bisa memerintah aplikasi ini seolah mengetik di chat, termasuk memakai tool agent. Berikan kode hanya ke Mandy, dan matikan fitur ini bila tidak dipakai. Ganti kode bila curiga bocor.")
+                Text("Siapa pun yang punya kode pairing bisa memerintah aplikasi ini seolah mengetik di chat, termasuk memakai tool agent. Berikan kode hanya ke penguji yang kamu percaya, dan matikan fitur ini bila tidak dipakai. Ganti kode bila curiga bocor.")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
             } header: {
@@ -61,7 +61,7 @@ struct RemoteTestSettingsView: View {
                 }
             }
         }
-        .navigationTitle("Remote Test Mandy")
+        .navigationTitle("Remote Test bays")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

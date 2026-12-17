@@ -126,7 +126,7 @@ struct HermesArtifactsView: View {
                         .foregroundStyle(.secondary)
                 }
             } header: { Text("Artefak Workspace & Unduhan (\(files.count))") }
-            footer: { Text("Ketuk file untuk membagikan/menyimpan. Lokasi: Files > MandyAgent > AgentWorkspace & Downloads.") }
+            footer: { Text("Ketuk file untuk membagikan/menyimpan. Lokasi: Files > bays > AgentWorkspace & Downloads.") }
         }
         .navigationTitle("Artifacts")
         .baysScrollBottomInset()

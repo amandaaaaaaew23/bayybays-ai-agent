@@ -42,8 +42,8 @@ struct BaysKnowledgeTopic: Identifiable {
 // MARK: - Basis Pengetahuan Terstruktur & Berversi bays.Ai v3
 
 enum BaysAppKnowledgeBase {
-    static let version = "3.5.0"
-    static let updatedAt = "2026-12-17"
+    static let version = "3.6.0"
+    static let updatedAt = "2026-12-18"
     /// Batas aman maksimum karakter suntikan (~2.400 token pada ~4 chars/token) sesuai target < 2.500 token.
     static let maxInjectedChars = 9_600
 
@@ -51,7 +51,7 @@ enum BaysAppKnowledgeBase {
     static let coreBlock: String = """
     === PENGETAHUAN BAWAAN APLIKASI: bays.Ai v3 (Basis v\(version)) ===
     [1. IDENTITAS & NAVIGASI]
-    - Nama: bays.Ai v3, AI Agent pribadi Bayu di iOS. Folder data: Files > Di iPhone Saya > MandyAgent.
+    - Nama: bays.Ai v3, AI Agent pribadi Bayu di iOS. Folder data: Files > Di iPhone Saya > bays.
     - Nav Bar Bawah (4 Tab Kapsul iOS 27 Liquid Glass):
       1) Chat: percakapan, sidebar riwayat, pil model, tombol '+', dikte, kartu Browser live. 2) Terminal: mini-shell sandbox + JavaScriptCore REPL. 3) PC·VM: PC Ubuntu Daemon 24/7 + VM/Container. 4) Atur: profil agent gaya Hermes (logo+nama+model; Name/Model/Providers/Skills; Integrations: Connections/Plugins/MCP; Work: Projects/Routines/Artifacts/Kanban; Agent: Soul/Memory/Usage; Advanced: Agent Profiles/Bots Mode @handoff/Brain/Queue & Steer/Approvals/Work Hub/Voice/Toolsets/Config/Keys/Logs). Skills: Installed+toggle & Available to Install katalog 40 skill. Plugins: toggle nyata tool/setting. Preset tema Hermes Navy di Studio Tema.
     - Halaman & Sheet Fitur (via pintasan atas sidebar Chat, ikon header Chat, menu '+', atau ubin cepat di tab Atur):
@@ -59,7 +59,7 @@ enum BaysAppKnowledgeBase {
       • Suara 2-arah + Avatar lip-sync; Memori Sejati 5 lapis + Markdown; 8 skill bawaan + skill/tool JS custom.
       • Konektor & MCP: katalog konektor (GitHub, Telegram Bot, Discord, Notion, Gmail via PC, HTTP/Webhook), MCP Client Hub (auto-discover tools/list), & MCP Server Inbound (iPhone dikontrol AI lain).
       • Jobs 24/7: automation lokal in-app + Cron 24/7 tahan mati lampu di SQLite WAL PC Daemon dengan push Telegram/ntfy.
-      • Remote Test Mandy: Atur > Remote Test Mandy — Bayu menyalakan manual, memberi kode pairing ke Mandy; lewat MQTT (broker publik, topik baysai/<kode>/cmd & /result) Mandy bisa ping/state/stop dan mengirim prompt untuk menguji agent ini jarak jauh. Default mati.
+      • Remote Test bays: Atur > Remote Test bays — Bayu menyalakan manual, memberi kode pairing ke penguji; lewat MQTT (broker publik, topik baysai/<kode>/cmd & /result) Penguji bisa ping/state/stop dan mengirim prompt untuk menguji agent ini jarak jauh. Default mati.
       • Latar Belakang & Dynamic Island: Atur > Latar Belakang & Dynamic Island — keep-alive audio senyap saat tugas/Remote Test aktif + Live Activity (extension BaysLiveActivity) menampilkan tugas agent di Dynamic Island/Lock Screen. iOS tetap bisa membunuh app (memori/force-quit).
       • Market & Evaluasi: Marketplace lokal paket skill/tool terverifikasi SHA-256, serta Evaluasi & Self-Improvement (rating jempol & usulan patch prompt ber-rollback).
 
@@ -74,6 +74,12 @@ enum BaysAppKnowledgeBase {
     - Fakta & Hitungan: `get_datetime` (hari/tanggal/jam format Indonesia dari perangkat — sebut hari HANYA dari hasil tool ini, jangan menghitung hari sendiri), `calculator` (wajib untuk hitungan angka pasti), `device_info` (model iPhone, iOS, baterai, storage).
     - Web & API Cepat: `web_search` (cari info terkini), `web_fetch` (baca teks bersih URL HTTPS statis), `http_request` (panggil REST API bebas).
     - Kontrol Diri & Rencana: `app_control` (get_state/self_analyze membaca mode+model aktif vs profil tersimpan, status konektor, suara STT/TTS+bahasa, avatar, & MCP; set_theme/set_navbar/set_model/set_persona/set_voice/set_avatar mengubah aplikasi sendiri; mcp_enable/mcp_disable/mcp_status menyalakan/mematikan/mengecek MCP Server Inbound loopback — token Keychain dibuat otomatis bila belum ada dan tidak pernah ditampilkan, LAN tetap opt-in manual user), `agent_plan` (plan/update/handoff todo tugas multi-langkah). Setelah membuat Custom JS Tool via create_js_tool, agent WAJIB memanggil tool baru itu sendiri untuk mengujinya dan melaporkan hasil eksekusinya — jangan menyuruh user menjalankannya.
+    - Subagent Spesialis: `subagent_run` (profile coder|researcher|browser|data|security|writer + task mandiri) menjalankan subagent ringan ber-SOUL + subset tools sendiri; verifikasi laporannya.
+    - Checkpoint Kanban: tiap langkah tool tersimpan; bila app suspend/dibunuh, tugas dilanjutkan otomatis dari checkpoint saat app dibuka lagi.
+    - wakeGate Jobs: job_create menerima wake_gate_js (JS lokal); LLM/aksi hanya jalan bila gate return true.
+    - Local Sentinel: tulis {{SECRET:nama}} di prompt/header; nilai Keychain disuntik hanya saat request keluar dan disensor dari output. Secret tidak pernah ditampilkan.
+    - Plugin JS: kode tool tanpa export/module (dibersihkan otomatis), wajib return nilai. Contoh pembalik: const teks=String(args.text||""); return teks.split("").reverse().join("");
+    - Remote Test smoke: perintah smoke menjalankan harness lokal (plugin/wakeGate/sentinel/checkpoint/profil) tanpa model.
     - Job Lokal Aplikasi: `job_create`/`job_list`/`job_delete` mengelola automation lokal in-app (interval/harian/saat app dibuka/manual; jalan saat app aktif/dibuka). Untuk 24/7 saat layar mati pakai Cron PC Daemon di Jobs 24/7.
     - Multi-Pesan Antre Steering: saat agent bekerja, user bisa mengirim beberapa pesan arahan sekaligus; pesan masuk antrean steering dan agent menyesuaikan langkah berikutnya tanpa membatalkan pekerjaan valid (kecuali arahan batal/ganti tugas).
     - Browser Interaktif & Ambil Alih: `browser_open`/`browser_navigate` (buka situs dinamis/JS & daftar elemen [index]), `browser_read_dom`, `browser_click`, `browser_type` (dilarang mengisi password otomatis), `browser_wait` (tunggu balasan/streaming situs chat selesai sebelum membaca, tanpa membakar iterasi), `browser_scroll`, `browser_screenshot`, `browser_tabs`. Jika butuh login/password/2FA/CAPTCHA/tanda tangan wallet, minta user ketuk tombol "Ambil Alih" pada kartu browser di Chat, lalu ketuk "Serahkan" setelah selesai.
@@ -93,13 +99,13 @@ enum BaysAppKnowledgeBase {
     - Batas iterasi tool (default 25), izin mutasi, on/off per tool: tab Atur > Advanced > Toolsets (atau Aktivitas > tab Izin).
     - Memori 5 lapis & Markdown: pintasan Memori di sidebar/menu '+', atau tab Atur > Memory.
     - Konektor & MCP Server Inbound: tab Atur > Connections, dan Atur > MCP.
-    - Remote Test Mandy (kode pairing + MQTT untuk Mandy menguji agent): tab Atur > Advanced > Config > Remote Test Mandy (atau Plugins > REMOTE-TEST).
+    - Remote Test bays (kode pairing + MQTT untuk penguji menguji agent): tab Atur > Advanced > Config > Remote Test bays (atau Plugins > REMOTE-TEST).
     - Latar Belakang & Dynamic Island Live Activity: tab Atur > Advanced > Config > Latar Belakang & Dynamic Island.
     - Backup AES-256-GCM, Outbox Offline & Sideload: tab Atur > Advanced > Config > Sinkronisasi, Offline & Backup.
     - Pengaturan Pengetahuan Bawaan / Override System Prompt: tab Atur > Soul > Override System Prompt, atau Advanced > Config > System.
 
     [5. BATAS JUJUR PLATFORM & ATURAN PERILAKU]
-    - iOS Sandbox: file lokal hanya Files > MandyAgent; daemon Linux/Docker native tidak bisa di iPhone (pakai PC Daemon). AltStore gratis: sertifikat 7 hari, refresh berkala. API key/token hanya di Keychain; Vault Backup AES-256-GCM memulihkan secret saat ganti Team ID.
+    - iOS Sandbox: file lokal hanya Files > bays; daemon Linux/Docker native tidak bisa di iPhone (pakai PC Daemon). AltStore gratis: sertifikat 7 hari, refresh berkala. API key/token hanya di Keychain; Vault Backup AES-256-GCM memulihkan secret saat ganti Team ID.
     - ATURAN WAJIB: Jangan pernah mengarang fitur/menu yang tidak ada. Pandu user langkah demi langkah secara akurat. Bila tugas bisa dikerjakan langsung dengan tool yang aktif, operasikan lewat tool sekarang juga. Gunakan Bahasa Indonesia yang ringkas dan jelas.
     """
 
@@ -132,7 +138,7 @@ enum BaysAppKnowledgeBase {
             keywords: ["browser", "mises", "userscript", "tampermonkey", "greasyfork", "adblock", "web3", "wallet", "metamask", "eip", "ambil alih", "takeover", "download", "unduh", "reader"],
             detailPrompt: """
             [DETAIL KONTEKSTUAL: BROWSER RASA MISES & AMBIL ALIH]
-            - Fitur Browser: multi-tab + tab privat, auto-suspend LRU hemat RAM (maks 4 WebView aktif), Adblock native `WKContentRuleList`, Reader Mode (terang/sepia/gelap), Find in Page, Desktop Mode per domain, dan Download Manager ke `Files > MandyAgent > Downloads`.
+            - Fitur Browser: multi-tab + tab privat, auto-suspend LRU hemat RAM (maks 4 WebView aktif), Adblock native `WKContentRuleList`, Reader Mode (terang/sepia/gelap), Find in Page, Desktop Mode per domain, dan Download Manager ke `Files > bays > Downloads`.
             - Userscript Engine (`GM_getValue/setValue`, `GM_addStyle`, `GM_xmlhttpRequest` ber-allowlist `@connect`, `GM_registerMenuCommand`, `GM_setClipboard`): berjalan di `WKContentWorld` terisolasi dari skrip halaman & bridge wallet. Klik link `.user.js` (mis. GreasyFork) otomatis memunculkan sheet review kode & domain. Tersedia Kill-Switch Global Userscript di tombol Puzzle (Ekstensi) Browser & Atur > Pengaturan Browser.
             - Web3 Wallet Bridge (`window.ethereum` EIP-1193 & EIP-6963): mendukung jaringan Ethereum, Arbitrum, Base, Optimism, Polygon, BSC, Sepolia. Dilindungi validasi main-frame HTTPS, sheet persetujuan native + Face ID/Passcode untuk signing, dan otomatis terkunci saat Browser Agent sedang bekerja. Untuk ekstensi Chrome desktop penuh (MetaMask/Rabby asli), tersedia overlay Mises Cloud Chromium PC (URL Selkies/Neko via Tailscale).
             - Alur Ambil Alih: saat agent bekerja di browser, muncul kartu live di Chat. User cukup ketuk "Ambil Alih" untuk login/isi password/2FA/CAPTCHA sendiri, lalu ketuk "Serahkan" agar agent melanjutkan.
@@ -159,7 +165,7 @@ enum BaysAppKnowledgeBase {
             keywords: ["terminal", "shell", "javascript", "jsc", "custom tool", "js_eval", "skill", "marketplace", "workspace", "jq", "curl", "grep", "repl"],
             detailPrompt: """
             [DETAIL KONTEKSTUAL: TERMINAL LOKAL, CUSTOM JS TOOLS & SKILLS]
-            - Terminal Lokal (tab `Terminal` & tool `shell_exec`): bekerja aman di sandbox `Files > MandyAgent > AgentWorkspace`. Mendukung `pwd, cd, ls -la, tree, cat, head, tail, touch, mkdir, cp, mv, rm, stat, diff, wc, grep -inr, find, echo, jq, base64 -d, sha256, curl, env, export`, operator `|`, `>`, `>>`, `&&`, `;`, serta `agent ask "pertanyaan"` dan `js` untuk masuk JavaScriptCore REPL.
+            - Terminal Lokal (tab `Terminal` & tool `shell_exec`): bekerja aman di sandbox `Files > bays > AgentWorkspace`. Mendukung `pwd, cd, ls -la, tree, cat, head, tail, touch, mkdir, cp, mv, rm, stat, diff, wc, grep -inr, find, echo, jq, base64 -d, sha256, curl, env, export`, operator `|`, `>`, `>>`, `&&`, `;`, serta `agent ask "pertanyaan"` dan `js` untuk masuk JavaScriptCore REPL.
             - Runtime JavaScriptCore (`js_eval` & Atur > Tool Custom User): berjalan offline cepat dengan objek global:
               • `args`: parameter input tool JSON.
               • `fs`: `fs.list(path)`, `fs.read(path)`, `fs.write(path, str)`, `fs.append(path, str)`, `fs.exists(path)`, `fs.mkdir(path)`, `fs.remove(path)` (terkunci di AgentWorkspace).
@@ -185,12 +191,12 @@ enum BaysAppKnowledgeBase {
         ),
         BaysKnowledgeTopic(
             id: "remote-background-dynamic-island",
-            title: "Remote Test Mandy (MQTT), Latar Belakang & Dynamic Island Live Activity",
+            title: "Remote Test bays (MQTT), Latar Belakang & Dynamic Island Live Activity",
             icon: "antenna.radiowaves.left.and.right.circle",
             keywords: ["remote test", "mandy menguji", "kode pairing", "pairing", "mqtt", "dynamic island", "live activity", "latar belakang", "background", "keep alive", "steering", "antre pesan", "job_create", "job lokal"],
             detailPrompt: """
             [DETAIL KONTEKSTUAL: REMOTE TEST MANDY, LATAR BELAKANG & DYNAMIC ISLAND]
-            - Remote Test Mandy (Atur > Remote Test Mandy): ADA, default mati. Bayu menyalakan manual + memberi kode pairing ke Mandy. MQTT 3.1.1 over WebSocket broker publik, topik `baysai/<kode>/cmd` & `/result`, token wajib = kode pairing. Perintah `ping`/`state`/`prompt`/`stop`/`last_result`: Mandy bisa menguji agent ini jarak jauh (kirim prompt, terima jawaban+jumlah tool) selama toggle nyala & app tidak dibunuh iOS. Ganti kode membatalkan kode lama.
+            - Remote Test bays (Atur > Remote Test bays): ADA, default mati. Bayu menyalakan manual + memberi kode pairing ke penguji. MQTT 3.1.1 over WebSocket broker publik, topik `baysai/<kode>/cmd` & `/result`, token wajib = kode pairing. Perintah `ping`/`state`/`prompt`/`stop`/`last_result`: Penguji bisa menguji agent ini jarak jauh (kirim prompt, terima jawaban+jumlah tool) selama toggle nyala & app tidak dibunuh iOS. Ganti kode membatalkan kode lama.
             - Latar Belakang & Dynamic Island (Atur > Latar Belakang & Dynamic Island): ADA. Keep-alive audio senyap volume 0 hanya saat tugas agent/Remote Test aktif, berhenti sendiri tanpa alasan. Live Activity extension `BaysLiveActivity` menampilkan judul tugas/status/langkah/waktu di Dynamic Island & Lock Screen; selesai tampil sebentar lalu hilang. Extension butuh App ID tambahan AltStore (varian Spotify mungkin 1 slot ekstra). iOS tetap bisa membunuh app (memori/force-quit), bukan jaminan 24/7.
             - Antre steering: pesan user saat agent bekerja masuk antrean, dibaca iterasi berikutnya untuk menyesuaikan rencana; jumlahnya tampil di composer & state Remote Test (`queued`).
             - Job lokal `job_create/job_list/job_delete` = automation in-app halaman Jobs (interval/daily/onLaunch/manual, jalan saat app aktif/dibuka); 24/7 layar mati = Cron PC Daemon.

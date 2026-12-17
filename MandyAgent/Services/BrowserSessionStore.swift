@@ -1908,7 +1908,7 @@ final class BrowserSessionStore {
         refreshAllLiveTabScripts()
     }
 
-    // MARK: - Download Manager (WKDownload -> Files > MandyAgent > Downloads)
+    // MARK: - Download Manager (WKDownload -> Files > bays > Downloads)
 
     fileprivate func registerWKDownload(_ download: WKDownload, sourceURL: String) {
         let item = BrowserDownloadItem(

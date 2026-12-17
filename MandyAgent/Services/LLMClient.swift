@@ -363,13 +363,20 @@ enum PayloadBuilder {
         } else {
             applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        // Local Sentinel: placeholder {{SECRET:nama}} diganti nilai Keychain
+        // hanya di salinan request keluar; prompt/chat/log tetap placeholder.
+        if let bodyText = String(data: bodyData, encoding: .utf8), bodyText.contains("{{SECRET:") {
+            req.httpBody = Data(LocalSentinel.inject(into: bodyText).utf8)
+        } else {
+            req.httpBody = bodyData
+        }
 
         let debug: String
         if settings.debugShowRawPayload {
             let debugData = (try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
             let rawDebug = "POST \(url.absoluteString)\nModel: \(profile.model)\n\n" + String(decoding: debugData, as: UTF8.self)
-            debug = PrivacyGate.redactForDiagnosticExport(rawDebug)
+            debug = LocalSentinel.censor(PrivacyGate.redactForDiagnosticExport(rawDebug))
         } else {
             debug = ""
         }
@@ -401,7 +408,7 @@ enum PayloadBuilder {
             }
         }
         for (k, v) in jsonObject(settings.customHeadersJSON) {
-            req.setValue("\(v)", forHTTPHeaderField: k)
+            req.setValue(LocalSentinel.inject(into: "\(v)"), forHTTPHeaderField: k)
         }
     }
 

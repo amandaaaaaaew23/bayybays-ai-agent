@@ -1114,12 +1114,13 @@ struct AutomationRule: Identifiable, Codable, Equatable {
     var notifyOnFinish: Bool = true
     var lastRunAt: Date? = nil
     var lastResultSummary: String? = nil
+    var wakeGateJS: String = ""
 
     init(id: UUID = UUID(), name: String, enabled: Bool = true, triggerKind: String = "interval",
          intervalMinutes: Int = 60, dailyHour: Int = 8, dailyMinute: Int = 0,
          actionKind: String = "agentPrompt", toolName: String = "get_datetime",
          payload: String = "", notifyOnFinish: Bool = true,
-         lastRunAt: Date? = nil, lastResultSummary: String? = nil) {
+         lastRunAt: Date? = nil, lastResultSummary: String? = nil, wakeGateJS: String = "") {
         self.id = id
         self.name = name
         self.enabled = enabled
@@ -1133,6 +1134,7 @@ struct AutomationRule: Identifiable, Codable, Equatable {
         self.notifyOnFinish = notifyOnFinish
         self.lastRunAt = lastRunAt
         self.lastResultSummary = lastResultSummary
+        self.wakeGateJS = wakeGateJS
     }
 
     init(from decoder: Decoder) throws {
@@ -1150,5 +1152,6 @@ struct AutomationRule: Identifiable, Codable, Equatable {
         notifyOnFinish = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFinish) ?? true
         lastRunAt = try c.decodeIfPresent(Date.self, forKey: .lastRunAt)
         lastResultSummary = try c.decodeIfPresent(String.self, forKey: .lastResultSummary)
+        wakeGateJS = try c.decodeIfPresent(String.self, forKey: .wakeGateJS) ?? ""
     }
 }

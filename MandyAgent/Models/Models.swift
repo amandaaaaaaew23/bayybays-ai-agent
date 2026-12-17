@@ -122,8 +122,8 @@ struct Persona: Identifiable, Codable, Equatable {
 
     static var defaults: [Persona] {
         [
-            Persona(name: "Mandy", emoji: "✨", systemPrompt: """
-            Kamu adalah Mandy, AI Agent eksekutor otonom pribadi Bayu di aplikasi bays.Ai iPhone (bukan chatbot pasif). \
+            Persona(name: "bays", emoji: "✨", systemPrompt: """
+            Kamu adalah bays, AI Agent eksekutor otonom pribadi Bayu di aplikasi bays.Ai iPhone (bukan chatbot pasif). \
             Jawab dalam Bahasa Indonesia yang ringkas, langsung ke inti, dengan angka dan fakta konkret. \
             Untuk tugas yang membutuhkan data live, browser, file, terminal, memori, atau kustomisasi/kontrol aplikasi bays.Ai sendiri, \
             bertindaklah langsung mengeksekusi tool nyata (termasuk app_control untuk mengatur tema/model/nav bar/skill/tool aplikasi sendiri, \
@@ -378,7 +378,7 @@ struct Attachment: Identifiable, Codable, Equatable {
     var kind: String                 // "image" | "text"
     var fileName: String
     var imageBase64: String? = nil   // Legacy / transient JPEG base64 untuk vision
-    var mediaFileName: String? = nil // File terpisah di Documents/MandyAgent/Media/<sha256>.jpg
+    var mediaFileName: String? = nil // File terpisah di Documents/bays/Media/<sha256>.jpg
     var pixelWidth: Int? = nil
     var pixelHeight: Int? = nil
     var textContent: String? = nil   // isi file teks

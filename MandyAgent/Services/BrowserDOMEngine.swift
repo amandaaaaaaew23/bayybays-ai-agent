@@ -1097,10 +1097,10 @@ enum BrowserDOMEngine {
           const isFallback = spec.fallback === true;
           const settleMs = await waitForReadyAndSettle(
             isFallback ? 300 : (spec.submit ? 480 : 240),
-            isFallback ? 1500 : (spec.submit ? 2800 : 1200));
+            isFallback ? 1200 : (spec.submit ? 1200 : 900));
           const afterUrl = location.href || '';
           const urlChanged = (afterUrl !== beforeUrl);
-          const snap = isFallback
+          const snap = (isFallback || spec.submit === true)
             ? { text: '', diffText: '', prevRev: state.rev, rev: state.rev, domChanged: true, blocker: detectBlockers(), scrollBucket: Math.floor((window.scrollY || 0) / 200) }
             : collectSnapshot({ mode: 'interactive', maxElements: 75 });
 
@@ -1750,10 +1750,72 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actType(spec));
             """
-            var raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
-            if raw.contains("JS_TIMEOUT") {
-                specDict["fallback"] = true
-                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+            // Jalur LITE dulu untuk situs chat (Gemini dll): skrip kecil tanpa
+            // bootstrap/snapshot mahal yang memicu JS_TIMEOUT. Pendekatan beda:
+            // contenteditable/textarea langsung + execCommand + tombol kirim.
+            let liteJS = """
+            const txt = String(text || '');
+            const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+              return r.width > 40 && r.height > 12 && s.visibility !== 'hidden' && s.display !== 'none'; };
+            const cands = Array.from(document.querySelectorAll(
+              '[contenteditable="true"], textarea, input[type="text"], input:not([type]), [role="textbox"]'))
+              .filter(el => vis(el) && el.type !== 'password');
+            const el = cands.find(e => /minta|ask|message|pesan|chat|prompt/i.test(
+                String(e.getAttribute('aria-label') || e.getAttribute('placeholder') || ''))) || cands[0];
+            if (!el) return JSON.stringify({ok:false,error_code:'NO_INPUT',text:'Tidak ada kolom chat terlihat.'});
+            el.focus();
+            let inserted = false;
+            try {
+              const sel = window.getSelection(); const range = document.createRange();
+              range.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(range);
+              inserted = document.execCommand('insertText', false, txt);
+            } catch (_) {}
+            if (!inserted) {
+              if (el.isContentEditable) { el.innerText = txt; }
+              else { const d = Object.getOwnPropertyDescriptor(
+                el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value');
+                if (d && d.set) d.set.call(el, txt); else el.value = txt; }
+            }
+            try { el.dispatchEvent(new InputEvent('input', {bubbles:true, data:txt, inputType:'insertText'})); }
+            catch (_) { el.dispatchEvent(new Event('input', {bubbles:true})); }
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+            await new Promise(r => setTimeout(r, 350));
+            const nowVal = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
+            const typed = nowVal.includes(txt.slice(0, Math.min(24, txt.length)));
+            let sent = false;
+            if (submit === true && typed) {
+              const btns = Array.from(document.querySelectorAll('button')).filter(b => vis(b) && !b.disabled);
+              const sendBtn = btns.find(b => /kirim|send|submit/i.test(
+                String(b.getAttribute('aria-label') || b.textContent || '')));
+              if (sendBtn) { sendBtn.click(); sent = true; }
+              else {
+                for (const type of ['keydown','keypress','keyup']) {
+                  el.dispatchEvent(new KeyboardEvent(type, {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true}));
+                }
+                sent = true;
+              }
+              await new Promise(r => setTimeout(r, 900));
+            }
+            return JSON.stringify({ok: typed, text: 'ACTION_RESULT:\\n  tool: browser_type\\n  strategy: lite_chat_input\\n  ok: ' + typed +
+              '\\n  verify:\\n    input_value_verified: ' + typed + '\\n    submitted: ' + sent +
+              '\\n  hint: "Bila submitted true, panggil browser_wait lalu browser_read_dom untuk membaca balasan."'});
+            """
+            var raw = await tab.callAgentDOMAsyncJS(
+                body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
+            let liteOK = (BrowserDOMEngine.parseEnvelopeJSON(raw)["ok"] as? Bool) ?? false
+            if !liteOK {
+                // Pendekatan 2: jalur ref/snapshot penuh.
+                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+                if raw.contains("JS_TIMEOUT") {
+                    // Pendekatan 3: fallback tanpa snapshot mahal.
+                    specDict["fallback"] = true
+                    raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+                }
+                if raw.contains("JS_TIMEOUT") {
+                    // Pendekatan 4: lite sekali lagi — jangan berhenti 0 kirim.
+                    raw = await tab.callAgentDOMAsyncJS(
+                        body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 15)
+                }
             }
             if shouldSubmit && tab.isLoading {
                 await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)

@@ -220,7 +220,7 @@ enum HermesPluginCatalog {
               summary: "Agent mengontrol bays.Ai sendiri: tema, model, skill, plugin, rencana tugas.",
               version: "1.0.0 · bundled", toolNames: ["app_control", "agent_plan", "app_knowledge"]),
         .init(id: "remote-test", name: "REMOTE-TEST",
-              summary: "Remote Test Mandy via MQTT: uji agent jarak jauh dengan kode pairing.",
+              summary: "Remote Test bays via MQTT: uji agent jarak jauh dengan kode pairing.",
               version: "1.0.0 · user", toolNames: []),
     ]
 }
