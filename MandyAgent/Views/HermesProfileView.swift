@@ -349,7 +349,7 @@ struct HermesProfileView: View {
                 if matches("Queue & Steer") {
                     NavigationLink { HermesQueueSteerView() } label: {
                         HermesRow(icon: "list.bullet.clipboard", title: "Queue & Steer",
-                                  value: store.queuedSteeringMessages.isEmpty ? nil : "\(store.queuedSteeringMessages.count)")
+                                  value: store.queuedSteeringMessages.isEmpty ? "" : "\(store.queuedSteeringMessages.count)")
                     }
                     .buttonStyle(.plain)
                     HermesDivider()
