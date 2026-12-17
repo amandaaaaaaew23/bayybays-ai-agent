@@ -40,6 +40,12 @@ enum LocalTools {
         ToolSpec(name: "app_knowledge", label: "Panduan & fitur bays.Ai",
                  description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|terminal|memory|backup|tools|all.",
                  parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
+                 description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|open_page|self_analyze. Nilai di field value/name/hex/preset sesuai action. API key tidak pernah dibaca.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"}},"required":["action"]}"#, isMutating: false),
+        ToolSpec(name: "agent_plan", label: "Rencana tugas agent",
+                 description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
         ToolSpec(name: "calculator", label: "Kalkulator",
                  description: "Hitung ekspresi matematika. Mendukung + - * / % ^ kurung, sqrt, sin, cos, tan, log, ln, abs, pi, e.",
                  parametersJSON: #"{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}"#, isMutating: false),
@@ -89,17 +95,29 @@ enum LocalTools {
                  description: "Buka URL di browser bawaan aplikasi agar user bisa melihatnya langsung.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#, isMutating: false),
         ToolSpec(name: "browser_navigate", label: "Browser: Buka URL / Cari",
-                 description: "Navigasi tab browser in-app ke URL atau kata pencarian dan kembalikan ringkasan teks beserta daftar elemen interaktif [index]. Mendukung new_tab (boolean) dan show_browser (boolean).",
+                 description: "Navigasi tab browser ke URL/pencarian, tunggu siap, kembalikan snapshot DOM terstruktur dengan ref elemen e1,e2.. pada revisi rN. Pakai ref itu untuk klik/ketik.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"show_browser":{"type":"boolean"},"wait_ms":{"type":"number"}},"required":["url"]}"#, isMutating: false),
         ToolSpec(name: "browser_read_dom", label: "Browser: Baca DOM & Elemen",
-                 description: "Baca isi halaman tab browser aktif. mode: interactive (teks + daftar tombol/input berindeks) | text | links | html. selector opsional CSS.",
+                 description: "Snapshot DOM halaman aktif: teks ringkas + elemen interaktif ber-ref e1,e2.. revisi rN. Panggil ulang setelah halaman berubah; ref lama bisa STALE_REF.",
                  parametersJSON: #"{"type":"object","properties":{"mode":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
         ToolSpec(name: "browser_click", label: "Browser: Klik Elemen",
-                 description: "Klik tombol/link di tab browser berdasarkan index (dari browser_read_dom), selector CSS, text tombol/tautan, atau koordinat x,y.",
-                 parametersJSON: #"{"type":"object","properties":{"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 description: "Klik elemen berdasarkan ref (e1.. dari snapshot terbaru), atau selector/text/index. Hasil menyertakan verify url_changed/dom_changed + diff.",
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_type", label: "Browser: Ketik ke Input",
-                 description: "Ketik teks ke kolom input/pencarian di tab browser (berdasarkan index atau selector/placeholder). submit=true menekan Enter/submit form.",
-                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+                 description: "Ketik ke input berdasarkan ref snapshot terbaru (atau selector/index). submit=true Enter. Field password diblokir, minta Ambil Alih.",
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+        ToolSpec(name: "browser_snapshot", label: "Browser: Snapshot DOM ber-ref",
+                 description: "Ambil snapshot DOM terstruktur terbaru dengan ref elemen untuk aksi berikutnya.",
+                 parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_find", label: "Browser: Cari elemen/teks",
+                 description: "Cari teks/elemen di halaman, kembalikan ref yang cocok.",
+                 parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_select", label: "Browser: Pilih dropdown",
+                 description: "Pilih opsi dropdown berdasarkan ref + value/text opsi.",
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_fill_form", label: "Browser: Isi form",
+                 description: "Isi beberapa field form sekaligus berdasarkan ref. fields: objek ref->nilai.",
+                 parametersJSON: #"{"type":"object","properties":{"fields":{"type":"object"},"submit_ref":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_scroll", label: "Browser: Gulir Halaman",
                  description: "Gulir tab browser aktif. direction: down | up | top | bottom. amount dalam piksel (default 520).",
                  parametersJSON: #"{"type":"object","properties":{"direction":{"type":"string"},"amount":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
@@ -200,6 +218,13 @@ enum LocalTools {
 
     /// Tool berisiko tinggi pada PC/VM jarak jauh wajib konfirmasi terlepas dari toggle umum.
     static func requiresMandatoryConfirmation(name: String, argumentsJSON: String) -> Bool {
+        if name == "app_control" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let act = (dict["action"] as? String ?? "").lowercased()
+                return ["set_system_prompt", "toggle_tool"].contains(act)
+            }
+            return false
+        }
         if name == "pc_exec" || name == "vm_action" || name == "vm_sandbox_exec" {
             return true
         }
@@ -379,8 +404,9 @@ enum LocalTools {
                     NotificationCenter.default.post(name: .mandyOpenBrowser, object: urlString)
                 }
                 result = "Membuka \(urlString) di browser dalam aplikasi."
-            case "browser_navigate", "browser_read_dom", "browser_click",
-                 "browser_type", "browser_scroll", "browser_screenshot", "browser_tabs":
+            case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_find",
+                 "browser_click", "browser_type", "browser_select", "browser_fill_form",
+                 "browser_scroll", "browser_screenshot", "browser_tabs":
                 guard let bHandler = context.browserToolHandler else {
                     return ("Sesi browser tidak tersedia.", true)
                 }

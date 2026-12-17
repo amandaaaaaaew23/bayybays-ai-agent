@@ -29,6 +29,7 @@ struct ComposerView: View {
     }
 
     private var primaryState: PrimaryActionState {
+        if canSend { return .send }
         if store.isGenerating { return .stop }
         if speech.isRecording { return .mic(recording: true) }
         if canSend { return .send }
@@ -44,6 +45,19 @@ struct ComposerView: View {
         let hasActiveModeBadges = (currentChat.privacyLevel != .publicMode) || currentChat.teamModeEnabled || !activeSkillsList.isEmpty
 
         VStack(alignment: .leading, spacing: 6) {
+            if !store.queuedSteeringMessages.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("\(store.queuedSteeringMessages.count) arahan antre — agent menyesuaikan")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Button("Batalkan") { store.cancelQueuedSteering() }
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+            }
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -185,7 +199,7 @@ struct ComposerView: View {
                     .focused($focused)
                     .submitLabel(store.settings.sendOnReturn ? .send : .return)
                     .onSubmit {
-                        if store.settings.sendOnReturn && canSend && !store.isGenerating {
+                        if store.settings.sendOnReturn && canSend {
                             send()
                         }
                     }
@@ -193,7 +207,7 @@ struct ComposerView: View {
                     .padding(.vertical, 10)
 
                 // Tombol mic sekunder hanya muncul saat sudah ada ketikan agar user tetap bisa lanjut dikte
-                if canSend && !store.isGenerating && !speech.isRecording {
+                if canSend && !speech.isRecording {
                     Button {
                         toggleDictation()
                     } label: {
@@ -254,7 +268,7 @@ struct ComposerView: View {
 
             // Shortcut Cmd+Return untuk keyboard fisik eksternal
             Button("") {
-                if canSend && !store.isGenerating {
+                if canSend {
                     send()
                 }
             }
@@ -447,6 +461,7 @@ struct ComposerView: View {
         store.updateCurrentDraftText("")
         attachments = []
         photoItems = []
+        focused = false
         store.send(text: toSend, attachments: filesToSend)
     }
 

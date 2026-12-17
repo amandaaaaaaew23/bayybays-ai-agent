@@ -78,6 +78,8 @@ final class AppStore {
     // Status generasi
     var isGenerating = false
     var generatingChatID: UUID?
+    var queuedSteeringMessages: [QueuedUserMessage] = []
+    var activeAgentRun: AgentRunState?
     var streamingMessageID: UUID?
     var toolStatus: String?
     var lastDebugPayload: String = ""
@@ -921,9 +923,22 @@ final class AppStore {
     }
 
     func send(text: String, attachments: [Attachment], bypassSecretWarning: Bool = false) {
-        guard !isGenerating else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        if isGenerating {
+            // Multi-pesan seperti Muse: antre + steering, tidak membatalkan pekerjaan
+            let targetID = generatingChatID ?? selectedChatID ?? activeChat.id
+            mutateChat(id: targetID) {
+                $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
+            }
+            queuedSteeringMessages.append(QueuedUserMessage(
+                chatID: targetID, text: trimmed, attachments: attachments, mode: .steer))
+            persistChat(id: targetID)
+            logActivity("Arahan baru masuk antrean steering (\(queuedSteeringMessages.count))")
+            showToast("Arahan diterima, agent menyesuaikan", icon: "arrow.turn.down.right")
+            haptic()
+            return
+        }
 
         let targetPrivacy = activeChat.privacyLevel
 
@@ -1057,6 +1072,11 @@ final class AppStore {
         runAgentLoop(targetChatID: targetID)
     }
 
+    func cancelQueuedSteering() {
+        queuedSteeringMessages.removeAll()
+        showToast("Antrean arahan dibatalkan", icon: "xmark.circle")
+    }
+
     func stopGeneration() {
         generationTask?.cancel()
         resolveToolConfirmation(false)
@@ -1176,6 +1196,21 @@ final class AppStore {
             return
         }
 
+        let lastUserText = initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+        let intent = AgentIntentClassifier.classify(
+            userText: lastUserText,
+            hasAttachments: !(initialChat.messages.last(where: { $0.role == .user })?.attachments.isEmpty ?? true),
+            isBrowserActive: browser.controlMode == .agentWorking || showBrowserSheet,
+            toolsEnabled: settings.toolsEnabled)
+        var runState = AgentRunState(
+            chatID: targetChatID, goal: lastUserText,
+            isActionTask: intent.isActionTask, taskDomains: intent.domainsList,
+            maxIterations: max(settings.maxToolIterations, 1))
+        activeAgentRun = runState
+        if intent.isActionTask {
+            logActivity("Tugas aksi terdeteksi: \(intent.domainsList.joined(separator: ", "))")
+        }
+        var correctionDirective = ""
         var iteration = 0
         let runStartedAt = Date()
         var pausedConfirmationSeconds: TimeInterval = 0
@@ -1204,11 +1239,32 @@ final class AppStore {
             let history = await prepareHistory(for: existingChat, targetChatID: targetChatID,
                                                profile: profile, apiKey: apiKey)
             guard let refreshedChat = chat(for: targetChatID) else { return }
-            let (sysPrompt, injectedMemCount) = assembledSystemPromptWithStats(
+            let (baseSysPrompt, injectedMemCount) = assembledSystemPromptWithStats(
                 for: refreshedChat,
                 isSendingToFreeGateway: useFree,
                 isZeroRetentionFree: effectiveSettings.freePrivacyFirst
             )
+            runState.iteration = iteration
+            var sysPrompt = baseSysPrompt
+                + AgentSystemPromptBuilder.buildAgentExecutionDirective(intent: intent, isFreeModel: useFree)
+            let liveBlock = AgentSystemPromptBuilder.buildLiveStateContextBlock(
+                state: runState,
+                browserURL: browser.activeTab.urlString,
+                browserTitle: browser.activeTab.title,
+                browserRev: browser.domRevisionByTab[browser.activeTab.id] ?? 0,
+                browserBlocker: nil)
+            if !liveBlock.isEmpty { sysPrompt += "\n\n" + liveBlock }
+            if !queuedSteeringMessages.isEmpty {
+                let drained = queuedSteeringMessages
+                queuedSteeringMessages.removeAll()
+                sysPrompt += "\n\n" + AgentSystemPromptBuilder.formatSteeringInjection(messages: drained)
+                logActivity("\(drained.count) arahan steering diterapkan")
+            }
+            if !correctionDirective.isEmpty {
+                sysPrompt += "\n\n" + correctionDirective
+                correctionDirective = ""
+            }
+            activeAgentRun = runState
             let chatSkills = activeSkills(for: refreshedChat)
 
             let initialModelBadge = useFree
@@ -1424,12 +1480,20 @@ final class AppStore {
                 return
             }
 
-            if toolCalls.isEmpty && settings.toolsEnabled && assistant.content.contains("<tool_call>") {
-                let (cleanedText, xmlCalls) = LLMClient.extractInlineXMLToolCalls(from: assistant.content)
-                if !xmlCalls.isEmpty {
+            if toolCalls.isEmpty && settings.toolsEnabled {
+                let validNames = Set(LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+                let (cleanedText, parsedCalls) = ToolCallFallbackParser.extractFallbackToolCalls(
+                    from: assistant.content, validToolNames: validNames)
+                if !parsedCalls.isEmpty {
                     assistant.content = cleanedText
-                    toolCalls = xmlCalls
+                    toolCalls = parsedCalls
+                    runState.fallbackParseCount += 1
                 }
+            }
+            if !toolCalls.isEmpty {
+                AgentVerifierGate.ensurePlanInitialized(state: &runState, upcomingCalls: toolCalls)
+                activeAgentRun = runState
+                if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
             }
             assistant.toolCalls = toolCalls
             updateStreamingMessage(assistant, in: targetChatID)
@@ -1438,7 +1502,27 @@ final class AppStore {
             }
             persistChat(id: targetChatID)
 
+            if toolCalls.isEmpty && settings.toolsEnabled && intent.isActionTask {
+                let validNames = Set(LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+                let decision = AgentVerifierGate.evaluatePlainTextTurn(
+                    assistantText: assistant.content, state: &runState,
+                    availableToolNames: validNames)
+                if decision.rejectAndRetry {
+                    correctionDirective = decision.correctionPrompt
+                    logActivity("Verifier: \(decision.reasonLog)")
+                    // Buang giliran teks yang ditolak agar tidak mengotori chat
+                    mutateChat(id: targetChatID) { chat in
+                        chat.messages.removeAll { $0.id == assistant.id }
+                    }
+                    activeAgentRun = runState
+                    continue
+                }
+            }
+
             if toolCalls.isEmpty || !settings.toolsEnabled {
+                AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
+                activeAgentRun = runState
+                if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
                 let doneMs = Int(Date().timeIntervalSince(turnStart) * 1000)
                 evalService.recordReply(
                     modelName: assistant.modelUsed ?? initialModelBadge,
@@ -1576,6 +1660,12 @@ final class AppStore {
                 call.result = output
                 call.isError = isError
                 call.status = "done"
+                AgentVerifierGate.recordToolOutcome(
+                    state: &runState, call: call, output: output, isError: isError,
+                    browserURL: browser.activeTab.urlString,
+                    browserRev: browser.domRevisionByTab[browser.activeTab.id] ?? 0)
+                activeAgentRun = runState
+                if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
                 updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
                 recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: toolMs, persistNow: true)
                 results.append(Message(role: .tool, content: output,
@@ -1603,6 +1693,9 @@ final class AppStore {
             }
         }
 
+        AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: "")
+        activeAgentRun = runState
+        if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
         // Batas iterasi tercapai: wajib susun jawaban ringkas dari hasil tool yang sudah terkumpul
         await synthesizeFinalAnswerAfterLimit(
             targetChatID: targetChatID,
@@ -1630,6 +1723,12 @@ final class AppStore {
     }
 
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
+        if name == "app_control" || name == "agent_plan" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
+                return ("Argumen \(name) bukan JSON valid.", true)
+            }
+            return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
+        }
         let adv = settings.advanced
         let context = ToolContext(
             outputLimit: settings.toolOutputLimit,

@@ -1,0 +1,1655 @@
+import Foundation
+import UIKit
+import WebKit
+
+// MARK: - Helper Box Continuation Sekali Panggil untuk callAsyncJavaScript
+
+private final class AsyncJSOnceBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String, Never>?
+
+    init(_ continuation: CheckedContinuation<String, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(_ value: String) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
+
+// MARK: - Ekstensi Eksekusi Async JS Terisolasi di BrowserTabController
+
+extension BrowserTabController {
+    /// Jalankan fungsi JavaScript async (mendukung `await` & `MutationObserver`) di `WKContentWorld.defaultClient`
+    /// sehingga registry `ref` agent terisolasi dari skrip situs namun memiliki akses penuh ke DOM halaman.
+    func callAgentDOMAsyncJS(
+        body: String,
+        arguments: [String: Any] = [:],
+        timeoutSeconds: Double = 10
+    ) async -> String {
+        let wv = self.webView
+        let clamped = min(max(timeoutSeconds, 2.0), 20.0)
+        return await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            let box = AsyncJSOnceBox(cont)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                box.resumeOnce(#"{"ok":false,"error_code":"JS_TIMEOUT","detail":"Eksekusi DOM melewati batas waktu."}"#)
+            }
+            wv.callAsyncJavaScript(
+                body,
+                arguments: arguments,
+                in: nil,
+                in: .defaultClient
+            ) { result in
+                switch result {
+                case .success(let val):
+                    if let s = val as? String {
+                        box.resumeOnce(s)
+                    } else if JSONSerialization.isValidJSONObject(val),
+                              let d = try? JSONSerialization.data(withJSONObject: val),
+                              let json = String(data: d, encoding: .utf8) {
+                        box.resumeOnce(json)
+                    } else if let n = val as? NSNumber {
+                        box.resumeOnce(n.stringValue)
+                    } else {
+                        box.resumeOnce("")
+                    }
+                case .failure(let err):
+                    let escaped = err.localizedDescription
+                        .replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "\"", with: "\\\"")
+                    box.resumeOnce("{\"ok\":false,\"error_code\":\"JS_ERROR\",\"detail\":\"\(escaped)\"}")
+                }
+            }
+        }
+    }
+
+    /// Tunggu navigasi WebKit selesai + `document.readyState` siap + quiet window DOM 420ms.
+    func waitForPageReadyAndSettled(navigationTimeoutMs: Int = 9000, settleQuietMs: Int = 420) async {
+        if isLoading {
+            await waitForFinishLoading(timeoutMs: navigationTimeoutMs)
+        }
+        let settleJS = """
+        \(BrowserDOMEngine.bootstrapLibraryJS)
+        await window.__baysDOM.waitForReadyAndSettle(quietMs, maxWaitMs);
+        return JSON.stringify({
+          url: location.href || '',
+          title: document.title || '',
+          readyState: document.readyState || ''
+        });
+        """
+        _ = await callAgentDOMAsyncJS(
+            body: settleJS,
+            arguments: [
+                "quietMs": settleQuietMs,
+                "maxWaitMs": min(max(navigationTimeoutMs / 2, 1200), 3200)
+            ],
+            timeoutSeconds: 6
+        )
+        if let wv = webViewInstance {
+            if let u = wv.url?.absoluteString, !u.isEmpty { urlString = u }
+            if let t = wv.title, !t.isEmpty { title = t }
+        }
+    }
+}
+
+// MARK: - Mesin DOM Terstruktur v2 (Ref Stabil e1..eN, Revisi r1..rN, Strict Actionability, Auto-Diff, Blocker Detector)
+
+enum BrowserDOMEngine {
+    /// Library JS deterministik yang dipasang idempoten di `WKContentWorld.defaultClient`.
+    static let bootstrapLibraryJS: String = #"""
+    if (!window.__baysDOM) {
+      window.__baysDOM = (function() {
+        const state = {
+          rev: 0,
+          lastUrl: '',
+          nextRefNum: 1,
+          elToRef: new WeakMap(),
+          refToEl: new Map(),
+          refMeta: new Map(),
+          prevLineMap: new Map(),
+          lastAutoDismissedAt: 0
+        };
+
+        function normText(s, maxLen) {
+          const clean = String(s || '').replace(/\s+/g, ' ').trim();
+          if (!maxLen || clean.length <= maxLen) return clean;
+          return clean.slice(0, maxLen - 1) + '…';
+        }
+
+        function isElementVisible(el) {
+          if (!el || !el.isConnected || !el.getBoundingClientRect) return false;
+          const style = window.getComputedStyle(el);
+          if (!style) return false;
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) {
+            return false;
+          }
+          if (el.getAttribute('aria-hidden') === 'true') return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 3 && r.height >= 3;
+        }
+
+        function isInViewport(rect) {
+          const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 780;
+          return rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+        }
+
+        function isSensitiveField(el) {
+          if (!el) return false;
+          const rawType = String(el.type || '').toLowerCase();
+          const autoComp = String(el.getAttribute('autocomplete') || '').toLowerCase();
+          const nameAttr = String(el.name || el.id || '').toLowerCase();
+          if (rawType === 'password') return true;
+          if (autoComp.includes('password') || autoComp.includes('cc-') || autoComp === 'one-time-code') return true;
+          if (/(^|[_-])(passwd|password|otp|cvv|cvc|pin_code)($|[_-])/.test(nameAttr)) return true;
+          return false;
+        }
+
+        function inferRole(el) {
+          const explicit = String(el.getAttribute('role') || '').toLowerCase().trim();
+          if (explicit) return explicit;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'a') return 'link';
+          if (tag === 'button' || tag === 'summary') return 'button';
+          if (tag === 'select') return 'combobox';
+          if (tag === 'textarea') return 'textbox';
+          if (tag === 'input') {
+            const t = String(el.type || 'text').toLowerCase();
+            if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+            if (t === 'checkbox') return 'checkbox';
+            if (t === 'radio') return 'radio';
+            if (t === 'search') return 'searchbox';
+            return 'textbox';
+          }
+          if (el.isContentEditable) return 'textbox';
+          return tag;
+        }
+
+        function computeAccessibleName(el) {
+          const aria = el.getAttribute('aria-label');
+          if (aria && aria.trim()) return normText(aria, 76);
+          const labelledBy = el.getAttribute('aria-labelledby');
+          if (labelledBy) {
+            const parts = labelledBy.split(/\s+/).map(id => {
+              const target = document.getElementById(id);
+              return target ? (target.innerText || target.textContent || '') : '';
+            }).filter(Boolean);
+            if (parts.length) return normText(parts.join(' '), 76);
+          }
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            if (el.id) {
+              try {
+                const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                if (lbl && lbl.innerText) return normText(lbl.innerText, 76);
+              } catch (_) {}
+            }
+            const parentLbl = el.closest('label');
+            if (parentLbl && parentLbl.innerText) {
+              const pt = normText(parentLbl.innerText, 76);
+              if (pt) return pt;
+            }
+            const ph = el.getAttribute('placeholder') || el.getAttribute('title') || el.name || el.id || '';
+            if (ph) return normText(ph, 76);
+          }
+          const txt = el.innerText || el.textContent || el.value || el.getAttribute('title') || el.getAttribute('alt') || '';
+          return normText(txt, 76);
+        }
+
+        function getOrAssignRef(el, metaHint) {
+          let existing = state.elToRef.get(el);
+          if (existing) return existing;
+          // Coba cocokkan elemen hasil re-render SPA dari fingerprint unik di halaman yang sama
+          if (metaHint && state.lastUrl === (location.href || '')) {
+            for (const [oldRef, oldMeta] of state.refMeta.entries()) {
+              const oldEl = state.refToEl.get(oldRef);
+              if (oldEl && oldEl.isConnected) continue;
+              if (oldMeta.tag === metaHint.tag &&
+                  oldMeta.role === metaHint.role &&
+                  oldMeta.name && oldMeta.name === metaHint.name &&
+                  (oldMeta.href || '') === (metaHint.href || '')) {
+                state.elToRef.set(el, oldRef);
+                state.refToEl.set(oldRef, el);
+                return oldRef;
+              }
+            }
+          }
+          const assigned = 'e' + (state.nextRefNum++);
+          state.elToRef.set(el, assigned);
+          state.refToEl.set(assigned, el);
+          return assigned;
+        }
+
+        function highlightElement(el, refLabel, colorHex) {
+          try {
+            if (!el || !el.getBoundingClientRect || !document.body) return;
+            const r = el.getBoundingClientRect();
+            const box = document.createElement('div');
+            const col = colorHex || '#F97316';
+            box.style.cssText = [
+              'position:fixed',
+              'left:' + Math.max(0, Math.round(r.left - 3)) + 'px',
+              'top:' + Math.max(0, Math.round(r.top - 3)) + 'px',
+              'width:' + Math.round(r.width + 6) + 'px',
+              'height:' + Math.round(r.height + 6) + 'px',
+              'border:2px solid ' + col,
+              'background:rgba(249,115,22,0.14)',
+              'border-radius:6px',
+              'z-index:2147483647',
+              'pointer-events:none',
+              'transition:opacity 0.25s ease'
+            ].join(';');
+            if (refLabel) {
+              const badge = document.createElement('span');
+              badge.textContent = refLabel;
+              badge.style.cssText = 'position:absolute;top:-17px;left:-2px;background:' + col + ';color:#fff;font:700 10px -apple-system,monospace;padding:1px 5px;border-radius:4px;';
+              box.appendChild(badge);
+            }
+            document.body.appendChild(box);
+            setTimeout(function() {
+              box.style.opacity = '0';
+              setTimeout(function() { box.remove(); }, 260);
+            }, 560);
+          } catch (_) {}
+        }
+
+        async function waitForReadyAndSettle(quietMs, maxWaitMs) {
+          const qMs = Math.max(120, quietMs || 420);
+          const capMs = Math.max(qMs + 150, maxWaitMs || 2600);
+          const start = Date.now();
+
+          while (document.readyState === 'loading' && (Date.now() - start) < capMs) {
+            await new Promise(r => setTimeout(r, 60));
+          }
+          const remain = capMs - (Date.now() - start);
+          if (remain <= 80 || !document.documentElement) {
+            return Date.now() - start;
+          }
+
+          await new Promise(resolve => {
+            let quietTimer = null;
+            let capTimer = null;
+            let obs = null;
+            function done() {
+              if (quietTimer) clearTimeout(quietTimer);
+              if (capTimer) clearTimeout(capTimer);
+              if (obs) obs.disconnect();
+              resolve();
+            }
+            obs = new MutationObserver(function(mutations) {
+              let significant = false;
+              for (const m of mutations) {
+                if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
+                  significant = true; break;
+                }
+                if (m.type === 'attributes') {
+                  significant = true; break;
+                }
+              }
+              if (significant) {
+                if (quietTimer) clearTimeout(quietTimer);
+                quietTimer = setTimeout(done, qMs);
+              }
+            });
+            obs.observe(document.documentElement, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['class', 'style', 'disabled', 'aria-expanded', 'aria-hidden', 'open', 'value']
+            });
+            quietTimer = setTimeout(done, qMs);
+            capTimer = setTimeout(done, remain);
+          });
+          return Date.now() - start;
+        }
+
+        function detectBlockers() {
+          const titleLower = String(document.title || '').toLowerCase();
+          const urlLower = String(location.href || '').toLowerCase();
+          const bodySnippet = normText((document.body && document.body.innerText) ? document.body.innerText.slice(0, 1600) : '', 1600).toLowerCase();
+
+          // 1. Deteksi CAPTCHA / Cloudflare / Bot Wall
+          const captchaFrame = document.querySelector(
+            'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], #cf-challenge-running, .cf-turnstile, .g-recaptcha, .h-captcha'
+          );
+          if (captchaFrame && isElementVisible(captchaFrame)) {
+            return 'CAPTCHA_OR_BOT_WALL';
+          }
+          if ((titleLower.includes('just a moment') || titleLower.includes('attention required') || titleLower.includes('security check')) &&
+              (bodySnippet.includes('verify you are human') || bodySnippet.includes('cloudflare') || bodySnippet.includes('checking your browser'))) {
+            return 'CAPTCHA_OR_BOT_WALL';
+          }
+
+          // 2. Deteksi halaman login wajib (hanya bila kolom password benar-benar tampil di layar utama)
+          const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isElementVisible);
+          if (pwInputs.length > 0) {
+            const authPath = /(\/login|\/signin|\/sign-in|\/auth|\/sso|\/account\/login)/.test(urlLower) ||
+                             /(sign in|log in|masuk|autentikasi)/.test(titleLower);
+            if (authPath) {
+              return 'AUTH_REQUIRED';
+            }
+          }
+          return 'none';
+        }
+
+        function findCookieBannerInfo(autoDismiss) {
+          const selectors = [
+            '#onetrust-banner-sdk', '#CybotCookiebotDialog', '.cc-window', '.cc-banner',
+            '[id*="cookie-banner" i]', '[class*="cookie-banner" i]', '[id*="cookie-consent" i]',
+            '[class*="cookie-consent" i]', '[aria-label*="cookie" i]', '[id*="gdpr" i]'
+          ];
+          let banner = null;
+          for (const sel of selectors) {
+            try {
+              const found = document.querySelector(sel);
+              if (found && isElementVisible(found)) { banner = found; break; }
+            } catch (_) {}
+          }
+          if (!banner) {
+            // Cek dialog/fixed overlay kecil yang teksnya jelas soal cookie
+            const dialogs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')).filter(isElementVisible);
+            for (const d of dialogs) {
+              const t = String(d.innerText || '').toLowerCase();
+              if (t.length < 1200 && (t.includes('we use cookies') || t.includes('cookie policy') || t.includes('kami menggunakan cookie'))) {
+                banner = d;
+                break;
+              }
+            }
+          }
+          if (!banner) return { detected: false, dismissed: false, summary: 'none' };
+
+          const btns = Array.from(banner.querySelectorAll('button, a[role="button"], input[type="button"], input[type="submit"]')).filter(isElementVisible);
+          const acceptRegex = /^(accept|accept all|allow all|agree|i agree|got it|ok|okay|setuju|terima|terima semua|tutup|close)$/i;
+          let safeBtn = btns.find(b => acceptRegex.test(normText(b.innerText || b.value || b.getAttribute('aria-label') || '', 40)));
+          if (!safeBtn) {
+            safeBtn = btns.find(b => /(accept all|terima semua|allow all|setuju|got it)/i.test(normText(b.innerText || b.value || '', 50)));
+          }
+
+          if (autoDismiss && safeBtn && (Date.now() - state.lastAutoDismissedAt > 2000)) {
+            state.lastAutoDismissedAt = Date.now();
+            try {
+              safeBtn.click();
+              return { detected: true, dismissed: true, summary: 'auto-dismissed ("' + computeAccessibleName(safeBtn) + '")' };
+            } catch (_) {}
+          }
+
+          const btnRefs = btns.slice(0, 3).map(b => {
+            const nm = computeAccessibleName(b) || 'button';
+            const r = getOrAssignRef(b, { tag: b.tagName.toLowerCase(), role: 'button', name: nm, href: '' });
+            return r + ' "' + nm + '"';
+          });
+          return {
+            detected: true,
+            dismissed: false,
+            summary: btnRefs.length ? ('active [' + btnRefs.join(', ') + ']') : 'active'
+          };
+        }
+
+        function formatElementLine(ref, meta) {
+          let line = '  ' + ref + ' ' + meta.role;
+          if (meta.name) line += ' "' + meta.name.replace(/"/g, "'") + '"';
+          if (meta.sensitive) {
+            line += ' [SENSITIVE/PASSWORD - minta Ambil Alih]';
+          } else if (meta.value !== undefined && meta.value !== '') {
+            line += ' val="' + normText(meta.value, 42).replace(/"/g, "'") + '"';
+          }
+          if (meta.checked === true) line += ' [checked]';
+          if (meta.disabled) line += ' [disabled]';
+          if (meta.href) line += ' -> ' + normText(meta.href, 110);
+          if (meta.landmark) line += ' [' + meta.landmark + ']';
+          if (!meta.inViewport) line += ' [offscreen]';
+          return line;
+        }
+
+        function extractStructuredContentSummary(root) {
+          const lines = [];
+
+          // 1. Pola khusus Hacker News / situs daftar berita berbaris (.athing)
+          const hnRows = Array.from(root.querySelectorAll('tr.athing'));
+          if (hnRows.length > 0) {
+            hnRows.slice(0, 15).forEach(function(row, idx) {
+              const titleLink = row.querySelector('.titleline > a') || row.querySelector('a.storylink') || row.querySelector('td.title a[href]');
+              if (!titleLink) return;
+              const title = normText(titleLink.innerText || titleLink.textContent, 120);
+              const href = titleLink.href || titleLink.getAttribute('href') || '';
+              const siteEl = row.querySelector('.sitestr');
+              const site = siteEl ? (' (' + normText(siteEl.innerText, 40) + ')') : '';
+              const subRow = row.nextElementSibling;
+              let metaInfo = '';
+              if (subRow) {
+                const score = subRow.querySelector('.score');
+                const subLinks = Array.from(subRow.querySelectorAll('a'));
+                const cmtLink = subLinks.find(a => /comment|discuss/i.test(a.innerText || ''));
+                const parts = [];
+                if (score) parts.push(normText(score.innerText, 24));
+                if (cmtLink) parts.push(normText(cmtLink.innerText, 28));
+                if (parts.length) metaInfo = ' | ' + parts.join(' · ');
+              }
+              const ref = state.elToRef.get(titleLink);
+              const refTag = ref ? (' [' + ref + ']') : '';
+              lines.push((idx + 1) + '. ' + title + site + metaInfo + (href ? (' -> ' + href) : '') + refTag);
+            });
+            return lines.join('\n');
+          }
+
+          // 2. Heading, Alert, Artikel, atau Kartu Item Utama
+          const alerts = Array.from(root.querySelectorAll('[role="alert"], [role="status"], .error, .alert')).filter(isElementVisible);
+          alerts.slice(0, 3).forEach(function(a) {
+            const t = normText(a.innerText, 120);
+            if (t) lines.push('! ALERT: ' + t);
+          });
+
+          const blocks = Array.from(root.querySelectorAll('h1, h2, h3, article, [role="article"], main p, table tr, ul > li, ol > li'))
+            .filter(isElementVisible);
+          const seen = new Set();
+          for (const b of blocks) {
+            if (lines.length >= 20) break;
+            const tag = b.tagName.toLowerCase();
+            const txt = normText(b.innerText || b.textContent, 145);
+            if (!txt || txt.length < 10) continue;
+            // Hindari duplikasi induk-anak yang persis sama
+            const key = txt.slice(0, 60).toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (tag === 'h1' || tag === 'h2' || tag === 'h3') {
+              lines.push('# ' + txt);
+            } else {
+              const firstLink = b.querySelector && b.querySelector('a[href]');
+              const ref = firstLink ? state.elToRef.get(firstLink) : null;
+              lines.push('- ' + txt + (ref ? (' [' + ref + ']') : ''));
+            }
+          }
+
+          if (lines.length === 0) {
+            const fallbackText = normText(root.innerText || '', 1600);
+            if (fallbackText) lines.push(fallbackText);
+          }
+          return lines.join('\n');
+        }
+
+        function collectSnapshot(opts) {
+          const options = opts || {};
+          const mode = String(options.mode || 'interactive').toLowerCase();
+          const scopeRef = String(options.scopeRef || '').trim();
+          const maxInteractive = Math.min(Math.max(Number(options.maxElements || 85), 15), 120);
+          const autoDismissCookies = options.autoDismissCookies !== false;
+
+          const currentUrl = location.href || 'about:blank';
+          if (currentUrl !== state.lastUrl) {
+            state.lastUrl = currentUrl;
+            state.prevLineMap = new Map();
+          }
+
+          const cookieInfo = findCookieBannerInfo(autoDismissCookies);
+          let root = document.body || document.documentElement;
+          if (scopeRef) {
+            const scopedEl = resolveTargetElement({ ref: scopeRef, selector: scopeRef });
+            if (scopedEl) root = scopedEl;
+          }
+          if (!root) {
+            return { ok: false, rev: state.rev, text: 'DOM halaman belum siap.' };
+          }
+
+          if (mode === 'html') {
+            return {
+              ok: true,
+              rev: state.rev,
+              blocker: detectBlockers(),
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: String(root.outerHTML || '').slice(0, Number(options.maxChars || 8000))
+            };
+          }
+
+          if (mode === 'read' || mode === 'text') {
+            const cloneSource = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]') || root;
+            const clone = cloneSource.cloneNode(true);
+            clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"]').forEach(n => n.remove());
+            const cleanBody = String(clone.innerText || '').replace(/\n{3,}/g, '\n\n').trim().slice(0, Number(options.maxChars || 6500));
+            state.rev += 1;
+            const blocker = detectBlockers();
+            const header = [
+              'PAGE:',
+              '  rev: r' + state.rev,
+              '  url: ' + currentUrl,
+              '  title: ' + normText(document.title, 100),
+              '  blockers: ' + blocker,
+              '',
+              'READ_CONTENT:',
+              cleanBody || '(tidak ada teks utama)'
+            ].join('\n');
+            return {
+              ok: true,
+              rev: state.rev,
+              blocker: blocker,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: header
+            };
+          }
+
+          // Mode interactive / links
+          const query = (mode === 'links')
+            ? 'a[href]'
+            : 'a[href], button, input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="switch"], [contenteditable="true"], [onclick]';
+
+          const rawCandidates = Array.from(root.querySelectorAll(query)).filter(isElementVisible);
+
+          // Urutkan elemen dalam viewport lebih dulu, sambil menjaga urutan baca vertikal
+          const decorated = rawCandidates.map(function(el, domOrder) {
+            const r = el.getBoundingClientRect();
+            return { el: el, rect: r, inVP: isInViewport(r), domOrder: domOrder };
+          });
+          decorated.sort(function(a, b) {
+            if (a.inVP !== b.inVP) return a.inVP ? -1 : 1;
+            return a.domOrder - b.domOrder;
+          });
+
+          const totalInteractive = decorated.length;
+          const selected = decorated.slice(0, maxInteractive);
+          const currLineMap = new Map();
+          const interactiveLines = [];
+
+          selected.forEach(function(item, idx) {
+            const el = item.el;
+            const tag = el.tagName.toLowerCase();
+            const role = inferRole(el);
+            const name = computeAccessibleName(el);
+            const href = (tag === 'a' && el.href) ? el.href : '';
+            const sensitive = isSensitiveField(el);
+            let val = '';
+            if (!sensitive && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+              if (el.type === 'checkbox' || el.type === 'radio') {
+                val = '';
+              } else {
+                val = String(el.value || '');
+              }
+            }
+            const checked = (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : (el.getAttribute('aria-checked') === 'true');
+            const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
+            const landmarkEl = el.closest('nav, header, dialog, [role="dialog"], form, footer');
+            const landmark = landmarkEl ? landmarkEl.tagName.toLowerCase() : '';
+
+            const meta = {
+              tag: tag,
+              role: role,
+              name: name,
+              href: href,
+              value: val,
+              checked: checked,
+              disabled: disabled,
+              sensitive: sensitive,
+              inViewport: item.inVP,
+              landmark: landmark
+            };
+            const ref = getOrAssignRef(el, meta);
+            state.refMeta.set(ref, meta);
+            el.setAttribute('data-bays-ref', ref);
+            el.setAttribute('data-bays-idx', String(idx));
+
+            const line = formatElementLine(ref, meta);
+            currLineMap.set(ref, line);
+            interactiveLines.push(line);
+          });
+
+          // Hitung diff terhadap revisi sebelumnya
+          const diffLines = [];
+          const prevRev = state.rev;
+          for (const [oldRef, oldLine] of state.prevLineMap.entries()) {
+            if (!currLineMap.has(oldRef)) {
+              diffLines.push('  -' + oldLine.slice(1));
+            }
+          }
+          for (const [newRef, newLine] of currLineMap.entries()) {
+            const oldLine = state.prevLineMap.get(newRef);
+            if (!oldLine || oldLine !== newLine) {
+              diffLines.push('  +' + newLine.slice(1));
+            }
+          }
+
+          const domChanged = (prevRev === 0) || (diffLines.length > 0);
+          if (domChanged || state.rev === 0) {
+            state.rev += 1;
+          }
+          state.prevLineMap = currLineMap;
+
+          const vw = Math.round(window.innerWidth || 390);
+          const vh = Math.round(window.innerHeight || 780);
+          const sy = Math.round(window.scrollY || 0);
+          const docH = Math.max(
+            Math.round((document.documentElement && document.documentElement.scrollHeight) || vh),
+            vh
+          );
+          const maxScroll = Math.max(docH - vh, 1);
+          const pct = Math.min(100, Math.max(0, Math.round((sy / maxScroll) * 100)));
+          const atBottom = (sy + vh >= docH - 24);
+          const blocker = detectBlockers();
+
+          const truncatedCount = Math.max(0, totalInteractive - selected.length);
+          const summaryBlock = extractStructuredContentSummary(root);
+
+          const out = [
+            'PAGE:',
+            '  rev: r' + state.rev,
+            '  url: ' + currentUrl,
+            '  title: ' + normText(document.title, 100),
+            '  scroll: ' + pct + '% (y=' + sy + ', viewport=' + vw + 'x' + vh + ', doc=' + docH + ', at_bottom: ' + atBottom + ')',
+            '  blockers: ' + blocker,
+            '  cookie_banner: ' + cookieInfo.summary,
+            '',
+            'INTERACTIVE (showing ' + selected.length + ' of ' + totalInteractive + ', viewport first):',
+            interactiveLines.length ? interactiveLines.join('\n') : '  (tidak ada elemen interaktif terlihat)',
+            truncatedCount > 0 ? ('  ... truncated_below: ' + truncatedCount + ' elemen offscreen (pakai browser_scroll atau browser_find)') : '',
+            '',
+            'CONTENT_SUMMARY:',
+            summaryBlock || '  (kosong)'
+          ].filter(s => s !== '').join('\n');
+
+          return {
+            ok: true,
+            rev: state.rev,
+            prevRev: prevRev,
+            domChanged: domChanged,
+            blocker: blocker,
+            scrollY: sy,
+            scrollBucket: Math.floor(sy / 200),
+            atBottom: atBottom,
+            diffText: diffLines.length ? diffLines.slice(0, 35).join('\n') : '  - None',
+            text: out
+          };
+        }
+
+        function normalizeRefToken(raw) {
+          if (raw === null || raw === undefined) return '';
+          let s = String(raw).trim();
+          if (s.startsWith('@')) s = s.slice(1);
+          if (/^\d+$/.test(s)) return 'e' + s;
+          if (/^e\d+$/i.test(s)) return s.toLowerCase();
+          return '';
+        }
+
+        function resolveTargetElement(spec) {
+          const refTok = normalizeRefToken(spec.ref);
+          if (refTok) {
+            const direct = state.refToEl.get(refTok);
+            if (direct && direct.isConnected) return direct;
+            const byAttr = document.querySelector('[data-bays-ref="' + refTok + '"]');
+            if (byAttr && byAttr.isConnected) {
+              state.refToEl.set(refTok, byAttr);
+              state.elToRef.set(byAttr, refTok);
+              return byAttr;
+            }
+            // Self-healing berdasarkan metadata terakhir
+            const meta = state.refMeta.get(refTok);
+            if (meta && meta.name) {
+              const all = Array.from(document.querySelectorAll(meta.tag || '*')).filter(isElementVisible);
+              const healed = all.find(c => computeAccessibleName(c).toLowerCase() === meta.name.toLowerCase());
+              if (healed) {
+                state.refToEl.set(refTok, healed);
+                state.elToRef.set(healed, refTok);
+                return healed;
+              }
+            }
+          }
+          if (spec.index !== null && spec.index !== undefined && spec.index !== '') {
+            const idxStr = String(spec.index);
+            const byIdx = document.querySelector('[data-bays-idx="' + idxStr + '"]');
+            if (byIdx && byIdx.isConnected) return byIdx;
+            const asRef = state.refToEl.get('e' + idxStr);
+            if (asRef && asRef.isConnected) return asRef;
+          }
+          if (spec.selector && String(spec.selector).trim()) {
+            const rawSel = String(spec.selector).trim();
+            const maybeRef = normalizeRefToken(rawSel);
+            if (maybeRef && state.refToEl.get(maybeRef)) {
+              const rEl = state.refToEl.get(maybeRef);
+              if (rEl && rEl.isConnected) return rEl;
+            }
+            try {
+              const q = document.querySelector(rawSel);
+              if (q) return q;
+            } catch (_) {}
+          }
+          if (spec.text && String(spec.text).trim()) {
+            const needle = String(spec.text).toLowerCase().trim();
+            const candidates = Array.from(document.querySelectorAll(
+              'button, a[href], [role="button"], [role="link"], [role="tab"], [role="menuitem"], input[type="submit"], input[type="button"], summary, label'
+            )).filter(isElementVisible);
+            const exact = candidates.find(c => computeAccessibleName(c).toLowerCase() === needle);
+            if (exact) return exact;
+            const partial = candidates.find(c => computeAccessibleName(c).toLowerCase().includes(needle));
+            if (partial) return partial;
+          }
+          if (typeof spec.x === 'number' && typeof spec.y === 'number') {
+            return document.elementFromPoint(spec.x, spec.y);
+          }
+          return null;
+        }
+
+        function checkStrictHitTest(el) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) {
+            return { ok: false, code: 'ELEMENT_NOT_VISIBLE', detail: 'Ukuran elemen 0x0 atau tersembunyi.' };
+          }
+          const cx = Math.min(Math.max(Math.round(r.left + r.width / 2), 1), (window.innerWidth || 390) - 2);
+          const cy = Math.min(Math.max(Math.round(r.top + r.height / 2), 1), (window.innerHeight || 780) - 2);
+          const topEl = document.elementFromPoint(cx, cy);
+          if (!topEl) {
+            return { ok: true, cx: cx, cy: cy };
+          }
+          if (el === topEl || el.contains(topEl) || topEl.contains(el)) {
+            return { ok: true, cx: cx, cy: cy };
+          }
+          // Izinkan <label> yang membungkus atau menunjuk ke input ini
+          if (topEl.tagName === 'LABEL' && (topEl.control === el || (el.id && topEl.getAttribute('for') === el.id))) {
+            return { ok: true, cx: cx, cy: cy };
+          }
+          // Temukan overlay/dialog pembungkus yang menutupi elemen
+          const overlayRoot = topEl.closest('dialog, [role="dialog"], [role="alertdialog"], [id*="cookie" i], [class*="modal" i], [class*="overlay" i], [class*="popup" i]') || topEl;
+          const overlayBtns = Array.from(overlayRoot.querySelectorAll('button, a[role="button"], [aria-label*="close" i], [aria-label*="tutup" i]'))
+            .filter(isElementVisible)
+            .slice(0, 4)
+            .map(function(b) {
+              const nm = computeAccessibleName(b) || b.tagName.toLowerCase();
+              const oRef = getOrAssignRef(b, { tag: b.tagName.toLowerCase(), role: 'button', name: nm, href: '' });
+              return oRef + ' (' + nm + ')';
+            });
+          return {
+            ok: false,
+            code: 'OBSCURED_BY',
+            detail: 'Elemen tertutup di (' + cx + ',' + cy + ') oleh <' + topEl.tagName.toLowerCase() + '> "' + normText(overlayRoot.innerText || topEl.className || '', 80) + '"',
+            obscuringButtons: overlayBtns
+          };
+        }
+
+        function dispatchRealisticClick(el, cx, cy) {
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+          try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) {}
+          el.dispatchEvent(new MouseEvent('mousedown', opts));
+          if (el.focus) el.focus({ preventScroll: true });
+          try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (_) {}
+          el.dispatchEvent(new MouseEvent('mouseup', opts));
+          el.click();
+        }
+
+        function setNativeValue(el, nextVal) {
+          if (el.isContentEditable) {
+            el.innerText = nextVal;
+          } else {
+            const proto = el.tagName === 'TEXTAREA'
+              ? window.HTMLTextAreaElement.prototype
+              : window.HTMLInputElement.prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) {
+              desc.set.call(el, nextVal);
+            } else {
+              el.value = nextVal;
+            }
+          }
+          try {
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: nextVal, inputType: 'insertText' }));
+          } catch (_) {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        async function actClick(spec) {
+          const beforeUrl = location.href || '';
+          const beforeTitle = document.title || '';
+          let el = resolveTargetElement(spec);
+
+          if (!el) {
+            const fresh = collectSnapshot({ mode: 'interactive', maxElements: 70 });
+            const requestedRef = spec.ref || spec.selector || spec.text || spec.index || '?';
+            return {
+              ok: false,
+              error_code: 'STALE_REF',
+              text: [
+                'ACTION_RESULT:',
+                '  tool: browser_click',
+                '  target: ' + requestedRef,
+                '  ok: false',
+                '  error_code: STALE_REF',
+                '  detail: "Elemen tidak ditemukan atau DOM sudah berubah. Gunakan ref dari snapshot terbaru di bawah."',
+                '',
+                fresh.text
+              ].join('\n'),
+              blocker: fresh.blocker,
+              rev: fresh.rev,
+              scrollBucket: fresh.scrollBucket
+            };
+          }
+
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+            return {
+              ok: false,
+              error_code: 'ELEMENT_DISABLED',
+              text: 'ACTION_RESULT:\n  tool: browser_click\n  ok: false\n  error_code: ELEMENT_DISABLED\n  detail: "Elemen target sedang disabled (nonaktif)."',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200)
+            };
+          }
+
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await new Promise(r => requestAnimationFrame(() => setTimeout(r, 45)));
+
+          let hit = checkStrictHitTest(el);
+          if (!hit.ok && hit.code === 'OBSCURED_BY') {
+            // Coba auto-dismiss banner cookie 1x lalu uji ulang hit-test
+            const dismissedCookie = findCookieBannerInfo(true);
+            if (dismissedCookie.dismissed) {
+              await new Promise(r => setTimeout(r, 220));
+              hit = checkStrictHitTest(el);
+            }
+          }
+
+          const refLabel = state.elToRef.get(el) || normalizeRefToken(spec.ref) || '';
+          const targetLabel = (refLabel ? (refLabel + ' ') : '') + '<' + el.tagName.toLowerCase() + '> "' + computeAccessibleName(el) + '"';
+
+          if (!hit.ok) {
+            const hintBtns = (hit.obscuringButtons && hit.obscuringButtons.length)
+              ? ('\n  obscuring_controls: [' + hit.obscuringButtons.join(', ') + ']\n  hint: "Klik salah satu tombol penutup overlay di atas terlebih dahulu, lalu ulangi."')
+              : '\n  hint: "Tutup modal/overlay penghalang atau panggil browser_read_dom."';
+            return {
+              ok: false,
+              error_code: hit.code,
+              text: [
+                'ACTION_RESULT:',
+                '  tool: browser_click',
+                '  target: ' + targetLabel,
+                '  ok: false',
+                '  error_code: ' + hit.code,
+                '  verify:',
+                '    url_changed: false',
+                '    dom_changed: false',
+                '  detail: "' + hit.detail.replace(/"/g, "'") + '"' + hintBtns
+              ].join('\n'),
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200)
+            };
+          }
+
+          highlightElement(el, refLabel || 'CLICK', '#0A84FF');
+          dispatchRealisticClick(el, hit.cx, hit.cy);
+
+          const settleMs = await waitForReadyAndSettle(450, 2600);
+          const afterUrl = location.href || '';
+          const afterTitle = document.title || '';
+          const urlChanged = (afterUrl !== beforeUrl);
+          const titleChanged = (afterTitle !== beforeTitle);
+          const snap = collectSnapshot({ mode: 'interactive', maxElements: 75 });
+
+          const resultHeader = [
+            'ACTION_RESULT:',
+            '  tool: browser_click',
+            '  target: ' + targetLabel,
+            '  ok: true',
+            '  verify:',
+            '    url_changed: ' + urlChanged,
+            '    title_changed: ' + titleChanged,
+            '    dom_changed: ' + (urlChanged || snap.domChanged),
+            '    settle_ms: ' + settleMs,
+            '    blockers: ' + snap.blocker
+          ];
+
+          if (urlChanged) {
+            resultHeader.push('', snap.text);
+          } else {
+            resultHeader.push(
+              '  diff_since: r' + snap.prevRev + ' -> r' + snap.rev,
+              '  changes:',
+              snap.diffText
+            );
+          }
+
+          return {
+            ok: true,
+            urlChanged: urlChanged,
+            domChanged: (urlChanged || snap.domChanged),
+            blocker: snap.blocker,
+            rev: snap.rev,
+            scrollBucket: snap.scrollBucket,
+            text: resultHeader.join('\n')
+          };
+        }
+
+        async function actType(spec) {
+          const beforeUrl = location.href || '';
+          let el = resolveTargetElement(spec);
+          if (!el && !spec.ref && !spec.selector && spec.index === undefined) {
+            el = Array.from(document.querySelectorAll('input[type="search"], input[type="text"], input:not([type]), textarea'))
+              .find(isElementVisible) || null;
+          }
+          if (!el) {
+            const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
+            return {
+              ok: false,
+              error_code: 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  error_code: STALE_REF\n  detail: "Kolom input tidak ditemukan. Pilih ref textbox/searchbox dari snapshot berikut."\n\n' + fresh.text,
+              blocker: fresh.blocker,
+              rev: fresh.rev,
+              scrollBucket: fresh.scrollBucket
+            };
+          }
+
+          if (isSensitiveField(el)) {
+            return {
+              ok: false,
+              error_code: 'AUTH_TAKEOVER_REQUIRED',
+              blocker: 'AUTH_REQUIRED',
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: [
+                'ACTION_RESULT:',
+                '  tool: browser_type',
+                '  ok: false',
+                '  error_code: AUTH_TAKEOVER_REQUIRED',
+                '  detail: "Kolom password/OTP/sensitif terdeteksi. Agent dilarang mengisi kredensial otomatis. Minta user menekan tombol Ambil Alih pada kartu Browser di chat."'
+              ].join('\n')
+            };
+          }
+
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await new Promise(r => requestAnimationFrame(() => setTimeout(r, 35)));
+          const refLabel = state.elToRef.get(el) || normalizeRefToken(spec.ref) || 'TYPE';
+          highlightElement(el, refLabel, '#F97316');
+          if (el.focus) el.focus({ preventScroll: true });
+
+          const shouldClear = (spec.clear !== false);
+          const rawText = String(spec.text || '');
+          const currentVal = el.isContentEditable ? (el.innerText || '') : (el.value || '');
+          const expectedVal = (shouldClear ? '' : currentVal) + rawText;
+          setNativeValue(el, expectedVal);
+
+          const actualAfter = el.isContentEditable ? String(el.innerText || '').trim() : String(el.value || '');
+          const valueVerified = actualAfter === expectedVal || actualAfter.includes(rawText);
+
+          if (spec.submit === true) {
+            const keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+            el.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
+            el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
+            el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
+            if (el.form) {
+              try {
+                if (el.form.requestSubmit) el.form.requestSubmit();
+                else el.form.submit();
+              } catch (_) {}
+            }
+          }
+
+          const settleMs = await waitForReadyAndSettle(spec.submit ? 480 : 240, spec.submit ? 2800 : 1200);
+          const afterUrl = location.href || '';
+          const urlChanged = (afterUrl !== beforeUrl);
+          const snap = collectSnapshot({ mode: 'interactive', maxElements: 75 });
+
+          const out = [
+            'ACTION_RESULT:',
+            '  tool: browser_type',
+            '  target: ' + refLabel + ' (' + computeAccessibleName(el) + ')',
+            '  ok: ' + valueVerified,
+            '  verify:',
+            '    input_value_verified: ' + valueVerified,
+            '    submitted: ' + (spec.submit === true),
+            '    url_changed: ' + urlChanged,
+            '    dom_changed: ' + (urlChanged || snap.domChanged),
+            '    settle_ms: ' + settleMs,
+            '    blockers: ' + snap.blocker
+          ];
+
+          if (urlChanged || spec.submit === true) {
+            out.push('', snap.text);
+          } else {
+            out.push('  diff_since: r' + snap.prevRev + ' -> r' + snap.rev, '  changes:', snap.diffText);
+          }
+
+          return {
+            ok: valueVerified,
+            urlChanged: urlChanged,
+            domChanged: (urlChanged || snap.domChanged),
+            blocker: snap.blocker,
+            rev: snap.rev,
+            scrollBucket: snap.scrollBucket,
+            text: out.join('\n')
+          };
+        }
+
+        async function actSelect(spec) {
+          const el = resolveTargetElement(spec);
+          const targetVal = String(spec.value || '').trim();
+          if (!el) {
+            const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
+            return {
+              ok: false,
+              error_code: 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: STALE_REF\n  detail: "Elemen dropdown tidak ditemukan."\n\n' + fresh.text,
+              blocker: fresh.blocker,
+              rev: fresh.rev,
+              scrollBucket: fresh.scrollBucket
+            };
+          }
+
+          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const refLabel = state.elToRef.get(el) || normalizeRefToken(spec.ref) || 'SELECT';
+          highlightElement(el, refLabel, '#10B981');
+
+          let chosenLabel = '';
+          let matched = false;
+          if (el.tagName.toLowerCase() === 'select') {
+            const opts = Array.from(el.options || []);
+            const needle = targetVal.toLowerCase();
+            const hit = opts.find(o => String(o.value).toLowerCase() === needle || normText(o.text, 100).toLowerCase() === needle)
+                     || opts.find(o => normText(o.text, 100).toLowerCase().includes(needle) || String(o.value).toLowerCase().includes(needle));
+            if (hit) {
+              el.value = hit.value;
+              hit.selected = true;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              chosenLabel = normText(hit.text, 80) + ' (value=' + hit.value + ')';
+              matched = (el.value === hit.value);
+            } else {
+              const avail = opts.slice(0, 12).map(o => '"' + normText(o.text, 40) + '" (' + o.value + ')').join(', ');
+              return {
+                ok: false,
+                error_code: 'OPTION_NOT_FOUND',
+                blocker: detectBlockers(),
+                rev: state.rev,
+                scrollBucket: Math.floor((window.scrollY || 0) / 200),
+                text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: OPTION_NOT_FOUND\n  available_options: [' + avail + ']'
+              };
+            }
+          } else {
+            // Combobox ARIA custom: klik pembuka lalu cari option yang cocok
+            el.click();
+            await new Promise(r => setTimeout(r, 180));
+            const needle = targetVal.toLowerCase();
+            const ariaOpts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li[data-value]')).filter(isElementVisible);
+            const hit = ariaOpts.find(o => normText(o.innerText, 80).toLowerCase() === needle)
+                     || ariaOpts.find(o => normText(o.innerText, 80).toLowerCase().includes(needle));
+            if (hit) {
+              hit.click();
+              chosenLabel = normText(hit.innerText, 80);
+              matched = true;
+            }
+          }
+
+          const settleMs = await waitForReadyAndSettle(350, 1800);
+          const snap = collectSnapshot({ mode: 'interactive', maxElements: 70 });
+          return {
+            ok: matched,
+            blocker: snap.blocker,
+            rev: snap.rev,
+            scrollBucket: snap.scrollBucket,
+            text: [
+              'ACTION_RESULT:',
+              '  tool: browser_select',
+              '  target: ' + refLabel,
+              '  selected: ' + (chosenLabel || targetVal),
+              '  ok: ' + matched,
+              '  verify:',
+              '    value_verified: ' + matched,
+              '    dom_changed: ' + snap.domChanged,
+              '    settle_ms: ' + settleMs,
+              '  diff_since: r' + snap.prevRev + ' -> r' + snap.rev,
+              '  changes:',
+              snap.diffText
+            ].join('\n')
+          };
+        }
+
+        async function actFillForm(spec) {
+          const fields = Array.isArray(spec.fields) ? spec.fields : [];
+          if (fields.length === 0) {
+            return {
+              ok: false,
+              error_code: 'EMPTY_FIELDS',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: 0,
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  detail: "Parameter fields wajib berisi array [{ref, value}]."'
+            };
+          }
+
+          // Tutup banner cookie dulu bila ada agar tidak menutupi form
+          findCookieBannerInfo(true);
+
+          const reports = [];
+          let allOk = true;
+
+          for (const f of fields) {
+            const el = resolveTargetElement({ ref: f.ref, selector: f.selector, text: f.label });
+            const fRef = f.ref || f.selector || '?';
+            if (!el) {
+              allOk = false;
+              reports.push('  - ' + fRef + ': GAGAL (STALE_REF / tidak ditemukan)');
+              continue;
+            }
+            if (isSensitiveField(el)) {
+              return {
+                ok: false,
+                error_code: 'AUTH_TAKEOVER_REQUIRED',
+                blocker: 'AUTH_REQUIRED',
+                rev: state.rev,
+                scrollBucket: Math.floor((window.scrollY || 0) / 200),
+                text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: AUTH_TAKEOVER_REQUIRED\n  detail: "Field password/sensitif terdeteksi pada ' + fRef + '. Minta user Ambil Alih."'
+              };
+            }
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            highlightElement(el, String(fRef), '#10B981');
+            const tag = el.tagName.toLowerCase();
+            const inputType = String(el.type || '').toLowerCase();
+            const valStr = String(f.value !== undefined ? f.value : '');
+
+            if (tag === 'select') {
+              const opts = Array.from(el.options || []);
+              const hit = opts.find(o => o.value.toLowerCase() === valStr.toLowerCase() || normText(o.text, 80).toLowerCase().includes(valStr.toLowerCase()));
+              if (hit) {
+                el.value = hit.value;
+                hit.selected = true;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                reports.push('  - ' + fRef + ' (select): OK -> "' + normText(hit.text, 50) + '"');
+              } else {
+                allOk = false;
+                reports.push('  - ' + fRef + ' (select): GAGAL (opsi "' + valStr + '" tidak ada)');
+              }
+            } else if (inputType === 'checkbox' || inputType === 'radio') {
+              const wantChecked = (f.value === true || valStr.toLowerCase() === 'true' || valStr === '1' || valStr.toLowerCase() === 'yes' || valStr.toLowerCase() === 'checked');
+              if (Boolean(el.checked) !== wantChecked) {
+                el.click();
+              }
+              const verified = (Boolean(el.checked) === wantChecked);
+              if (!verified) allOk = false;
+              reports.push('  - ' + fRef + ' (' + inputType + '): ' + (verified ? 'OK' : 'GAGAL') + ' (checked=' + Boolean(el.checked) + ')');
+            } else {
+              if (el.focus) el.focus({ preventScroll: true });
+              setNativeValue(el, valStr);
+              const verified = (String(el.value || '') === valStr);
+              if (!verified) allOk = false;
+              reports.push('  - ' + fRef + ' (textbox): ' + (verified ? 'OK' : 'PARSIAL') + ' (verified=' + verified + ')');
+            }
+          }
+
+          let submitted = false;
+          const beforeUrl = location.href || '';
+          if (spec.submitRef && allOk) {
+            const subEl = resolveTargetElement({ ref: spec.submitRef, selector: spec.submitRef });
+            if (subEl) {
+              subEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+              subEl.click();
+              submitted = true;
+            }
+          }
+
+          const settleMs = await waitForReadyAndSettle(submitted ? 480 : 260, submitted ? 2800 : 1200);
+          const urlChanged = ((location.href || '') !== beforeUrl);
+          const snap = collectSnapshot({ mode: 'interactive', maxElements: 75 });
+
+          const lines = [
+            'ACTION_RESULT:',
+            '  tool: browser_fill_form',
+            '  ok: ' + allOk,
+            '  fields_verified:',
+            reports.join('\n'),
+            '  verify:',
+            '    all_fields_ok: ' + allOk,
+            '    submitted: ' + submitted,
+            '    url_changed: ' + urlChanged,
+            '    dom_changed: ' + (urlChanged || snap.domChanged),
+            '    settle_ms: ' + settleMs
+          ];
+          if (urlChanged || submitted) {
+            lines.push('', snap.text);
+          } else {
+            lines.push('  diff_since: r' + snap.prevRev + ' -> r' + snap.rev, '  changes:', snap.diffText);
+          }
+
+          return {
+            ok: allOk,
+            blocker: snap.blocker,
+            rev: snap.rev,
+            scrollBucket: snap.scrollBucket,
+            text: lines.join('\n')
+          };
+        }
+
+        function actFind(spec) {
+          const rawQ = String(spec.query || '').trim();
+          const roleFilter = String(spec.role || '').toLowerCase().trim();
+          const maxRes = Math.min(Math.max(Number(spec.maxResults || 12), 1), 25);
+          if (!rawQ) {
+            return { ok: false, rev: state.rev, text: 'Parameter query wajib diisi.' };
+          }
+          const qLower = rawQ.toLowerCase();
+          const allCandidates = Array.from(document.querySelectorAll(
+            'a[href], button, input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="option"], h1, h2, h3, label'
+          )).filter(isElementVisible);
+
+          const hits = [];
+          for (const el of allCandidates) {
+            if (hits.length >= maxRes) break;
+            const role = inferRole(el);
+            if (roleFilter && role !== roleFilter) continue;
+            const name = computeAccessibleName(el);
+            const href = (el.tagName.toLowerCase() === 'a' && el.href) ? el.href : '';
+            const contextText = normText((el.closest('tr, li, article, div, form') || el).innerText || '', 110);
+            if (name.toLowerCase().includes(qLower) || href.toLowerCase().includes(qLower) || contextText.toLowerCase().includes(qLower)) {
+              const r = el.getBoundingClientRect();
+              const inVP = isInViewport(r);
+              const meta = {
+                tag: el.tagName.toLowerCase(),
+                role: role,
+                name: name,
+                href: href,
+                value: '',
+                checked: false,
+                disabled: !!el.disabled,
+                sensitive: isSensitiveField(el),
+                inViewport: inVP,
+                landmark: ''
+              };
+              const ref = getOrAssignRef(el, meta);
+              state.refMeta.set(ref, meta);
+              el.setAttribute('data-bays-ref', ref);
+              hits.push('  ' + ref + ' ' + role + ' "' + (name || contextText) + '"' + (href ? (' -> ' + normText(href, 90)) : '') + (inVP ? '' : ' [offscreen]'));
+            }
+          }
+
+          return {
+            ok: true,
+            rev: state.rev,
+            blocker: detectBlockers(),
+            scrollBucket: Math.floor((window.scrollY || 0) / 200),
+            text: [
+              'FIND_RESULTS (query="' + rawQ + '", matches=' + hits.length + '):',
+              hits.length ? hits.join('\n') : '  (tidak ada elemen cocok dengan "' + rawQ + '")'
+            ].join('\n')
+          };
+        }
+
+        async function actScroll(spec) {
+          const dir = String(spec.direction || 'down').toLowerCase();
+          const vh = window.innerHeight || 780;
+          const amount = Number(spec.amount) > 0 ? Number(spec.amount) : Math.round(vh * 0.80);
+          const container = spec.ref ? resolveTargetElement({ ref: spec.ref, selector: spec.ref }) : null;
+
+          const beforeY = container ? container.scrollTop : (window.scrollY || 0);
+          if (container) {
+            if (dir === 'top') container.scrollTo({ top: 0, behavior: 'instant' });
+            else if (dir === 'bottom') container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+            else if (dir === 'up') container.scrollBy({ top: -Math.abs(amount), behavior: 'instant' });
+            else container.scrollBy({ top: Math.abs(amount), behavior: 'instant' });
+          } else {
+            if (dir === 'top') window.scrollTo({ top: 0, behavior: 'instant' });
+            else if (dir === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
+            else if (dir === 'up') window.scrollBy({ top: -Math.abs(amount), behavior: 'instant' });
+            else window.scrollBy({ top: Math.abs(amount), behavior: 'instant' });
+          }
+
+          await waitForReadyAndSettle(200, 900);
+          const afterY = container ? Math.round(container.scrollTop) : Math.round(window.scrollY || 0);
+          const scrollChanged = Math.abs(afterY - beforeY) >= 4;
+          const snap = collectSnapshot({ mode: 'interactive', maxElements: 65 });
+
+          return {
+            ok: true,
+            scrollChanged: scrollChanged,
+            blocker: snap.blocker,
+            rev: snap.rev,
+            scrollBucket: snap.scrollBucket,
+            text: [
+              'ACTION_RESULT:',
+              '  tool: browser_scroll',
+              '  direction: ' + dir,
+              '  verify:',
+              '    scroll_changed: ' + scrollChanged,
+              '    scroll_y: ' + Math.round(beforeY) + ' -> ' + afterY,
+              '    at_bottom: ' + snap.atBottom,
+              '',
+              snap.text
+            ].join('\n')
+          };
+        }
+
+        return {
+          waitForReadyAndSettle: waitForReadyAndSettle,
+          collectSnapshot: collectSnapshot,
+          actClick: actClick,
+          actType: actType,
+          actSelect: actSelect,
+          actFillForm: actFillForm,
+          actFind: actFind,
+          actScroll: actScroll
+        };
+      })();
+    }
+    """#
+
+    /// Bungkus output halaman web eksternal dengan pagar anti-prompt-injection yang konsisten.
+    static func wrapUntrustedPageOutput(tab: BrowserTabController, tabPositionLabel: String, body: String, maxChars: Int = 9000) -> String {
+        let clipped = String(body.prefix(maxChars))
+        return """
+        <untrusted_page_content tab="\(tabPositionLabel)" url="\(tab.urlString)" title="\(tab.title)">
+        \(clipped)
+        </untrusted_page_content>
+        """
+    }
+
+    static func parseEnvelopeJSON(_ rawJSON: String) -> [String: Any] {
+        guard let d = rawJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return ["ok": false, "text": rawJSON]
+        }
+        return dict
+    }
+}
+
+// MARK: - Ekstensi BrowserSessionStore: Eksekutor Tool Browser v2 Berbasis Ref
+
+extension BrowserSessionStore {
+    func tabPositionLabel(for tab: BrowserTabController) -> String {
+        let idx = (tabs.firstIndex(where: { $0.id == tab.id }) ?? 0) + 1
+        return "t\(idx) (\(idx)/\(max(tabs.count, 1)), id=\(tab.id.uuidString.prefix(8)))"
+    }
+
+    func updateTabTelemetryAndBlocker(from envelope: [String: Any], on tab: BrowserTabController) {
+        if let rev = (envelope["rev"] as? NSNumber)?.intValue, rev > 0 {
+            domRevisionByTab[tab.id] = rev
+        }
+        if let sb = (envelope["scrollBucket"] as? NSNumber)?.intValue {
+            scrollBucketByTab[tab.id] = sb
+        }
+        let blocker = (envelope["blocker"] as? String ?? "none")
+        let errCode = (envelope["error_code"] as? String ?? "")
+        if blocker == "AUTH_REQUIRED" || errCode == "AUTH_TAKEOVER_REQUIRED" {
+            blockerNotice = "Butuh Anda: Login / Password"
+            needsUserTakeoverPrompt = true
+        } else if blocker == "CAPTCHA_OR_BOT_WALL" {
+            blockerNotice = "Butuh Anda: Verifikasi CAPTCHA / Bot Wall"
+            needsUserTakeoverPrompt = true
+        } else if blocker == "none" && errCode != "AUTH_TAKEOVER_REQUIRED" {
+            if controlMode != .userTakeover {
+                blockerNotice = nil
+                needsUserTakeoverPrompt = false
+            }
+        }
+    }
+
+    func captureStructuredDOMSnapshot(
+        on tab: BrowserTabController,
+        mode: String = "interactive",
+        scopeRef: String = "",
+        maxChars: Int = 8500
+    ) async -> (text: String, isError: Bool) {
+        let js = """
+        \(BrowserDOMEngine.bootstrapLibraryJS)
+        return JSON.stringify(window.__baysDOM.collectSnapshot({
+          mode: mode,
+          scopeRef: scopeRef,
+          maxChars: maxChars,
+          maxElements: 82,
+          autoDismissCookies: true
+        }));
+        """
+        let raw = await tab.callAgentDOMAsyncJS(
+            body: js,
+            arguments: [
+                "mode": mode,
+                "scopeRef": scopeRef,
+                "maxChars": maxChars
+            ],
+            timeoutSeconds: 10
+        )
+        let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+        updateTabTelemetryAndBlocker(from: env, on: tab)
+        let ok = (env["ok"] as? Bool) ?? true
+        let content = (env["text"] as? String) ?? raw
+        let wrapped = BrowserDOMEngine.wrapUntrustedPageOutput(
+            tab: tab,
+            tabPositionLabel: tabPositionLabel(for: tab),
+            body: content,
+            maxChars: maxChars + 1200
+        )
+        return (wrapped, !ok)
+    }
+
+    func executeRefBrowserAction(name: String, args: [String: Any]) async -> (String, Bool) {
+        let tab = resolveTargetTab(args["tab_id"] as? String)
+        _ = tab.webView
+
+        switch name {
+        case "browser_navigate":
+            let rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty else {
+                return ("Parameter 'url' wajib diisi.", true)
+            }
+            if let parsed = Self.resolveInputURL(rawURL),
+               let host = parsed.host,
+               blockPrivateHosts && LocalTools.isPrivateHost(host) {
+                recordAgentLog(tool: name, summary: "Ditolak host lokal \(host)", succeeded: false)
+                return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
+            }
+            let openNew = (args["new_tab"] as? Bool) ?? false
+            let waitMs = Int((args["wait_ms"] as? NSNumber)?.doubleValue ?? 8500)
+            if (args["show_browser"] as? Bool) == true {
+                onRequestPresentBrowser?()
+            }
+
+            currentAgentActionLabel = "Membuka \(rawURL)…"
+            let targetTab = openNew ? openNewTab(urlString: rawURL, isPrivate: false, makeActive: true) : tab
+            if !openNew {
+                targetTab.load(rawURL)
+            } else {
+                _ = targetTab.webView
+            }
+            await targetTab.waitForPageReadyAndSettled(navigationTimeoutMs: waitMs, settleQuietMs: 450)
+            _ = await targetTab.captureSnapshot(width: 320)
+
+            let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: targetTab, mode: "interactive", maxChars: 7500)
+            let navFailed = (targetTab.errorMessage != nil) || snapErr
+            recordAgentLog(tool: name, summary: "Buka \(targetTab.urlString)", succeeded: !navFailed)
+            if let navErr = targetTab.errorMessage {
+                return ("Navigasi gagal ke \(rawURL): \(navErr)\n\n\(snapText)", true)
+            }
+            return (snapText, false)
+
+        case "browser_read_dom", "browser_snapshot":
+            let mode = (args["mode"] as? String ?? "interactive").lowercased()
+            let scopeRef = (args["scope_ref"] as? String) ?? (args["selector"] as? String) ?? ""
+            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 8000), 600), 14_000)
+            currentAgentActionLabel = "Membaca snapshot halaman (\(mode))…"
+            await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 4000, settleQuietMs: 220)
+            let (out, isErr) = await captureStructuredDOMSnapshot(on: tab, mode: mode, scopeRef: scopeRef, maxChars: maxChars)
+            recordAgentLog(tool: name, summary: "Snapshot (\(mode)) r\(domRevisionByTab[tab.id] ?? 1) di \(tab.title)", succeeded: !isErr)
+            return (out, isErr)
+
+        case "browser_find":
+            let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = args["role"] as? String ?? ""
+            let maxRes = Int((args["max_results"] as? NSNumber)?.doubleValue ?? 12)
+            guard !query.isEmpty else {
+                return ("Parameter 'query' wajib diisi.", true)
+            }
+            currentAgentActionLabel = "Mencari '\(query)' di halaman…"
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(window.__baysDOM.actFind({
+              query: query,
+              role: role,
+              maxResults: maxRes
+            }));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(
+                body: js,
+                arguments: ["query": query, "role": role, "maxRes": maxRes],
+                timeoutSeconds: 8
+            )
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let text = (env["text"] as? String) ?? raw
+            let ok = (env["ok"] as? Bool) ?? true
+            recordAgentLog(tool: name, summary: "Find '\(query)'", succeeded: ok)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: text), !ok)
+
+        case "browser_click":
+            let ref = (args["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let selector = args["selector"] as? String ?? ""
+            let textTarget = args["text"] as? String ?? ""
+            let idxVal: Any = args["index"] ?? ""
+            let xVal: Any = args["x"] ?? ""
+            let yVal: Any = args["y"] ?? ""
+            let labelDesc = !ref.isEmpty ? ref : (!selector.isEmpty ? selector : (!textTarget.isEmpty ? textTarget : "elemen"))
+            currentAgentActionLabel = "Mengklik \(labelDesc)…"
+
+            var specDict: [String: Any] = [
+                "ref": ref,
+                "selector": selector,
+                "text": textTarget
+            ]
+            if let n = idxVal as? NSNumber { specDict["index"] = n.intValue }
+            if let xn = xVal as? NSNumber, let yn = yVal as? NSNumber {
+                specDict["x"] = xn.doubleValue
+                specDict["y"] = yn.doubleValue
+            }
+
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(await window.__baysDOM.actClick(spec));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 12)
+            // Bila klik memicu navigasi halaman penuh WebKit, tunggu halaman baru siap lalu ambil snapshot segar
+            if tab.isLoading {
+                await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
+                _ = await tab.captureSnapshot(width: 320)
+                let (freshSnap, _) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
+                recordAgentLog(tool: name, summary: "Klik \(labelDesc) -> pindah ke \(tab.urlString)", succeeded: true)
+                return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: true\n  verify:\n    url_changed: true\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+            }
+            _ = await tab.captureSnapshot(width: 320)
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let ok = (env["ok"] as? Bool) ?? false
+            let outText = (env["text"] as? String) ?? raw
+            recordAgentLog(tool: name, summary: "Klik \(labelDesc) -> \(ok ? "OK" : "Gagal")", succeeded: ok)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), !ok)
+
+        case "browser_type":
+            let ref = (args["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let selector = args["selector"] as? String ?? ""
+            let textToType = args["text"] as? String ?? ""
+            let shouldSubmit = (args["submit"] as? Bool) ?? false
+            let shouldClear = (args["clear"] as? Bool) ?? true
+            currentAgentActionLabel = "Mengetik ke \(ref.isEmpty ? "input" : ref)…"
+
+            var specDict: [String: Any] = [
+                "ref": ref,
+                "selector": selector,
+                "text": textToType,
+                "submit": shouldSubmit,
+                "clear": shouldClear
+            ]
+            if let idxN = args["index"] as? NSNumber { specDict["index"] = idxN.intValue }
+
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(await window.__baysDOM.actType(spec));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 12)
+            if shouldSubmit && tab.isLoading {
+                await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
+                _ = await tab.captureSnapshot(width: 320)
+                let (freshSnap, _) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
+                recordAgentLog(tool: name, summary: "Ketik + submit -> \(tab.urlString)", succeeded: true)
+                return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: true\n    url_changed: true\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+            }
+            _ = await tab.captureSnapshot(width: 320)
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let ok = (env["ok"] as? Bool) ?? false
+            let outText = (env["text"] as? String) ?? raw
+            recordAgentLog(tool: name, summary: "Ketik (\(textToType.count) chars)\(shouldSubmit ? " + submit" : "") -> \(ok ? "OK" : "Gagal")", succeeded: ok)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), !ok)
+
+        case "browser_select":
+            let ref = (args["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let selector = args["selector"] as? String ?? ""
+            let val = (args["value"] as? String) ?? (args["label"] as? String) ?? ""
+            currentAgentActionLabel = "Memilih '\(val)' pada \(ref.isEmpty ? "dropdown" : ref)…"
+            let specDict: [String: Any] = ["ref": ref, "selector": selector, "value": val]
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(await window.__baysDOM.actSelect(spec));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 10)
+            _ = await tab.captureSnapshot(width: 320)
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let ok = (env["ok"] as? Bool) ?? false
+            let outText = (env["text"] as? String) ?? raw
+            recordAgentLog(tool: name, summary: "Select \(ref)='\(val)' -> \(ok ? "OK" : "Gagal")", succeeded: ok)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), !ok)
+
+        case "browser_fill_form":
+            let fieldsAny: [[String: Any]] = {
+                if let arr = args["fields"] as? [[String: Any]] { return arr }
+                if let jsonStr = args["fields"] as? String,
+                   let d = jsonStr.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                    return parsed
+                }
+                return []
+            }()
+            let submitRef = (args["submit_ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            currentAgentActionLabel = "Mengisi \(fieldsAny.count) kolom form…"
+            let specDict: [String: Any] = [
+                "fields": fieldsAny,
+                "submitRef": submitRef
+            ]
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(await window.__baysDOM.actFillForm(spec));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 14)
+            if !submitRef.isEmpty && tab.isLoading {
+                await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
+            }
+            _ = await tab.captureSnapshot(width: 320)
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let ok = (env["ok"] as? Bool) ?? false
+            let outText = (env["text"] as? String) ?? raw
+            recordAgentLog(tool: name, summary: "Isi form (\(fieldsAny.count) field) -> \(ok ? "OK" : "Perlu cek")", succeeded: ok)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), !ok)
+
+        case "browser_scroll":
+            let direction = (args["direction"] as? String ?? "down").lowercased()
+            let amount = (args["amount"] as? NSNumber)?.intValue ?? 0
+            let ref = (args["ref"] as? String) ?? (args["container_ref"] as? String) ?? ""
+            currentAgentActionLabel = "Menggulir halaman (\(direction))…"
+            let specDict: [String: Any] = [
+                "direction": direction,
+                "amount": amount,
+                "ref": ref
+            ]
+            let js = """
+            \(BrowserDOMEngine.bootstrapLibraryJS)
+            return JSON.stringify(await window.__baysDOM.actScroll(spec));
+            """
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 8)
+            _ = await tab.captureSnapshot(width: 320)
+            let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            updateTabTelemetryAndBlocker(from: env, on: tab)
+            let outText = (env["text"] as? String) ?? raw
+            recordAgentLog(tool: name, summary: "Scroll \(direction)", succeeded: true)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), false)
+
+        default:
+            return ("Tool browser tidak dikenal: \(name)", true)
+        }
+    }
+}

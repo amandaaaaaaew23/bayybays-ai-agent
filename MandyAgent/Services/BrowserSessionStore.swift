@@ -772,8 +772,29 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                  runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping () -> Void) {
-        owner?.jsAlertMessage = message
+        if owner?.controlMode != .agentWorking {
+            owner?.jsAlertMessage = message
+        }
         completionHandler()
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        // Jangan bekukan WebView saat agent berjalan; setujui dialog ringan secara deterministik
+        if owner?.controlMode != .agentWorking {
+            owner?.jsAlertMessage = message
+        }
+        completionHandler(true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        completionHandler(defaultText ?? "")
     }
 }
 
@@ -823,10 +844,14 @@ final class BrowserSessionStore {
     private var approvedWeb3Origins: Set<String> = []
     private let web3SessionBridgeNonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
-    // AI Browser Operator + Ambil Alih (Muse-style)
+    // AI Browser Operator + Ambil Alih (Muse-style) + Ref Telemetry
     var controlMode: BrowserControlMode = .userIdle
     var currentAgentActionLabel: String = ""
     var agentActionLogs: [BrowserAgentActionLog] = []
+    var blockerNotice: String? = nil
+    var needsUserTakeoverPrompt: Bool = false
+    var domRevisionByTab: [UUID: Int] = [:]
+    var scrollBucketByTab: [UUID: Int] = [:]
 
     /// Callback opsional ketika browser ingin dibuka ke layar user
     var onRequestPresentBrowser: (() -> Void)?
@@ -1967,6 +1992,8 @@ final class BrowserSessionStore {
     func handBackToAgent() {
         controlMode = .userIdle
         currentAgentActionLabel = ""
+        blockerNotice = nil
+        needsUserTakeoverPrompt = false
         recordAgentLog(tool: "serahkan_ke_agent", summary: "User menyerahkan kembali kendali tab '\(activeTab.title)' ke Agent", succeeded: true)
     }
 
@@ -1980,7 +2007,18 @@ final class BrowserSessionStore {
         }
     }
 
-    private func recordAgentLog(tool: String, summary: String, succeeded: Bool) {
+    func requestTakeoverForBlocker(reason: String) {
+        blockerNotice = reason.isEmpty ? "Butuh Anda: Login / Verifikasi di Browser" : reason
+        needsUserTakeoverPrompt = true
+        controlMode = .userTakeover
+        currentAgentActionLabel = blockerNotice ?? "Menunggu Ambil Alih"
+        if walletConfig.enabled {
+            refreshAllLiveTabScripts()
+        }
+        recordAgentLog(tool: "handoff_user", summary: blockerNotice ?? "Minta Ambil Alih", succeeded: true)
+    }
+
+    func recordAgentLog(tool: String, summary: String, succeeded: Bool) {
         agentActionLogs.insert(BrowserAgentActionLog(
             toolName: tool,
             summary: summary,
@@ -1992,15 +2030,16 @@ final class BrowserSessionStore {
         }
     }
 
-    private func ensureAgentAllowedOrReturnTakeoverNotice() -> String? {
+    func ensureAgentAllowedOrReturnTakeoverNotice() -> String? {
         if controlMode == .userTakeover {
-            return "AMBILL_ALIH_AKTIF: User sedang Mengambil Alih kendali browser secara manual di tab '\(activeTab.title)' (\(activeTab.urlString)). Hentikan aksi tool browser sekarang dan tanyakan ke user atau tunggu user menyerahkan kembali kendali."
+            return "AMBILL_ALIH_AKTIF: User sedang Mengambil Alih kendali browser secara manual di tab '\(activeTab.title)' (\(activeTab.urlString)). Hentikan aksi tool browser sekarang dan minta user menyelesaikan login/verifikasi lalu menekan 'Lanjutkan Agent'."
         }
         return nil
     }
 
-    /// Entry-point terpadu untuk 7 tool browser agent:
-    /// browser_navigate, browser_click, browser_type, browser_scroll, browser_screenshot, browser_read_dom, browser_tabs
+    /// Entry-point terpadu untuk tool browser agent berbasis Snapshot Ref Stabil v2:
+    /// browser_navigate, browser_read_dom, browser_find, browser_click, browser_type,
+    /// browser_select, browser_fill_form, browser_scroll, browser_screenshot, browser_tabs
     func executeAgentBrowserTool(name: String, args: [String: Any]) async -> (String, Bool) {
         if let blocked = ensureAgentAllowedOrReturnTakeoverNotice() {
             return (blocked, true)
@@ -2014,226 +2053,10 @@ final class BrowserSessionStore {
         }
 
         switch name {
-        case "browser_navigate":
-            let rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawURL.isEmpty else {
-                return ("Parameter 'url' wajib diisi.", true)
-            }
-            if let parsed = Self.resolveInputURL(rawURL),
-               let host = parsed.host,
-               blockPrivateHosts && LocalTools.isPrivateHost(host) {
-                recordAgentLog(tool: name, summary: "Ditolak host lokal \(host)", succeeded: false)
-                return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
-            }
-            let openNew = (args["new_tab"] as? Bool) ?? false
-            let waitMs = Int((args["wait_ms"] as? NSNumber)?.doubleValue ?? 4500)
-            if (args["show_browser"] as? Bool) == true {
-                onRequestPresentBrowser?()
-            }
-
-            currentAgentActionLabel = "Membuka \(rawURL)…"
-            let tab = openNew ? openNewTab(urlString: rawURL, isPrivate: false, makeActive: true) : activeTab
-            if !openNew {
-                tab.load(rawURL)
-            } else {
-                _ = tab.webView
-            }
-            await tab.waitForFinishLoading(timeoutMs: waitMs)
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            if tab.snapshotImage == nil {
-                _ = await tab.captureSnapshot(width: 320)
-            }
-            let summary = await readInteractiveDOMSummary(on: tab, mode: "interactive", selector: "", maxChars: 4500)
-            recordAgentLog(tool: name, summary: "Buka \(tab.urlString)", succeeded: tab.errorMessage == nil)
-            return ("Tab: \(tab.id.uuidString)\nJudul: \(tab.title)\nURL: \(tab.urlString)\n\n\(summary)", tab.errorMessage != nil)
-
-        case "browser_read_dom":
-            let mode = (args["mode"] as? String ?? "interactive").lowercased()
-            let selector = args["selector"] as? String ?? ""
-            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 8500), 500), 14_000)
-            currentAgentActionLabel = "Membaca isi halaman…"
-            let tab = resolveTargetTab(args["tab_id"] as? String)
-            _ = tab.webView
-            let domOut = await readInteractiveDOMSummary(on: tab, mode: mode, selector: selector, maxChars: maxChars)
-            recordAgentLog(tool: name, summary: "Baca DOM (\(mode)) di \(tab.title)", succeeded: true)
-            return (domOut, false)
-
-        case "browser_click":
-            let tab = resolveTargetTab(args["tab_id"] as? String)
-            _ = tab.webView
-            let selector = args["selector"] as? String ?? ""
-            let textTarget = args["text"] as? String ?? ""
-            let idxNum = (args["index"] as? NSNumber)?.intValue
-            let xCoord = (args["x"] as? NSNumber)?.doubleValue
-            let yCoord = (args["y"] as? NSNumber)?.doubleValue
-
-            let targetDesc = !selector.isEmpty ? selector : (!textTarget.isEmpty ? "'\(textTarget)'" : (idxNum.map { "elemen #\($0)" } ?? "koordinat"))
-            currentAgentActionLabel = "Mengklik \(targetDesc)…"
-
-            let selJSON = Self.jsonLiteral(selector)
-            let txtJSON = Self.jsonLiteral(textTarget)
-            let idxJS = idxNum.map { "\($0)" } ?? "null"
-            let xJS = xCoord.map { "\($0)" } ?? "null"
-            let yJS = yCoord.map { "\($0)" } ?? "null"
-
-            let js = """
-            (function() {
-              function highlight(el) {
-                if (!el || !el.getBoundingClientRect) return;
-                const r = el.getBoundingClientRect();
-                const dot = document.createElement('div');
-                dot.style.cssText = 'position:fixed;left:' + (r.left + r.width/2 - 14) + 'px;top:' + (r.top + r.height/2 - 14) + 'px;width:28px;height:28px;border-radius:50%;background:rgba(10,132,255,0.38);border:2px solid #0A84FF;z-index:2147483647;pointer-events:none;transition:opacity 0.5s;';
-                document.body && document.body.appendChild(dot);
-                setTimeout(function() { dot.style.opacity = '0'; setTimeout(function(){ dot.remove(); }, 500); }, 450);
-              }
-              let el = null;
-              const sel = \(selJSON);
-              const txt = \(txtJSON).toLowerCase().trim();
-              const idx = \(idxJS);
-              if (sel) {
-                try { el = document.querySelector(sel); } catch (e) { return JSON.stringify({ ok: false, error: 'Selector tidak valid: ' + e.message }); }
-              }
-              if (!el && idx !== null) {
-                el = document.querySelector('[data-bays-idx="' + idx + '"]');
-              }
-              if (!el && txt) {
-                const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"], summary, label'));
-                el = candidates.find(function(c) {
-                  const label = ((c.innerText || c.value || c.getAttribute('aria-label') || '') + '').toLowerCase().trim();
-                  return label === txt;
-                }) || candidates.find(function(c) {
-                  const label = ((c.innerText || c.value || c.getAttribute('aria-label') || '') + '').toLowerCase().trim();
-                  return label.includes(txt);
-                });
-              }
-              if (!el && \(xJS) !== null && \(yJS) !== null) {
-                el = document.elementFromPoint(\(xJS), \(yJS));
-              }
-              if (!el) {
-                return JSON.stringify({ ok: false, error: 'Elemen target tidak ditemukan di halaman.' });
-              }
-              el.scrollIntoView({ block: 'center', behavior: 'instant' });
-              highlight(el);
-              el.focus && el.focus();
-              el.click();
-              const tag = el.tagName.toLowerCase();
-              const label = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-              return JSON.stringify({ ok: true, clicked: '<' + tag + '> ' + label, href: el.href || '' });
-            })();
-            """
-            let raw = await tab.evalJSString(js)
-            try? await Task.sleep(nanoseconds: 550_000_000)
-            if tab.isLoading {
-                await tab.waitForFinishLoading(timeoutMs: 4000)
-            }
-            let ok = raw.contains("\"ok\":true")
-            recordAgentLog(tool: name, summary: "Klik \(targetDesc) -> \(ok ? "sukses" : "gagal")", succeeded: ok)
-            return ("Hasil klik: \(raw)\nURL sekarang: \(tab.urlString)\nJudul: \(tab.title)", !ok)
-
-        case "browser_type":
-            let tab = resolveTargetTab(args["tab_id"] as? String)
-            _ = tab.webView
-            let selector = args["selector"] as? String ?? ""
-            let textToType = args["text"] as? String ?? ""
-            let shouldSubmit = (args["submit"] as? Bool) ?? false
-            let shouldClear = (args["clear"] as? Bool) ?? true
-            let idxNum = (args["index"] as? NSNumber)?.intValue
-
-            currentAgentActionLabel = "Mengetik ke kolom input…"
-            let selJSON = Self.jsonLiteral(selector)
-            let valJSON = Self.jsonLiteral(textToType)
-            let idxJS = idxNum.map { "\($0)" } ?? "null"
-
-            let js = """
-            (function() {
-              let el = null;
-              const sel = \(selJSON);
-              const idx = \(idxJS);
-              if (sel) {
-                try { el = document.querySelector(sel); } catch (_) {}
-                if (!el) {
-                  const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'));
-                  const q = sel.toLowerCase();
-                  el = inputs.find(function(i) {
-                    return ((i.placeholder || i.name || i.id || i.getAttribute('aria-label') || '') + '').toLowerCase().includes(q);
-                  });
-                }
-              }
-              if (!el && idx !== null) {
-                el = document.querySelector('[data-bays-idx="' + idx + '"]');
-              }
-              if (!el) {
-                el = document.querySelector('input[type="search"], input[type="text"], input:not([type]), textarea');
-              }
-              if (!el) {
-                return JSON.stringify({ ok: false, error: 'Kolom input tidak ditemukan.' });
-              }
-              if ((el.type || '').toLowerCase() === 'password') {
-                return JSON.stringify({ ok: false, error: 'Demi keamanan, agent tidak boleh mengisi kolom password otomatis. Minta user menekan Ambil Alih untuk login.' });
-              }
-              el.scrollIntoView({ block: 'center', behavior: 'instant' });
-              el.focus();
-              const nextVal = (\(shouldClear ? "true" : "false") ? '' : (el.value || '')) + \(valJSON);
-              if (el.isContentEditable) {
-                el.innerText = nextVal;
-              } else {
-                const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-                const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value');
-                if (nativeSetter && nativeSetter.set) { nativeSetter.set.call(el, nextVal); }
-                else { el.value = nextVal; }
-              }
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-              if (\(shouldSubmit ? "true" : "false")) {
-                el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                if (el.form) {
-                  if (el.form.requestSubmit) el.form.requestSubmit();
-                  else el.form.submit();
-                }
-              }
-              return JSON.stringify({ ok: true, typedChars: nextVal.length, target: el.tagName.toLowerCase() + (el.name ? '[name=' + el.name + ']' : '') });
-            })();
-            """
-            let raw = await tab.evalJSString(js)
-            if shouldSubmit {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                if tab.isLoading { await tab.waitForFinishLoading(timeoutMs: 4000) }
-            }
-            let ok = raw.contains("\"ok\":true")
-            recordAgentLog(tool: name, summary: "Ketik (\(textToType.count) chars)\(shouldSubmit ? " + submit" : "")", succeeded: ok)
-            return ("Hasil ketik: \(raw)\nURL sekarang: \(tab.urlString)", !ok)
-
-        case "browser_scroll":
-            let tab = resolveTargetTab(args["tab_id"] as? String)
-            _ = tab.webView
-            let direction = (args["direction"] as? String ?? "down").lowercased()
-            let amount = Int((args["amount"] as? NSNumber)?.doubleValue ?? 520)
-            currentAgentActionLabel = "Menggulir halaman (\(direction))…"
-
-            let js: String
-            switch direction {
-            case "top":
-                js = "window.scrollTo({ top: 0, behavior: 'instant' });"
-            case "bottom":
-                js = "window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });"
-            case "up":
-                js = "window.scrollBy({ top: -\(abs(amount)), behavior: 'instant' });"
-            default:
-                js = "window.scrollBy({ top: \(abs(amount)), behavior: 'instant' });"
-            }
-            let statusJS = """
-            (function() {
-              \(js)
-              return JSON.stringify({
-                scrollY: Math.round(window.scrollY),
-                viewportHeight: window.innerHeight,
-                scrollHeight: document.documentElement.scrollHeight
-              });
-            })();
-            """
-            let pos = await tab.evalJSString(statusJS)
-            recordAgentLog(tool: name, summary: "Scroll \(direction) -> \(pos)", succeeded: true)
-            return ("Posisi scroll: \(pos)", false)
+        case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_find",
+             "browser_click", "browser_type", "browser_select",
+             "browser_fill_form", "browser_scroll":
+            return await executeRefBrowserAction(name: name, args: args)
 
         case "browser_screenshot":
             let tab = resolveTargetTab(args["tab_id"] as? String)
@@ -2259,19 +2082,28 @@ final class BrowserSessionStore {
             switch action {
             case "new":
                 let u = args["url"] as? String ?? homepage
+                if let parsed = Self.resolveInputURL(u),
+                   let host = parsed.host,
+                   blockPrivateHosts && LocalTools.isPrivateHost(host) {
+                    return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
+                }
                 let created = openNewTab(urlString: u, isPrivate: false, makeActive: true)
                 _ = created.webView
-                await created.waitForFinishLoading(timeoutMs: 4000)
+                await created.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 400)
+                _ = await created.captureSnapshot(width: 320)
+                let (snap, _) = await captureStructuredDOMSnapshot(on: created, mode: "interactive", maxChars: 6500)
                 recordAgentLog(tool: name, summary: "Buat tab baru: \(created.urlString)", succeeded: true)
-                return ("Tab baru aktif: id=\(created.id.uuidString) | \(created.title) | \(created.urlString)", false)
+                return ("Tab baru aktif: id=\(created.id.uuidString) | \(created.title) | \(created.urlString)\n\n\(snap)", false)
             case "switch":
                 let tid = args["tab_id"] as? String ?? ""
                 guard let found = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(tid.lowercased()) }) else {
                     return ("Tab dengan ID '\(tid)' tidak ditemukan.", true)
                 }
                 selectTab(found.id)
+                await found.waitForPageReadyAndSettled(navigationTimeoutMs: 3000, settleQuietMs: 200)
+                let (snap, _) = await captureStructuredDOMSnapshot(on: found, mode: "interactive", maxChars: 6500)
                 recordAgentLog(tool: name, summary: "Pindah ke tab \(found.title)", succeeded: true)
-                return ("Berpindah ke tab: id=\(found.id.uuidString) | \(found.title) | \(found.urlString)", false)
+                return ("Berpindah ke tab: id=\(found.id.uuidString) | \(found.title) | \(found.urlString)\n\n\(snap)", false)
             case "close":
                 let tid = args["tab_id"] as? String ?? activeTab.id.uuidString
                 guard let found = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(tid.lowercased()) }) else {
@@ -2285,7 +2117,8 @@ final class BrowserSessionStore {
                 let list = tabs.enumerated().map { idx, t in
                     let mark = (t.id == activeTab.id) ? " [AKTIF]" : ""
                     let priv = t.isPrivate ? " [PRIVAT]" : ""
-                    return "\(idx + 1). id=\(t.id.uuidString)\(mark)\(priv) | \(t.title) | \(t.urlString)"
+                    let rev = domRevisionByTab[t.id].map { " (r\($0))" } ?? ""
+                    return "\(idx + 1). id=\(t.id.uuidString)\(mark)\(priv)\(rev) | \(t.title) | \(t.urlString)"
                 }.joined(separator: "\n")
                 return ("Daftar Tab Browser (\(tabs.count)):\n\(list)", false)
             }
@@ -2295,7 +2128,7 @@ final class BrowserSessionStore {
         }
     }
 
-    private func resolveTargetTab(_ tabIDPrefix: String?) -> BrowserTabController {
+    func resolveTargetTab(_ tabIDPrefix: String?) -> BrowserTabController {
         if let prefix = tabIDPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
            !prefix.isEmpty,
            let matched = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(prefix.lowercased()) }) {

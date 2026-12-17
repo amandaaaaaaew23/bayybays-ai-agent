@@ -758,9 +758,11 @@ struct ToastNotice: Identifiable, Equatable {
 // MARK: - 6. Model Log Aktivitas Persisten (Halaman Aktivitas Ala Muse)
 
 enum AgentActivityKind: String, Codable, CaseIterable, Identifiable {
+    case plan = "plan"
     case reasoning = "reasoning"
     case tool = "tool"
     case browser = "browser"
+    case appControl = "app_control"
     case terminal = "terminal"
     case pcVM = "pc_vm"
     case jobs = "jobs"
@@ -769,9 +771,11 @@ enum AgentActivityKind: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .plan: return "Rencana"
         case .reasoning: return "Penalaran"
         case .tool: return "Tool"
         case .browser: return "Browser"
+        case .appControl: return "Kontrol App"
         case .terminal: return "Terminal"
         case .pcVM: return "PC & VM"
         case .jobs: return "Jobs"
@@ -780,9 +784,11 @@ enum AgentActivityKind: String, Codable, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .plan: return "checklist"
         case .reasoning: return "brain"
         case .tool: return "wrench.and.screwdriver"
         case .browser: return "globe"
+        case .appControl: return "slider.horizontal.3"
         case .terminal: return "terminal"
         case .pcVM: return "desktopcomputer"
         case .jobs: return "clock.badge.checkmark"
@@ -791,9 +797,11 @@ enum AgentActivityKind: String, Codable, CaseIterable, Identifiable {
 
     var tintColor: Color {
         switch self {
+        case .plan: return ColorHex.color("#0A84FF")
         case .reasoning: return ColorHex.color("#0A84FF")
         case .tool: return .teal
         case .browser: return ColorHex.color("#0A84FF")
+        case .appControl: return .purple
         case .terminal: return .green
         case .pcVM: return .indigo
         case .jobs: return .orange

@@ -324,6 +324,11 @@ struct ChatThreadView: View {
                                 scrollToBottomInstantly(proxy: proxy)
                             }
                         }
+                        .task(id: store.selectedChatID) {
+                            isPinnedToBottom = true
+                            try? await Task.sleep(nanoseconds: 60_000_000)
+                            scrollToBottomInstantly(proxy: proxy)
+                        }
                         .onChange(of: store.selectedChatID) { _, _ in
                             visibleTurnLimit = 60
                             isPinnedToBottom = true

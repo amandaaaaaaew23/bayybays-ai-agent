@@ -623,7 +623,7 @@ struct AgentSkill: Identifiable, Codable, Equatable {
                 Pisahkan dengan jujur antara fakta terverifikasi dari sumber, inferensi logis, dan hal yang belum pasti. \
                 Sertakan tautan URL sumber utama di akhir poin penting.
                 """,
-                allowedTools: ["web_search", "web_fetch", "browser_open", "browser_navigate", "browser_read_dom", "browser_click", "browser_type", "browser_scroll", "browser_screenshot", "browser_tabs", "get_datetime", "memory"],
+                allowedTools: ["web_search", "web_fetch", "browser_open", "browser_navigate", "browser_read_dom", "browser_find", "browser_click", "browser_type", "browser_select", "browser_fill_form", "browser_scroll", "browser_screenshot", "browser_tabs", "agent_plan", "get_datetime", "memory"],
                 restrictTools: false,
                 isBuiltIn: true
             ),
