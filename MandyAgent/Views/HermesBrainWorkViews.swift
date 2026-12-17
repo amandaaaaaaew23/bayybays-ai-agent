@@ -34,10 +34,6 @@ struct HermesAgentProfilesView: View {
                 Text("Di iOS sandbox profil berbagi satu aplikasi: SOUL/skills per persona, model & memori bersama. Isolasi penuh per profil (proses/config terpisah) tidak bisa di iOS tanpa PC daemon.")
             }
             Section("Kelola Profil") {
-                NavigationLink { HermesSoulView() } label: { Label("Soul / System Prompt", systemImage: "sparkles") }
-                NavigationLink { HermesSkillsView() } label: { Label("Skills Hub", systemImage: "cube") }
-                NavigationLink { MemoryView(isEmbeddedInTab: true) } label: { Label("Memory Editor", systemImage: "brain") }
-                NavigationLink { HermesRoutinesView() } label: { Label("Routines / Cron", systemImage: "clock") }
                 NavigationLink { PersonaSettingsView() } label: { Label("Editor Persona", systemImage: "person.text.rectangle") }
             }
         }
@@ -93,9 +89,6 @@ struct HermesBotsView: View {
             Section("Orkestrasi") {
                 NavigationLink { TeamAgentSettingsView() } label: {
                     Label("Tim Agent (model per peran)", systemImage: "person.3.fill")
-                }
-                NavigationLink { HermesKanbanView() } label: {
-                    Label("Kanban Review", systemImage: "rectangle.split.2x1")
                 }
             }
         }
@@ -203,12 +196,6 @@ struct HermesApprovalsView: View {
                     get: { store.settings.confirmMutatingTools },
                     set: { store.settings.confirmMutatingTools = $0 }
                 ))
-                NavigationLink { HermesToolsetsView() } label: {
-                    Label("Toolsets & Izin per Tool", systemImage: "hammer")
-                }
-                NavigationLink { MCPServerSettingsView() } label: {
-                    Label("Izin MCP (Bebas/Konfirmasi/Dilarang)", systemImage: "powerplug")
-                }
             }
         }
         .navigationTitle("Approvals")
@@ -233,37 +220,8 @@ struct HermesBrainView: View {
                 NavigationLink { ParameterSettingsView() } label: {
                     Label("Effort & Parameter (reasoning, token)", systemImage: "slider.horizontal.3")
                 }
-                NavigationLink { ModelUsageSettingsView() } label: {
-                    Label("Usage & Cost Guard", systemImage: "chart.bar")
-                }
-                NavigationLink { ProviderSettingsView() } label: {
-                    Label("Providers", systemImage: "waveform.path")
-                }
             }
-            Section("Kemampuan") {
-                NavigationLink { HermesSkillsView() } label: {
-                    Label("Skills Hub (\(store.settings.skills.count) terpasang)", systemImage: "cube")
-                }
-                NavigationLink { HermesToolsetsView() } label: {
-                    Label("Toolsets", systemImage: "hammer")
-                }
-                NavigationLink { HermesPluginsView() } label: {
-                    Label("Plugin Catalog (\(HermesPluginState.enabledCount(store: store)) aktif)", systemImage: "puzzlepiece.extension")
-                }
-                NavigationLink { MCPServerSettingsView() } label: {
-                    Label("MCP Server", systemImage: "powerplug")
-                }
-                NavigationLink { ConnectorsHubView() } label: {
-                    Label("Connections / MCP Client", systemImage: "point.3.connected.trianglepath.dotted")
-                }
-            }
-            Section("Ingatan & Jiwa") {
-                NavigationLink { MemoryView(isEmbeddedInTab: true) } label: {
-                    Label("Memory Editor (\(store.memoriesV3.count))", systemImage: "brain")
-                }
-                NavigationLink { HermesSoulView() } label: {
-                    Label("Soul", systemImage: "sparkles")
-                }
+            Section("Belajar & Snapshot") {
                 NavigationLink { HermesSelfImprovingView() } label: {
                     Label("Self-Improving Skills", systemImage: "arrow.triangle.2.circlepath")
                 }
@@ -397,20 +355,6 @@ struct HermesWorkHubView: View {
     @Environment(AppStore.self) private var store
     var body: some View {
         List {
-            Section("Work") {
-                NavigationLink { HermesArtifactsView() } label: {
-                    Label("Artifacts", systemImage: "archivebox")
-                }
-                NavigationLink { HermesRoutinesView() } label: {
-                    Label("Routines / Cron", systemImage: "clock")
-                }
-                NavigationLink { HermesKanbanView() } label: {
-                    Label("Kanban Review", systemImage: "rectangle.split.2x1")
-                }
-                NavigationLink { HermesProjectsView() } label: {
-                    Label("Projects / Files Chat", systemImage: "folder.badge.gearshape")
-                }
-            }
             Section {
                 ForEach(store.settings.automations) { rule in
                     VStack(alignment: .leading, spacing: 2) {
@@ -440,9 +384,6 @@ struct HermesWorkHubView: View {
                 LabeledContent("Browser", value: "\(store.browser.tabs.count) tab")
                 LabeledContent("MCP Server", value: store.mcpServer.isListening ? "Aktif" : "Mati")
                 LabeledContent("Remote Test", value: store.remoteTest.isEnabled ? "Aktif" : "Mati")
-                NavigationLink { HermesLogsView() } label: {
-                    Label("Logs Proses", systemImage: "doc.text")
-                }
             } header: { Text("Processes") }
             footer: {
                 Text("iOS sandbox: tidak ada proses daemon bebas/gateway multi-platform di iPhone. Proses 24/7 dan gateway Telegram/Discord/dll butuh PC daemon; di sini statusnya ditampilkan jujur.")

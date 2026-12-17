@@ -546,7 +546,7 @@ final class AppStore {
         }
         switch settings.accentName {
         case "white": return .primary
-        case "blue": return ColorHex.color("#0A84FF")
+        case "blue": return ColorHex.color("#3B82F6")
         case "green": return .green
         case "orange": return .orange
         case "pink": return .pink

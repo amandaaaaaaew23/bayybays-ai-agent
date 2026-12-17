@@ -47,7 +47,14 @@ extension AppStore {
     }
 
     func handleAppControl(args: [String: Any]) -> (String, Bool) {
-        let action = (args["action"] as? String ?? "").lowercased()
+        var action = (args["action"] as? String ?? "").lowercased()
+        // Alias yang sering dipakai model agar rencana tidak gagal total.
+        switch action {
+        case "create", "start", "set", "todo", "todos", "add", "init", "begin": action = "plan"
+        case "complete", "done", "finish", "mark_done", "progress": action = "update"
+        case "takeover", "ask_user", "blocked": action = "handoff"
+        default: break
+        }
         let value = (args["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let name = (args["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let hex = (args["hex"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -428,16 +435,29 @@ extension AppStore {
         }
         switch action {
         case "plan":
-            let todos = (args["todos"] as? [String]) ?? []
+            var todos = (args["todos"] as? [String]) ?? []
+            if todos.isEmpty, let dicts = args["todos"] as? [[String: Any]] {
+                todos = dicts.compactMap { ($0["title"] as? String) ?? ($0["text"] as? String) ?? ($0["name"] as? String) }
+            }
+            if todos.isEmpty, let single = args["todo"] as? String { todos = [single] }
             guard !todos.isEmpty else { return ("todos kosong.", true) }
             run.todos = todos.enumerated().map { i, t in
                 AgentTodoItem(id: "t\(i + 1)", title: t,
                               status: i == 0 ? .inProgress : .pending)
             }
         case "update":
-            let tid = (args["todo_id"] as? String) ?? ""
-            let statusRaw = (args["status"] as? String) ?? "done"
-            let status = AgentTodoStatus(rawValue: statusRaw) ?? .done
+            var tid = (args["todo_id"] as? String) ?? (args["id"] as? String) ?? ""
+            if tid.isEmpty, let idxNum = args["index"] as? Int { tid = "t\(idxNum + 1)" }
+            if tid.isEmpty { tid = run.todos.first(where: { $0.status == .inProgress })?.id ?? "" }
+            let statusRaw = ((args["status"] as? String) ?? "done").lowercased()
+            let status: AgentTodoStatus
+            switch statusRaw {
+            case "done", "complete", "completed", "selesai", "finish", "finished": status = .done
+            case "in_progress", "inprogress", "running", "doing", "berjalan": status = .inProgress
+            case "blocked", "terhalang", "waiting": status = .blocked
+            case "pending", "todo", "menunggu": status = .pending
+            default: status = AgentTodoStatus(rawValue: statusRaw) ?? .done
+            }
             guard let idx = run.todos.firstIndex(where: { $0.id == tid }) else {
                 return ("todo_id \(tid) tidak ditemukan.", true)
             }
@@ -456,7 +476,7 @@ extension AppStore {
                 run.todos[idx].note = run.takeoverReason
             }
         default:
-            return ("action agent_plan tidak dikenal: \(action).", true)
+            return ("action agent_plan tidak dikenal: \(action). Pakai plan (todos: [String]) | update (todo_id, status) | handoff (reason).", true)
         }
         run.updatedAt = Date()
         activeAgentRun = run

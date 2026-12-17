@@ -4,7 +4,7 @@ import SwiftUI
 
 enum HermesStyle {
     static let navy = ColorHex.color("#05051A")
-    static let card = ColorHex.color("#1B1B30")
+    static let card = ColorHex.color("#17172B")
     static let cardStroke = Color.white.opacity(0.09)
     static let muted = ColorHex.color("#9A9AB0")
     static let accentBlue = ColorHex.color("#3B82F6")
@@ -14,9 +14,9 @@ struct HermesCard<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         VStack(spacing: 0) { content }
-            .background(HermesStyle.card, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(HermesStyle.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .stroke(HermesStyle.cardStroke, lineWidth: 1))
+                .stroke(HermesStyle.cardStroke, lineWidth: 0.8))
     }
 }
 
@@ -30,16 +30,17 @@ struct HermesRow: View {
     var body: some View {
         HStack(spacing: 16) {
             Image(systemName: icon)
-                .font(.system(size: 20, weight: .regular))
-                .foregroundStyle(.white.opacity(0.92))
-                .frame(width: 28)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(HermesStyle.accentBlue)
+                .frame(width: 34, height: 34)
+                .background(HermesStyle.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             Text(title)
-                .font(.system(size: 18))
+                .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(.white)
             Spacer()
             if !value.isEmpty {
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(value).font(.system(size: 16)).foregroundStyle(HermesStyle.muted)
+                    Text(value).font(.system(size: 15)).foregroundStyle(HermesStyle.muted)
                         .lineLimit(1)
                     if !subValue.isEmpty {
                         Text(subValue).font(.system(size: 13)).foregroundStyle(HermesStyle.muted.opacity(0.8))
@@ -54,7 +55,7 @@ struct HermesRow: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 17)
+        .padding(.vertical, 13)
         .contentShape(Rectangle())
     }
 }
@@ -62,15 +63,16 @@ struct HermesRow: View {
 struct HermesDivider: View {
     var body: some View {
         Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.7)
-            .padding(.leading, 64).padding(.trailing, 20)
+            .padding(.leading, 70).padding(.trailing, 20)
     }
 }
 
 struct HermesSectionLabel: View {
     let text: String
     var body: some View {
-        Text(text)
-            .font(.system(size: 15))
+        Text(text.uppercased())
+            .font(.system(size: 12, weight: .semibold))
+            .tracking(1.2)
             .foregroundStyle(HermesStyle.muted)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 6)
@@ -107,7 +109,7 @@ struct HermesProfileView: View {
     @Environment(\.dismiss) private var dismiss
     var isEmbeddedInTab: Bool = false
     @State private var searchQuery: String = ""
-    @State private var advancedExpanded: Bool = true
+    @State private var advancedExpanded: Bool = false
 
     private var agentName: String {
         let custom = store.settings.theme.customPersonaName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,7 +135,7 @@ struct HermesProfileView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 22) {
+                VStack(spacing: 18) {
                     header
                     identityCard
                     integrationsSection
@@ -164,10 +166,10 @@ struct HermesProfileView: View {
 
     private var header: some View {
         VStack(spacing: 10) {
-            BaysLogoMark(size: 104)
+            BaysLogoMark(size: 88)
                 .padding(.top, 14)
             Text(agentName)
-                .font(.system(size: 32, weight: .bold))
+                .font(.system(size: 28, weight: .bold))
                 .foregroundStyle(.white)
             Text(store.activeModelPillTitle)
                 .font(.system(size: 16))
@@ -180,7 +182,7 @@ struct HermesProfileView: View {
         HermesCard {
             if matches("Name") {
                 NavigationLink { HermesNameView() } label: {
-                    HermesRow(icon: "tag", title: "Name", value: agentName, showsChevron: false)
+                    HermesRow(icon: "tag", title: "Name", value: agentName)
                 }
                 .buttonStyle(.plain)
                 HermesDivider()
@@ -461,39 +463,27 @@ struct HermesConfigView: View {
     var body: some View {
         List {
             Section("Tampilan") {
-                NavigationLink { AppearanceSettingsView() } label: { Label("Tampilan", systemImage: "sparkles.rectangle.stack") }
-                NavigationLink { NavBarSettingsView() } label: { Label("Nav Bar Liquid Glass", systemImage: "capsule.portrait.bottomhalf.filled") }
-                NavigationLink { ThemeStudioView() } label: { Label("Studio Tema (termasuk preset Hermes Navy)", systemImage: "paintpalette") }
+                NavigationLink { AppearanceSettingsView() } label: { Label("Tampilan, Nav Bar & Studio Tema", systemImage: "sparkles.rectangle.stack") }
                 NavigationLink { FullPermissionSettingsView() } label: { Label("Izin iOS", systemImage: "lock.shield") }
             }
             Section("Model & Agent") {
-                Button { store.showModelSelectorSheet = true } label: {
-                    Label("Pilih Model & Mode Gratis", systemImage: "sparkles")
-                }
                 NavigationLink { SystemHealthView() } label: { Label("Health & Privacy Gate", systemImage: "waveform.path.ecg") }
                 NavigationLink { ParameterSettingsView() } label: { Label("Gaya Jawaban & Parameter", systemImage: "slider.horizontal.3") }
-                NavigationLink { AgentSettingsView() } label: { Label("Agent Loop & Semua Tools", systemImage: "wrench.and.screwdriver") }
-                NavigationLink { TeamAgentSettingsView() } label: { Label("Tim Agent", systemImage: "person.3.fill") }
+                NavigationLink { AgentSettingsView() } label: { Label("Agent Loop", systemImage: "wrench.and.screwdriver") }
                 NavigationLink { BaysKnowledgeInspectorView() } label: { Label("Pengetahuan Bawaan bays.Ai", systemImage: "book.closed.fill") }
             }
             Section("Browser & Konektor") {
-                Button { store.openBrowser() } label: { Label("Buka Browser Rasa Mises", systemImage: "globe") }
                 NavigationLink { BrowserSettingsView() } label: { Label("Pengaturan Browser & Web Search", systemImage: "safari") }
-                NavigationLink { ConnectorSettingsView() } label: { Label("Konektor Bebas HTTP/Webhook/MCP", systemImage: "link") }
                 NavigationLink { JSToolsSettingsView() } label: { Label("Tool Custom JavaScript", systemImage: "curlybraces.square") }
-                NavigationLink { MarketplaceView() } label: { Label("Marketplace Skill & Tool", systemImage: "shippingbox.fill") }
-                NavigationLink { EvaluationView() } label: { Label("Evaluasi & Self-Improvement", systemImage: "chart.bar.doc.horizontal") }
             }
             Section("Sistem") {
                 NavigationLink { RemoteTestSettingsView() } label: { Label("Remote Test Mandy", systemImage: "antenna.radiowaves.left.and.right.circle") }
                 NavigationLink { BackgroundSettingsView() } label: { Label("Latar Belakang & Dynamic Island", systemImage: "moon.zzz.fill") }
-                NavigationLink { JobsView(isEmbeddedInTab: true) } label: { Label("Jobs 24/7 (PC Daemon)", systemImage: "clock.badge.checkmark") }
                 NavigationLink { SyncBackupView() } label: { Label("Sinkronisasi, Offline & Backup", systemImage: "arrow.triangle.2.circlepath.icloud") }
                 NavigationLink { DeepSettingsView() } label: { Label("Lanjutan (Sampling & Konteks)", systemImage: "slider.horizontal.2.square.on.square") }
                 NavigationLink { SystemSettingsView() } label: { Label("System (Full Akses)", systemImage: "terminal") }
                 NavigationLink { DataSettingsView() } label: { Label("Data & Reset", systemImage: "externaldrive") }
                 NavigationLink { DebugSettingsView() } label: { Label("Debug & Tentang", systemImage: "ladybug") }
-                NavigationLink { VoiceSettingsView() } label: { Label("Dikte & TTS Bubble Chat", systemImage: "speaker.wave.2") }
             }
         }
         .navigationTitle("Config")

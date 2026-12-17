@@ -252,19 +252,19 @@ enum AppTabKind: String, Codable, CaseIterable, Identifiable {
 struct ThemeConfig: Codable, Equatable {
     // Palet warna hex
     var useCustomColors: Bool = false
-    var accentHex: String = "#FFFFFF"
-    var backgroundHex: String = "#0F1117"
-    var surfaceHex: String = "#1B1E28"
-    var userBubbleHex: String = "#262932"
-    var assistantBubbleHex: String = "#1E2230"
+    var accentHex: String = "#3B82F6"
+    var backgroundHex: String = "#05051A"
+    var surfaceHex: String = "#17172B"
+    var userBubbleHex: String = "#1E2A4A"
+    var assistantBubbleHex: String = "#17172B"
     var textHex: String = "#F3F4F6"
     var mutedTextHex: String = "#9CA3AF"
     var autoContrastText: Bool = true
 
     // Background mode: solid | gradient | wallpaper
     var backgroundMode: String = "solid"
-    var gradientStartHex: String = "#0F172A"
-    var gradientEndHex: String = "#162032"
+    var gradientStartHex: String = "#05051A"
+    var gradientEndHex: String = "#10102E"
     var gradientAngle: Double = 135
     var wallpaperFileName: String = ""
     var wallpaperBlur: Double = 4

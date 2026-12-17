@@ -419,7 +419,9 @@ final class FreeModelRouter {
                     LLMError(message: "Timeout TTFT \(Int(ttftTimeoutSeconds)) detik pada \(candidate.shortName).", statusCode: 408)
                 )
             }
-            if flag.emitted {
+            // Event usage/reasoning/kosong bukan token nyata: 502/429/5xx
+            // sesudahnya tetap wajib fallback ke kandidat berikutnya.
+            if flag.meaningful {
                 return .failedAfterFirstToken(error)
             }
             return .failedBeforeFirstToken(error)
