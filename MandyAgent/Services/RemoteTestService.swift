@@ -22,6 +22,13 @@ final class RemoteTestService {
     private var reconnectTask: Task<Void, Never>?
     private var packetID: UInt16 = 1
     private var runningPromptID: String?
+    private var runningPromptStartedAt: Date?
+    private var promptTask: Task<Void, Never>?
+    private var lastResultObject: [String: Any]? = {
+        guard let data = UserDefaults.standard.data(forKey: "remote_test_last_result"),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }()
     private var generation = 0
     private var isSocketOpen = false
     private var reconnectScheduled = false
@@ -110,6 +117,8 @@ final class RemoteTestService {
     }
 
     private func disconnect(reason: String) {
+        promptTask?.cancel(); promptTask = nil
+        runningPromptID = nil; runningPromptStartedAt = nil
         generation += 1 // batalkan callback task lama
         pingTask?.cancel(); pingTask = nil
         reconnectTask?.cancel(); reconnectTask = nil
@@ -311,6 +320,12 @@ final class RemoteTestService {
     }
 
     private func publishResult(_ obj: [String: Any]) {
+        if obj["answer"] != nil || (obj["durationMs"] != nil && obj["ok"] != nil) {
+            lastResultObject = obj
+            if let data = try? JSONSerialization.data(withJSONObject: obj) {
+                UserDefaults.standard.set(data, forKey: "remote_test_last_result")
+            }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         sendRaw(Self.publishPacket(topic: resultTopic, payload: data))
     }
@@ -337,14 +352,25 @@ final class RemoteTestService {
             publishResult(stateObject(id: id))
         case "stop":
             store?.stopGeneration()
+            promptTask?.cancel(); promptTask = nil
+            runningPromptID = nil; runningPromptStartedAt = nil
             publishResult(["id": id, "ok": true, "type": "stopped"])
+        case "last_result":
+            if var last = lastResultObject {
+                last["type"] = "last_result"
+                last["requestId"] = id
+                publishResult(last)
+            } else {
+                publishResult(["id": id, "ok": false, "type": "last_result", "error": "belum ada hasil prompt remote"])
+            }
         case "prompt":
             let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let newChat = obj["newChat"] as? Bool ?? false
             guard !text.isEmpty else {
                 publishResult(["id": id, "ok": false, "error": "text kosong"]); return
             }
-            Task { [weak self] in await self?.runPrompt(id: id, text: text, newChat: newChat) }
+            promptTask?.cancel()
+            promptTask = Task { [weak self] in await self?.runPrompt(id: id, text: text, newChat: newChat) }
         default:
             publishResult(["id": id, "ok": false, "error": "type tidak dikenal: \(type)"])
         }
@@ -367,10 +393,20 @@ final class RemoteTestService {
             publishResult(["id": id, "ok": false, "error": "store belum siap"]); return
         }
         if runningPromptID != nil {
-            publishResult(["id": id, "ok": false, "error": "prompt remote lain masih jalan"]); return
+            let stale = !store.isGenerating &&
+                (runningPromptStartedAt.map { Date().timeIntervalSince($0) > 15 } ?? true)
+            if stale {
+                log("Lock prompt basi dibersihkan")
+                runningPromptID = nil; runningPromptStartedAt = nil
+            } else {
+                publishResult(["id": id, "ok": false, "error": "prompt remote lain masih jalan"]); return
+            }
         }
         runningPromptID = id
-        defer { runningPromptID = nil }
+        runningPromptStartedAt = Date()
+        defer {
+            if runningPromptID == id { runningPromptID = nil; runningPromptStartedAt = nil }
+        }
         let start = Date()
         if newChat { store.newChat() }
         store.selectedTab = .chat
@@ -397,13 +433,15 @@ final class RemoteTestService {
         let messages = chatID.flatMap { store.chat(for: $0)?.messages } ?? store.activeChat.messages
         let answer = messages.last(where: { $0.role == .assistant })?.content ?? ""
         let toolCount = messages.suffix(12).reduce(0) { $0 + $1.toolCalls.count }
-        let ok = !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let timedOut = store.isGenerating && waited >= 600
+        if timedOut { store.stopGeneration() }
+        let ok = !timedOut && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         log("Prompt selesai ok=\(ok) tool=\(toolCount)")
         publishResult(["id": id, "ok": ok,
                        "answer": String(answer.prefix(6000)),
                        "toolCount": toolCount,
                        "durationMs": Int(Date().timeIntervalSince(start) * 1000),
-                       "error": ok ? "" : (store.errorBanner ?? "jawaban kosong")])
+                       "error": ok ? "" : (timedOut ? "timeout 600 dtk, generasi dihentikan" : (store.errorBanner ?? "jawaban kosong"))])
     }
 }
 

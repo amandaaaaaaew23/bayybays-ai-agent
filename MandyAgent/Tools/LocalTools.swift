@@ -109,6 +109,9 @@ enum LocalTools {
         ToolSpec(name: "browser_snapshot", label: "Browser: Snapshot DOM ber-ref",
                  description: "Ambil snapshot DOM terstruktur terbaru dengan ref elemen untuk aksi berikutnya.",
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_wait", label: "Browser: Tunggu konten",
+                 description: "Tunggu di dalam aplikasi (tanpa membakar iterasi model) sampai teks muncul (text), teks hilang (absent_text), selector muncul, indikator streaming/berhenti hilang, atau konten halaman berubah & stabil. timeout_seconds maks 120. Setelah kirim pesan ke situs chat, WAJIB pakai ini sebelum membaca balasan. Kembalikan snapshot terbaru.",
+                 parametersJSON: #"{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"absent_text\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"number\"},\"stable_ms\":{\"type\":\"number\"},\"tab_id\":{\"type\":\"string\"}}}"#, isMutating: false),
         ToolSpec(name: "browser_find", label: "Browser: Cari elemen/teks",
                  description: "Cari teks/elemen di halaman, kembalikan ref yang cocok.",
                  parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
@@ -404,7 +407,7 @@ enum LocalTools {
                     NotificationCenter.default.post(name: .mandyOpenBrowser, object: urlString)
                 }
                 result = "Membuka \(urlString) di browser dalam aplikasi."
-            case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_find",
+            case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
                  "browser_click", "browser_type", "browser_select", "browser_fill_form",
                  "browser_scroll", "browser_screenshot", "browser_tabs":
                 guard let bHandler = context.browserToolHandler else {

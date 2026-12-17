@@ -2053,7 +2053,7 @@ final class BrowserSessionStore {
         }
 
         switch name {
-        case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_find",
+        case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
              "browser_click", "browser_type", "browser_select",
              "browser_fill_form", "browser_scroll":
             return await executeRefBrowserAction(name: name, args: args)

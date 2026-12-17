@@ -1573,7 +1573,11 @@ final class AppStore {
             let seenCount = (callFrequency[signature] ?? 0) + 1
             callFrequency[signature] = seenCount
 
-            if seenCount >= 2 {
+            let readOnlyNames: Set<String> = ["browser_read_dom", "browser_snapshot", "browser_find", "browser_wait", "browser_tabs", "web_fetch", "web_search"]
+            let allReadOnly = toolCalls.allSatisfy { readOnlyNames.contains($0.name) }
+            let dupBlockThreshold = allReadOnly ? 6 : 2
+            let dupBreakThreshold = allReadOnly ? 8 : 3
+            if seenCount >= dupBlockThreshold {
                 var dupResults: [Message] = []
                 for var tc in toolCalls {
                     let msg = "Circuit Breaker: panggilan tool dengan argumen identik terulang (\(seenCount)x), dihentikan. Gunakan hasil yang sudah ada atau ganti pendekatan."
@@ -1587,8 +1591,8 @@ final class AppStore {
                 }
                 appendToolResults(dupResults, to: targetChatID)
                 logActivity("Circuit breaker menghentikan tool duplikat (\(seenCount)x)")
-                if seenCount >= 3 {
-                    logActivity("Circuit breaker trip pada duplikat ke-3 — memaksa rangkuman akhir")
+                if seenCount >= dupBreakThreshold {
+                    logActivity("Circuit breaker trip pada duplikat ke-\(dupBreakThreshold) — memaksa rangkuman akhir")
                     break
                 }
                 continue

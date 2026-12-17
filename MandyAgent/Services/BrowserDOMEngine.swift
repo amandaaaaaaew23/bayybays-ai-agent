@@ -1468,6 +1468,77 @@ extension BrowserSessionStore {
             recordAgentLog(tool: name, summary: "Snapshot (\(mode)) r\(domRevisionByTab[tab.id] ?? 1) di \(tab.title)", succeeded: !isErr)
             return (out, isErr)
 
+        case "browser_wait":
+            let wantText = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let absentText = (args["absent_text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let wantSelector = (args["selector"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let timeoutSec = min(max((args["timeout_seconds"] as? NSNumber)?.doubleValue ?? 60, 1), 120)
+            let stableMs = min(max((args["stable_ms"] as? NSNumber)?.doubleValue ?? 2500, 500), 15000)
+            currentAgentActionLabel = "Menunggu halaman selesai…"
+            let probeJS = """
+            const bodyText = (document.body ? document.body.innerText : '') || '';
+            const lower = bodyText.toLowerCase();
+            const stopLabels = ['stop generating','stop response','berhenti membuat','berhenti menghasilkan','stop'];
+            let streaming = false;
+            document.querySelectorAll('button,[role="button"]').forEach(el => {
+              const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
+              if (stopLabels.some(s => label === s || label.startsWith(s + ' '))) streaming = true;
+            });
+            if (document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming')) streaming = true;
+            let selectorFound = false;
+            if (wantSelector) { try { selectorFound = !!document.querySelector(wantSelector); } catch (e) {} }
+            return JSON.stringify({
+              len: bodyText.length,
+              hash: bodyText.slice(-4000),
+              streaming: streaming,
+              hasText: wantText ? lower.includes(wantText.toLowerCase()) : false,
+              hasAbsent: absentText ? lower.includes(absentText.toLowerCase()) : false,
+              selectorFound: selectorFound
+            });
+            """
+            func probe() async -> [String: Any] {
+                let raw = await tab.callAgentDOMAsyncJS(
+                    body: probeJS,
+                    arguments: ["wantText": wantText, "absentText": absentText, "wantSelector": wantSelector],
+                    timeoutSeconds: 8
+                )
+                if let d = raw.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                return [:]
+            }
+            let waitStart = Date()
+            var lastHash = ""
+            var stableSince = Date()
+            var sawStreaming = false
+            var matched = false
+            var reason = "timeout"
+            while Date().timeIntervalSince(waitStart) < timeoutSec {
+                if Task.isCancelled { reason = "dibatalkan"; break }
+                let p = await probe()
+                let hash = p["hash"] as? String ?? ""
+                let streaming = p["streaming"] as? Bool ?? false
+                if streaming { sawStreaming = true }
+                if hash != lastHash { lastHash = hash; stableSince = Date() }
+                let stableFor = Date().timeIntervalSince(stableSince) * 1000
+                if !wantText.isEmpty, p["hasText"] as? Bool == true { matched = true; reason = "teks muncul"; break }
+                if !absentText.isEmpty, p["hasAbsent"] as? Bool == false { matched = true; reason = "teks hilang"; break }
+                if !wantSelector.isEmpty, p["selectorFound"] as? Bool == true { matched = true; reason = "selector muncul"; break }
+                if wantText.isEmpty && absentText.isEmpty && wantSelector.isEmpty {
+                    if sawStreaming && !streaming && stableFor >= 800 { matched = true; reason = "streaming selesai"; break }
+                    if !streaming && stableFor >= stableMs && Date().timeIntervalSince(waitStart) > 2 {
+                        matched = true; reason = "konten stabil"; break
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            let waited = Int(Date().timeIntervalSince(waitStart))
+            await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 3000, settleQuietMs: 250)
+            _ = await tab.captureSnapshot(width: 320)
+            let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 8000)
+            recordAgentLog(tool: name, summary: "Wait \(waited)s: \(reason)", succeeded: matched && !snapErr)
+            let header = "ACTION_RESULT:\n  tool: browser_wait\n  ok: \(matched)\n  waited_seconds: \(waited)\n  reason: \(reason)\n\n"
+            return (header + snapText, snapErr)
+
         case "browser_find":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let role = args["role"] as? String ?? ""

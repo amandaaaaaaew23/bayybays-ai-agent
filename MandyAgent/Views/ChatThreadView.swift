@@ -1757,6 +1757,7 @@ struct BrowserChatCardView: View {
         switch toolName {
         case "browser_navigate", "browser_open": return "Membuka halaman…"
         case "browser_read_dom": return "Membaca halaman…"
+        case "browser_wait": return "Menunggu balasan halaman…"
         case "browser_click": return "Mengklik elemen…"
         case "browser_type": return "Mengetik input…"
         case "browser_scroll": return "Menggulir halaman…"
