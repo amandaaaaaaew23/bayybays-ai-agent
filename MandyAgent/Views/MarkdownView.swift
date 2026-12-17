@@ -1,11 +1,39 @@
 import SwiftUI
 import UIKit
 
+/// Cache inline AttributedString berbatas memori agar baris Markdown lama 0x di-parse ulang saat streaming.
+private enum InlineMarkdownCache {
+    private static let cache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 800
+        return c
+    }()
+
+    static func attributedText(_ raw: String) -> Text {
+        if raw.count <= 600, let cached = cache.object(forKey: raw as NSString),
+           let swiftAttr = try? AttributedString(cached, including: \.foundation) {
+            return Text(swiftAttr)
+        }
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            if raw.count <= 600 {
+                let nsAttr = NSAttributedString(attr)
+                cache.setObject(nsAttr, forKey: raw as NSString)
+            }
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+}
+
 /// Renderer markdown ringan & cepat untuk streaming: blok kode + wrap/salin, tabel horizontal, heading, list, quote, Dynamic Type.
 struct MarkdownView: View {
     let text: String
     var fontScale: Double = 1.0
     var overrideTextColor: Color? = nil
+    var isStreaming: Bool = false
     @Environment(AppStore.self) private var store
     @ScaledMetric(relativeTo: .body) private var dynamicTypeRatio: CGFloat = 1.0
 
@@ -115,6 +143,7 @@ struct MarkdownView: View {
                 switch block {
                 case .code(let lang, let body):
                     CodeBlockView(language: lang, code: body, baseFontSize: baseSize)
+                        .equatable()
                 case .table(let headers, let rows):
                     tableView(headers: headers, rows: rows, baseFontSize: baseSize)
                 case .line(let line):
@@ -132,6 +161,12 @@ struct MarkdownView: View {
         .lineSpacing(theme.lineSpacing)
         .foregroundStyle(overrideTextColor ?? .primary)
         .textSelection(.enabled)
+        .transaction { txn in
+            if isStreaming {
+                txn.disablesAnimations = true
+                txn.animation = nil
+            }
+        }
     }
 
     @ViewBuilder
@@ -180,12 +215,7 @@ struct MarkdownView: View {
     }
 
     fileprivate static func inlineText(_ s: String) -> Text {
-        if let attr = try? AttributedString(
-            markdown: s,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-            return Text(attr)
-        }
-        return Text(s)
+        InlineMarkdownCache.attributedText(s)
     }
 }
 
@@ -202,7 +232,7 @@ private struct MarkdownLineSubView: View, Equatable {
     var body: some View {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
-            Spacer().frame(height: 6)
+            Color.clear.frame(height: 6)
         } else if trimmed.hasPrefix("#### ") {
             MarkdownView.inlineText(String(trimmed.dropFirst(5)))
                 .font(.system(size: baseFontSize, weight: .semibold, design: fontDesign))
@@ -243,13 +273,17 @@ private struct MarkdownLineSubView: View, Equatable {
     }
 }
 
-struct CodeBlockView: View {
+struct CodeBlockView: View, Equatable {
     let language: String
     let code: String
     var baseFontSize: Double = 16
     @State private var copied = false
     @State private var wrapLines = false
     @Environment(AppStore.self) private var store
+
+    static func == (lhs: CodeBlockView, rhs: CodeBlockView) -> Bool {
+        lhs.language == rhs.language && lhs.code == rhs.code && lhs.baseFontSize == rhs.baseFontSize
+    }
 
     var body: some View {
         let theme = store.settings.theme

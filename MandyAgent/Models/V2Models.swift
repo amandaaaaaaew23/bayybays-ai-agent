@@ -887,6 +887,7 @@ enum MCPToolPermission: String, Codable, CaseIterable, Identifiable {
 struct MCPServerConfig: Codable, Equatable {
     var enabled: Bool = false
     var port: Int = 8765
+    var allowLANAccess: Bool = false // Default ketat 127.0.0.1 loopback; opt-in untuk LAN/Tailscale
     var keepAwake: Bool = true
     var allowedOrigins: String = "" // kosong = hanya non-browser / localhost; isi koma untuk domain custom
     var relayEnabled: Bool = false
@@ -900,6 +901,7 @@ struct MCPServerConfig: Codable, Equatable {
         let d = MCPServerConfig()
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
+        allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? d.allowLANAccess
         keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? d.keepAwake
         allowedOrigins = try c.decodeIfPresent(String.self, forKey: .allowedOrigins) ?? d.allowedOrigins
         relayEnabled = try c.decodeIfPresent(Bool.self, forKey: .relayEnabled) ?? d.relayEnabled
@@ -978,6 +980,20 @@ struct PCProfile: Identifiable, Codable, Equatable {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let scheme = useTLS ? "wss" : "ws"
         return "\(scheme)://\(cleanHost):\(port)"
+    }
+
+    /// True bila koneksi melewati TLS, localhost, atau jaringan WireGuard Tailscale (100.64.0.0/10 / .ts.net).
+    var isSecureOrTailscaleTransport: Bool {
+        if useTLS { return true }
+        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased()
+        if clean == "127.0.0.1" || clean == "localhost" || clean == "::1" || clean.hasSuffix(".ts.net") {
+            return true
+        }
+        let parts = clean.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1]) {
+            return true
+        }
+        return false
     }
 
     init(id: UUID = UUID(), name: String, host: String, port: Int = 8788,

@@ -756,7 +756,8 @@ struct PCOllamaStatus: Codable, Equatable {
 
 struct FullAppBackupBundle: Codable {
     var appName: String = "bays.Ai"
-    var appVersion: String = "3.0"
+    var appVersion: String = "3.1"
+    var schemaVersion: Int = 3
     var exportedAt: Date = Date()
     var settings: AppSettings
     var chats: [Chat]
@@ -764,4 +765,45 @@ struct FullAppBackupBundle: Codable {
     var evalLogs: [EvalLogEntry]
     var proposals: [ImprovementProposal]
     var outbox: [OutboxItem]
+    /// Hanya diisi bila user mengekspor cadangan terenkripsi AES-256-GCM dengan opsi Vault Keychain.
+    var keychainVault: [String: String]? = nil
+
+    init(appName: String = "bays.Ai",
+         appVersion: String = "3.1",
+         schemaVersion: Int = 3,
+         exportedAt: Date = Date(),
+         settings: AppSettings,
+         chats: [Chat],
+         memories: [MemoryItem],
+         evalLogs: [EvalLogEntry],
+         proposals: [ImprovementProposal],
+         outbox: [OutboxItem],
+         keychainVault: [String: String]? = nil) {
+        self.appName = appName
+        self.appVersion = appVersion
+        self.schemaVersion = schemaVersion
+        self.exportedAt = exportedAt
+        self.settings = settings
+        self.chats = chats
+        self.memories = memories
+        self.evalLogs = evalLogs
+        self.proposals = proposals
+        self.outbox = outbox
+        self.keychainVault = keychainVault
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? "bays.Ai"
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "3.0"
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 3
+        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        settings = try c.decode(AppSettings.self, forKey: .settings)
+        chats = try c.decodeIfPresent([Chat].self, forKey: .chats) ?? []
+        memories = try c.decodeIfPresent([MemoryItem].self, forKey: .memories) ?? []
+        evalLogs = try c.decodeIfPresent([EvalLogEntry].self, forKey: .evalLogs) ?? []
+        proposals = try c.decodeIfPresent([ImprovementProposal].self, forKey: .proposals) ?? []
+        outbox = try c.decodeIfPresent([OutboxItem].self, forKey: .outbox) ?? []
+        keychainVault = try c.decodeIfPresent([String: String].self, forKey: .keychainVault)
+    }
 }

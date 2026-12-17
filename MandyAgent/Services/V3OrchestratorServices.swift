@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Observation
 import CryptoKit
+import Security
 
 // MARK: - 1. Network Monitor, Offline Outbox Queue, & E2E Backup Service
 
@@ -76,18 +77,46 @@ final class NetworkSyncService {
         return first
     }
 
-    // MARK: - Enkripsi AES-256-GCM (CryptoKit) Opsional untuk Backup Aman
+    // MARK: - Enkripsi Vault AES-256-GCM + PBKDF2-HMAC-SHA256 (Kompatibel Cadangan Lama)
+
+    private static func derivePBKDF2SHA256Key(passphrase: String, salt: Data, iterations: Int) -> SymmetricKey {
+        let passKey = SymmetricKey(data: Data(passphrase.utf8))
+        var blockIndexBE = UInt32(1).bigEndian
+        var initialMsg = salt
+        withUnsafeBytes(of: &blockIndexBE) { initialMsg.append(contentsOf: $0) }
+
+        var u = Data(HMAC<SHA256>.authenticationCode(for: initialMsg, using: passKey))
+        var derived = [UInt8](u)
+        let rounds = max(iterations, 1000)
+        if rounds > 1 {
+            for _ in 2...rounds {
+                u = Data(HMAC<SHA256>.authenticationCode(for: u, using: passKey))
+                let uBytes = [UInt8](u)
+                for idx in 0..<derived.count {
+                    derived[idx] ^= uBytes[idx]
+                }
+            }
+        }
+        return SymmetricKey(data: Data(derived))
+    }
 
     static func encryptAESGCM(plainData: Data, passphrase: String) throws -> Data {
-        let keyHash = SHA256.hash(data: Data(("baysAi-v3-salt::" + passphrase).utf8))
-        let symKey = SymmetricKey(data: keyHash)
+        var saltBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes)
+        let salt = Data(saltBytes)
+        let iterations = 25_000
+        let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: iterations)
         let sealed = try AES.GCM.seal(plainData, using: symKey)
         guard let combined = sealed.combined else {
             throw NSError(domain: "crypto", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat paket AES-GCM."])
         }
         let wrapper: [String: Any] = [
             "encrypted": true,
+            "version": 2,
             "alg": "AES-256-GCM",
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": iterations,
+            "saltBase64": salt.base64EncodedString(),
             "ciphertextBase64": combined.base64EncodedString(),
         ]
         return try JSONSerialization.data(withJSONObject: wrapper, options: [.prettyPrinted, .sortedKeys])
@@ -102,10 +131,17 @@ final class NetworkSyncService {
                 throw NSError(domain: "crypto", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "Cadangan ini terenkripsi AES-256-GCM. Masukkan passphrase terlebih dahulu."])
             }
-            let keyHash = SHA256.hash(data: Data(("baysAi-v3-salt::" + passphrase).utf8))
-            let symKey = SymmetricKey(data: keyHash)
             let box = try AES.GCM.SealedBox(combined: combined)
-            return try AES.GCM.open(box, using: symKey)
+            if let saltB64 = obj["saltBase64"] as? String,
+               let salt = Data(base64Encoded: saltB64) {
+                let iters = (obj["iterations"] as? NSNumber)?.intValue ?? 25_000
+                let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: min(max(iters, 1000), 300_000))
+                return try AES.GCM.open(box, using: symKey)
+            }
+            // Fallback kompatibilitas file backup v3.0 lama
+            let legacyHash = SHA256.hash(data: Data(("baysAi-v3-salt::" + passphrase).utf8))
+            let legacyKey = SymmetricKey(data: legacyHash)
+            return try AES.GCM.open(box, using: legacyKey)
         }
         return rawData
     }

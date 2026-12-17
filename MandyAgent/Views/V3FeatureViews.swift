@@ -1395,12 +1395,14 @@ struct SyncBackupView: View {
     @Environment(AppStore.self) private var store
     @State private var passphrase = ""
     @State private var encryptBackup = false
+    @State private var includeKeychainSecrets = false
     @State private var exportFile: ExportFile?
     @State private var showImporter = false
     @State private var statusMsg: String?
     @State private var busyPC = false
 
     var body: some View {
+        @Bindable var store = store
         List {
             Section("Status Jaringan & Sync") {
                 HStack {
@@ -1447,7 +1449,10 @@ struct SyncBackupView: View {
             }
 
             Section {
-                Toggle("Enkripsi Cadangan dengan AES-256-GCM (CryptoKit)", isOn: $encryptBackup)
+                Toggle("Enkripsi Vault AES-256-GCM (PBKDF2-HMAC-SHA256)", isOn: $encryptBackup)
+                if encryptBackup {
+                    Toggle("Sertakan Vault API Key & Token Keychain", isOn: $includeKeychainSecrets)
+                }
                 if encryptBackup || !passphrase.isEmpty {
                     SecureField("Passphrase enkripsi / dekripsi", text: $passphrase)
                 }
@@ -1455,16 +1460,36 @@ struct SyncBackupView: View {
                 Button {
                     exportWholeApp()
                 } label: {
-                    Label("Ekspor Seluruh Data App (1 File JSON)", systemImage: "square.and.arrow.up")
+                    Label("Ekspor Seluruh Data App (Vault Backup)", systemImage: "square.and.arrow.up")
                 }
 
                 Button {
                     showImporter = true
                 } label: {
-                    Label("Impor Seluruh Data App (File JSON)", systemImage: "square.and.arrow.down")
+                    Label("Impor Seluruh Data App (File Backup)", systemImage: "square.and.arrow.down")
                 }
             } header: { Text("Ekspor / Impor Lengkap (Settings + Chat + Memori + Skill + Tema)") }
-            footer: { Text("API key tetap aman di Keychain perangkat dan tidak pernah diekspor dalam bentuk teks biasa.") }
+            footer: { Text("Saat enkripsi AES-256-GCM aktif, kamu bisa menyertakan API key & token Keychain secara terenkripsi agar tetap pulih sempurna meski ganti Apple ID / Team ID di AltStore.") }
+
+            Section {
+                if let remaining = store.daysUntilSideloadExpiry {
+                    LabeledContent("Estimasi Sisa Sertifikat 7 Hari", value: remaining <= 0 ? "Perlu Refresh Hari Ini" : "\(remaining) hari")
+                        .foregroundStyle(remaining <= 2 ? .orange : .primary)
+                }
+                if let lastRef = store.settings.sideloadLastRefreshedAt {
+                    LabeledContent("Refresh Terakhir Dicatat", value: lastRef.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
+                }
+                Toggle("Pengingat Notifikasi H-2 Sebelum Habis", isOn: $store.settings.advanced.sideloadReminder)
+                    .onChange(of: store.settings.advanced.sideloadReminder) { _, _ in
+                        Task { await store.syncSideloadReminder(forceReschedule: true) }
+                    }
+                Button {
+                    store.markSideloadRefreshedToday()
+                } label: {
+                    Label("Tandai Sudah Refresh di AltStore / SideStore Hari Ini", systemImage: "checkmark.seal")
+                }
+            } header: { Text("Sideload AltStore / SideStore (7 Hari)") }
 
             Section("Backup & Restore ke PC Ubuntu via Daemon") {
                 if let pc = store.settings.activePC {
@@ -1500,7 +1525,8 @@ struct SyncBackupView: View {
     }
 
     private func buildExportPayload() throws -> Data {
-        let bundle = store.makeFullBackupBundle()
+        let withVault = encryptBackup && includeKeychainSecrets
+        let bundle = store.makeFullBackupBundle(includeKeychainSecrets: withVault)
         guard let plain = PersistenceStore.exportFullBundle(bundle) else {
             throw NSError(domain: "backup", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gagal merakit JSON backup."])
         }
@@ -1516,7 +1542,8 @@ struct SyncBackupView: View {
     private func exportWholeApp() {
         do {
             let data = try buildExportPayload()
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-v3-fullbackup.json")
+            let ext = encryptBackup ? "baysbackup.json" : "json"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-v3-vault.\(ext)")
             try data.write(to: url, options: .atomic)
             exportFile = ExportFile(url: url)
             statusMsg = "✅ File cadangan lengkap siap dibagikan (\(data.count / 1024) KB)."
@@ -1532,8 +1559,9 @@ struct SyncBackupView: View {
                 statusMsg = "⚠️ Format file cadangan tidak valid."
                 return
             }
-            store.applyFullBackupBundle(bundle)
-            statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill."
+            let restoredSecrets = store.applyFullBackupBundle(bundle)
+            let vaultNote = restoredSecrets > 0 ? ", \(restoredSecrets) kunci Keychain" : ""
+            statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill\(vaultNote)."
         } catch {
             statusMsg = "⚠️ Gagal impor: \(error.localizedDescription)"
         }

@@ -60,6 +60,8 @@
 	<string>bays.Ai hanya mengakses foto yang kamu pilih untuk lampiran chat, wallpaper, atau avatar.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>bays.Ai dapat memakai kamera bila kamu memilih mengambil foto untuk chat.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>bays.Ai memakai Face ID untuk mengesahkan tanda tangan Web3 Wallet dan aksi keamanan sensitif.</string>
 	<!-- Izinkan endpoint lokal (Ollama/LM Studio di jaringan rumah) + custom API -->
 	<key>NSAppTransportSecurity</key>
 	<dict>

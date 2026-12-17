@@ -1,5 +1,61 @@
 import Foundation
 import UIKit
+import CryptoKit
+import ImageIO
+
+/// Cache thumbnail gambar berbatas memori (45 MB) + downsampling ImageIO anti-OOM.
+enum ImageThumbnailCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 45 * 1024 * 1024
+        c.countLimit = 140
+        return c
+    }()
+
+    static func thumbnail(mediaFileName: String?, base64Fallback: String?, maxPixelSize: Int) -> UIImage? {
+        let clampedPx = max(min(maxPixelSize, 2048), 64)
+        let keyBase: String
+        if let m = mediaFileName, !m.isEmpty {
+            keyBase = "file:\(m):\(clampedPx)"
+        } else if let b = base64Fallback, !b.isEmpty {
+            keyBase = "b64:\(b.count):\(b.prefix(32)):\(b.suffix(24)):\(clampedPx)"
+        } else {
+            return nil
+        }
+        let cacheKey = keyBase as NSString
+        if let hit = cache.object(forKey: cacheKey) {
+            return hit
+        }
+
+        let imageSource: CGImageSource?
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let m = mediaFileName, !m.isEmpty {
+            let safeName = (m as NSString).lastPathComponent
+            let url = PersistenceStore.chatMediaDir.appendingPathComponent(safeName)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary)
+        } else if let b = base64Fallback, let rawData = Data(base64Encoded: b) {
+            imageSource = CGImageSourceCreateWithData(rawData as CFData, sourceOpts as CFDictionary)
+        } else {
+            return nil
+        }
+
+        guard let src = imageSource else { return nil }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: clampedPx,
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        let img = UIImage(cgImage: cgThumb)
+        let cost = cgThumb.bytesPerRow * cgThumb.height
+        cache.setObject(img, forKey: cacheKey, cost: max(cost, 1024))
+        return img
+    }
+}
 
 /// Penyimpanan lokal: settings.json + satu file per chat di Documents/MandyAgent/
 /// Folder ini terekspos ke aplikasi Files (UIFileSharingEnabled) supaya user
@@ -28,6 +84,12 @@ enum PersistenceStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+    /// Direktori biner lampiran foto chat (<sha256>.jpg) terpisah dari JSON chat agar ringan & anti-OOM.
+    static var chatMediaDir: URL {
+        let dir = root.appendingPathComponent("Media", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
 
     private static var encoder: JSONEncoder {
         let e = JSONEncoder()
@@ -41,23 +103,111 @@ enum PersistenceStore {
         return d
     }
 
+    private struct LossyDecodableItem<Element: Decodable>: Decodable {
+        let value: Element?
+        init(from decoder: Decoder) throws {
+            self.value = try? Element(from: decoder)
+        }
+    }
+
+    /// Decoding defensif per-record: 1 elemen korup dilewati tanpa merusak sisa koleksi.
+    nonisolated static func decodeArrayDefensively<T: Decodable>(_ type: T.Type, from data: Data) -> [T]? {
+        let localDec = JSONDecoder()
+        localDec.dateDecodingStrategy = .iso8601
+        if let exact = try? localDec.decode([T].self, from: data) {
+            return exact
+        }
+        if let wrapped = try? localDec.decode([LossyDecodableItem<T>].self, from: data) {
+            return wrapped.compactMap(\.value)
+        }
+        return nil
+    }
+
+    /// Penulisan atomik berproteksi enkripsi perangkat iOS + opsional file cadangan .bak.
+    nonisolated static func writeProtectedAtomic(_ data: Data, to url: URL, keepBackup: Bool = false) {
+        let fm = FileManager.default
+        if keepBackup, fm.fileExists(atPath: url.path),
+           let prevSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           prevSize > 2 {
+            let bakURL = url.appendingPathExtension("bak")
+            if let prevData = try? Data(contentsOf: url) {
+                try? prevData.write(to: bakURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+        }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func saveChatAttachmentImage(_ jpegData: Data) -> (fileName: String, width: Int, height: Int) {
+        let hashHex = SHA256.hash(data: jpegData).map { String(format: "%02x", $0) }.joined()
+        let fileName = "\(hashHex).jpg"
+        let dest = chatMediaDir.appendingPathComponent(fileName)
+        if !FileManager.default.fileExists(atPath: dest.path) {
+            writeProtectedAtomic(jpegData, to: dest)
+        }
+        var w = 0
+        var h = 0
+        if let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        }
+        return (fileName, w, h)
+    }
+
+    static func loadChatMediaData(fileName: String) -> Data? {
+        let safe = (fileName as NSString).lastPathComponent
+        guard !safe.isEmpty, safe != ".", safe != ".." else { return nil }
+        let url = chatMediaDir.appendingPathComponent(safe)
+        return try? Data(contentsOf: url)
+    }
+
+    private static func externalizeChatImages(_ chat: Chat) -> Chat {
+        var copy = chat
+        for mIdx in copy.messages.indices where !copy.messages[mIdx].attachments.isEmpty {
+            for aIdx in copy.messages[mIdx].attachments.indices {
+                var att = copy.messages[mIdx].attachments[aIdx]
+                if att.kind == "image",
+                   let b64 = att.imageBase64, !b64.isEmpty,
+                   let imgData = Data(base64Encoded: b64) {
+                    let saved = saveChatAttachmentImage(imgData)
+                    att.mediaFileName = saved.fileName
+                    if saved.width > 0 { att.pixelWidth = saved.width }
+                    if saved.height > 0 { att.pixelHeight = saved.height }
+                    att.imageBase64 = nil
+                    copy.messages[mIdx].attachments[aIdx] = att
+                }
+            }
+        }
+        return copy
+    }
+
     static func loadSettings() -> AppSettings {
         let url = root.appendingPathComponent("settings.json")
-        guard let data = try? Data(contentsOf: url),
-              let s = try? decoder.decode(AppSettings.self, from: data) else {
-            return AppSettings()
+        if let data = try? Data(contentsOf: url),
+           let s = try? decoder.decode(AppSettings.self, from: data) {
+            return s
         }
-        return s
+        let bakURL = url.appendingPathExtension("bak")
+        if let bakData = try? Data(contentsOf: bakURL),
+           let recovered = try? decoder.decode(AppSettings.self, from: bakData) {
+            writeProtectedAtomic(bakData, to: url)
+            return recovered
+        }
+        return AppSettings()
     }
 
     static func saveSettings(_ settings: AppSettings) {
         let url = root.appendingPathComponent("settings.json")
         if let data = try? encoder.encode(settings) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url, keepBackup: true)
         }
     }
 
-    static func loadChats() -> [Chat] {
+    nonisolated static func loadChats() -> [Chat] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: chatsDir, includingPropertiesForKeys: nil) else { return [] }
         var chats: [Chat] = []
@@ -68,7 +218,16 @@ enum PersistenceStore {
                     // Migrasi v2: bersihkan chat 0 pesan yang menumpuk di v1
                     try? fm.removeItem(at: f)
                 } else {
-                    chats.append(chat)
+                    let hasInlineB64 = chat.messages.contains { m in
+                        m.attachments.contains { $0.kind == "image" && !($0.imageBase64 ?? "").isEmpty }
+                    }
+                    if hasInlineB64 {
+                        let slimmed = externalizeChatImages(chat)
+                        saveChat(slimmed)
+                        chats.append(slimmed)
+                    } else {
+                        chats.append(chat)
+                    }
                 }
             }
         }
@@ -81,9 +240,10 @@ enum PersistenceStore {
             deleteChat(id: chat.id)
             return
         }
-        let url = chatsDir.appendingPathComponent("\(chat.id.uuidString).json")
-        if let data = try? encoder.encode(chat) {
-            try? data.write(to: url, options: .atomic)
+        let slimmed = externalizeChatImages(chat)
+        let url = chatsDir.appendingPathComponent("\(slimmed.id.uuidString).json")
+        if let data = try? encoder.encode(slimmed) {
+            writeProtectedAtomic(data, to: url)
         }
     }
 
@@ -94,10 +254,15 @@ enum PersistenceStore {
     static func saveMediaImage(_ data: Data, fileName: String) -> String? {
         let url = root.appendingPathComponent(fileName)
         do {
-            try data.write(to: url, options: .atomic)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             return fileName
         } catch {
-            return nil
+            do {
+                try data.write(to: url, options: .atomic)
+                return fileName
+            } catch {
+                return nil
+            }
         }
     }
 
@@ -111,14 +276,14 @@ enum PersistenceStore {
     static func loadMCPAudit() -> [MCPAuditEntry] {
         let url = root.appendingPathComponent("mcp_audit.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([MCPAuditEntry].self, from: data) else { return [] }
+              let list = decodeArrayDefensively(MCPAuditEntry.self, from: data) else { return [] }
         return list
     }
 
     static func saveMCPAudit(_ entries: [MCPAuditEntry]) {
         let url = root.appendingPathComponent("mcp_audit.json")
         if let data = try? encoder.encode(entries) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
@@ -126,57 +291,65 @@ enum PersistenceStore {
 
     static func loadMemoriesV3() -> [MemoryItem] {
         let url = root.appendingPathComponent("memories_v3.json")
-        guard let data = try? Data(contentsOf: url),
-              let items = try? decoder.decode([MemoryItem].self, from: data) else { return [] }
-        return items
+        if let data = try? Data(contentsOf: url),
+           let items = decodeArrayDefensively(MemoryItem.self, from: data) {
+            return items
+        }
+        let bakURL = url.appendingPathExtension("bak")
+        if let bakData = try? Data(contentsOf: bakURL),
+           let recovered = decodeArrayDefensively(MemoryItem.self, from: bakData) {
+            writeProtectedAtomic(bakData, to: url)
+            return recovered
+        }
+        return []
     }
 
     static func saveMemoriesV3(_ items: [MemoryItem]) {
         let url = root.appendingPathComponent("memories_v3.json")
         if let data = try? encoder.encode(items) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url, keepBackup: true)
         }
     }
 
     static func loadOutbox() -> [OutboxItem] {
         let url = root.appendingPathComponent("outbox.json")
         guard let data = try? Data(contentsOf: url),
-              let items = try? decoder.decode([OutboxItem].self, from: data) else { return [] }
+              let items = decodeArrayDefensively(OutboxItem.self, from: data) else { return [] }
         return items
     }
 
     static func saveOutbox(_ items: [OutboxItem]) {
         let url = root.appendingPathComponent("outbox.json")
         if let data = try? encoder.encode(items) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadEvalLogs() -> [EvalLogEntry] {
         let url = root.appendingPathComponent("eval_logs.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([EvalLogEntry].self, from: data) else { return [] }
+              let list = decodeArrayDefensively(EvalLogEntry.self, from: data) else { return [] }
         return list
     }
 
     static func saveEvalLogs(_ entries: [EvalLogEntry]) {
         let url = root.appendingPathComponent("eval_logs.json")
         if let data = try? encoder.encode(entries) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadProposals() -> [ImprovementProposal] {
         let url = root.appendingPathComponent("eval_proposals.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([ImprovementProposal].self, from: data) else { return [] }
+              let list = decodeArrayDefensively(ImprovementProposal.self, from: data) else { return [] }
         return list
     }
 
     static func saveProposals(_ list: [ImprovementProposal]) {
         let url = root.appendingPathComponent("eval_proposals.json")
         if let data = try? encoder.encode(list) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
@@ -228,42 +401,42 @@ enum PersistenceStore {
     static func saveChatDrafts(_ drafts: [String: String]) {
         let url = root.appendingPathComponent("chat_drafts.json")
         if let data = try? encoder.encode(drafts) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadBrowserTabs() -> [BrowserTabSnapshotRecord] {
         let url = root.appendingPathComponent("browser_tabs.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([BrowserTabSnapshotRecord].self, from: data) else { return [] }
+              let list = decodeArrayDefensively(BrowserTabSnapshotRecord.self, from: data) else { return [] }
         return list
     }
 
     static func saveBrowserTabs(_ list: [BrowserTabSnapshotRecord]) {
         let url = root.appendingPathComponent("browser_tabs.json")
         if let data = try? encoder.encode(list) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadBrowserHistory() -> [BrowserHistoryItem] {
         let url = root.appendingPathComponent("browser_history.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([BrowserHistoryItem].self, from: data) else { return [] }
+              let list = decodeArrayDefensively(BrowserHistoryItem.self, from: data) else { return [] }
         return list
     }
 
     static func saveBrowserHistory(_ list: [BrowserHistoryItem]) {
         let url = root.appendingPathComponent("browser_history.json")
         if let data = try? encoder.encode(Array(list.prefix(500))) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadBrowserBookmarks() -> [BrowserBookmarkItem] {
         let url = root.appendingPathComponent("browser_bookmarks.json")
         guard let data = try? Data(contentsOf: url),
-              let list = try? decoder.decode([BrowserBookmarkItem].self, from: data) else {
+              let list = decodeArrayDefensively(BrowserBookmarkItem.self, from: data) else {
             return BrowserBookmarkItem.defaultDAppsAndSites
         }
         return list
@@ -272,14 +445,14 @@ enum PersistenceStore {
     static func saveBrowserBookmarks(_ list: [BrowserBookmarkItem]) {
         let url = root.appendingPathComponent("browser_bookmarks.json")
         if let data = try? encoder.encode(list) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
     static func loadBrowserUserscripts() -> [BrowserUserscript] {
         let url = root.appendingPathComponent("browser_userscripts.json")
         guard let data = try? Data(contentsOf: url),
-              var saved = try? decoder.decode([BrowserUserscript].self, from: data) else {
+              var saved = decodeArrayDefensively(BrowserUserscript.self, from: data) else {
             return BrowserUserscript.builtInCatalog
         }
         let existingIDs = Set(saved.map(\.id))
@@ -292,7 +465,7 @@ enum PersistenceStore {
     static func saveBrowserUserscripts(_ list: [BrowserUserscript]) {
         let url = root.appendingPathComponent("browser_userscripts.json")
         if let data = try? encoder.encode(list) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
@@ -306,7 +479,7 @@ enum PersistenceStore {
     static func saveBrowserGMStorage(_ map: [String: [String: String]]) {
         let url = root.appendingPathComponent("browser_gm_storage.json")
         if let data = try? encoder.encode(map) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
         }
     }
 
@@ -320,7 +493,25 @@ enum PersistenceStore {
     static func saveBrowserDesktopDomains(_ domains: Set<String>) {
         let url = root.appendingPathComponent("browser_desktop_domains.json")
         if let data = try? encoder.encode(Array(domains).sorted()) {
-            try? data.write(to: url, options: .atomic)
+            writeProtectedAtomic(data, to: url)
+        }
+    }
+
+    // MARK: - Log Aktivitas Persisten (Halaman Aktivitas Ala Muse)
+
+    nonisolated static func loadActivityItems() -> [AgentActivityItem] {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = docs.appendingPathComponent("MandyAgent/activity_items.json")
+        guard let data = try? Data(contentsOf: url),
+              let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
+        return list
+    }
+
+    static func saveActivityItems(_ items: [AgentActivityItem]) {
+        let url = root.appendingPathComponent("activity_items.json")
+        let capped = Array(items.prefix(500))
+        if let data = try? encoder.encode(capped) {
+            writeProtectedAtomic(data, to: url, keepBackup: false)
         }
     }
 }

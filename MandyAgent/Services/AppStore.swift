@@ -43,6 +43,7 @@ final class AppStore {
     var showEvaluationSheet = false
     var showBrowserSheet = false
     var showChatModeSheet = false
+    var showActivitySheet = false
     var pendingSecretWarningText: String?
     var pendingSecretWarningAttachments: [Attachment] = []
     var detectedSecretsInDraft: [String] = []
@@ -82,6 +83,7 @@ final class AppStore {
     var lastDebugPayload: String = ""
     var rawStreamLines: [String] = []
     var activityLogs: [String] = []
+    var activityItems: [AgentActivityItem] = []
     var errorBanner: String?
     var composerDraft: String = ""
 
@@ -168,12 +170,29 @@ final class AppStore {
             PersistenceStore.saveSettings(loadedSettings)
         }
 
+        // Migrasi batas iterasi tool default 6 -> 25 agar agent tidak berhenti sebelum menjawab
+        if !loadedSettings.migratedMaxToolIterations25 {
+            if loadedSettings.maxToolIterations <= 6 {
+                loadedSettings.maxToolIterations = 25
+            }
+            loadedSettings.migratedMaxToolIterations25 = true
+            PersistenceStore.saveSettings(loadedSettings)
+        }
+
+        let syncedRefresh = SideloadExpiryTracker.syncedRefreshDate(storedDate: loadedSettings.sideloadLastRefreshedAt)
+        if loadedSettings.sideloadLastRefreshedAt != syncedRefresh {
+            loadedSettings.sideloadLastRefreshedAt = syncedRefresh
+            PersistenceStore.saveSettings(loadedSettings)
+        }
+        MemoryManager.prewarmIndexInBackground(items: loadedMems)
+
         self.settings = loadedSettings
         self.memoriesV3 = loadedMems
         self.chatDrafts = PersistenceStore.loadChatDrafts()
         self.draftChat = Chat(personaID: loadedSettings.activePersonaID,
                               privacyLevel: loadedSettings.defaultPrivacyLevel)
-        self.chats = PersistenceStore.loadChats()
+        self.chats = []
+        self.activityItems = []
         if let savedTabRaw = UserDefaults.standard.string(forKey: "bays_last_selected_tab"),
            let restoredTab = AppTabKind(rawValue: savedTabRaw),
            AppTabKind.primaryFourTabs.contains(restoredTab) {
@@ -182,9 +201,35 @@ final class AppStore {
             self.selectedTab = .chat
         }
         self.selectedChatID = nil // Cold start masuk ke draft kosong tunggal siap ketik (0 chat kosong baru)
-        sortChats()
         browser.syncConfiguration(from: loadedSettings)
         wireServices()
+        scheduleAsyncHistoryLoad()
+    }
+
+    /// Muat riwayat chat & aktivitas secara asinkron di background agar frame pertama cold start tampil instan tanpa membekukan MainActor.
+    private func scheduleAsyncHistoryLoad() {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let loadedChats = PersistenceStore.loadChats()
+            let loadedActivities = PersistenceStore.loadActivityItems()
+            await MainActor.run {
+                guard let self else { return }
+                let currentIDs = Set(self.chats.map(\.id))
+                var mergedChats = self.chats
+                for c in loadedChats where !currentIDs.contains(c.id) {
+                    mergedChats.append(c)
+                }
+                self.chats = mergedChats
+                self.sortChats()
+
+                let currentActIDs = Set(self.activityItems.map(\.id))
+                var mergedActs = self.activityItems
+                for a in loadedActivities where !currentActIDs.contains(a.id) {
+                    mergedActs.append(a)
+                }
+                self.activityItems = mergedActs
+                self.backfillActivityItemsFromExistingHistory()
+            }
+        }
     }
 
     private func wireServices() {
@@ -194,6 +239,9 @@ final class AppStore {
         shell.agentAskHandler = { [weak self] prompt in
             guard let self else { return "AppStore tidak tersedia." }
             return await self.quickHeadlessAsk(prompt: prompt)
+        }
+        shell.onCommandLogged = { [weak self] entry in
+            self?.recordTerminalCommandActivity(entry)
         }
 
         mcpServer.availableToolsProvider = { [weak self] in
@@ -415,6 +463,7 @@ final class AppStore {
     func flushStateToDisk() {
         PersistenceStore.saveSettings(settings)
         PersistenceStore.saveChatDrafts(chatDrafts)
+        PersistenceStore.saveActivityItems(activityItems)
         browser.persistTabsSnapshot()
     }
 
@@ -687,9 +736,11 @@ final class AppStore {
 
     func logActivity(_ entry: String) {
         guard settings.advanced.logEnabled else { return }
+        let redacted = PrivacyGate.redactForDiagnosticExport(entry)
+        AppSecureLogger.info("agent_activity", detail: redacted)
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
-        activityLogs.append("\(df.string(from: Date())) \(entry)")
+        activityLogs.append("\(df.string(from: Date())) \(redacted)")
         if activityLogs.count > 200 {
             activityLogs.removeFirst(activityLogs.count - 200)
         }
@@ -697,13 +748,46 @@ final class AppStore {
 
     private func appendRawStreamLine(_ line: String) {
         guard settings.showRawStreamLog else { return }
-        rawStreamLines.append(line)
+        let redacted = PrivacyGate.redactForDiagnosticExport(line)
+        rawStreamLines.append(redacted)
         if rawStreamLines.count > 120 {
             rawStreamLines.removeFirst(rawStreamLines.count - 120)
         }
     }
 
-    // MARK: Sideload reminder
+    // MARK: Sideload reminder & H-2 AltStore Tracker
+
+    var daysUntilSideloadExpiry: Int? {
+        guard let lastRefresh = settings.sideloadLastRefreshedAt else { return nil }
+        let elapsedDays = Int(floor(Date().timeIntervalSince(lastRefresh) / 86_400.0))
+        return 7 - elapsedDays
+    }
+
+    var shouldShowSideloadH2Warning: Bool {
+        guard settings.advanced.sideloadReminder,
+              let remaining = daysUntilSideloadExpiry else { return false }
+        return remaining <= 2
+    }
+
+    func markSideloadRefreshedToday() {
+        settings.sideloadLastRefreshedAt = Date()
+        hapticSuccess()
+        showToast("Sertifikat AltStore dicatat segar (7 hari)", icon: "checkmark.seal.fill")
+        if settings.advanced.sideloadReminder {
+            Task { await syncSideloadReminder(forceReschedule: true) }
+        }
+    }
+
+    func triggerPCEmergencyKillSwitch() {
+        let closedPTY = pcService.triggerEmergencyKillSwitch(settings: &settings)
+        if let pending = pendingToolConfirmation,
+           (pending.name.hasPrefix("pc_") || pending.name.hasPrefix("vm_") || pending.name == "gmail_pc") {
+            resolveToolConfirmation(false)
+        }
+        hapticRigid()
+        logActivity("Kill-Switch Darurat PC/PTY dijalankan (\(closedPTY) sesi PTY diputus, tool agent PC dikunci)")
+        showToast("Kill-Switch aktif: PTY diputus & tool PC dikunci", icon: "xmark.octagon.fill", isError: true)
+    }
 
     func syncSideloadReminder(forceReschedule: Bool = false) async {
         let center = UNUserNotificationCenter.current()
@@ -720,10 +804,11 @@ final class AppStore {
         center.removePendingNotificationRequests(withIdentifiers: ["sideload-refresh"])
         _ = try? await center.requestAuthorization(options: [.alert, .sound])
         let content = UNMutableNotificationContent()
-        content.title = "Refresh bays.Ai"
-        content.body = "Buka AltStore/SideStore dan refresh bays.Ai sebelum kedaluwarsa 7 hari."
+        content.title = "Refresh bays.Ai (H-2 Sertifikat 7 Hari)"
+        content.body = "Buka AltStore/SideStore dan refresh bays.Ai sebelum sertifikat 7 hari kedaluwarsa."
         content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 6 * 24 * 3600, repeats: true)
+        // Jadwalkan H-2 (5 hari = 120 jam) agar tidak terlewat sebelum hari ke-7
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 5 * 24 * 3600, repeats: true)
         try? await center.add(UNNotificationRequest(identifier: "sideload-refresh",
                                                     content: content, trigger: trigger))
     }
@@ -752,6 +837,14 @@ final class AppStore {
         let activeP = personaOverride ?? persona(for: targetChat)
         var prompt = activeP.systemPrompt
         var usedMemCount = 0
+        let lastQuery = targetChat.messages.last(where: { $0.role == .user })?.content ?? ""
+
+        if settings.injectAppKnowledge {
+            prompt += BaysAppKnowledgeBase.assemblePromptBlock(
+                modeRaw: settings.appKnowledgeMode,
+                recentUserQuery: lastQuery
+            )
+        }
 
         if settings.injectDateTime {
             let f = DateFormatter()
@@ -760,7 +853,6 @@ final class AppStore {
             prompt += "\n\nWaktu saat ini: \(f.string(from: Date())) (\(TimeZone.current.identifier))."
         }
         if settings.injectMemory && settings.memoryEnabled {
-            let lastQuery = targetChat.messages.last(where: { $0.role == .user })?.content ?? ""
             if !memoriesV3.isEmpty {
                 let (memBlock, count) = MemoryManager.assemblePromptBlock(
                     items: memoriesV3,
@@ -1085,7 +1177,13 @@ final class AppStore {
         }
 
         var iteration = 0
-        var lastCallSignature = ""
+        let runStartedAt = Date()
+        var pausedConfirmationSeconds: TimeInterval = 0
+        let maxActiveWallClockSeconds: TimeInterval = 95
+        let maxRunToolCharsBudget: Int = useFree ? 48_000 : 128_000
+        var accumulatedToolOutputChars: Int = 0
+        var callFrequency: [String: Int] = [:]
+        var consecutiveToolErrorTurns = 0
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1094,6 +1192,11 @@ final class AppStore {
         }
 
         while iteration < max(settings.maxToolIterations, 1) {
+            let activeElapsed = Date().timeIntervalSince(runStartedAt) - pausedConfirmationSeconds
+            if iteration > 0 && activeElapsed >= maxActiveWallClockSeconds {
+                logActivity("Circuit breaker waktu aktif (\(Int(activeElapsed)) dtk) tercapai — merangkum jawaban")
+                break
+            }
             iteration += 1
             let turnStart = Date()
             guard let existingChat = chat(for: targetChatID) else { return }
@@ -1145,14 +1248,31 @@ final class AppStore {
                             Task { @MainActor in self?.appendRawStreamLine(rawLine) }
                         }
                     )
-                    var lastFlush = Date.distantPast
+                    var lastTextFlush = Date.distantPast
+                    var lastReasoningLog = Date.distantPast
+                    var hasUnflushedText = false
                     for try await event in stream {
                         if toolStatus?.hasPrefix("Beralih ke") == true { toolStatus = nil }
                         switch event {
                         case .text(let chunk):
                             assistant.content += chunk
+                            hasUnflushedText = true
+                            if Date().timeIntervalSince(lastTextFlush) >= 0.045 {
+                                updateStreamingMessage(assistant, in: targetChatID)
+                                lastTextFlush = Date()
+                                hasUnflushedText = false
+                            }
                         case .reasoning(let chunk):
                             assistant.reasoning = (assistant.reasoning ?? "") + chunk
+                            if showActivitySheet && Date().timeIntervalSince(lastReasoningLog) >= 0.25 {
+                                recordReasoningActivity(
+                                    for: assistant,
+                                    chatID: targetChatID,
+                                    status: "running",
+                                    persistNow: false
+                                )
+                                lastReasoningLog = Date()
+                            }
                         case .toolCall(let call):
                             toolCalls.append(call)
                         case .thinkingBlock(let tb):
@@ -1160,16 +1280,18 @@ final class AppStore {
                         case .thoughtSignature(let sig):
                             assistant.thoughtSignature = sig
                         }
-                        if Date().timeIntervalSince(lastFlush) > 0.03 {
-                            updateStreamingMessage(assistant, in: targetChatID)
-                            lastFlush = Date()
-                        }
+                    }
+                    if hasUnflushedText {
+                        updateStreamingMessage(assistant, in: targetChatID)
                     }
                     succeeded = true
                 } catch is CancellationError {
                     assistant.isCancelled = true
                     if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                     updateStreamingMessage(assistant, in: targetChatID)
+                    if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
+                    }
                     logActivity("Generasi dihentikan user")
                     return
                 } catch {
@@ -1200,13 +1322,30 @@ final class AppStore {
                             onRawStreamLine: { [weak self] rawLine in
                                 Task { @MainActor in self?.appendRawStreamLine(rawLine) }
                             })
-                        var lastFlush = Date.distantPast
+                        var lastTextFlush = Date.distantPast
+                        var lastReasoningLog = Date.distantPast
+                        var hasUnflushedText = false
                         for try await event in stream {
                             switch event {
                             case .text(let chunk):
                                 assistant.content += chunk
+                                hasUnflushedText = true
+                                if Date().timeIntervalSince(lastTextFlush) >= 0.045 {
+                                    updateStreamingMessage(assistant, in: targetChatID)
+                                    lastTextFlush = Date()
+                                    hasUnflushedText = false
+                                }
                             case .reasoning(let chunk):
                                 assistant.reasoning = (assistant.reasoning ?? "") + chunk
+                                if showActivitySheet && Date().timeIntervalSince(lastReasoningLog) >= 0.25 {
+                                    recordReasoningActivity(
+                                        for: assistant,
+                                        chatID: targetChatID,
+                                        status: "running",
+                                        persistNow: false
+                                    )
+                                    lastReasoningLog = Date()
+                                }
                             case .toolCall(let call):
                                 toolCalls.append(call)
                             case .thinkingBlock(let tb):
@@ -1214,10 +1353,9 @@ final class AppStore {
                             case .thoughtSignature(let sig):
                                 assistant.thoughtSignature = sig
                             }
-                            if Date().timeIntervalSince(lastFlush) > 0.03 {
-                                updateStreamingMessage(assistant, in: targetChatID)
-                                lastFlush = Date()
-                            }
+                        }
+                        if hasUnflushedText {
+                            updateStreamingMessage(assistant, in: targetChatID)
                         }
                         if !thinkingBlocks.isEmpty {
                             assistant.thinkingBlocks = thinkingBlocks
@@ -1227,6 +1365,9 @@ final class AppStore {
                         assistant.isCancelled = true
                         if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                         updateStreamingMessage(assistant, in: targetChatID)
+                        if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
+                        }
                         logActivity("Generasi dihentikan user")
                         return
                     } catch {
@@ -1234,8 +1375,15 @@ final class AppStore {
                         if !assistant.content.isEmpty || attempt > settings.maxRetries || !Self.isTransientError(error) {
                             break
                         }
-                        let backoffNs = UInt64(800_000_000) * UInt64(1 << min(attempt - 1, 4))
-                        logActivity("Retry \(attempt)/\(settings.maxRetries): \(error.localizedDescription)")
+                        let baseSeconds: Double
+                        if let retryHeader = (error as? LLMError)?.retryAfterSeconds, retryHeader > 0 {
+                            baseSeconds = Double(min(max(retryHeader, 1), 30))
+                        } else {
+                            baseSeconds = 0.85 * Double(1 << min(attempt - 1, 4))
+                        }
+                        let jitteredSeconds = baseSeconds * Double.random(in: 0.85...1.20)
+                        let backoffNs = UInt64(max(jitteredSeconds, 0.3) * 1_000_000_000)
+                        logActivity("Retry \(attempt)/\(settings.maxRetries) (\(String(format: "%.1f", jitteredSeconds))s): \(error.localizedDescription)")
                         do {
                             try await Task.sleep(nanoseconds: backoffNs)
                         } catch {
@@ -1276,8 +1424,18 @@ final class AppStore {
                 return
             }
 
+            if toolCalls.isEmpty && settings.toolsEnabled && assistant.content.contains("<tool_call>") {
+                let (cleanedText, xmlCalls) = LLMClient.extractInlineXMLToolCalls(from: assistant.content)
+                if !xmlCalls.isEmpty {
+                    assistant.content = cleanedText
+                    toolCalls = xmlCalls
+                }
+            }
             assistant.toolCalls = toolCalls
             updateStreamingMessage(assistant, in: targetChatID)
+            if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
+            }
             persistChat(id: targetChatID)
 
             if toolCalls.isEmpty || !settings.toolsEnabled {
@@ -1297,23 +1455,35 @@ final class AppStore {
                 return
             }
 
-            let signature = toolCalls.map { "\($0.name):\($0.argumentsJSON)" }.joined(separator: "|")
-            if signature == lastCallSignature {
+            let usedModelLabel = assistant.modelUsed ?? initialModelBadge
+
+            // Gate Circuit Breaker Deterministik: hash kanonik (tool, sortedArgs) menangkap duplikat & ping-pong loop
+            let signature = toolCalls
+                .map { LocalTools.canonicalCallSignature(name: $0.name, argumentsJSON: $0.argumentsJSON) }
+                .joined(separator: "||")
+            let seenCount = (callFrequency[signature] ?? 0) + 1
+            callFrequency[signature] = seenCount
+
+            if seenCount >= 2 {
                 var dupResults: [Message] = []
                 for var tc in toolCalls {
-                    let msg = "Panggilan tool identik berulang, dihentikan. Jawab dengan data yang sudah ada."
+                    let msg = "Circuit Breaker: panggilan tool dengan argumen identik terulang (\(seenCount)x), dihentikan. Gunakan hasil yang sudah ada atau ganti pendekatan."
                     tc.status = "done"
                     tc.isError = true
                     tc.result = msg
                     updateToolCallStatus(tc, in: assistant.id, chatID: targetChatID)
+                    recordToolCallActivity(tc, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
                     dupResults.append(Message(role: .tool, content: msg,
                                               toolCallID: tc.id, toolName: tc.name, isError: true))
                 }
                 appendToolResults(dupResults, to: targetChatID)
-                logActivity("Anti-loop menghentikan tool duplikat")
+                logActivity("Circuit breaker menghentikan tool duplikat (\(seenCount)x)")
+                if seenCount >= 3 {
+                    logActivity("Circuit breaker trip pada duplikat ke-3 — memaksa rangkuman akhir")
+                    break
+                }
                 continue
             }
-            lastCallSignature = signature
 
             var results: [Message] = []
 
@@ -1324,10 +1494,12 @@ final class AppStore {
                     cancelled.isError = true
                     cancelled.result = "cancelled"
                     updateToolCallStatus(cancelled, in: assistant.id, chatID: targetChatID)
+                    recordToolCallActivity(cancelled, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: false)
                     results.append(Message(role: .tool, content: "cancelled",
                                            toolCallID: cancelled.id, toolName: cancelled.name,
                                            isError: true, isCancelled: true))
                 }
+                PersistenceStore.saveActivityItems(activityItems)
                 toolStatus = nil
                 appendToolResults(results, to: targetChatID)
             }
@@ -1347,6 +1519,7 @@ final class AppStore {
                     call.isError = true
                     call.result = errMsg
                     updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                    recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
                     results.append(Message(role: .tool, content: errMsg,
                                            toolCallID: call.id, toolName: call.name, isError: true))
                     continue
@@ -1357,7 +1530,9 @@ final class AppStore {
                 if mandatoryConfirm || (settings.confirmMutatingTools && spec?.isMutating == true) {
                     toolStatus = "Menunggu izin: \(spec?.label ?? call.name)"
                     let banner = buildTargetBanner(for: call)
+                    let waitStart = Date()
                     let approved = await requestToolConfirmation(call, targetBanner: banner)
+                    pausedConfirmationSeconds += Date().timeIntervalSince(waitStart)
                     if Task.isCancelled {
                         cancelRemainingTools(from: i)
                         return
@@ -1367,6 +1542,7 @@ final class AppStore {
                         call.isError = true
                         call.result = "Ditolak user"
                         updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                        recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
                         results.append(Message(role: .tool,
                                                content: "User menolak menjalankan tool ini. Jangan ulangi; jelaskan alternatifnya.",
                                                toolCallID: call.id, toolName: call.name, isError: true))
@@ -1377,6 +1553,7 @@ final class AppStore {
 
                 call.status = "running"
                 updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: false)
                 toolStatus = "Menjalankan \(spec?.label ?? call.name)…"
                 logActivity("Tool \(call.name) jalan")
 
@@ -1400,19 +1577,41 @@ final class AppStore {
                 call.isError = isError
                 call.status = "done"
                 updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: toolMs, persistNow: true)
                 results.append(Message(role: .tool, content: output,
                                        toolCallID: call.id, toolName: call.name, isError: isError))
                 logActivity("Tool \(call.name) selesai (\(output.count) chars, error=\(isError))")
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
+
+            accumulatedToolOutputChars += results.reduce(0) { $0 + $1.content.count }
+            if accumulatedToolOutputChars >= maxRunToolCharsBudget {
+                logActivity("Circuit breaker budget konteks tool (\(accumulatedToolOutputChars) chars) tercapai — menyusun jawaban akhir")
+                break
+            }
+
+            let allToolsFailedThisTurn = !results.isEmpty && results.allSatisfy(\.isError)
+            if allToolsFailedThisTurn {
+                consecutiveToolErrorTurns += 1
+                if consecutiveToolErrorTurns >= 3 {
+                    logActivity("Circuit breaker trip: 3 giliran tool gagal berturut-turut — menyusun jawaban akhir")
+                    break
+                }
+            } else {
+                consecutiveToolErrorTurns = 0
+            }
         }
 
-        mutateChat(id: targetChatID) {
-            $0.messages.append(Message(role: .assistant,
-                                       content: "Batas iterasi tool (\(settings.maxToolIterations)) tercapai. Naikkan di Pengaturan > Agent bila perlu."))
-        }
-        logActivity("Batas iterasi tool tercapai")
+        // Batas iterasi tercapai: wajib susun jawaban ringkas dari hasil tool yang sudah terkumpul
+        await synthesizeFinalAnswerAfterLimit(
+            targetChatID: targetChatID,
+            maxIterations: max(settings.maxToolIterations, 1),
+            useFree: useFree,
+            effectiveSettings: effectiveSettings,
+            profile: profile,
+            apiKey: apiKey
+        )
     }
 
     private func buildTargetBanner(for call: ToolCallRecord) -> String? {
@@ -1610,8 +1809,11 @@ final class AppStore {
                 return "Screenshot PC '\(pc.name)' gagal [\(shot.status)]: \(shot.errorMessage ?? "Layar terkunci atau headless")"
             }
             if let b64 = shot.imageBase64, let imgData = Data(base64Encoded: b64) {
+                if let stored = MediaVaultHelper.storeLRUScreenshot(rawData: imgData, prefix: "pc_shot") {
+                    return "Screenshot PC '\(pc.name)' berhasil diambil (\(stored.kbSize) KB, terkompresi <= 1280px) dan disimpan di workspace: \(stored.aliasName) (arsip LRU: \(stored.relativePath))."
+                }
                 let saveURL = try WorkspaceFS.resolveSafeURL("pc_screenshot.jpg")
-                try? imgData.write(to: saveURL, options: .atomic)
+                PersistenceStore.writeProtectedAtomic(imgData, to: saveURL)
                 return "Screenshot PC '\(pc.name)' berhasil diambil (\(imgData.count / 1024) KB) dan disimpan di workspace: pc_screenshot.jpg."
             }
             return "Screenshot PC selesai tanpa data gambar."
@@ -1651,22 +1853,29 @@ final class AppStore {
 
     private func executeAutomationRule(_ rule: AutomationRule) async -> String {
         logActivity("Automation jalan: \(rule.name) (\(rule.actionKind))")
+        let started = Date()
+        let finalOutput: String
+        var isErr = false
+
         switch rule.actionKind {
         case "shellCommand":
-            let (out, _) = await shell.executeForTool(rule.payload)
-            return out.isEmpty ? "(shell selesai)" : out
+            let (out, err) = await shell.executeForTool(rule.payload)
+            isErr = err
+            finalOutput = out.isEmpty ? "(shell selesai)" : out
 
         case "jsCode":
             let res = await JSRuntimeEngine.shared.evaluateIsolated(
                 code: rule.payload,
                 blockPrivateHosts: settings.advanced.blockPrivateHosts
             )
-            return res.output
+            isErr = res.isError
+            finalOutput = res.output
 
         case "toolCall":
             let argsJSON = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rule.payload
-            let (out, _) = await executeSingleToolDirect(name: rule.toolName, argumentsJSON: argsJSON)
-            return out
+            let (out, err) = await executeSingleToolDirect(name: rule.toolName, argumentsJSON: argsJSON)
+            isErr = err
+            finalOutput = out
 
         default: // "agentPrompt"
             let prompt = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1692,8 +1901,25 @@ final class AppStore {
                 PersistenceStore.saveChat(newAutoChat)
                 sortChats()
             }
-            return reply
+            finalOutput = reply
         }
+
+        let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+        upsertActivityItem(
+            AgentActivityItem(
+                id: "job-\(rule.id.uuidString)-\(Int(started.timeIntervalSince1970))",
+                kind: .jobs,
+                title: "Job: \(rule.name)",
+                summary: Self.compactSingleLineSummary(finalOutput, fallback: "Automation \(rule.actionKind) selesai"),
+                detailText: String(finalOutput.prefix(16_000)),
+                argumentsText: rule.payload,
+                timestamp: started,
+                status: isErr ? "error" : "done",
+                durationMs: elapsedMs
+            ),
+            persistNow: true
+        )
+        return finalOutput
     }
 
     // MARK: - Pemotongan konteks, ringkasan, dan sanitasi histori
@@ -1730,6 +1956,25 @@ final class AppStore {
 
         if settings.contextMessageLimit > 0 && slice.count > settings.contextMessageLimit {
             slice = Array(slice.suffix(settings.contextMessageLimit))
+        }
+
+        // Padatkan hasil tool lama agar DOM/log besar dari langkah terdahulu tidak membuat konteks overflow (HTTP 400/413)
+        let toolIndices = slice.indices.filter { slice[$0].role == .tool }
+        let recentProtectedToolIndices = Set(toolIndices.suffix(4))
+        let maxRecentToolChars = isFreeMode ? 10_000 : max(settings.toolOutputLimit, 8_000)
+        for idx in toolIndices {
+            let content = slice[idx].content
+            if recentProtectedToolIndices.contains(idx) {
+                if content.count > maxRecentToolChars {
+                    let head = String(content.prefix(maxRecentToolChars - 600))
+                    let tail = String(content.suffix(450))
+                    slice[idx].content = "\(head)\n…[output dipangkas demi batas konteks]…\n\(tail)"
+                }
+            } else if content.count > 1_400 {
+                let head = String(content.prefix(900))
+                let tail = String(content.suffix(350))
+                slice[idx].content = "\(head)\n…[\(content.count - 1_250) chars hasil tool lama diringkas]…\n\(tail)"
+            }
         }
 
         let windowTokens = max(adv.contextWindowTokens, 2048)
@@ -1926,19 +2171,30 @@ final class AppStore {
         }
     }
 
+    private func performWithoutAnimation(_ updates: () -> Void) {
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        txn.animation = nil
+        withTransaction(txn, updates)
+    }
+
     private func updateStreamingMessage(_ message: Message, in chatID: UUID) {
-        mutateChat(id: chatID) { chat in
-            if let idx = chat.messages.firstIndex(where: { $0.id == message.id }) {
-                chat.messages[idx] = message
+        performWithoutAnimation {
+            mutateChat(id: chatID) { chat in
+                if let idx = chat.messages.firstIndex(where: { $0.id == message.id }) {
+                    chat.messages[idx] = message
+                }
             }
         }
     }
 
     private func updateToolCallStatus(_ call: ToolCallRecord, in messageID: UUID, chatID: UUID) {
-        mutateChat(id: chatID) { chat in
-            if let mIdx = chat.messages.firstIndex(where: { $0.id == messageID }),
-               let tIdx = chat.messages[mIdx].toolCalls.firstIndex(where: { $0.id == call.id }) {
-                chat.messages[mIdx].toolCalls[tIdx] = call
+        performWithoutAnimation {
+            mutateChat(id: chatID) { chat in
+                if let mIdx = chat.messages.firstIndex(where: { $0.id == messageID }),
+                   let tIdx = chat.messages[mIdx].toolCalls.firstIndex(where: { $0.id == call.id }) {
+                    chat.messages[mIdx].toolCalls[tIdx] = call
+                }
             }
         }
     }
@@ -2104,7 +2360,13 @@ final class AppStore {
             "### \(r.emoji) \(r.label) (\(modelLbl))\n\(out)"
         }.joined(separator: "\n\n")
         assistant.reasoning = breakdownLog
-        updateStreamingMessage(assistant, in: targetChatID)
+        recordReasoningActivity(
+            for: assistant,
+            chatID: targetChatID,
+            customTitle: "Penalaran Tim Agent",
+            status: "done",
+            persistNow: true
+        )
 
         // Koordinator menggabungkan hasil ke-3 sub-agent
         toolStatus = "Koordinator menggabungkan hasil Tim Agent…"
@@ -2135,7 +2397,7 @@ final class AppStore {
             for try await ev in stream {
                 if case .text(let chunk) = ev {
                     assistant.content += chunk
-                    if Date().timeIntervalSince(lastFlush) > 0.03 {
+                    if Date().timeIntervalSince(lastFlush) >= 0.045 {
                         updateStreamingMessage(assistant, in: targetChatID)
                         lastFlush = Date()
                     }
@@ -2417,20 +2679,45 @@ final class AppStore {
             : "Agent belum menghasilkan JSON patch baru (\(String(rawReply.prefix(140))))."
     }
 
-    // MARK: Full App Backup & Restore (Satu File JSON + Sync ke PC)
+    // MARK: Full App Backup & Restore (Satu File JSON + Opsi Vault Keychain Terenkripsi + Sync ke PC)
 
-    func makeFullBackupBundle() -> FullAppBackupBundle {
-        FullAppBackupBundle(
+    func makeFullBackupBundle(includeKeychainSecrets: Bool = false) -> FullAppBackupBundle {
+        var vault: [String: String]? = nil
+        if includeKeychainSecrets {
+            var collected: [String: String] = [:]
+            for p in settings.profiles {
+                let k = KeychainStore.load(account: p.keychainAccount)
+                if !k.isEmpty { collected[p.keychainAccount] = k }
+            }
+            for c in settings.connectors {
+                let k = KeychainStore.load(account: c.keychainAccount)
+                if !k.isEmpty { collected[c.keychainAccount] = k }
+            }
+            for pc in settings.pcProfiles {
+                let k = KeychainStore.load(account: pc.keychainAccount)
+                if !k.isEmpty { collected[pc.keychainAccount] = k }
+            }
+            for extraAcc in ["search-api-key", "bays-web3-local-vault-seed"] {
+                let k = KeychainStore.load(account: extraAcc)
+                if !k.isEmpty { collected[extraAcc] = k }
+            }
+            if !collected.isEmpty {
+                vault = collected
+            }
+        }
+        return FullAppBackupBundle(
             settings: settings,
             chats: chats,
             memories: memoriesV3,
             evalLogs: evalService.logs,
             proposals: evalService.proposals,
-            outbox: syncService.outbox
+            outbox: syncService.outbox,
+            keychainVault: vault
         )
     }
 
-    func applyFullBackupBundle(_ bundle: FullAppBackupBundle) {
+    @discardableResult
+    func applyFullBackupBundle(_ bundle: FullAppBackupBundle) -> Int {
         var importedSettings = bundle.settings
         importedSettings.migratedMemoriesV3 = true
         settings = importedSettings
@@ -2442,11 +2729,21 @@ final class AppStore {
         syncService.outbox = bundle.outbox
         PersistenceStore.saveOutbox(bundle.outbox)
 
+        var restoredKeys = 0
+        if let vault = bundle.keychainVault {
+            for (account, secret) in vault where !account.isEmpty && !secret.isEmpty {
+                KeychainStore.save(secret, account: account)
+                restoredKeys += 1
+            }
+        }
+
         for old in chats { PersistenceStore.deleteChat(id: old.id) }
         chats = bundle.chats.filter { !$0.messages.isEmpty }
         for c in chats { PersistenceStore.saveChat(c) }
         sortChats()
+        backfillActivityItemsFromExistingHistory()
         selectedChatID = chats.first?.id
+        return restoredKeys
     }
 
     // MARK: Deep-Link Handler (`baysai://`, `mandyagent://`, `bayybays://`)
@@ -2481,6 +2778,8 @@ final class AppStore {
             showVoiceCallSheet = true
         case "memory":
             showMemorySheet = true
+        case "activity", "aktivitas":
+            showActivitySheet = true
         case "job", "jobs":
             let jobID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             if !jobID.isEmpty { deepLinkJobID = jobID }
@@ -2488,5 +2787,467 @@ final class AppStore {
         default:
             break
         }
+    }
+
+    // MARK: - Log Aktivitas Persisten (Halaman Aktivitas Ala Muse) & Sintesis Batas Iterasi
+
+    func clearActivityItems() {
+        activityItems.removeAll()
+        PersistenceStore.saveActivityItems([])
+        haptic()
+    }
+
+    func upsertActivityItem(_ item: AgentActivityItem, persistNow: Bool = false) {
+        if let idx = activityItems.firstIndex(where: { $0.id == item.id }) {
+            activityItems[idx] = item
+        } else {
+            activityItems.insert(item, at: 0)
+            if activityItems.count > 500 {
+                activityItems = Array(activityItems.prefix(500))
+            }
+        }
+        if persistNow {
+            PersistenceStore.saveActivityItems(activityItems)
+        }
+    }
+
+    /// Ekstrak penalaran, langkah tool, browser, dan jobs dari riwayat chat/setting yang sudah ada tanpa duplikat.
+    func backfillActivityItemsFromExistingHistory() {
+        var existingByID: [String: AgentActivityItem] = [:]
+        for var item in activityItems {
+            // Bersihkan status running yatim dari sesi aplikasi sebelumnya
+            if item.status == "running" && !isGenerating {
+                item.status = "done"
+            }
+            existingByID[item.id] = item
+        }
+
+        var didAddOrFix = false
+
+        for chatItem in chats {
+            for msg in chatItem.messages where msg.role == .assistant {
+                let modelLbl = msg.modelUsed ?? ""
+                if let rawReasoning = msg.reasoning?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawReasoning.isEmpty {
+                    let rID = "reasoning-\(msg.id.uuidString)"
+                    if existingByID[rID] == nil {
+                        let isTeam = modelLbl.contains("Tim Agent")
+                        existingByID[rID] = AgentActivityItem(
+                            id: rID,
+                            kind: .reasoning,
+                            title: isTeam ? "Penalaran Tim Agent" : "Penalaran",
+                            summary: Self.compactSingleLineSummary(rawReasoning, fallback: "Proses berpikir internal agent"),
+                            detailText: String(rawReasoning.prefix(24_000)),
+                            timestamp: msg.createdAt,
+                            status: "done",
+                            chatID: chatItem.id,
+                            chatTitle: chatItem.title,
+                            modelName: modelLbl
+                        )
+                        didAddOrFix = true
+                    }
+                }
+
+                for (idx, tc) in msg.toolCalls.enumerated() {
+                    let tID = "tool-\(tc.id)"
+                    if existingByID[tID] == nil {
+                        let built = makeToolActivityItem(
+                            call: tc,
+                            chatID: chatItem.id,
+                            chatTitle: chatItem.title,
+                            modelName: modelLbl,
+                            timestamp: msg.createdAt.addingTimeInterval(Double(idx) * 0.01),
+                            durationMs: nil
+                        )
+                        existingByID[tID] = built
+                        didAddOrFix = true
+                    }
+                }
+            }
+        }
+
+        for rule in settings.automations {
+            if let lastRun = rule.lastRunAt {
+                let jID = "job-hist-\(rule.id.uuidString)"
+                if existingByID[jID] == nil {
+                    let summary = rule.lastResultSummary ?? "Automation terjadwal selesai"
+                    existingByID[jID] = AgentActivityItem(
+                        id: jID,
+                        kind: .jobs,
+                        title: "Job: \(rule.name)",
+                        summary: Self.compactSingleLineSummary(summary, fallback: "Automation selesai"),
+                        detailText: summary,
+                        argumentsText: rule.payload,
+                        timestamp: lastRun,
+                        status: "done"
+                    )
+                    didAddOrFix = true
+                }
+            }
+        }
+
+        let merged = existingByID.values
+            .sorted { $0.timestamp > $1.timestamp }
+            .prefix(500)
+        activityItems = Array(merged)
+        if didAddOrFix {
+            PersistenceStore.saveActivityItems(activityItems)
+        }
+    }
+
+    private func recordReasoningActivity(
+        for message: Message,
+        chatID: UUID,
+        customTitle: String? = nil,
+        status: String,
+        persistNow: Bool
+    ) {
+        let raw = (message.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        let chatTitle = chat(for: chatID)?.title ?? activeChat.title
+        let title = customTitle ?? ((message.modelUsed?.contains("Tim Agent") == true) ? "Penalaran Tim Agent" : "Penalaran")
+        let item = AgentActivityItem(
+            id: "reasoning-\(message.id.uuidString)",
+            kind: .reasoning,
+            title: title,
+            summary: Self.compactSingleLineSummary(raw, fallback: "Menganalisis permintaan…"),
+            detailText: String(raw.prefix(24_000)),
+            timestamp: message.createdAt,
+            status: status,
+            chatID: chatID,
+            chatTitle: chatTitle,
+            modelName: message.modelUsed ?? ""
+        )
+        upsertActivityItem(item, persistNow: persistNow)
+    }
+
+    private func recordToolCallActivity(
+        _ call: ToolCallRecord,
+        chatID: UUID,
+        modelName: String,
+        durationMs: Int?,
+        persistNow: Bool
+    ) {
+        let chatTitle = chat(for: chatID)?.title ?? activeChat.title
+        let existingTime = activityItems.first(where: { $0.id == "tool-\(call.id)" })?.timestamp ?? Date()
+        let item = makeToolActivityItem(
+            call: call,
+            chatID: chatID,
+            chatTitle: chatTitle,
+            modelName: modelName,
+            timestamp: existingTime,
+            durationMs: durationMs
+        )
+        upsertActivityItem(item, persistNow: persistNow)
+    }
+
+    private func recordTerminalCommandActivity(_ entry: TerminalEntry) {
+        let cmd = entry.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        let cleanOut = MiniShellEngine.stripANSI(entry.output).trimmingCharacters(in: .whitespacesAndNewlines)
+        let titlePrefix = entry.mode == "js" ? "JS REPL" : "Terminal"
+        let shortCmd = String(cmd.prefix(46))
+        let item = AgentActivityItem(
+            id: "term-\(entry.id.uuidString)",
+            kind: .terminal,
+            title: "\(titlePrefix): \(shortCmd)",
+            summary: Self.compactSingleLineSummary(cleanOut, fallback: "Perintah dieksekusi di workspace"),
+            detailText: cleanOut.isEmpty ? "(selesai tanpa output teks)" : String(cleanOut.prefix(16_000)),
+            argumentsText: cmd,
+            timestamp: entry.timestamp,
+            status: entry.isError ? "error" : "done"
+        )
+        upsertActivityItem(item, persistNow: true)
+    }
+
+    private func makeToolActivityItem(
+        call: ToolCallRecord,
+        chatID: UUID?,
+        chatTitle: String,
+        modelName: String,
+        timestamp: Date,
+        durationMs: Int?
+    ) -> AgentActivityItem {
+        let kind = Self.classifyActivityKind(toolName: call.name)
+        let baseLabel = LocalTools.spec(call.name, settings: settings)?.label ?? call.name
+        let parsedArgs: [String: Any] = {
+            if case .success(let dict) = LocalTools.parseArguments(call.argumentsJSON) {
+                return dict
+            }
+            return [:]
+        }()
+
+        let humanTitle: String = {
+            if call.name == "browser_navigate" || call.name == "browser_open",
+               let u = parsedArgs["url"] as? String, !u.isEmpty {
+                let normalized = u.contains("://") ? u : "https://\(u)"
+                let host = URL(string: normalized)?.host ?? u
+                return "Membuka \(host.replacingOccurrences(of: "www.", with: ""))"
+            }
+            if call.name == "web_search", let q = parsedArgs["query"] as? String, !q.isEmpty {
+                return "Cari Web: \(String(q.prefix(38)))"
+            }
+            if call.name == "shell_exec", let cmd = parsedArgs["command"] as? String, !cmd.isEmpty {
+                return "Terminal: \(String(cmd.prefix(40)))"
+            }
+            if call.name == "pc_exec", let cmd = parsedArgs["command"] as? String, !cmd.isEmpty {
+                return "PC Ubuntu: \(String(cmd.prefix(38)))"
+            }
+            return baseLabel
+        }()
+
+        let effectiveStatus: String = {
+            if call.status == "running" { return isGenerating ? "running" : "done" }
+            if call.status == "denied" { return "denied" }
+            if call.isError { return "error" }
+            return "done"
+        }()
+
+        let rawResult = (call.result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryText: String = {
+            if effectiveStatus == "running" {
+                let argHint = Self.extractPrimaryArgumentHint(from: parsedArgs)
+                return argHint.isEmpty ? "Sedang menjalankan langkah ini…" : argHint
+            }
+            if effectiveStatus == "denied" {
+                return "Eksekusi ditolak atau dibatalkan oleh pengguna."
+            }
+            if !rawResult.isEmpty {
+                return Self.compactSingleLineSummary(rawResult, fallback: "Langkah selesai")
+            }
+            let argHint = Self.extractPrimaryArgumentHint(from: parsedArgs)
+            return argHint.isEmpty ? "Selesai dijalankan" : argHint
+        }()
+
+        let fullDetail: String = {
+            if rawResult.isEmpty {
+                return effectiveStatus == "running" ? "Sedang berjalan…" : "(tidak ada output tambahan)"
+            }
+            return String(rawResult.prefix(16_000))
+        }()
+
+        return AgentActivityItem(
+            id: "tool-\(call.id)",
+            kind: kind,
+            title: humanTitle,
+            summary: summaryText,
+            detailText: fullDetail,
+            argumentsText: call.argumentsJSON,
+            timestamp: timestamp,
+            status: effectiveStatus,
+            chatID: chatID,
+            chatTitle: chatTitle,
+            modelName: modelName,
+            durationMs: durationMs
+        )
+    }
+
+    private static func classifyActivityKind(toolName: String) -> AgentActivityKind {
+        if toolName.hasPrefix("browser_") { return .browser }
+        if toolName == "shell_exec" { return .terminal }
+        if toolName.hasPrefix("pc_") || toolName.hasPrefix("vm_") || toolName == "gmail_pc" {
+            return .pcVM
+        }
+        return .tool
+    }
+
+    private static func extractPrimaryArgumentHint(from args: [String: Any]) -> String {
+        for key in ["url", "query", "command", "path", "expression", "text", "selector", "op", "action"] {
+            if let val = args[key] as? String {
+                let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return String(clean.replacingOccurrences(of: "\n", with: " ").prefix(140))
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func compactSingleLineSummary(_ raw: String, fallback: String) -> String {
+        let stripped = raw
+            .replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[#*`_~>]+"#, with: "", options: .regularExpression)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.isEmpty { return fallback }
+        return String(stripped.prefix(180))
+    }
+
+    /// Saat batas iterasi tool tercapai, wajib susun jawaban akhir yang ringkas dari seluruh hasil tool yang sudah ada.
+    private func synthesizeFinalAnswerAfterLimit(
+        targetChatID: UUID,
+        maxIterations: Int,
+        useFree: Bool,
+        effectiveSettings: AppSettings,
+        profile: ProviderProfile,
+        apiKey: String
+    ) async {
+        guard !Task.isCancelled, let currentChat = chat(for: targetChatID) else { return }
+        logActivity("Batas iterasi tool (\(maxIterations)) tercapai — menyusun jawaban ringkas dari hasil yang ada")
+        toolStatus = "Menyusun jawaban akhir…"
+
+        // Kumpulkan pertanyaan user terakhir & semua hasil tool pada giliran ini
+        let lastUserIdx = currentChat.messages.lastIndex(where: { $0.role == .user }) ?? 0
+        let userQuestion = currentChat.messages[lastUserIdx].content
+        let turnSlice = Array(currentChat.messages.suffix(from: lastUserIdx))
+
+        var collectedFacts: [String] = []
+        for msg in turnSlice where msg.role == .tool {
+            let tName = msg.toolName ?? "tool"
+            let snippet = String(msg.content.prefix(1800)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snippet.isEmpty && snippet != "cancelled" {
+                collectedFacts.append("[\(tName)]:\n\(snippet)")
+            }
+        }
+
+        // Ambil konteks percakapan sebelumnya yang murni teks (tanpa tool_calls agar aman di semua provider tanpa definisi tools)
+        var cleanPriorMessages: [Message] = []
+        if lastUserIdx > 0 {
+            for msg in currentChat.messages[..<lastUserIdx].suffix(12) {
+                if msg.role == .user && !msg.content.isEmpty {
+                    cleanPriorMessages.append(Message(role: .user, content: msg.content))
+                } else if msg.role == .assistant && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !msg.isError {
+                    cleanPriorMessages.append(Message(role: .assistant, content: msg.content))
+                }
+            }
+        }
+        while let first = cleanPriorMessages.first, first.role != .user {
+            cleanPriorMessages.removeFirst()
+        }
+
+        let joinedFacts = String(collectedFacts.suffix(15).joined(separator: "\n\n").prefix(18_000))
+        let synthesisRequestText = """
+        Pertanyaan User:
+        \(userQuestion)
+
+        Data & Hasil Langkah Tool yang Sudah Berhasil Dikumpulkan (\(collectedFacts.count) hasil, batas \(maxIterations) iterasi tercapai):
+        \(joinedFacts.isEmpty ? "(tidak ada output teks tambahan dari tool)" : joinedFacts)
+
+        Instruksi: Batas langkah tool telah tercapai. Jangan memanggil tool lagi. Berikan jawaban akhir yang ringkas, jelas, akurat, dan langsung membantu user berdasarkan seluruh data nyata yang sudah terkumpul di atas. Bila masih ada detail kecil yang belum sempat diambil, sebutkan secara jujur di kalimat penutup singkat.
+        """
+        cleanPriorMessages.append(Message(role: .user, content: synthesisRequestText))
+
+        var synthSettings = effectiveSettings
+        synthSettings.toolsEnabled = false
+        synthSettings.advanced.toolChoice = "none"
+
+        let (sysPrompt, injectedMemCount) = assembledSystemPromptWithStats(
+            for: currentChat,
+            isSendingToFreeGateway: useFree,
+            isZeroRetentionFree: effectiveSettings.freePrivacyFirst
+        )
+        let initialBadge = useFree
+            ? "✦ Gratis · \(freeRouter.primaryDisplayCandidate(settings: synthSettings).shortName)"
+            : "\(profile.name) · \(profile.model)"
+
+        var finalAssistant = Message(
+            role: .assistant,
+            content: "",
+            modelUsed: initialBadge,
+            usedMemoryCount: injectedMemCount
+        )
+        mutateChat(id: targetChatID) { $0.messages.append(finalAssistant) }
+        streamingMessageID = finalAssistant.id
+
+        let synthStart = Date()
+        do {
+            let stream: AsyncThrowingStream<StreamEvent, Error>
+            if useFree {
+                stream = freeRouter.streamWithFallback(
+                    settings: synthSettings,
+                    systemPrompt: sysPrompt,
+                    messages: cleanPriorMessages,
+                    activeSkills: [],
+                    onCandidateSelected: { [weak self] cand, _ in
+                        finalAssistant.modelUsed = "✦ Gratis · \(cand.shortName) (\(cand.providerName))"
+                        self?.updateStreamingMessage(finalAssistant, in: targetChatID)
+                    },
+                    onFailoverLog: { [weak self] msg in self?.logActivity(msg) },
+                    onDebugPayload: { _ in },
+                    onRawStreamLine: nil
+                )
+            } else {
+                stream = LLMClient.stream(
+                    settings: synthSettings,
+                    profile: profile,
+                    apiKey: apiKey,
+                    systemPrompt: sysPrompt,
+                    messages: cleanPriorMessages,
+                    onDebugPayload: { _ in }
+                )
+            }
+
+            var lastTextFlush = Date.distantPast
+            var hasUnflushed = false
+            for try await ev in stream {
+                switch ev {
+                case .text(let chunk):
+                    finalAssistant.content += chunk
+                    hasUnflushed = true
+                    if Date().timeIntervalSince(lastTextFlush) >= 0.045 {
+                        updateStreamingMessage(finalAssistant, in: targetChatID)
+                        lastTextFlush = Date()
+                        hasUnflushed = false
+                    }
+                case .reasoning(let rChunk):
+                    finalAssistant.reasoning = (finalAssistant.reasoning ?? "") + rChunk
+                default:
+                    break
+                }
+            }
+            if hasUnflushed {
+                updateStreamingMessage(finalAssistant, in: targetChatID)
+            }
+            if !(finalAssistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                recordReasoningActivity(for: finalAssistant, chatID: targetChatID, status: "done", persistNow: true)
+            }
+        } catch is CancellationError {
+            finalAssistant.isCancelled = true
+            if finalAssistant.content.isEmpty {
+                finalAssistant.content = buildFallbackSummaryFromCollectedFacts(collectedFacts, maxIterations: maxIterations)
+            }
+            updateStreamingMessage(finalAssistant, in: targetChatID)
+            return
+        } catch {
+            logActivity("Fallback rangkuman lokal saat batas iterasi: \(error.localizedDescription)")
+        }
+
+        if finalAssistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            finalAssistant.content = buildFallbackSummaryFromCollectedFacts(collectedFacts, maxIterations: maxIterations)
+            updateStreamingMessage(finalAssistant, in: targetChatID)
+        }
+
+        persistChat(id: targetChatID)
+        let doneMs = Int(Date().timeIntervalSince(synthStart) * 1000)
+        evalService.recordReply(
+            modelName: finalAssistant.modelUsed ?? initialBadge,
+            succeeded: true,
+            durationMs: doneMs,
+            detail: String(finalAssistant.content.prefix(160)),
+            messageID: finalAssistant.id
+        )
+        playSoundEffect(send: false)
+        if settings.advanced.autoSpeakReplies && !finalAssistant.content.isEmpty {
+            onReplyFinished?(finalAssistant.content, settings.ttsLanguage, settings.ttsRate, finalAssistant.id)
+        }
+    }
+
+    private func buildFallbackSummaryFromCollectedFacts(_ facts: [String], maxIterations: Int) -> String {
+        if facts.isEmpty {
+            return "Telah menjalankan \(maxIterations) langkah pemeriksaan namun belum memperoleh output teks yang cukup. Silakan perjelas target atau naikkan batas iterasi di Pengaturan > Agent & Tools."
+        }
+        let bullets = facts.suffix(6).map { raw -> String in
+            let oneLine = Self.compactSingleLineSummary(raw, fallback: "Hasil langkah tool")
+            return "- \(oneLine)"
+        }.joined(separator: "\n")
+        return """
+        Berikut ringkasan dari hasil yang berhasil dikumpulkan (mencapai batas \(maxIterations) langkah tool):
+
+        \(bullets)
+
+        _Rincian lengkap setiap langkah dapat dilihat di halaman Aktivitas._
+        """
     }
 }

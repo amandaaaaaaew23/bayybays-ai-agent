@@ -364,9 +364,63 @@ def collect_system_status() -> dict:
     }
 
 
-# MARK: - Exec, Files, Screenshot
+# MARK: - Exec, Files, Screenshot (dengan Policy Gate Deterministik untuk Origin Agent)
 
-def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_bytes: int = 131072) -> dict:
+AGENT_BLOCKED_COMMAND_PATTERNS = [
+    "rm -rf /",
+    "rm -rf /*",
+    "rm -rf ~",
+    "rm -rf $home",
+    ":(){:|:&};:",
+    "mkfs.",
+    "dd of=/dev/",
+    "/etc/shadow",
+    "/etc/sudoers",
+    ".config/bays-daemon",
+    ".ssh/id_",
+    ".ssh/authorized_keys",
+]
+
+AGENT_PROTECTED_PATH_PREFIXES = [
+    str((Path.home() / ".config" / "bays-daemon").resolve()),
+    str((Path.home() / ".ssh").resolve()),
+    "/etc/shadow",
+    "/etc/sudoers",
+]
+
+
+def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | None:
+    if str(origin).lower() != "agent":
+        return None
+    lower_cmd = command.lower().strip()
+    compact = " ".join(lower_cmd.split())
+    for pat in AGENT_BLOCKED_COMMAND_PATTERNS:
+        if pat in compact:
+            return f"Ditolak oleh Policy Engine Daemon: perintah agent menyentuh pola terlarang ('{pat}')."
+    if cwd:
+        resolved_cwd = str(resolve_user_path(cwd))
+        for pref in AGENT_PROTECTED_PATH_PREFIXES:
+            if resolved_cwd == pref or resolved_cwd.startswith(pref + "/"):
+                return f"Ditolak oleh Policy Engine Daemon: direktori kerja '{resolved_cwd}' terlindungi dari agent."
+    return None
+
+
+def check_agent_file_policy(op: str, target: Path, origin: str) -> str | None:
+    if str(origin).lower() != "agent":
+        return None
+    t_str = str(target)
+    for pref in AGENT_PROTECTED_PATH_PREFIXES:
+        if t_str == pref or t_str.startswith(pref + "/"):
+            return f"Ditolak oleh Policy Engine Daemon: path '{t_str}' terlindungi dari akses otomatis agent."
+    if op in ("write", "delete", "upload") and t_str.startswith("/etc"):
+        return "Ditolak oleh Policy Engine Daemon: agent tidak diizinkan memodifikasi /etc."
+    return None
+
+
+def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_bytes: int = 131072, origin: str = "user") -> dict:
+    policy_err = check_agent_command_policy(command, cwd, origin)
+    if policy_err:
+        return {"exitCode": 126, "stdout": "", "stderr": policy_err, "truncated": False}
     work_dir = str(Path(cwd).expanduser()) if cwd else str(Path.home())
     if not os.path.isdir(work_dir):
         work_dir = str(Path.home())
@@ -408,7 +462,11 @@ def resolve_user_path(raw_path: str) -> Path:
 
 def handle_files_op(body: dict) -> tuple[int, dict]:
     op = str(body.get("op", "list")).lower()
+    origin = str(body.get("origin", "user")).lower()
     target = resolve_user_path(str(body.get("path", "")))
+    policy_err = check_agent_file_policy(op, target, origin)
+    if policy_err:
+        return 403, {"error": policy_err}
 
     if op == "list":
         if not target.exists() or not target.is_dir():
@@ -477,7 +535,49 @@ def handle_files_op(body: dict) -> tuple[int, dict]:
     return 400, {"error": f"Operasi file tidak dikenal: {op}"}
 
 
-def capture_desktop_screenshot() -> dict:
+def downscale_jpeg_if_needed(img_path: str, max_width: int = 1280, quality: int = 75) -> None:
+    clamped_w = max(320, min(int(max_width), 2560))
+    clamped_q = max(40, min(int(quality), 90))
+    resized_path = img_path + ".resized.jpg"
+    try:
+        if shutil.which("ffmpeg"):
+            fv_q = max(2, min(int((100 - clamped_q) / 4), 18))
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error", "-i", img_path,
+                "-vf", f"scale='min({clamped_w},iw)':-2",
+                "-frames:v", "1", "-q:v", str(fv_q), resized_path,
+            ]
+            r = subprocess.run(cmd, capture_output=True, timeout=8)
+            if r.returncode == 0 and os.path.exists(resized_path) and os.path.getsize(resized_path) > 0:
+                os.replace(resized_path, img_path)
+                return
+        if shutil.which("convert"):
+            cmd = ["convert", img_path, "-resize", f"{clamped_w}x>", "-quality", str(clamped_q), resized_path]
+            r = subprocess.run(cmd, capture_output=True, timeout=8)
+            if r.returncode == 0 and os.path.exists(resized_path) and os.path.getsize(resized_path) > 0:
+                os.replace(resized_path, img_path)
+                return
+        try:
+            from PIL import Image  # type: ignore
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                if rgb.width > clamped_w:
+                    new_h = max(1, int(rgb.height * (clamped_w / float(rgb.width))))
+                    rgb = rgb.resize((clamped_w, new_h))
+                rgb.save(resized_path, format="JPEG", quality=clamped_q, optimize=True)
+            if os.path.exists(resized_path) and os.path.getsize(resized_path) > 0:
+                os.replace(resized_path, img_path)
+        except Exception:
+            pass
+    finally:
+        if os.path.exists(resized_path):
+            try:
+                os.remove(resized_path)
+            except OSError:
+                pass
+
+
+def capture_desktop_screenshot(max_width: int = 1280) -> dict:
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
         tmp_path = tmp.name
     try:
@@ -504,6 +604,7 @@ def capture_desktop_screenshot() -> dict:
         for cmd in commands:
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
             if res.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                downscale_jpeg_if_needed(tmp_path, max_width=max_width, quality=75)
                 b64 = base64.b64encode(Path(tmp_path).read_bytes()).decode("ascii")
                 return {"ok": True, "status": "OK", "imageBase64": b64}
             last_err = (res.stderr or res.stdout or "").strip()
@@ -1389,7 +1490,11 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/screenshot":
-            self.send_json(200, capture_desktop_screenshot())
+            try:
+                max_w = int((qs.get("maxWidth") or ["1280"])[0])
+            except Exception:
+                max_w = 1280
+            self.send_json(200, capture_desktop_screenshot(max_width=max_w))
             return
 
         if path == "/vm/list":
@@ -1472,7 +1577,8 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             cmd = str(body.get("command", ""))
             cwd = str(body.get("cwd", ""))
             tsec = int(body.get("timeoutSec", 30))
-            self.send_json(200, run_bash_command(cmd, cwd=cwd, timeout_sec=tsec))
+            orig = str(body.get("origin", "user"))
+            self.send_json(200, run_bash_command(cmd, cwd=cwd, timeout_sec=tsec, origin=orig))
             return
 
         if path == "/files":

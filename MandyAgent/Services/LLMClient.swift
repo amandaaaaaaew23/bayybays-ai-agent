@@ -15,10 +15,13 @@ struct LLMError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// Pemisah tag inline <think>...</think> menjadi event .reasoning dan .text bersih.
+/// Pemisah tag inline <think>...</think> & <reasoning>...</reasoning> menjadi event .reasoning dan .text bersih.
 struct ThinkTagStreamFilter {
     private var inThink = false
+    private var activeCloseTag = "</think>"
     private var buffer = ""
+    private var emittedTextChars = 0
+    private var sawAnyOpenTag = false
 
     mutating func feed(_ chunk: String) -> [StreamEvent] {
         guard !chunk.isEmpty else { return [] }
@@ -27,12 +30,12 @@ struct ThinkTagStreamFilter {
 
         while !buffer.isEmpty {
             if inThink {
-                if let closeRange = buffer.range(of: "</think>", options: .caseInsensitive) {
+                if let closeRange = buffer.range(of: activeCloseTag, options: .caseInsensitive) {
                     let thought = String(buffer[..<closeRange.lowerBound])
                     if !thought.isEmpty { out.append(.reasoning(thought)) }
                     buffer = String(buffer[closeRange.upperBound...])
                     inThink = false
-                } else if let partialIdx = Self.trailingTagPrefixIndex(in: buffer, tag: "</think>") {
+                } else if let partialIdx = Self.trailingTagPrefixIndex(in: buffer, tag: activeCloseTag) {
                     let safePart = String(buffer[..<partialIdx])
                     if !safePart.isEmpty { out.append(.reasoning(safePart)) }
                     buffer = String(buffer[partialIdx...])
@@ -42,19 +45,69 @@ struct ThinkTagStreamFilter {
                     buffer = ""
                 }
             } else {
-                if let openRange = buffer.range(of: "<think>", options: .caseInsensitive) {
-                    let before = String(buffer[..<openRange.lowerBound])
-                    if !before.isEmpty { out.append(.text(before)) }
-                    buffer = String(buffer[openRange.upperBound...])
+                // Tangani kasus server prefill <think> (tidak ada tag pembuka, langsung muncul </think> di awal)
+                if !sawAnyOpenTag && emittedTextChars == 0,
+                   let orphanClose = buffer.range(of: "</think>", options: .caseInsensitive),
+                   buffer.range(of: "<think>", options: .caseInsensitive) == nil {
+                    let prefilledThought = String(buffer[..<orphanClose.lowerBound])
+                    if !prefilledThought.isEmpty { out.append(.reasoning(prefilledThought)) }
+                    buffer = String(buffer[orphanClose.upperBound...])
+                    sawAnyOpenTag = true
+                    continue
+                }
+
+                let thinkOpen = buffer.range(of: "<think>", options: .caseInsensitive)
+                let reasonOpen = buffer.range(of: "<reasoning>", options: .caseInsensitive)
+                let chosenOpen: (range: Range<String.Index>, closeTag: String)? = {
+                    switch (thinkOpen, reasonOpen) {
+                    case let (t?, r?):
+                        return t.lowerBound <= r.lowerBound ? (t, "</think>") : (r, "</reasoning>")
+                    case let (t?, nil):
+                        return (t, "</think>")
+                    case let (nil, r?):
+                        return (r, "</reasoning>")
+                    case (nil, nil):
+                        return nil
+                    }
+                }()
+
+                if let open = chosenOpen {
+                    let before = String(buffer[..<open.range.lowerBound])
+                    if !before.isEmpty {
+                        out.append(.text(before))
+                        emittedTextChars += before.count
+                    }
+                    buffer = String(buffer[open.range.upperBound...])
                     inThink = true
-                } else if let partialIdx = Self.trailingTagPrefixIndex(in: buffer, tag: "<think>") {
-                    let safePart = String(buffer[..<partialIdx])
-                    if !safePart.isEmpty { out.append(.text(safePart)) }
-                    buffer = String(buffer[partialIdx...])
-                    break
+                    sawAnyOpenTag = true
+                    activeCloseTag = open.closeTag
                 } else {
-                    out.append(.text(buffer))
-                    buffer = ""
+                    let p1 = Self.trailingTagPrefixIndex(in: buffer, tag: "<think>")
+                    let p2 = Self.trailingTagPrefixIndex(in: buffer, tag: "<reasoning>")
+                    let p3 = (!sawAnyOpenTag && emittedTextChars == 0)
+                        ? Self.trailingTagPrefixIndex(in: buffer, tag: "</think>")
+                        : nil
+                    let partialCandidates = [p1, p2, p3].compactMap { $0 }
+                    if let earliestPartial = partialCandidates.min() {
+                        // Jika masih berpotensi prefill yatim </think> di awal (< 2500 chars), tahan sementara sampai pasti
+                        if !sawAnyOpenTag && emittedTextChars == 0 && p3 != nil && buffer.count < 2500 {
+                            break
+                        }
+                        let safePart = String(buffer[..<earliestPartial])
+                        if !safePart.isEmpty {
+                            out.append(.text(safePart))
+                            emittedTextChars += safePart.count
+                        }
+                        buffer = String(buffer[earliestPartial...])
+                        break
+                    } else if !sawAnyOpenTag && emittedTextChars == 0 && buffer.count < 32 && !buffer.contains("\n\n") {
+                        // Tahan buffer sangat pendek di awal untuk berjaga jika </think> datang di chunk berikutnya
+                        break
+                    } else {
+                        out.append(.text(buffer))
+                        emittedTextChars += buffer.count
+                        buffer = ""
+                    }
                 }
             }
         }
@@ -178,7 +231,8 @@ enum PayloadBuilder {
         let debug: String
         if settings.debugShowRawPayload {
             let debugData = (try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
-            debug = "POST \(url.absoluteString)\nModel: \(profile.model)\n\n" + String(decoding: debugData, as: UTF8.self)
+            let rawDebug = "POST \(url.absoluteString)\nModel: \(profile.model)\n\n" + String(decoding: debugData, as: UTF8.self)
+            debug = PrivacyGate.redactForDiagnosticExport(rawDebug)
         } else {
             debug = ""
         }
@@ -222,15 +276,19 @@ enum PayloadBuilder {
                                    isFreeGateway: Bool,
                                    supportsVision: Bool,
                                    forceDisableTools: Bool) -> [String: Any] {
-        var msgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        let doEgressRedact = isFreeGateway && settings.egressRedactFreeGateway
+        let safeSys = doEgressRedact ? PrivacyGate.redactForFreeGatewayEgress(systemPrompt) : systemPrompt
+        var msgs: [[String: Any]] = [["role": "system", "content": safeSys]]
         for m in messages {
             switch m.role {
             case .system: continue
             case .user:
-                let images = m.attachments.filter { $0.kind == "image" && $0.imageBase64 != nil }
-                var text = m.content
+                let images = m.attachments.filter(\.hasImagePayload)
+                var text = doEgressRedact ? PrivacyGate.redactForFreeGatewayEgress(m.content) : m.content
                 for a in m.attachments where a.kind == "text" {
-                    text += "\n\n[Lampiran \(a.fileName)]\n\(a.textContent ?? "")"
+                    let rawAtt = a.textContent ?? ""
+                    let safeAtt = doEgressRedact ? PrivacyGate.redactForFreeGatewayEgress(rawAtt) : rawAtt
+                    text += "\n\n[Lampiran \(a.fileName)]\n\(safeAtt)"
                 }
                 if images.isEmpty {
                     msgs.append(["role": "user", "content": text])
@@ -244,22 +302,25 @@ enum PayloadBuilder {
                         parts.append(["type": "text", "text": text])
                     }
                     for img in images {
-                        parts.append(["type": "image_url",
-                                      "image_url": ["url": "data:image/jpeg;base64,\(img.imageBase64 ?? "")"]])
+                        if let b64 = img.resolvedImageBase64() {
+                            parts.append(["type": "image_url",
+                                          "image_url": ["url": "data:image/jpeg;base64,\(b64)"]])
+                        }
                     }
-                    msgs.append(["role": "user", "content": parts])
+                    msgs.append(["role": "user", "content": parts.isEmpty ? text : parts])
                 }
             case .assistant:
                 var msg: [String: Any] = ["role": "assistant", "content": m.content]
                 if !m.toolCalls.isEmpty && !forceDisableTools {
                     msg["tool_calls"] = m.toolCalls.map { tc in
                         let cleanArgs = tc.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let safeArgs = doEgressRedact ? PrivacyGate.redactForFreeGatewayEgress(tc.argumentsJSON) : tc.argumentsJSON
                         return [
                             "id": tc.id,
                             "type": "function",
                             "function": [
                                 "name": tc.name,
-                                "arguments": cleanArgs.isEmpty ? "{}" : tc.argumentsJSON,
+                                "arguments": cleanArgs.isEmpty ? "{}" : safeArgs,
                             ],
                         ] as [String: Any]
                     }
@@ -268,7 +329,8 @@ enum PayloadBuilder {
                 msgs.append(msg)
             case .tool:
                 if !forceDisableTools {
-                    msgs.append(["role": "tool", "tool_call_id": m.toolCallID ?? "", "content": m.content])
+                    let safeToolOut = doEgressRedact ? PrivacyGate.redactForFreeGatewayEgress(m.content) : m.content
+                    msgs.append(["role": "tool", "tool_call_id": m.toolCallID ?? "", "content": safeToolOut])
                 }
             }
         }
@@ -353,9 +415,11 @@ enum PayloadBuilder {
             case .user:
                 flushToolResults()
                 var blocks: [[String: Any]] = []
-                for img in m.attachments where img.kind == "image" && img.imageBase64 != nil {
-                    blocks.append(["type": "image",
-                                   "source": ["type": "base64", "media_type": "image/jpeg", "data": img.imageBase64 ?? ""]])
+                for img in m.attachments where img.hasImagePayload {
+                    if let b64 = img.resolvedImageBase64() {
+                        blocks.append(["type": "image",
+                                       "source": ["type": "base64", "media_type": "image/jpeg", "data": b64]])
+                    }
                 }
                 var text = m.content
                 for a in m.attachments where a.kind == "text" {
@@ -498,8 +562,10 @@ enum PayloadBuilder {
                     text += "\n\n[Lampiran \(a.fileName)]\n\(a.textContent ?? "")"
                 }
                 if !text.isEmpty { parts.append(["text": text]) }
-                for img in m.attachments where img.kind == "image" && img.imageBase64 != nil {
-                    parts.append(["inlineData": ["mimeType": "image/jpeg", "data": img.imageBase64 ?? ""]])
+                for img in m.attachments where img.hasImagePayload {
+                    if let b64 = img.resolvedImageBase64(), !b64.isEmpty {
+                        parts.append(["inlineData": ["mimeType": "image/jpeg", "data": b64]])
+                    }
                 }
                 if parts.isEmpty { parts.append(["text": "(kosong)"]) }
                 rawContents.append(["role": "user", "parts": parts])
@@ -967,6 +1033,53 @@ enum LLMClient {
                 }
             }
         }
+    }
+
+    /// Adaptor normalizer fallback untuk model yang mengeluarkan `<tool_call>{"name":...,"arguments":...}</tool_call>` di teks.
+    static func extractInlineXMLToolCalls(from content: String) -> (cleanedContent: String, calls: [ToolCallRecord]) {
+        guard content.range(of: "<tool_call>", options: .caseInsensitive) != nil else {
+            return (content, [])
+        }
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>"#,
+            options: [.caseInsensitive]
+        ) else {
+            return (content, [])
+        }
+        let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
+        let matches = regex.matches(in: content, options: [], range: nsRange)
+        guard !matches.isEmpty else { return (content, []) }
+
+        var extracted: [ToolCallRecord] = []
+        for (idx, m) in matches.enumerated() where m.numberOfRanges >= 2 {
+            guard let jsonRange = Range(m.range(at: 1), in: content) else { continue }
+            let rawJSON = String(content[jsonRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let data = rawJSON.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let fnName = (obj["name"] as? String) ?? ((obj["function"] as? [String: Any])?["name"] as? String),
+                  !fnName.isEmpty else {
+                continue
+            }
+            let rawArgsAny = obj["arguments"] ?? obj["parameters"] ?? (obj["function"] as? [String: Any])?["arguments"]
+            let argsJSON: String
+            if let str = rawArgsAny as? String {
+                argsJSON = str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : str
+            } else if let dict = rawArgsAny as? [String: Any],
+                      let d = try? JSONSerialization.data(withJSONObject: dict) {
+                argsJSON = String(decoding: d, as: UTF8.self)
+            } else {
+                argsJSON = "{}"
+            }
+            extracted.append(ToolCallRecord(
+                id: "xmlcall_\(idx)_\(UUID().uuidString.prefix(6))",
+                name: fnName,
+                argumentsJSON: argsJSON
+            ))
+        }
+        guard !extracted.isEmpty else { return (content, []) }
+        let cleaned = regex.stringByReplacingMatches(in: content, options: [], range: nsRange, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, extracted)
     }
 
     /// Ambil daftar model dari provider (GET /models).

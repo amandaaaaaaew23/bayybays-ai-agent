@@ -1,4 +1,26 @@
 import Foundation
+import os
+
+/// Logger sistem aman berbasis OSLogPrivacy.private (nol kebocoran PII/token ke Console publik).
+enum AppSecureLogger {
+    private static let logger = os.Logger(subsystem: "com.bayybays.mandyagent", category: "security")
+
+    static func info(_ event: String, detail: String = "") {
+        if detail.isEmpty {
+            logger.info("\(event, privacy: .public)")
+        } else {
+            logger.info("\(event, privacy: .public): \(detail, privacy: .private)")
+        }
+    }
+
+    static func warning(_ event: String, detail: String = "") {
+        if detail.isEmpty {
+            logger.warning("\(event, privacy: .public)")
+        } else {
+            logger.warning("\(event, privacy: .public): \(detail, privacy: .private)")
+        }
+    }
+}
 
 // MARK: - Privacy Sensitivity Gate & Secret Pattern Scanner
 
@@ -219,9 +241,21 @@ enum PrivacyGate {
         if text.range(of: #"\b\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, options: .regularExpression) != nil {
             hits.append("Telegram Bot Token")
         }
+        // JWT 3-segmen (eyJ...)
+        if text.range(of: #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, options: .regularExpression) != nil {
+            hits.append("JSON Web Token (JWT)")
+        }
+        // Header Authorization Bearer panjang (bukan 'unused')
+        if text.range(of: #"(?i)\bBearer\s+(?!unused\b)[A-Za-z0-9._\-]{20,}"#, options: .regularExpression) != nil {
+            hits.append("Bearer Auth Token")
+        }
         // EVM / Crypto 64-hex private key
         if text.range(of: #"\b0x[0-9a-fA-F]{64}\b"#, options: .regularExpression) != nil {
             hits.append("Wallet Hex Private Key (0x…)")
+        }
+        // Cookie sesi sensitif
+        if text.range(of: #"(?i)\b(sessionid|session_token|auth_token|cf_clearance|connect\.sid)\s*=\s*[^\s;]{12,}"#, options: .regularExpression) != nil {
+            hits.append("Cookie Sesi Login")
         }
         // Deteksi Seed Phrase 12 atau 24 kata BIP-39 berurutan
         if looksLikeSeedPhrase(text) {
@@ -305,19 +339,77 @@ enum PrivacyGate {
     static func redactLine(_ line: String) -> (text: String, hadSecret: Bool) {
         let detected = detectSecrets(in: line)
         guard !detected.isEmpty else { return (line, false) }
-        var out = line
-        out = out.replacingOccurrences(of: #"(sk-[A-Za-z0-9_-]{12,})"#, with: "[REDACTED_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"(ghp_[A-Za-z0-9]{16,})"#, with: "[REDACTED_GITHUB_PAT]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"(github_pat_[A-Za-z0-9_]{16,})"#, with: "[REDACTED_GITHUB_PAT]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"(AIzaSy[A-Za-z0-9_-]{20,})"#, with: "[REDACTED_GOOGLE_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"(gsk_[A-Za-z0-9]{16,})"#, with: "[REDACTED_GROQ_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"(ntn_[A-Za-z0-9]{16,})"#, with: "[REDACTED_NOTION_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\b0x[0-9a-fA-F]{64}\b"#, with: "[REDACTED_HEX_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\b\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, with: "[REDACTED_BOT_TOKEN]", options: .regularExpression)
+        let out = applySecretRegexRedactions(to: line)
         if looksLikeSeedPhrase(out) {
             return ("[DILEWATI: Baris terdeteksi sebagai Seed Phrase / Mnemonic]", true)
         }
         return (out, true)
+    }
+
+    /// Egress redaction gate deterministik sebelum output tool/DOM/file dikirim ke gateway model gratis publik.
+    static func redactForFreeGatewayEgress(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var out = applySecretRegexRedactions(to: text)
+        // Sensor pasangan Cookie / Set-Cookie & field password/secret JSON/form yang terbawa dari DOM atau HTTP
+        out = out.replacingOccurrences(
+            of: #"(?im)^(set-cookie|cookie)\s*:\s*[^\r\n]+"#,
+            with: "$1: [REDACTED_COOKIE]",
+            options: .regularExpression
+        )
+        out = out.replacingOccurrences(
+            of: #"(?i)("?(?:password|passwd|secret|client_secret|access_token|refresh_token|api_key|apikey|private_key)"?\s*[:=]\s*")([^"\r\n]{6,})(")"#,
+            with: "$1[REDACTED_SECRET]$3",
+            options: .regularExpression
+        )
+        if looksLikeSeedPhrase(out) {
+            let safeLines = out.components(separatedBy: .newlines).map { line -> String in
+                looksLikeSeedPhrase(line) ? "[REDACTED_SEED_PHRASE]" : line
+            }
+            out = safeLines.joined(separator: "\n")
+            if looksLikeSeedPhrase(out) {
+                return "[REDACTED: Konten mengandung pola Seed Phrase / Mnemonic Wallet dan ditahan dari gateway gratis]"
+            }
+        }
+        return out
+    }
+
+    /// Redactor wajib untuk ekspor log debug, payload, SSE, atau laporan aktivitas.
+    static func redactForDiagnosticExport(_ text: String) -> String {
+        var out = redactForFreeGatewayEgress(text)
+        out = out.replacingOccurrences(
+            of: #"(?im)^(authorization|x-api-key|x-goog-api-key)\s*:\s*[^\r\n]+"#,
+            with: "$1: [REDACTED_HEADER]",
+            options: .regularExpression
+        )
+        return out
+    }
+
+    private static func applySecretRegexRedactions(to input: String) -> String {
+        var out = input
+        // Blok PEM private key multi-baris
+        out = out.replacingOccurrences(
+            of: #"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+            with: "[REDACTED_PRIVATE_KEY_PEM]",
+            options: .regularExpression
+        )
+        out = out.replacingOccurrences(of: #"(sk-[A-Za-z0-9_-]{12,})"#, with: "[REDACTED_KEY]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(ghp_[A-Za-z0-9]{16,})"#, with: "[REDACTED_GITHUB_PAT]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(github_pat_[A-Za-z0-9_]{16,})"#, with: "[REDACTED_GITHUB_PAT]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(gho_[A-Za-z0-9]{16,})"#, with: "[REDACTED_GITHUB_TOKEN]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(AIzaSy[A-Za-z0-9_-]{20,})"#, with: "[REDACTED_GOOGLE_KEY]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(gsk_[A-Za-z0-9]{16,})"#, with: "[REDACTED_GROQ_KEY]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(ntn_[A-Za-z0-9]{16,})"#, with: "[REDACTED_NOTION_KEY]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(xoxb-[A-Za-z0-9-]{16,})"#, with: "[REDACTED_SLACK_TOKEN]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, with: "[REDACTED_JWT]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(?i)\bBearer\s+(?!unused\b)[A-Za-z0-9._\-]{20,}"#, with: "Bearer [REDACTED_TOKEN]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"\b0x[0-9a-fA-F]{64}\b"#, with: "[REDACTED_HEX_KEY]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"\b\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, with: "[REDACTED_BOT_TOKEN]", options: .regularExpression)
+        out = out.replacingOccurrences(
+            of: #"(?i)\b(sessionid|session_token|auth_token|cf_clearance|connect\.sid)\s*=\s*[^\s;\"']{10,}"#,
+            with: "$1=[REDACTED_COOKIE]",
+            options: .regularExpression
+        )
+        return out
     }
 }
 
@@ -329,9 +421,40 @@ enum MemoryManager {
         "atau", "juga", "saya", "aku", "kamu", "bisa", "ada", "tidak", "apa", "the", "and", "for", "with",
     ]
 
+    private static let tokenCacheLock = NSLock()
+    private static var tokenCache: [UUID: (updatedAt: Date, tokens: Set<String>)] = [:]
+
     static func tokenize(_ text: String) -> Set<String> {
         let parts = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         return Set(parts.filter { $0.count >= 2 && !stopWords.contains($0) })
+    }
+
+    static func cachedTokens(for item: MemoryItem) -> Set<String> {
+        tokenCacheLock.lock()
+        if let hit = tokenCache[item.id], hit.updatedAt == item.updatedAt {
+            tokenCacheLock.unlock()
+            return hit.tokens
+        }
+        tokenCacheLock.unlock()
+
+        let computed = tokenize(item.content)
+        tokenCacheLock.lock()
+        if tokenCache.count > 8_000 {
+            tokenCache.removeAll(keepingCapacity: true)
+        }
+        tokenCache[item.id] = (item.updatedAt, computed)
+        tokenCacheLock.unlock()
+        return computed
+    }
+
+    /// Panaskan indeks token memori di background thread agar cold start & pencarian instan.
+    nonisolated static func prewarmIndexInBackground(items: [MemoryItem]) {
+        guard !items.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for item in items {
+                _ = cachedTokens(for: item)
+            }
+        }
     }
 
     static func search(items: [MemoryItem], query: String, category: MemoryCategory? = nil) -> [MemoryItem] {
@@ -351,7 +474,7 @@ enum MemoryManager {
             if item.content.lowercased().contains(lowerQ) {
                 score += 6.0
             }
-            let itemTokens = tokenize(item.content)
+            let itemTokens = cachedTokens(for: item)
             let overlap = qTokens.intersection(itemTokens).count
             score += Double(overlap) * 2.0
             if item.category.label.lowercased().contains(lowerQ) {
@@ -428,7 +551,7 @@ enum MemoryManager {
         if item.pinned { s += 10.0 }
         if item.category == .preference { s += 4.0 }
         if !queryTokens.isEmpty {
-            let memTokens = tokenize(item.content)
+            let memTokens = cachedTokens(for: item)
             let hits = queryTokens.intersection(memTokens).count
             s += Double(hits) * 3.5
         }

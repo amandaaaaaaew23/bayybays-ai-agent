@@ -37,6 +37,9 @@ enum LocalTools {
         ToolSpec(name: "get_datetime", label: "Tanggal & waktu",
                  description: "Tanggal, jam, dan zona waktu perangkat saat ini.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
+        ToolSpec(name: "app_knowledge", label: "Panduan & fitur bays.Ai",
+                 description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|terminal|memory|backup|tools|all.",
+                 parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "calculator", label: "Kalkulator",
                  description: "Hitung ekspresi matematika. Mendukung + - * / % ^ kurung, sqrt, sin, cos, tan, log, ln, abs, pi, e.",
                  parametersJSON: #"{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}"#, isMutating: false),
@@ -59,8 +62,8 @@ enum LocalTools {
                  description: "Tulis/timpa file teks di workspace agent. path relatif dari workspace.",
                  parametersJSON: #"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#, isMutating: true),
         ToolSpec(name: "clipboard_read", label: "Baca clipboard",
-                 description: "Baca teks dari clipboard iPhone saat ini.",
-                 parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
+                 description: "Baca teks dari clipboard iPhone saat ini (meminta izin user bila konfirmasi mutasi aktif).",
+                 parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: true),
         ToolSpec(name: "clipboard_write", label: "Tulis clipboard",
                  description: "Salin teks ke clipboard iPhone.",
                  parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#, isMutating: true),
@@ -216,10 +219,19 @@ enum LocalTools {
         return false
     }
 
-    /// Validasi argumentsJSON harus berupa JSON object sah sebelum eksekusi tool.
+    /// Validasi argumentsJSON harus berupa JSON object sah sebelum eksekusi tool (tahan fence Markdown & "null").
     static func parseArguments(_ argumentsJSON: String) -> Result<[String: Any], Error> {
-        let trimmed = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw = trimmed.isEmpty ? "{}" : trimmed
+        var trimmed = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") {
+            if let firstNewline = trimmed.firstIndex(of: "\n") {
+                trimmed = String(trimmed[trimmed.index(after: firstNewline)...])
+            }
+            if trimmed.hasSuffix("```") {
+                trimmed = String(trimmed.dropLast(3))
+            }
+            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let raw = (trimmed.isEmpty || trimmed.lowercased() == "null") ? "{}" : trimmed
         do {
             guard let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
                 let err = NSError(domain: "tool", code: 10,
@@ -232,6 +244,66 @@ enum LocalTools {
         }
     }
 
+    /// Validasi parameter `required` & tipe dasar berdasarkan JSON Schema `ToolSpec` agar model bisa perbaiki mandiri bila kurang.
+    static func validateRequiredFields(args: [String: Any], spec: ToolSpec?) -> String? {
+        guard let spec,
+              let schemaData = spec.parametersJSON.data(using: .utf8),
+              let schema = try? JSONSerialization.jsonObject(with: schemaData) as? [String: Any] else {
+            return nil
+        }
+        if let requiredList = schema["required"] as? [String], !requiredList.isEmpty {
+            let missing = requiredList.filter { key in
+                guard let val = args[key] else { return true }
+                if val is NSNull { return true }
+                if let s = val as? String, s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+                return false
+            }
+            if !missing.isEmpty {
+                return "Error validasi skema tool '\(spec.name)': parameter wajib belum diisi (\(missing.joined(separator: ", "))). Skema: \(spec.parametersJSON)"
+            }
+        }
+        if let props = schema["properties"] as? [String: [String: Any]] {
+            for (key, propDef) in props {
+                guard let val = args[key], !(val is NSNull),
+                      let expectedType = (propDef["type"] as? String)?.lowercased() else { continue }
+                switch expectedType {
+                case "string":
+                    if !(val is String) && !(val is NSNumber) {
+                        return "Error validasi skema tool '\(spec.name)': parameter '\(key)' harus bertipe string."
+                    }
+                case "number", "integer":
+                    if !(val is NSNumber) && (val as? String).flatMap(Double.init) == nil {
+                        return "Error validasi skema tool '\(spec.name)': parameter '\(key)' harus bertipe angka (number)."
+                    }
+                case "boolean":
+                    if !(val is Bool) && !(val is NSNumber) {
+                        return "Error validasi skema tool '\(spec.name)': parameter '\(key)' harus bertipe boolean."
+                    }
+                case "object":
+                    if !(val is [String: Any]) && !(val is String) {
+                        return "Error validasi skema tool '\(spec.name)': parameter '\(key)' harus berupa objek JSON."
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Signature deterministik `(toolName, canonicalSortedJSON)` untuk circuit breaker anti-loop di AgentLoop.
+    static func canonicalCallSignature(name: String, argumentsJSON: String) -> String {
+        if case .success(let dict) = parseArguments(argumentsJSON),
+           let canonicalData = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+           let canonicalStr = String(data: canonicalData, encoding: .utf8) {
+            return "\(name.lowercased())::\(canonicalStr)"
+        }
+        let compact = argumentsJSON.components(separatedBy: .whitespacesAndNewlines).joined()
+        return "\(name.lowercased())::\(compact)"
+    }
+
     static func execute(name: String, argumentsJSON: String, context: ToolContext) async -> (String, Bool) {
         let args: [String: Any]
         switch parseArguments(argumentsJSON) {
@@ -239,6 +311,10 @@ enum LocalTools {
             args = parsed
         case .failure(let err):
             return ("Error: argumentsJSON tidak valid (\(err.localizedDescription)). Perbaiki format JSON argumen tool.", true)
+        }
+        if let builtInSpec = all.first(where: { $0.name == name }),
+           let schemaErr = validateRequiredFields(args: args, spec: builtInSpec) {
+            return (schemaErr, true)
         }
         func str(_ k: String) -> String { args[k] as? String ?? "" }
         do {
@@ -249,6 +325,8 @@ enum LocalTools {
                 f.locale = Locale(identifier: "id_ID")
                 f.dateFormat = "EEEE, d MMMM yyyy HH:mm:ss"
                 result = "\(f.string(from: Date())) (\(TimeZone.current.identifier), UTC\(TimeZone.current.secondsFromGMT() / 3600 >= 0 ? "+" : "")\(TimeZone.current.secondsFromGMT() / 3600))"
+            case "app_knowledge":
+                result = BaysAppKnowledgeBase.queryTopic(str("topic"))
             case "calculator":
                 result = try Calculator.evaluate(str("expression"))
             case "web_fetch":
@@ -339,6 +417,10 @@ enum LocalTools {
                 return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
             case "pc_list", "pc_status", "pc_exec", "pc_file", "pc_screenshot",
                  "vm_list", "vm_action", "vm_sandbox_exec", "gmail_pc":
+                let policy = PCCommandPolicyGate.evaluateAgentCall(toolName: name, argumentsJSON: argumentsJSON)
+                if !policy.allowed {
+                    return ("Diblokir Policy Gate: \(policy.blockReason ?? "Perintah melanggar kebijakan keamanan PC/VM.")", true)
+                }
                 guard let pcHandler = context.pcToolHandler else {
                     return ("Layanan PC belum terhubung.", true)
                 }

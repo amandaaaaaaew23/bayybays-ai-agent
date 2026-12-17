@@ -82,6 +82,7 @@ struct ChatThreadView: View {
     @State private var selectingTextItem: ShareText?
     @State private var isPinnedToBottom = true
     @State private var lastAutoScrollAt: Date = .distantPast
+    @State private var visibleTurnLimit: Int = 60
 
     private var currentChat: Chat { store.activeChat }
     private var theme: ThemeConfig { store.settings.theme }
@@ -171,12 +172,34 @@ struct ChatThreadView: View {
                     let viewportWidth = outerGeo.size.width
                     ScrollViewReader { proxy in
                         ScrollView {
+                            let allTurns = displayTurns
+                            let hiddenTurnCount = max(allTurns.count - visibleTurnLimit, 0)
+                            let visibleTurns = hiddenTurnCount > 0 ? Array(allTurns.suffix(visibleTurnLimit)) : allTurns
+
                             LazyVStack(alignment: .leading, spacing: threadSpacing) {
-                                if displayTurns.isEmpty && !isCurrentChatGenerating {
+                                if allTurns.isEmpty && !isCurrentChatGenerating {
                                     emptyState
                                 }
 
-                                ForEach(displayTurns) { turn in
+                                if hiddenTurnCount > 0 {
+                                    Button {
+                                        visibleTurnLimit += 60
+                                        store.hapticSelection()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.caption)
+                                            Text("Muat percakapan sebelumnya (\(hiddenTurnCount) giliran lebih lama)")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, minHeight: 38)
+                                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                ForEach(visibleTurns) { turn in
                                     switch turn {
                                     case .user(let message):
                                         UserMessageBubble(
@@ -215,12 +238,22 @@ struct ChatThreadView: View {
                                             }
                                         )
                                         .id(group.id)
+                                        .transaction { txn in
+                                            if streamingThisTurn {
+                                                txn.disablesAnimations = true
+                                                txn.animation = nil
+                                            }
+                                        }
                                     }
                                 }
 
                                 if isAwaitingFirstAssistantRecord {
                                     pendingTurnPlaceholder
                                         .id("pending-turn")
+                                        .transaction { txn in
+                                            txn.disablesAnimations = true
+                                            txn.animation = nil
+                                        }
                                 }
 
                                 Color.clear
@@ -258,47 +291,55 @@ struct ChatThreadView: View {
                         )
                         .onPreferenceChange(ChatBottomMaxYKey.self) { maxY in
                             guard maxY > 0 else { return }
-                            let nearBottom = maxY <= viewportHeight + 52
+                            let nearBottom = maxY <= viewportHeight + 36
                             if nearBottom && !isPinnedToBottom {
                                 isPinnedToBottom = true
-                            } else if maxY > viewportHeight + 120 && isPinnedToBottom && !isCurrentChatGenerating {
+                            } else if !isCurrentChatGenerating && maxY > viewportHeight + 140 && isPinnedToBottom {
                                 isPinnedToBottom = false
                             }
                         }
                         .onChange(of: currentChat.messages.last?.content) { _, _ in
                             throttledAutoScroll(proxy: proxy)
                         }
-                        .onChange(of: currentChat.messages.last?.reasoning) { _, _ in
-                            throttledAutoScroll(proxy: proxy)
-                        }
                         .onChange(of: currentChat.messages.last?.toolCalls.count) { _, _ in
-                            throttledAutoScroll(proxy: proxy)
+                            if currentChat.messages.last?.toolCalls.last?.name.hasPrefix("browser_") == true {
+                                throttledAutoScroll(proxy: proxy)
+                            }
                         }
                         .onChange(of: currentChat.messages.count) { oldCount, newCount in
                             if newCount > oldCount {
-                                if isCurrentChatGenerating {
+                                if currentChat.messages.last?.role == .user {
+                                    isPinnedToBottom = true
+                                    scrollToBottomInstantly(proxy: proxy)
+                                } else if isCurrentChatGenerating {
                                     throttledAutoScroll(proxy: proxy)
                                 } else {
                                     isPinnedToBottom = true
-                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                    scrollToBottomInstantly(proxy: proxy)
                                 }
                             }
                         }
+                        .onChange(of: isCurrentChatGenerating) { wasGenerating, nowGenerating in
+                            if wasGenerating && !nowGenerating && store.settings.autoScroll && isPinnedToBottom {
+                                scrollToBottomInstantly(proxy: proxy)
+                            }
+                        }
                         .onChange(of: store.selectedChatID) { _, _ in
+                            visibleTurnLimit = 60
                             isPinnedToBottom = true
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                            scrollToBottomInstantly(proxy: proxy)
                         }
                         .overlay(alignment: .bottomTrailing) {
                             if !isPinnedToBottom && !displayTurns.isEmpty {
                                 Button {
                                     isPinnedToBottom = true
                                     store.hapticSelection()
-                                    if theme.animationsEnabled {
+                                    if theme.animationsEnabled && !isCurrentChatGenerating {
                                         withAnimation(.easeOut(duration: 0.2)) {
                                             proxy.scrollTo("bottom", anchor: .bottom)
                                         }
                                     } else {
-                                        proxy.scrollTo("bottom", anchor: .bottom)
+                                        scrollToBottomInstantly(proxy: proxy)
                                     }
                                 } label: {
                                     Image(systemName: "chevron.down")
@@ -312,11 +353,9 @@ struct ChatThreadView: View {
                                 .buttonStyle(.plain)
                                 .padding(.trailing, 16)
                                 .padding(.bottom, 12)
-                                .transition(.scale(scale: 0.85).combined(with: .opacity))
                                 .accessibilityLabel("Lompat ke pesan paling bawah")
                             }
                         }
-                        .animation(.easeOut(duration: 0.18), value: isPinnedToBottom)
                     }
                 }
             }
@@ -358,7 +397,29 @@ struct ChatThreadView: View {
             }
 
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
+                    Button {
+                        KeyboardHelper.dismiss()
+                        store.showActivitySheet = true
+                        store.hapticSelection()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.primary)
+                            if store.isGenerating {
+                                Circle()
+                                    .fill(store.brandBlueColor)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+                        .frame(width: 34, height: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Buka Halaman Aktivitas")
+
                     Button {
                         store.openBrowser()
                     } label: {
@@ -440,19 +501,18 @@ struct ChatThreadView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        // 1. Konfirmasi Tool Mutasi + Target PC Banner
-        .alert("Izinkan eksekusi tool?", isPresented: Binding(
-            get: { store.pendingToolConfirmation != nil },
-            set: { if !$0 { store.resolveToolConfirmation(false) } }
-        )) {
-            Button("Tolak", role: .cancel) { store.resolveToolConfirmation(false) }
-            Button("Izinkan") { store.resolveToolConfirmation(true) }
-        } message: {
-            if let call = store.pendingToolConfirmation {
-                let targetPrefix = store.pendingToolTargetBanner.map { "[\($0)]\n\n" } ?? ""
-                let label = LocalTools.spec(call.name, settings: store.settings)?.label ?? call.name
-                Text("\(targetPrefix)\(label)\n\n\(String(call.argumentsJSON.prefix(380)))")
-            }
+        // 1. Sheet Konfirmasi Native Out-of-Band untuk Tool Mutasi & PC Ubuntu (Argumen Utuh + Dynamic Type Safe)
+        .sheet(item: Binding(
+            get: { store.pendingToolConfirmation },
+            set: { if $0 == nil { store.resolveToolConfirmation(false) } }
+        )) { call in
+            ToolConfirmationSheet(
+                call: call,
+                targetBanner: store.pendingToolTargetBanner,
+                onApprove: { store.resolveToolConfirmation(true) },
+                onDeny: { store.resolveToolConfirmation(false) }
+            )
+            .environment(store)
         }
         // 2. Pre-Flight API Key Kosong
         .alert("Model Ini Membutuhkan API Key", isPresented: Binding(
@@ -493,9 +553,18 @@ struct ChatThreadView: View {
     private func throttledAutoScroll(proxy: ScrollViewProxy) {
         guard store.settings.autoScroll, isPinnedToBottom else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastAutoScrollAt) >= 0.08 else { return }
+        guard now.timeIntervalSince(lastAutoScrollAt) >= 0.085 else { return }
         lastAutoScrollAt = now
-        proxy.scrollTo("bottom", anchor: .bottom)
+        scrollToBottomInstantly(proxy: proxy)
+    }
+
+    private func scrollToBottomInstantly(proxy: ScrollViewProxy) {
+        var txn = Transaction()
+        txn.disablesAnimations = true
+        txn.animation = nil
+        withTransaction(txn) {
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
     }
 
     // MARK: - Maksimal 1 Baris Banner Tipis di Atas Chat
@@ -589,6 +658,29 @@ struct ChatThreadView: View {
             .padding(.vertical, 5)
             .background(Color.orange.opacity(0.10))
             .overlay(alignment: .bottom) { Divider() }
+        } else if store.shouldShowSideloadH2Warning {
+            let daysLeft = store.daysUntilSideloadExpiry ?? 2
+            HStack(spacing: 8) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.orange)
+                Text(daysLeft <= 0
+                     ? "Sertifikat 7 hari AltStore perlu di-refresh hari ini"
+                     : "Sisa ~\(daysLeft) hari sertifikat AltStore · Refresh sebelum habis")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Sudah Refresh") {
+                    store.markSideloadRefreshedToday()
+                }
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(store.brandBlueColor)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 5)
+            .background(Color.orange.opacity(0.11))
+            .overlay(alignment: .bottom) { Divider() }
         } else if store.shouldShowFreePrivacyBanner {
             HStack(spacing: 6) {
                 Image(systemName: "info.circle")
@@ -625,29 +717,39 @@ struct ChatThreadView: View {
         }
     }
 
-    // MARK: - Placeholder Giliran Baru (Menyatu Tanpa Pill Terpisah)
+    // MARK: - Placeholder Giliran Baru (Identik dengan AssistantTurnView — Nol Pergeseran)
 
     private var pendingTurnPlaceholder: some View {
         let mutedCol: Color = theme.useCustomColors ? ColorHex.color(theme.mutedTextHex) : .secondary
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if let customImg = PersistenceStore.loadMediaImage(fileName: theme.customAvatarImageFileName) {
-                    Image(uiImage: customImg)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 22, height: 22)
-                        .clipShape(Circle())
-                } else {
-                    Text(store.displayEmoji(for: currentChat))
-                        .font(.system(size: 12))
-                        .frame(width: 22, height: 22)
-                        .background(Color.primary.opacity(0.08), in: Circle())
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                store.showActivitySheet = true
+                store.hapticSelection()
+            } label: {
+                HStack(spacing: 8) {
+                    if let customImg = PersistenceStore.loadMediaImage(fileName: theme.customAvatarImageFileName) {
+                        Image(uiImage: customImg)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 22, height: 22)
+                            .clipShape(Circle())
+                    } else {
+                        Text(store.displayEmoji(for: currentChat))
+                            .font(.system(size: 12))
+                            .frame(width: 22, height: 22)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    Text(store.displayPersonaName(for: currentChat))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                 }
-                Text(store.displayPersonaName(for: currentChat))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
             }
-            InlineWritingIndicator(label: "Menulis…", mutedColor: mutedCol)
+            .buttonStyle(.plain)
+
+            CalmWorkingIndicatorView(mutedColor: mutedCol) {
+                store.showActivitySheet = true
+                store.hapticSelection()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -732,6 +834,11 @@ struct ChatThreadView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button {
+                store.showActivitySheet = true
+            } label: {
+                Label("Aktivitas & Profil Persona", systemImage: "waveform.path.ecg")
+            }
             Button {
                 store.showModelSelectorSheet = true
             } label: {
@@ -858,8 +965,8 @@ private struct UserMessageBubble: View {
     }
 
     var body: some View {
-        let imageAttachments = message.attachments.filter { $0.kind == "image" && $0.imageBase64 != nil }
-        let fileAttachments = message.attachments.filter { $0.kind != "image" || $0.imageBase64 == nil }
+        let imageAttachments = message.attachments.filter(\.hasImagePayload)
+        let fileAttachments = message.attachments.filter { !$0.hasImagePayload }
         let maxBubbleWidth = max(containerWidth * CGFloat(theme.bubbleMaxWidthPercent / 100.0) - 32, 180)
         let userTextCol: Color? = theme.useCustomColors
             ? ColorHex.readableTextColor(on: theme.userBubbleHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
@@ -871,15 +978,14 @@ private struct UserMessageBubble: View {
                 if !imageAttachments.isEmpty {
                     VStack(alignment: .trailing, spacing: 6) {
                         ForEach(imageAttachments) { att in
-                            if let b64 = att.imageBase64 {
-                                Base64ImageView(
-                                    id: att.id,
-                                    base64: b64,
-                                    squareSize: nil,
-                                    maxBubbleDimension: 200,
-                                    cornerRadius: CGFloat(theme.bubbleCornerRadius)
-                                )
-                            }
+                            Base64ImageView(
+                                id: att.id,
+                                mediaFileName: att.mediaFileName,
+                                base64: att.imageBase64,
+                                squareSize: nil,
+                                maxBubbleDimension: 200,
+                                cornerRadius: CGFloat(theme.bubbleCornerRadius)
+                            )
                         }
                     }
                 }
@@ -957,7 +1063,7 @@ private struct UserMessageBubble: View {
     }
 }
 
-// MARK: - Satu Giliran Jawaban Asisten (Persona 1x, Penalaran Kecil, Tool Gabung, Card Browser Muse, Full-Width Clean)
+// MARK: - Satu Giliran Jawaban Asisten (Clean Total Ala Muse: Hanya Persona, Card Browser, Jawaban Akhir & Action Bar)
 
 private struct AssistantTurnView: View {
     let turn: AssistantTurnGroup
@@ -970,9 +1076,6 @@ private struct AssistantTurnView: View {
     @Environment(AppStore.self) private var store
     @Environment(SpeechService.self) private var speech
 
-    @State private var manualReasoningExpanded: Bool? = nil
-    @State private var toolsGroupExpanded = false
-    @State private var expandedToolIDs: Set<String> = []
     @State private var showCopiedCheck = false
 
     private var theme: ThemeConfig { store.settings.theme }
@@ -984,13 +1087,6 @@ private struct AssistantTurnView: View {
 
     private var isSpeakingThisTurn: Bool {
         speech.isSpeaking && speech.speakingMessageID == turn.lastMessage.id
-    }
-
-    private var isReasoningExpanded: Bool {
-        if let manual = manualReasoningExpanded {
-            return manual
-        }
-        return false
     }
 
     private var shouldShowBrowserCard: Bool {
@@ -1010,24 +1106,32 @@ private struct AssistantTurnView: View {
         let fullText = turn.combinedContent
 
         VStack(alignment: .leading, spacing: 10) {
-            // 1. Nama + Avatar Persona tampil SEKALI per giliran jawaban
+            // 1. Nama + Avatar Persona tampil SEKALI per giliran jawaban (tap buka Aktivitas)
             HStack(spacing: 8) {
-                if let customImg = PersistenceStore.loadMediaImage(fileName: theme.customAvatarImageFileName) {
-                    Image(uiImage: customImg)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 22, height: 22)
-                        .clipShape(Circle())
-                } else {
-                    Text(store.displayEmoji(for: currentChat))
-                        .font(.system(size: 12))
-                        .frame(width: 22, height: 22)
-                        .background(Color.primary.opacity(0.08), in: Circle())
-                }
+                Button {
+                    store.showActivitySheet = true
+                    store.hapticSelection()
+                } label: {
+                    HStack(spacing: 8) {
+                        if let customImg = PersistenceStore.loadMediaImage(fileName: theme.customAvatarImageFileName) {
+                            Image(uiImage: customImg)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 22, height: 22)
+                                .clipShape(Circle())
+                        } else {
+                            Text(store.displayEmoji(for: currentChat))
+                                .font(.system(size: 12))
+                                .frame(width: 22, height: 22)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                        }
 
-                Text(store.displayPersonaName(for: currentChat))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                        Text(store.displayPersonaName(for: currentChat))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
 
                 if turn.usedMemoryCount > 0 {
                     Button {
@@ -1053,52 +1157,7 @@ private struct AssistantTurnView: View {
                 }
             }
 
-            // 2. Penalaran: teks kecil abu "Penalaran" bisa dibuka, BUKAN bar selebar layar
-            if !turn.combinedReasoning.isEmpty {
-                let thinkingNow = isStreaming && fullText.isEmpty && !turn.allToolCalls.contains(where: { $0.status == "running" })
-                VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            manualReasoningExpanded = !isReasoningExpanded
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(turn.modelUsed?.contains("Tim Agent") == true
-                                 ? "Rincian Sub-Agent"
-                                 : (thinkingNow ? "Bernalar…" : "Penalaran"))
-                                .font(.caption.weight(.medium))
-                            Image(systemName: isReasoningExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .foregroundStyle(mutedCol)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if isReasoningExpanded {
-                        HStack(alignment: .top, spacing: 10) {
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(Color.primary.opacity(0.16))
-                                .frame(width: 2)
-                            Text(turn.combinedReasoning)
-                                .font(.caption)
-                                .foregroundStyle(mutedCol)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.leading, 2)
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-
-            // 3. Tool calls digabung satu baris ringkas kecil yang bisa dibuka
-            if !turn.allToolCalls.isEmpty {
-                compactMergedToolsRow(calls: turn.allToolCalls, mutedCol: mutedCol)
-            }
-
-            // 4. Card Browser seperti Muse langsung di dalam chat
+            // 2. Card Browser seperti Muse tetap tampil langsung di dalam chat
             if shouldShowBrowserCard {
                 BrowserChatCardView(
                     browserCalls: turn.browserToolCalls,
@@ -1107,36 +1166,52 @@ private struct AssistantTurnView: View {
                 )
             }
 
-            // 5. Progres Tim Agent paralel bila aktif
-            if !store.teamProgress.isEmpty && isStreaming && isLastAssistant {
-                teamAgentProgressInlineCard(mutedCol: mutedCol)
-            }
-
-            // 6. Teks Jawaban Asisten full-width bersih + indikator menulis kecil menyatu
+            // 3. Teks Jawaban Akhir bersih, atau indikator halus satu baris "Bekerja…" saat agent bekerja
             if !fullText.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    MarkdownView(text: fullText, fontScale: store.settings.fontScale, overrideTextColor: asstTextCol)
-                        .padding(isCardBubble ? 12 : 0)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            isCardBubble
-                                ? (theme.useCustomColors ? ColorHex.color(theme.assistantBubbleHex) : Color(uiColor: .secondarySystemGroupedBackground))
-                                : Color.clear,
-                            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        )
-
-                    if isStreaming {
-                        InlineWritingIndicator(label: nil, mutedColor: mutedCol)
-                    }
-                }
-            } else if isStreaming {
-                InlineWritingIndicator(
-                    label: inlineStreamingShortStatus,
-                    mutedColor: mutedCol
+                MarkdownView(
+                    text: fullText,
+                    fontScale: store.settings.fontScale,
+                    overrideTextColor: asstTextCol,
+                    isStreaming: isStreaming
                 )
+                .padding(isCardBubble ? 12 : 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    isCardBubble
+                        ? (theme.useCustomColors ? ColorHex.color(theme.assistantBubbleHex) : Color(uiColor: .secondarySystemGroupedBackground))
+                        : Color.clear,
+                    in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+                )
+            } else if isStreaming {
+                CalmWorkingIndicatorView(mutedColor: mutedCol) {
+                    store.showActivitySheet = true
+                    store.hapticSelection()
+                }
+            } else if !shouldShowBrowserCard {
+                if turn.isCancelled {
+                    Text("_(dihentikan)_")
+                        .font(.caption)
+                        .foregroundStyle(mutedCol)
+                } else if !turn.allToolCalls.isEmpty || !turn.combinedReasoning.isEmpty {
+                    Button {
+                        store.showActivitySheet = true
+                        store.hapticSelection()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.caption2)
+                            Text("Selesai · Lihat detail di Aktivitas")
+                                .font(.caption)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(mutedCol)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
-            // 7. Tombol Lanjutkan & Ulangi saat generasi dihentikan user
+            // 4. Tombol Lanjutkan & Ulangi saat generasi dihentikan user
             if turn.isCancelled && isLastAssistant && !isStreaming {
                 HStack(spacing: 8) {
                     Button {
@@ -1161,7 +1236,7 @@ private struct AssistantTurnView: View {
                 .padding(.top, 2)
             }
 
-            // 8. Action Bar bawah jawaban (bebas teks kepotong dengan ViewThatFits)
+            // 5. Action Bar bawah jawaban (bebas teks kepotong dengan ViewThatFits)
             if theme.showActionBar && !isStreaming && !fullText.isEmpty {
                 assistantActionBar(fullText: fullText, mutedCol: mutedCol)
             }
@@ -1193,6 +1268,13 @@ private struct AssistantTurnView: View {
                     Label("Bagikan", systemImage: "square.and.arrow.up")
                 }
             }
+            if !turn.allToolCalls.isEmpty || !turn.combinedReasoning.isEmpty {
+                Button {
+                    store.showActivitySheet = true
+                } label: {
+                    Label("Lihat Aktivitas & Penalaran", systemImage: "waveform.path.ecg")
+                }
+            }
             Divider()
             Button(role: .destructive) {
                 store.deleteMessages(chatID: chatID, messageIDs: turn.messageIDs)
@@ -1200,139 +1282,6 @@ private struct AssistantTurnView: View {
                 Label("Hapus Pesan", systemImage: "trash")
             }
         }
-    }
-
-    private var inlineStreamingShortStatus: String {
-        if let status = store.toolStatus, !status.isEmpty {
-            return status
-        }
-        if !turn.combinedReasoning.isEmpty {
-            return "Menyusun jawaban…"
-        }
-        return "Menulis…"
-    }
-
-    // MARK: - Satu Baris Ringkas Gabungan Tool Calls
-
-    private func compactMergedToolsRow(calls: [ToolCallRecord], mutedCol: Color) -> some View {
-        let running = calls.last(where: { $0.status == "running" || $0.status == "pending" })
-        let hasError = calls.contains(where: \.isError)
-        let summaryText = mergedToolSummaryLabel(calls: calls, running: running)
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                guard theme.showToolPillDetail else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    toolsGroupExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    if running != nil {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: hasError ? "exclamationmark.circle" : "checkmark.circle")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(hasError ? .orange : mutedCol)
-                    }
-
-                    Text(summaryText)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(mutedCol)
-                        .lineLimit(1)
-
-                    if theme.showToolPillDetail {
-                        Image(systemName: toolsGroupExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(mutedCol)
-                    }
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if toolsGroupExpanded && theme.showToolPillDetail {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(calls) { call in
-                        let spec = LocalTools.spec(call.name, settings: store.settings)
-                        let detailOpen = expandedToolIDs.contains(call.id)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button {
-                                if detailOpen {
-                                    expandedToolIDs.remove(call.id)
-                                } else {
-                                    expandedToolIDs.insert(call.id)
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(call.status == "running" ? store.brandBlueColor : (call.isError ? .orange : .green))
-                                        .frame(width: 5.5, height: 5.5)
-                                    Text(spec?.label ?? call.name)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(call.status == "running" ? "berjalan…" : (call.status == "denied" ? "ditolak" : "selesai"))
-                                        .font(.caption2)
-                                        .foregroundStyle(mutedCol)
-                                    Spacer()
-                                    Image(systemName: detailOpen ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 8, weight: .semibold))
-                                        .foregroundStyle(mutedCol)
-                                }
-                            }
-                            .buttonStyle(.plain)
-
-                            if detailOpen {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(call.argumentsJSON)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(mutedCol)
-                                        .textSelection(.enabled)
-                                    if let res = call.result, !res.isEmpty {
-                                        Text(String(res.prefix(1600)))
-                                            .font(.caption2)
-                                            .foregroundStyle(mutedCol)
-                                            .lineLimit(10)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                                .padding(8)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            }
-                        }
-                    }
-                }
-                .padding(10)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-            }
-        }
-    }
-
-    private func mergedToolSummaryLabel(calls: [ToolCallRecord], running: ToolCallRecord?) -> String {
-        let count = calls.count
-        let allBrowser = calls.allSatisfy { $0.name.hasPrefix("browser_") }
-
-        if let run = running {
-            let label = LocalTools.spec(run.name, settings: store.settings)?.label ?? run.name
-            if count > 1 {
-                let doneCount = calls.filter { $0.status == "done" }.count
-                return "\(label)… (\(min(doneCount + 1, count))/\(count))"
-            }
-            return "\(label)…"
-        }
-
-        if allBrowser {
-            return count == 1 ? "1 langkah browser selesai" : "\(count) langkah browser selesai"
-        }
-        if count == 1 {
-            let single = calls[0]
-            let label = LocalTools.spec(single.name, settings: store.settings)?.label ?? single.name
-            if single.status == "denied" { return "\(label) ditolak" }
-            return "\(label) selesai"
-        }
-        return "\(count) langkah tool selesai"
     }
 
     // MARK: - Action Bar & Helpers
@@ -1430,29 +1379,6 @@ private struct AssistantTurnView: View {
         return "\(stripped) · ~\(max(charCount / 4, 1)) tok"
     }
 
-    private func teamAgentProgressInlineCard(mutedCol: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Tim Agent Paralel")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-            ForEach(store.teamProgress) { item in
-                HStack(spacing: 8) {
-                    Text(item.role.emoji)
-                        .font(.caption)
-                    Text(item.role.label)
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Text(item.stepInfo)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(item.status == "done" ? .green : (item.status == "error" ? .red : mutedCol))
-                }
-            }
-        }
-        .padding(11)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-    }
-
     private func actionIconButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
@@ -1488,33 +1414,43 @@ private struct AssistantTurnView: View {
     }
 }
 
-// MARK: - Indikator Menulis Kecil Menyatu di Jawaban (Bukan Pill Terpisah)
+// MARK: - Indikator Satu Baris Halus "Bekerja…" (Tinggi Kaku, Bebas repeatForever Bocor)
 
-private struct InlineWritingIndicator: View {
-    let label: String?
+private struct CalmWorkingIndicatorView: View {
     let mutedColor: Color
+    var onTap: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(Color.primary.opacity(pulse ? 0.85 : 0.28))
-                .frame(width: 6, height: 6)
-            if let label, !label.isEmpty {
-                Text(label)
-                    .font(.caption)
+        Button {
+            onTap?()
+        } label: {
+            HStack(spacing: 7) {
+                if reduceMotion {
+                    Circle()
+                        .fill(Color.primary.opacity(0.55))
+                        .frame(width: 6, height: 6)
+                } else {
+                    TimelineView(.animation(minimumInterval: 0.10)) { timeline in
+                        let t = timeline.date.timeIntervalSinceReferenceDate
+                        let alpha = 0.30 + 0.55 * (0.5 + 0.5 * sin(t * 3.4))
+                        Circle()
+                            .fill(Color.primary.opacity(alpha))
+                            .frame(width: 6, height: 6)
+                    }
+                    .frame(width: 6, height: 6)
+                }
+
+                Text("Bekerja…")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(mutedColor)
                     .lineLimit(1)
             }
+            .frame(height: 20, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 2)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Agent sedang bekerja. Ketuk untuk membuka halaman Aktivitas")
     }
 }
 
@@ -1707,33 +1643,31 @@ struct BrowserChatCardView: View {
                 .buttonStyle(.plain)
             }
 
-            // Baris bawah: Status langkah + Tombol Lihat Tab & Ambil Alih
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    if info.isRunning {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Circle()
-                            .fill(info.isTakeover ? Color.orange : (info.hasError ? Color.orange : Color.green))
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(info.statusText)
-                        .font(.caption)
-                        .foregroundStyle(info.isTakeover ? .orange : .secondary)
-                        .lineLimit(1)
+            // Baris bawah: Status langkah + Tombol Lihat Tab & Ambil Alih (Adaptif Dynamic Type AX3)
+            let statusIndicator = HStack(spacing: 6) {
+                if info.isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Circle()
+                        .fill(info.isTakeover ? Color.orange : (info.hasError ? Color.orange : Color.green))
+                        .frame(width: 6, height: 6)
                 }
+                Text(info.statusText)
+                    .font(.caption)
+                    .foregroundStyle(info.isTakeover ? .orange : .secondary)
+                    .lineLimit(2)
+            }
 
-                Spacer(minLength: 4)
-
+            let cardActionButtons = HStack(spacing: 8) {
                 Button {
                     openCardTab(url: info.url)
                 } label: {
                     Text("Lihat Tab")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
                         .background(Color.primary.opacity(0.09), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -1745,8 +1679,8 @@ struct BrowserChatCardView: View {
                         Text("Serahkan")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
                             .background(Color.orange, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1761,14 +1695,26 @@ struct BrowserChatCardView: View {
                         Text("Ambil Alih")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(info.isRunning ? .white : store.accentForegroundColor)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
                             .background(
                                 info.isRunning ? store.brandBlueColor : store.accentColor,
                                 in: Capsule()
                             )
                     }
                     .buttonStyle(.plain)
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    statusIndicator
+                    Spacer(minLength: 4)
+                    cardActionButtons
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    statusIndicator
+                    cardActionButtons
                 }
             }
         }
@@ -1838,6 +1784,16 @@ struct ChatModeOptionsSheet: View {
         NavigationStack {
             List {
                 Section("Aksi Cepat") {
+                    Button {
+                        dismiss()
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 280_000_000)
+                            store.showActivitySheet = true
+                        }
+                    } label: {
+                        Label("Aktivitas & Log Agent (\(store.activityItems.count))", systemImage: "waveform.path.ecg")
+                    }
+
                     Button {
                         dismiss()
                         Task { @MainActor in
@@ -1973,4 +1929,148 @@ struct ShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Sheet Persetujuan Native Out-of-Band untuk Tool Mutasi & PC Ubuntu (Argumen Lengkap + Dynamic Type Safe)
+
+struct ToolConfirmationSheet: View {
+    let call: ToolCallRecord
+    let targetBanner: String?
+    var onApprove: () -> Void
+    var onDeny: () -> Void
+
+    @Environment(AppStore.self) private var store
+
+    private var isRemotePCTool: Bool {
+        call.name.hasPrefix("pc_") || call.name.hasPrefix("vm_") || call.name == "gmail_pc"
+    }
+
+    private var detectedRiskWarning: String? {
+        let policy = PCCommandPolicyGate.evaluateAgentCall(toolName: call.name, argumentsJSON: call.argumentsJSON)
+        if let blockReason = policy.blockReason {
+            return "Diblokir Policy Gate: \(blockReason)"
+        }
+        if !policy.riskWarnings.isEmpty {
+            return "Perhatian Keamanan:\n• " + policy.riskWarnings.joined(separator: "\n• ")
+        }
+        let lower = call.argumentsJSON.lowercased()
+        let highRiskTokens = ["rm ", "rm\t", "sudo ", "mkfs", "dd ", ".ssh", "curl ", "wget ", "| sh", "| bash", "delete", "chmod "]
+        let matched = highRiskTokens.filter { lower.contains($0) }
+        guard !matched.isEmpty else { return nil }
+        return "Perhatian: argumen mengandung kata kunci sensitif/destruktif (\(matched.joined(separator: ", "))). Periksa argumen mentah di bawah dengan teliti sebelum menyetujui."
+    }
+
+    private var formattedArguments: String {
+        let trimmed = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let str = String(data: pretty, encoding: .utf8) else {
+            return trimmed.isEmpty ? "{}" : trimmed
+        }
+        return str
+    }
+
+    var body: some View {
+        let spec = LocalTools.spec(call.name, settings: store.settings)
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: isRemotePCTool ? "desktopcomputer.trianglebadge.exclamationmark" : "exclamationmark.shield.fill")
+                        .font(.title2)
+                        .foregroundStyle(isRemotePCTool ? .red : .orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(spec?.label ?? call.name)
+                            .font(.headline)
+                            .lineLimit(nil)
+                        Text("Tool: \(call.name)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let banner = targetBanner {
+                    Text(banner)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isRemotePCTool ? .red : .orange)
+                        .lineLimit(nil)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background((isRemotePCTool ? Color.red : Color.orange).opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let warn = detectedRiskWarning {
+                    Text(warn)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .lineLimit(nil)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                Text("Argumen Mentah Lengkap (\(formattedArguments.count) karakter)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ScrollView {
+                    Text(formattedArguments)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        denyButton
+                        approveButton
+                    }
+                    VStack(spacing: 10) {
+                        approveButton
+                        denyButton
+                    }
+                }
+
+                if isRemotePCTool {
+                    Button(role: .destructive) {
+                        store.triggerPCEmergencyKillSwitch()
+                    } label: {
+                        Label("Kill-Switch Darurat: Putus PTY & Kunci Semua Tool PC", systemImage: "xmark.octagon.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(18)
+            .navigationTitle("Konfirmasi Izin Tool")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled()
+    }
+
+    private var denyButton: some View {
+        Button(role: .cancel, action: onDeny) {
+            Text("Tolak")
+                .fontWeight(.semibold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var approveButton: some View {
+        Button(action: onApprove) {
+            Text("Setujui & Jalankan")
+                .fontWeight(.bold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(isRemotePCTool ? .orange : store.prominentTint)
+    }
 }

@@ -289,6 +289,13 @@ struct BrowserUserscript: Identifiable, Codable, Equatable {
         isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
     }
 
+    var hasGlobalWildcardMatch: Bool {
+        matches.contains { raw in
+            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return p == "*" || p == "*://*/*" || p == "<all_urls>" || p == "http*://*/*" || p == "https://*/*" || p == "http://*/*"
+        }
+    }
+
     func matchesURL(_ url: URL) -> Bool {
         let full = url.absoluteString.lowercased()
         let host = (url.host ?? "").lowercased()
@@ -746,4 +753,109 @@ struct ToastNotice: Identifiable, Equatable {
     var icon: String = "checkmark.circle.fill"
     var isError: Bool = false
     var canUndo: Bool = false
+}
+
+// MARK: - 6. Model Log Aktivitas Persisten (Halaman Aktivitas Ala Muse)
+
+enum AgentActivityKind: String, Codable, CaseIterable, Identifiable {
+    case reasoning = "reasoning"
+    case tool = "tool"
+    case browser = "browser"
+    case terminal = "terminal"
+    case pcVM = "pc_vm"
+    case jobs = "jobs"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .reasoning: return "Penalaran"
+        case .tool: return "Tool"
+        case .browser: return "Browser"
+        case .terminal: return "Terminal"
+        case .pcVM: return "PC & VM"
+        case .jobs: return "Jobs"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .reasoning: return "brain"
+        case .tool: return "wrench.and.screwdriver"
+        case .browser: return "globe"
+        case .terminal: return "terminal"
+        case .pcVM: return "desktopcomputer"
+        case .jobs: return "clock.badge.checkmark"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .reasoning: return ColorHex.color("#0A84FF")
+        case .tool: return .teal
+        case .browser: return ColorHex.color("#0A84FF")
+        case .terminal: return .green
+        case .pcVM: return .indigo
+        case .jobs: return .orange
+        }
+    }
+}
+
+struct AgentActivityItem: Identifiable, Codable, Equatable {
+    var id: String
+    var kind: AgentActivityKind
+    var title: String
+    var summary: String
+    var detailText: String
+    var argumentsText: String
+    var timestamp: Date
+    var status: String              // running | done | error | denied
+    var chatID: UUID?
+    var chatTitle: String
+    var modelName: String
+    var durationMs: Int?
+
+    init(
+        id: String = UUID().uuidString,
+        kind: AgentActivityKind,
+        title: String,
+        summary: String,
+        detailText: String,
+        argumentsText: String = "",
+        timestamp: Date = Date(),
+        status: String = "done",
+        chatID: UUID? = nil,
+        chatTitle: String = "",
+        modelName: String = "",
+        durationMs: Int? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.summary = summary
+        self.detailText = detailText
+        self.argumentsText = argumentsText
+        self.timestamp = timestamp
+        self.status = status
+        self.chatID = chatID
+        self.chatTitle = chatTitle
+        self.modelName = modelName
+        self.durationMs = durationMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        kind = try c.decodeIfPresent(AgentActivityKind.self, forKey: .kind) ?? .tool
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Aktivitas"
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        detailText = try c.decodeIfPresent(String.self, forKey: .detailText) ?? ""
+        argumentsText = try c.decodeIfPresent(String.self, forKey: .argumentsText) ?? ""
+        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "done"
+        chatID = try c.decodeIfPresent(UUID.self, forKey: .chatID)
+        chatTitle = try c.decodeIfPresent(String.self, forKey: .chatTitle) ?? ""
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+    }
 }

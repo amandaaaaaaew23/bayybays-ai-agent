@@ -103,6 +103,11 @@ struct ComposerView: View {
                     Divider()
 
                     Button {
+                        store.showActivitySheet = true
+                    } label: {
+                        Label("Aktivitas & Penalaran", systemImage: "waveform.path.ecg")
+                    }
+                    Button {
                         store.showChatModeSheet = true
                     } label: {
                         Label("Mode, Persona & Skills…", systemImage: "slider.horizontal.3")
@@ -378,9 +383,16 @@ struct ComposerView: View {
 
     @ViewBuilder
     private func attachmentPreview(_ att: Attachment) -> some View {
-        if att.kind == "image", let b64 = att.imageBase64 {
+        if att.hasImagePayload {
             ZStack(alignment: .topTrailing) {
-                Base64ImageView(id: att.id, base64: b64, squareSize: 56, maxBubbleDimension: nil, cornerRadius: 12)
+                Base64ImageView(
+                    id: att.id,
+                    mediaFileName: att.mediaFileName,
+                    base64: att.imageBase64,
+                    squareSize: 56,
+                    maxBubbleDimension: nil,
+                    cornerRadius: 12
+                )
                 Button {
                     attachments.removeAll { $0.id == att.id }
                 } label: {
@@ -454,37 +466,47 @@ struct ComposerView: View {
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            if let b64 = await Self.resizeAndEncodeDataInBackground(data, maxDimension: 1568) {
-                attachments.append(Attachment(kind: "image",
-                                              fileName: "foto-\(attachments.count + 1).jpg",
-                                              imageBase64: b64))
+            if let jpegData = await Self.resizeToJPEGDataInBackground(data, maxDimension: 1568) {
+                let saved = PersistenceStore.saveChatAttachmentImage(jpegData)
+                attachments.append(Attachment(
+                    kind: "image",
+                    fileName: "foto-\(attachments.count + 1).jpg",
+                    mediaFileName: saved.fileName,
+                    pixelWidth: saved.width > 0 ? saved.width : nil,
+                    pixelHeight: saved.height > 0 ? saved.height : nil
+                ))
             }
         }
         photoItems = []
     }
 
     private func appendUIImage(_ image: UIImage, prefix: String) async {
-        if let b64 = await Self.resizeAndEncodeImageInBackground(image, maxDimension: 1568) {
-            attachments.append(Attachment(kind: "image",
-                                          fileName: "\(prefix)-\(attachments.count + 1).jpg",
-                                          imageBase64: b64))
+        if let jpegData = await Self.resizeImageToJPEGDataInBackground(image, maxDimension: 1568) {
+            let saved = PersistenceStore.saveChatAttachmentImage(jpegData)
+            attachments.append(Attachment(
+                kind: "image",
+                fileName: "\(prefix)-\(attachments.count + 1).jpg",
+                mediaFileName: saved.fileName,
+                pixelWidth: saved.width > 0 ? saved.width : nil,
+                pixelHeight: saved.height > 0 ? saved.height : nil
+            ))
         }
     }
 
-    nonisolated private static func resizeAndEncodeDataInBackground(_ data: Data, maxDimension: CGFloat) async -> String? {
+    nonisolated private static func resizeToJPEGDataInBackground(_ data: Data, maxDimension: CGFloat) async -> Data? {
         await Task.detached(priority: .userInitiated) {
             guard let image = UIImage(data: data) else { return nil }
-            return Self.encodeResizedSync(image, maxDimension: maxDimension)
+            return Self.encodeResizedJPEGSync(image, maxDimension: maxDimension)
         }.value
     }
 
-    nonisolated private static func resizeAndEncodeImageInBackground(_ image: UIImage, maxDimension: CGFloat) async -> String? {
+    nonisolated private static func resizeImageToJPEGDataInBackground(_ image: UIImage, maxDimension: CGFloat) async -> Data? {
         await Task.detached(priority: .userInitiated) {
-            Self.encodeResizedSync(image, maxDimension: maxDimension)
+            Self.encodeResizedJPEGSync(image, maxDimension: maxDimension)
         }.value
     }
 
-    nonisolated private static func encodeResizedSync(_ image: UIImage, maxDimension: CGFloat) -> String? {
+    nonisolated private static func encodeResizedJPEGSync(_ image: UIImage, maxDimension: CGFloat) -> Data? {
         let size = image.size
         let longest = max(size.width, size.height)
         let finalImage: UIImage
@@ -500,7 +522,7 @@ struct ComposerView: View {
         } else {
             finalImage = image
         }
-        return finalImage.jpegData(compressionQuality: 0.72)?.base64EncodedString()
+        return finalImage.jpegData(compressionQuality: 0.74)
     }
 
     private func loadFiles(_ urls: [URL]) {
@@ -515,16 +537,18 @@ struct ComposerView: View {
     }
 }
 
-/// Komponen thumbnail foto nyata dari base64 (dipakai di Composer 56x56 dan Bubble User ~200pt).
+/// Komponen thumbnail foto nyata dari file Media/<sha256>.jpg atau fallback base64 via ImageThumbnailCache (NSCache 45 MB + ImageIO).
 struct Base64ImageView: View {
     let id: UUID
-    let base64: String
+    var mediaFileName: String? = nil
+    var base64: String? = nil
     let squareSize: CGFloat?
     let maxBubbleDimension: CGFloat?
     let cornerRadius: CGFloat
     @State private var uiImage: UIImage?
 
     var body: some View {
+        let targetPts = squareSize ?? (maxBubbleDimension ?? 200)
         Group {
             if let uiImage {
                 if let side = squareSize {
@@ -559,10 +583,11 @@ struct Base64ImageView: View {
         }
         .task(id: id) {
             if uiImage == nil {
-                let raw = base64
+                let mRef = mediaFileName
+                let rawB64 = base64
+                let maxPx = Int(targetPts * 2.5)
                 let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
-                    guard let data = Data(base64Encoded: raw) else { return nil }
-                    return UIImage(data: data)
+                    ImageThumbnailCache.thumbnail(mediaFileName: mRef, base64Fallback: rawB64, maxPixelSize: maxPx)
                 }.value
                 uiImage = decoded
             }

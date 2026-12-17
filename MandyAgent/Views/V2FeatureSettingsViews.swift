@@ -670,7 +670,18 @@ struct ThemeStudioView: View {
                 Toggle("Tampilkan Saran Prompt (Empty State)", isOn: $store.settings.theme.showSuggestionChips)
                 Toggle("Tampilkan Action Bar Pesan (Copy/TTS/Rating)", isOn: $store.settings.theme.showActionBar)
                 Toggle("Tampilkan Jam Pesan (Timestamp)", isOn: $store.settings.theme.showTimestamps)
-                Toggle("Tampilkan Detail Pill Tool", isOn: $store.settings.theme.showToolPillDetail)
+                Button {
+                    store.showActivitySheet = true
+                } label: {
+                    HStack {
+                        Text("Penalaran & Langkah Tool")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Label("Halaman Aktivitas", systemImage: "waveform.path.ecg")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("Tampilkan Badge Model di Jawaban", isOn: $store.settings.theme.showModelBadge)
                 Toggle("Mini-Avatar Animatif 60fps di Header Chat", isOn: $store.settings.avatarConfig.showInChatHeader)
                 Toggle("Animasi UI Aktif", isOn: $store.settings.theme.animationsEnabled)
@@ -1247,6 +1258,13 @@ struct MCPServerSettingsView: View {
                     .onChange(of: store.settings.mcpServer.port) { _, _ in
                         if store.settings.mcpServer.enabled { mcp.applyConfig(store.settings.mcpServer) }
                     }
+                Toggle("Izinkan Akses LAN / Tailscale (Opt-in)", isOn: Binding(
+                    get: { store.settings.mcpServer.allowLANAccess },
+                    set: { val in
+                        store.settings.mcpServer.allowLANAccess = val
+                        mcp.applyConfig(store.settings.mcpServer)
+                    }
+                ))
                 Toggle("Keep-Awake (Cegah layar iPhone tidur saat aktif)", isOn: Binding(
                     get: { store.settings.mcpServer.keepAwake },
                     set: { val in
@@ -1262,7 +1280,7 @@ struct MCPServerSettingsView: View {
                     }
                 }
             } header: { Text("Server MCP HTTP Lokal (POST /mcp)") }
-            footer: { Text("Jujur soal batas iOS: server TCP lokal aktif selama aplikasi berada di layar depan (gunakan Keep-Awake + Redup OLED untuk sesi panjang).") }
+            footer: { Text("Keamanan default: server hanya mengikat ke loopback 127.0.0.1 sesuai MCP 2026-07-28. Aktifkan 'Izinkan Akses LAN / Tailscale' bila ingin dikontrol dari laptop/PC lain dengan Bearer token 256-bit.") }
 
             Section("Alamat Pairing, QR Code & Salin Config JSON") {
                 ForEach(mcp.localAddresses, id: \.self) { addr in
@@ -1411,64 +1429,78 @@ struct MCPApprovalSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "shield.lefthalf.filled.badge.checkmark")
                         .font(.largeTitle)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Permintaan Eksekusi AI Eksternal")
                             .font(.headline)
+                            .lineLimit(nil)
                         Text("Sumber: \(approval.source) · Otomatis tolak dalam \(store.mcpServer.approvalCountdown) dtk")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(nil)
                     }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Tool Diminta").font(.caption.weight(.bold)).foregroundStyle(.secondary)
-                    Text(approval.toolName).font(.title3.monospaced().bold())
+                    Text(approval.toolName).font(.title3.monospaced().bold()).lineLimit(nil)
                     Text("Argumen JSON").font(.caption.weight(.bold)).foregroundStyle(.secondary).padding(.top, 4)
                     ScrollView {
                         Text(approval.argumentsJSON)
                             .font(.caption.monospaced())
+                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 160)
+                    .frame(maxHeight: 200)
                     .padding(10)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                HStack(spacing: 14) {
-                    Button(role: .destructive) {
-                        store.mcpServer.resolvePendingApproval(false)
-                    } label: {
-                        Text("Tolak")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        denyButton
+                        allowButton
                     }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        store.mcpServer.resolvePendingApproval(true)
-                    } label: {
-                        Text("Izinkan Sekali")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                    VStack(spacing: 10) {
+                        allowButton
+                        denyButton
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
                 }
             }
             .padding(20)
             .navigationTitle("Konfirmasi MCP")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .interactiveDismissDisabled()
+    }
+
+    private var denyButton: some View {
+        Button(role: .destructive) {
+            store.mcpServer.resolvePendingApproval(false)
+        } label: {
+            Text("Tolak")
+                .fontWeight(.bold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var allowButton: some View {
+        Button {
+            store.mcpServer.resolvePendingApproval(true)
+        } label: {
+            Text("Izinkan Sekali")
+                .fontWeight(.bold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.green)
     }
 }
 

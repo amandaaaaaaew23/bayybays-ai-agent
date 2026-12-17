@@ -13,6 +13,7 @@ final class MCPServerService {
     private static let tokenKeychainAccount = "mcp-inbound-server-token-v2"
 
     var isListening = false
+    var activePort: Int = 8765
     var serverStatusText = "Nonaktif"
     var relayConnected = false
     var relayStatusText = "Nonaktif"
@@ -105,6 +106,20 @@ final class MCPServerService {
         updateKeepAwake(enabled: currentConfig.enabled && currentConfig.keepAwake)
     }
 
+    func handleSceneDidEnterBackground() {
+        if isListening {
+            listener?.cancel()
+            listener = nil
+            isListening = false
+            serverStatusText = "Dijeda di background iOS (otomatis aktif saat kembali)"
+        }
+        if relayConnected {
+            disconnectRelay()
+            relayStatusText = "Dijeda di background"
+        }
+        updateKeepAwake(enabled: false)
+    }
+
     func panicKillSwitch(rotateAuthToken: Bool = true) -> MCPServerConfig {
         stopServer()
         disconnectRelay()
@@ -131,31 +146,49 @@ final class MCPServerService {
         if !enabled { showOLEDDimmer = false }
     }
 
-    // MARK: - NWListener HTTP/1.1 Server
+    // MARK: - NWListener HTTP/1.1 Server (Default Loopback 127.0.0.1 + Auto-Fallback Port)
 
-    private func startServer(port: Int) {
+    private func startServer(port: Int, retryOffset: Int = 0) {
         stopServer()
-        let clampedPort = UInt16(min(max(port, 1024), 65535))
+        let candidate = min(max(port + retryOffset, 1024), 65535)
+        let clampedPort = UInt16(candidate)
         guard let nwPort = NWEndpoint.Port(rawValue: clampedPort) else {
-            serverStatusText = "Port \(port) tidak valid"
+            serverStatusText = "Port \(candidate) tidak valid"
             return
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        let lanEnabled = currentConfig.allowLANAccess
+        if !lanEnabled {
+            // Default ketat sesuai spec MCP 2026-07-28: hanya bind ke loopback 127.0.0.1
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+        }
 
         do {
-            let nwListener = try NWListener(using: params, on: nwPort)
-            nwListener.service = NWListener.Service(name: "BAYYBAYS-MCP", type: "_bayybays-mcp._tcp")
+            let nwListener: NWListener
+            if lanEnabled {
+                nwListener = try NWListener(using: params, on: nwPort)
+                nwListener.service = NWListener.Service(name: "BAYYBAYS-MCP", type: "_bayybays-mcp._tcp")
+            } else {
+                nwListener = try NWListener(using: params)
+            }
             nwListener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
                     guard let self else { return }
                     switch state {
                     case .ready:
                         self.isListening = true
-                        self.serverStatusText = "Aktif di port \(clampedPort) (Foreground)"
+                        self.activePort = Int(clampedPort)
+                        let scopeLabel = lanEnabled ? "LAN/Tailscale" : "127.0.0.1"
+                        let fallbackNote = retryOffset > 0 ? " (port cadangan)" : ""
+                        self.serverStatusText = "Aktif di \(scopeLabel):\(clampedPort)\(fallbackNote)"
                     case .failed(let err):
                         self.isListening = false
-                        self.serverStatusText = "Gagal: \(err.localizedDescription)"
+                        if case .posix(let code) = err, code == .EADDRINUSE, retryOffset < 3 {
+                            self.startServer(port: port, retryOffset: retryOffset + 1)
+                        } else {
+                            self.serverStatusText = "Gagal: \(err.localizedDescription)"
+                        }
                     case .cancelled:
                         self.isListening = false
                         self.serverStatusText = "Nonaktif"
@@ -170,8 +203,12 @@ final class MCPServerService {
             listener = nwListener
             nwListener.start(queue: networkQueue)
         } catch {
-            isListening = false
-            serverStatusText = "Gagal buka port: \(error.localizedDescription)"
+            if retryOffset < 3 {
+                startServer(port: port, retryOffset: retryOffset + 1)
+            } else {
+                isListening = false
+                serverStatusText = "Gagal buka port: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -380,12 +417,23 @@ final class MCPServerService {
     // MARK: - HTTP & MCP Router (Dual-Era 2026-07-28 + Legacy 2025-11-25 + REST)
 
     private func routeRequest(_ req: ParsedHTTPRequest) async -> HTTPResponsePayload {
-        // 1. Origin Check (mencegah DNS rebinding / CSRF dari browser)
+        // 1. Origin & Host Check (mencegah DNS rebinding / CSRF dari browser)
         if let origin = req.headers["origin"], !origin.isEmpty {
             if !isOriginAllowed(origin) {
                 recordAudit(source: req.remoteSource, toolName: "ORIGIN_BLOCK",
                             argsPreview: origin, decision: "forbidden_origin", durationMs: 0)
                 return jsonHTTP(403, "Forbidden", ["error": "Origin tidak diizinkan: \(origin)"])
+            }
+        }
+        if req.remoteSource.hasPrefix("LAN:"),
+           let rawHostHeader = req.headers["host"], !rawHostHeader.isEmpty {
+            let hostOnly = rawHostHeader.split(separator: ":").first.map(String.init)?.lowercased() ?? ""
+            if !currentConfig.allowLANAccess {
+                if hostOnly != "127.0.0.1" && hostOnly != "localhost" && hostOnly != "[::1]" {
+                    recordAudit(source: req.remoteSource, toolName: "HOST_REBIND_BLOCK",
+                                argsPreview: rawHostHeader, decision: "forbidden_host", durationMs: 0)
+                    return jsonHTTP(403, "Forbidden", ["error": "Host header ditolak (proteksi DNS Rebinding): \(rawHostHeader)"])
+                }
             }
         }
 
@@ -528,17 +576,17 @@ final class MCPServerService {
                 "result": [
                     "protocolVersion": negotiated,
                     "capabilities": ["tools": ["listChanged": false]],
-                    "serverInfo": ["name": "BAYYBAYS-iOS-MCP", "version": "2.0.0"],
-                    "instructions": "BAYYBAYS AI Agent di iPhone Bayu. Sebagian tool membutuhkan persetujuan langsung di layar iPhone.",
+                    "serverInfo": ["name": "BAYYBAYS-iOS-MCP", "version": "3.0.0"],
+                    "instructions": "bays.Ai Agent di iPhone Bayu. Sebagian tool membutuhkan persetujuan langsung di layar iPhone.",
                 ],
-            ])
+            ], extraHeaders: ["MCP-Protocol-Version": negotiated])
 
         case "ping":
             return jsonHTTP(200, "OK", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
                 "result": [String: Any](),
-            ])
+            ], extraHeaders: ["MCP-Protocol-Version": "2026-07-28"])
 
         case "tools/list":
             let mcpTools = exposedToolSpecs().map { spec -> [String: Any] in
@@ -556,7 +604,7 @@ final class MCPServerService {
                 "jsonrpc": "2.0",
                 "id": rpcID,
                 "result": ["tools": mcpTools],
-            ])
+            ], extraHeaders: ["MCP-Protocol-Version": "2026-07-28"])
 
         case "tools/call":
             let toolName = params["name"] as? String ?? ""
@@ -573,7 +621,7 @@ final class MCPServerService {
                     "content": [["type": "text", "text": output]],
                     "isError": isErr,
                 ],
-            ])
+            ], extraHeaders: ["MCP-Protocol-Version": "2026-07-28"])
 
         default:
             return jsonHTTP(200, "OK", [
@@ -725,7 +773,8 @@ final class MCPServerService {
     }
 
     private func recordAudit(source: String, toolName: String, argsPreview: String, decision: String, durationMs: Int) {
-        let cleanPreview = String(argsPreview.replacingOccurrences(of: "\n", with: " ").prefix(180))
+        let redacted = PrivacyGate.redactForDiagnosticExport(argsPreview)
+        let cleanPreview = String(redacted.replacingOccurrences(of: "\n", with: " ").prefix(180))
         let entry = MCPAuditEntry(
             timestamp: Date(),
             source: source,
@@ -881,8 +930,12 @@ final class MCPServerService {
     }
 
     func primaryEndpointURL(port: Int) -> String {
+        let effectivePort = isListening ? activePort : port
+        if !currentConfig.allowLANAccess {
+            return "http://127.0.0.1:\(effectivePort)/mcp"
+        }
         let firstIP = localAddresses.first?.split(separator: " ").first.map(String.init) ?? "127.0.0.1"
-        return "http://\(firstIP):\(port)/mcp"
+        return "http://\(firstIP):\(effectivePort)/mcp"
     }
 
     func openCodeConfigJSON(config: MCPServerConfig) -> String {

@@ -49,7 +49,11 @@ struct MandyAgentApp: App {
                     store.mcpServer.handleSceneBecameActive()
                     consumePendingShortcutPrompt()
                     Task { await store.flushOfflineOutbox() }
-                } else if newPhase == .inactive || newPhase == .background {
+                } else if newPhase == .inactive {
+                    store.flushStateToDisk()
+                } else if newPhase == .background {
+                    store.mcpServer.handleSceneDidEnterBackground()
+                    store.browser.pauseBackgroundMedia(includeActiveTab: true)
                     store.flushStateToDisk()
                 }
             }
@@ -133,6 +137,16 @@ struct MandyAgentApp: App {
                 ChatModeOptionsSheet()
                     .environment(store)
                     .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showActivitySheet },
+                set: { store.showActivitySheet = $0 }
+            )) {
+                ActivityView()
+                    .environment(store)
+                    .environment(speech)
+                    .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
             .sheet(item: Binding(

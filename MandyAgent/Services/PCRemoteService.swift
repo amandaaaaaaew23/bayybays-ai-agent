@@ -28,6 +28,37 @@ final class PCRemoteService {
     var v3JobsByPC: [UUID: [PCJobItem]] = [:]
     var ollamaStatusByPC: [UUID: PCOllamaStatus] = [:]
     var notifierByPC: [UUID: PCNotifierConfig] = [:]
+    var killSwitchEpoch: Int = 0
+    private var activePTYSessions: [ObjectIdentifier: WeakPTYRef] = [:]
+
+    private struct WeakPTYRef {
+        weak var session: PCPTYSession?
+    }
+
+    func registerPTYSession(_ session: PCPTYSession) {
+        activePTYSessions[ObjectIdentifier(session)] = WeakPTYRef(session: session)
+    }
+
+    func unregisterPTYSession(_ session: PCPTYSession) {
+        activePTYSessions.removeValue(forKey: ObjectIdentifier(session))
+    }
+
+    /// Kill-Switch Darurat 1-Tap: putus semua sesi PTY aktif & kunci allowAgentTools di semua profil PC.
+    func triggerEmergencyKillSwitch(settings: inout AppSettings) -> Int {
+        var terminated = 0
+        for (_, ref) in activePTYSessions {
+            if let s = ref.session, s.isConnected {
+                terminated += 1
+            }
+            ref.session?.forceKillSwitchDisconnect()
+        }
+        activePTYSessions = activePTYSessions.filter { $0.value.session != nil }
+        for idx in settings.pcProfiles.indices {
+            settings.pcProfiles[idx].allowAgentTools = false
+        }
+        killSwitchEpoch += 1
+        return terminated
+    }
 
     func token(for pc: PCProfile) -> String {
         KeychainStore.load(account: pc.keychainAccount)
@@ -423,14 +454,24 @@ final class PCPTYSession {
 
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var pendingPTYBuffer: String = ""
+    private var manualDisconnect = false
+    private var autoReconnectAttempts = 0
     private var currentPC: PCProfile?
     private var currentToken: String = ""
     private var currentTarget: String = ""
     private var cols: Int = 82
     private var rows: Int = 28
 
-    func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28) {
-        disconnect()
+    func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28, isAutoRetry: Bool = false) {
+        stopActiveTasksAndSocket()
+        manualDisconnect = false
+        if !isAutoRetry {
+            autoReconnectAttempts = 0
+        }
         self.currentPC = pc
         self.currentToken = token
         self.currentTarget = target
@@ -450,30 +491,114 @@ final class PCPTYSession {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        statusMessage = "Menghubungkan ke \(pc.name)…"
+        statusMessage = isAutoRetry ? "Menyambung ulang (\(autoReconnectAttempts)/3)…" : "Menghubungkan ke \(pc.name)…"
+        isConnected = false
         let task = URLSession.shared.webSocketTask(with: req)
         self.wsTask = task
         task.resume()
-        isConnected = true
-        statusMessage = target.isEmpty ? "Terhubung (\(pc.name))" : "Console \(target)"
+
+        let expectedLabel = target.isEmpty ? "Terhubung (\(pc.name))" : "Console \(target)"
+        task.sendPing { [weak self] err in
+            Task { @MainActor [weak self] in
+                guard let self, self.wsTask === task else { return }
+                if err == nil {
+                    self.isConnected = true
+                    self.autoReconnectAttempts = 0
+                    self.statusMessage = expectedLabel
+                } else {
+                    self.handleUnexpectedDrop(reason: "Gagal jabat tangan PTY")
+                }
+            }
+        }
 
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop(task: task)
+            await self?.receiveLoop(task: task, connectedLabel: expectedLabel)
         }
+        startHeartbeatPing(for: task)
     }
 
     func reconnect() {
         guard let pc = currentPC else { return }
+        autoReconnectAttempts = 0
         connect(pc: pc, token: currentToken, target: currentTarget, cols: cols, rows: rows)
     }
 
     func disconnect() {
+        manualDisconnect = true
+        stopActiveTasksAndSocket()
+        statusMessage = "Terputus"
+    }
+
+    func forceKillSwitchDisconnect() {
+        manualDisconnect = true
+        stopActiveTasksAndSocket()
+        statusMessage = "🛑 Diputus oleh Kill-Switch Darurat"
+    }
+
+    private func stopActiveTasksAndSocket() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        flushTask?.cancel()
+        flushTask = nil
+        pendingPTYBuffer = ""
         receiveTask?.cancel()
         receiveTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         isConnected = false
-        statusMessage = "Terputus"
+    }
+
+    private func startHeartbeatPing(for task: URLSessionWebSocketTask) {
+        pingTask?.cancel()
+        pingTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.wsTask === task {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, self.wsTask === task else { break }
+                let alive = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    task.sendPing { err in
+                        cont.resume(returning: err == nil)
+                    }
+                }
+                if !alive && !Task.isCancelled && self.wsTask === task {
+                    self.handleUnexpectedDrop(reason: "Heartbeat jaringan terputus")
+                    break
+                } else if alive {
+                    self.autoReconnectAttempts = 0
+                }
+            }
+        }
+    }
+
+    private func handleUnexpectedDrop(reason: String) {
+        guard !manualDisconnect else { return }
+        pingTask?.cancel()
+        receiveTask?.cancel()
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        isConnected = false
+
+        guard autoReconnectAttempts < 3, let pc = currentPC else {
+            statusMessage = "\(reason). Tekan Sambung Ulang."
+            return
+        }
+        autoReconnectAttempts += 1
+        let delaySec = 1 << autoReconnectAttempts // 2s, 4s, 8s
+        statusMessage = "\(reason) · Reconnect dalam \(delaySec) dtk…"
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySec) * 1_000_000_000)
+            guard let self, !Task.isCancelled, !self.manualDisconnect else { return }
+            self.connect(
+                pc: pc,
+                token: self.currentToken,
+                target: self.currentTarget,
+                cols: self.cols,
+                rows: self.rows,
+                isAutoRetry: true
+            )
+        }
     }
 
     func sendText(_ str: String) {
@@ -523,10 +648,15 @@ final class PCPTYSession {
         wsTask?.send(.string(s)) { _ in }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
+    private func receiveLoop(task: URLSessionWebSocketTask, connectedLabel: String) async {
         while !Task.isCancelled {
             do {
                 let msg = try await task.receive()
+                if !isConnected && wsTask === task {
+                    isConnected = true
+                    autoReconnectAttempts = 0
+                    statusMessage = connectedLabel
+                }
                 let chunk: String
                 switch msg {
                 case .string(let s):
@@ -537,16 +667,38 @@ final class PCPTYSession {
                     chunk = ""
                 }
                 if !chunk.isEmpty {
-                    appendPTYChunk(chunk)
+                    enqueuePTYChunkForBatchedRender(chunk)
                 }
             } catch {
                 if !Task.isCancelled {
-                    isConnected = false
-                    statusMessage = "Koneksi PTY terputus."
+                    flushPendingPTYNow()
+                    handleUnexpectedDrop(reason: "Koneksi PTY terputus")
                 }
                 break
             }
         }
+    }
+
+    /// Batching render ~30Hz (33 ms) + ring-buffer cap anti-hang saat output PTY sangat deras (mis. seq 1 200000).
+    private func enqueuePTYChunkForBatchedRender(_ chunk: String) {
+        pendingPTYBuffer.append(chunk)
+        if pendingPTYBuffer.count > 48_000 {
+            pendingPTYBuffer = String(pendingPTYBuffer.suffix(36_000))
+        }
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 33_000_000)
+            self?.flushPendingPTYNow()
+        }
+    }
+
+    private func flushPendingPTYNow() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pendingPTYBuffer.isEmpty else { return }
+        let batch = pendingPTYBuffer
+        pendingPTYBuffer = ""
+        appendPTYChunk(batch)
     }
 
     private func appendPTYChunk(_ raw: String) {
@@ -587,8 +739,15 @@ final class PCPTYSession {
             }
             idx += 1
         }
-        if buf.count > 40_000 {
-            buf = String(buf.suffix(32_000))
+        if buf.count > 32_000 {
+            buf = String(buf.suffix(26_000))
+        }
+        // Batasi jumlah baris ring-buffer maks 1.500 baris agar layout ScrollView tetap ringan
+        var newlineCount = 0
+        for ch in buf where ch == "\n" { newlineCount += 1 }
+        if newlineCount > 1500 {
+            let lines = buf.split(separator: "\n", omittingEmptySubsequences: false)
+            buf = lines.suffix(1200).joined(separator: "\n")
         }
         screenText = buf
     }

@@ -96,6 +96,7 @@ final class MiniShellEngine {
     /// Handler untuk perintah `agent ask "..."` dari terminal
     var agentAskHandler: ((String) async -> String)?
     var blockPrivateHostsProvider: (() -> Bool)?
+    var onCommandLogged: ((TerminalEntry) -> Void)?
 
     var promptLabel: String {
         if isJSMode { return "js>" }
@@ -145,8 +146,10 @@ final class MiniShellEngine {
             let blockPriv = blockPrivateHostsProvider?() ?? true
             let res = await JSRuntimeEngine.shared.evaluateREPL(code: trimmed, blockPrivateHosts: blockPriv)
             isRunning = false
-            entries.append(TerminalEntry(prompt: "js>", command: trimmed,
-                                         output: res.output, isError: res.isError, mode: "js"))
+            let entry = TerminalEntry(prompt: "js>", command: trimmed,
+                                      output: res.output, isError: res.isError, mode: "js")
+            entries.append(entry)
+            onCommandLogged?(entry)
             return
         }
 
@@ -169,8 +172,10 @@ final class MiniShellEngine {
         if didClear {
             clearScreen()
         } else {
-            entries.append(TerminalEntry(prompt: currentPrompt, command: trimmed,
-                                         output: out, isError: isErr, mode: "shell"))
+            let entry = TerminalEntry(prompt: currentPrompt, command: trimmed,
+                                      output: out, isError: isErr, mode: "shell")
+            entries.append(entry)
+            onCommandLogged?(entry)
         }
     }
 

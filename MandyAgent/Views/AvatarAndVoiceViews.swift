@@ -8,12 +8,25 @@ struct AvatarCanvasView: View {
     let audioLevel: Double
     let config: AvatarConfig
     var overrideSize: CGFloat? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let side = overrideSize ?? CGFloat(min(max(config.size, 32), 340))
         let isCompact = side < 60
+        let proc = ProcessInfo.processInfo
+        let saveEnergy = reduceMotion || proc.isLowPowerModeEnabled ||
+            proc.thermalState == .serious || proc.thermalState == .critical
+        let frameInterval: Double? = {
+            if isCompact {
+                return expression == .idle ? 0.6 : 0.12
+            }
+            if expression == .idle {
+                return saveEnergy ? 0.5 : 0.12 // Turunkan refresh saat idle agar tidak 120Hz nonstop
+            }
+            return saveEnergy ? 0.045 : (1.0 / 60.0)
+        }()
 
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: frameInterval)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             Canvas { ctx, size in
                 drawAvatar(ctx: &ctx, size: size, time: t, isCompact: isCompact)

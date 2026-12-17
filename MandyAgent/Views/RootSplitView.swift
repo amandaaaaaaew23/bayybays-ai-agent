@@ -114,10 +114,31 @@ struct ChatSplitNavigationView: View {
             List {
                 Section {
                     HStack(spacing: 12) {
-                        sidebarAvatarView
+                        Button {
+                            store.showActivitySheet = true
+                            store.hapticSelection()
+                        } label: {
+                            sidebarAvatarView
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Buka Profil & Aktivitas Persona")
+
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(store.displayPersonaName())
-                                .font(.headline)
+                            Button {
+                                store.showActivitySheet = true
+                                store.hapticSelection()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(store.displayPersonaName())
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
                             Button {
                                 store.showModelSelectorSheet = true
                                 store.hapticSelection()
@@ -137,13 +158,26 @@ struct ChatSplitNavigationView: View {
                         }
                         Spacer()
                         Button {
+                            store.showActivitySheet = true
+                            store.hapticSelection()
+                        } label: {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 36, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Buka Halaman Aktivitas")
+
+                        Button {
                             store.selectedTab = .settings
                             store.hapticSelection()
                         } label: {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
-                                .frame(width: 40, height: 40)
+                                .frame(width: 36, height: 40)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -164,9 +198,12 @@ struct ChatSplitNavigationView: View {
                     .buttonStyle(.plain)
                     .listRowSeparator(.hidden)
 
-                    // Pintasan cepat Browser + Fitur v3 (bebas kepotong tepi layar)
+                    // Pintasan cepat Aktivitas + Browser + Fitur v3 (bebas kepotong tepi layar)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
+                            quickActionPill("Aktivitas", icon: "waveform.path.ecg") {
+                                store.showActivitySheet = true
+                            }
                             quickActionPill(
                                 store.browser.controlMode == .agentWorking
                                     ? "Browser (Aktif)"
@@ -332,7 +369,7 @@ struct ChatSplitNavigationView: View {
         } else {
             HStack(spacing: 5) {
                 Circle().fill(.green).frame(width: 7, height: 7)
-                Text("Siap · \(store.syncService.connectionLabel)")
+                Text("Terhubung · \(store.syncService.connectionLabel)")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }

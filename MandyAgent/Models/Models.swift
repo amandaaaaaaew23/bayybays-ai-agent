@@ -175,7 +175,8 @@ struct AppSettings: Codable, Equatable {
 
     // Agent / tools
     var toolsEnabled: Bool = true
-    var maxToolIterations: Int = 6
+    var maxToolIterations: Int = 25
+    var migratedMaxToolIterations25: Bool = false
     var toolTimeoutSeconds: Double = 20
     var toolOutputLimit: Int = 16000
     var confirmMutatingTools: Bool = true
@@ -197,8 +198,11 @@ struct AppSettings: Codable, Equatable {
     var sendOnReturn: Bool = false
 
     // System (full akses)
+    var schemaVersion: Int = 3
     var systemPromptOverrideEnabled: Bool = false
     var systemPromptOverride: String = ""
+    var injectAppKnowledge: Bool = true
+    var appKnowledgeMode: String = "contextual" // contextual | compact | full
     var injectDateTime: Bool = true
     var injectMemory: Bool = true
     var injectToolsInstruction: Bool = true
@@ -248,7 +252,10 @@ struct AppSettings: Codable, Equatable {
     var navBar: NavBarConfig = NavBarConfig()
     var web3Wallet: Web3WalletConfig = Web3WalletConfig()
     var browserAdblockEnabled: Bool = true
+    var browserUserscriptsEnabled: Bool = true
     var browserCustomBlockedDomains: [String] = []
+    var egressRedactFreeGateway: Bool = true
+    var sideloadLastRefreshedAt: Date? = nil
 
     var activeProfile: ProviderProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? .preset(.openAI)
@@ -296,6 +303,7 @@ struct AppSettings: Codable, Equatable {
         debugShowRawPayload = try c.decodeIfPresent(Bool.self, forKey: .debugShowRawPayload) ?? d.debugShowRawPayload
         toolsEnabled = try c.decodeIfPresent(Bool.self, forKey: .toolsEnabled) ?? d.toolsEnabled
         maxToolIterations = try c.decodeIfPresent(Int.self, forKey: .maxToolIterations) ?? d.maxToolIterations
+        migratedMaxToolIterations25 = try c.decodeIfPresent(Bool.self, forKey: .migratedMaxToolIterations25) ?? false
         toolTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .toolTimeoutSeconds) ?? d.toolTimeoutSeconds
         toolOutputLimit = try c.decodeIfPresent(Int.self, forKey: .toolOutputLimit) ?? d.toolOutputLimit
         confirmMutatingTools = try c.decodeIfPresent(Bool.self, forKey: .confirmMutatingTools) ?? d.confirmMutatingTools
@@ -311,8 +319,11 @@ struct AppSettings: Codable, Equatable {
         fontScale = try c.decodeIfPresent(Double.self, forKey: .fontScale) ?? d.fontScale
         showTokenEstimate = try c.decodeIfPresent(Bool.self, forKey: .showTokenEstimate) ?? d.showTokenEstimate
         sendOnReturn = try c.decodeIfPresent(Bool.self, forKey: .sendOnReturn) ?? d.sendOnReturn
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? d.schemaVersion
         systemPromptOverrideEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemPromptOverrideEnabled) ?? d.systemPromptOverrideEnabled
         systemPromptOverride = try c.decodeIfPresent(String.self, forKey: .systemPromptOverride) ?? d.systemPromptOverride
+        injectAppKnowledge = try c.decodeIfPresent(Bool.self, forKey: .injectAppKnowledge) ?? d.injectAppKnowledge
+        appKnowledgeMode = try c.decodeIfPresent(String.self, forKey: .appKnowledgeMode) ?? d.appKnowledgeMode
         injectDateTime = try c.decodeIfPresent(Bool.self, forKey: .injectDateTime) ?? d.injectDateTime
         injectMemory = try c.decodeIfPresent(Bool.self, forKey: .injectMemory) ?? d.injectMemory
         injectToolsInstruction = try c.decodeIfPresent(Bool.self, forKey: .injectToolsInstruction) ?? d.injectToolsInstruction
@@ -350,7 +361,10 @@ struct AppSettings: Codable, Equatable {
         navBar = try c.decodeIfPresent(NavBarConfig.self, forKey: .navBar) ?? d.navBar
         web3Wallet = try c.decodeIfPresent(Web3WalletConfig.self, forKey: .web3Wallet) ?? d.web3Wallet
         browserAdblockEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserAdblockEnabled) ?? d.browserAdblockEnabled
+        browserUserscriptsEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserUserscriptsEnabled) ?? d.browserUserscriptsEnabled
         browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
+        egressRedactFreeGateway = try c.decodeIfPresent(Bool.self, forKey: .egressRedactFreeGateway) ?? d.egressRedactFreeGateway
+        sideloadLastRefreshedAt = try c.decodeIfPresent(Date.self, forKey: .sideloadLastRefreshedAt)
     }
 }
 
@@ -362,14 +376,41 @@ struct Attachment: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var kind: String                 // "image" | "text"
     var fileName: String
-    var imageBase64: String? = nil   // JPEG base64 untuk vision
+    var imageBase64: String? = nil   // Legacy / transient JPEG base64 untuk vision
+    var mediaFileName: String? = nil // File terpisah di Documents/MandyAgent/Media/<sha256>.jpg
+    var pixelWidth: Int? = nil
+    var pixelHeight: Int? = nil
     var textContent: String? = nil   // isi file teks
 
-    init(id: UUID = UUID(), kind: String, fileName: String, imageBase64: String? = nil, textContent: String? = nil) {
+    var hasImagePayload: Bool {
+        guard kind == "image" else { return false }
+        if let m = mediaFileName, !m.isEmpty { return true }
+        if let b = imageBase64, !b.isEmpty { return true }
+        return false
+    }
+
+    /// Muat payload Base64 gambar on-demand (dari memori bila masih ada, atau dari file disk Media/).
+    func resolvedImageBase64() -> String? {
+        if let b = imageBase64, !b.isEmpty {
+            return b
+        }
+        if let ref = mediaFileName, !ref.isEmpty,
+           let data = PersistenceStore.loadChatMediaData(fileName: ref) {
+            return data.base64EncodedString()
+        }
+        return nil
+    }
+
+    init(id: UUID = UUID(), kind: String, fileName: String, imageBase64: String? = nil,
+         mediaFileName: String? = nil, pixelWidth: Int? = nil, pixelHeight: Int? = nil,
+         textContent: String? = nil) {
         self.id = id
         self.kind = kind
         self.fileName = fileName
         self.imageBase64 = imageBase64
+        self.mediaFileName = mediaFileName
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.textContent = textContent
     }
 
@@ -379,6 +420,9 @@ struct Attachment: Identifiable, Codable, Equatable {
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "text"
         fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? "file"
         imageBase64 = try c.decodeIfPresent(String.self, forKey: .imageBase64)
+        mediaFileName = try c.decodeIfPresent(String.self, forKey: .mediaFileName)
+        pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
+        pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
         textContent = try c.decodeIfPresent(String.self, forKey: .textContent)
     }
 }

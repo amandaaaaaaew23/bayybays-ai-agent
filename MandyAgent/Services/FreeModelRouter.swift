@@ -77,9 +77,16 @@ final class FreeModelRouter {
             ?? FreeModelCandidate.defaults[0]
     }
 
-    func orderedCandidates(settings: AppSettings, needsVision: Bool) -> [FreeModelCandidate] {
+    func orderedCandidates(settings: AppSettings, needsVision: Bool, needsTools: Bool = false) -> [FreeModelCandidate] {
         var base = settings.freeModels.filter(\.enabled)
         if base.isEmpty { base = FreeModelCandidate.defaults }
+
+        // Prioritaskan model yang mendukung tool calling saat agent loop aktif
+        if needsTools || settings.toolsEnabled {
+            let toolCapable = base.filter(\.supportsTools)
+            let nonTool = base.filter { !$0.supportsTools }
+            base = toolCapable + nonTool
+        }
 
         // Prioritaskan OVH (Zero Data Retention EU) bila user mengaktifkan freePrivacyFirst
         if settings.freePrivacyFirst {
@@ -158,9 +165,14 @@ final class FreeModelRouter {
         onRawStreamLine: ((String) -> Void)?
     ) -> AsyncThrowingStream<StreamEvent, Error> {
         let needsVision = messages.contains { msg in
-            msg.attachments.contains { $0.kind == "image" && $0.imageBase64 != nil }
+            msg.attachments.contains(where: \.hasImagePayload)
         }
-        let candidates = orderedCandidates(settings: settings, needsVision: needsVision)
+        let hasActiveToolHistory = messages.contains { !$0.toolCalls.isEmpty || $0.role == .tool }
+        let candidates = orderedCandidates(
+            settings: settings,
+            needsVision: needsVision,
+            needsTools: settings.toolsEnabled || hasActiveToolHistory
+        )
 
         return AsyncThrowingStream { continuation in
             let outerTask = Task {

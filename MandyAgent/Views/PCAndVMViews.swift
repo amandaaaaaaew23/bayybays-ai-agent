@@ -181,6 +181,11 @@ struct PCDashboardView: View {
                             Button { store.showJobsSheet = true } label: {
                                 Label("Jobs & Cron 24/7 + Notifikasi Telegram/ntfy", systemImage: "clock.badge.checkmark")
                             }
+                            Button(role: .destructive) {
+                                store.triggerPCEmergencyKillSwitch()
+                            } label: {
+                                Label("Kill-Switch Darurat 1-Tap (Putus PTY & Kunci Tool Agent PC)", systemImage: "xmark.octagon.fill")
+                            }
                         }
 
                         // Ollama Lokal Manager (v3)
@@ -559,6 +564,16 @@ struct RemotePTYTerminalView: View {
             .navigationTitle(targetContainer.isEmpty ? "PTY \(pc.name)" : "Console \(targetContainer)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(role: .destructive) {
+                        store.triggerPCEmergencyKillSwitch()
+                        dismiss()
+                    } label: {
+                        Label("Kill-Switch", systemImage: "xmark.octagon.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Tutup") {
                         pty.disconnect()
@@ -567,10 +582,12 @@ struct RemotePTYTerminalView: View {
                 }
             }
             .onAppear {
+                store.pcService.registerPTYSession(pty)
                 pty.connect(pc: pc, token: store.pcService.token(for: pc), target: targetContainer)
             }
             .onDisappear {
                 pty.disconnect()
+                store.pcService.unregisterPTYSession(pty)
             }
         }
     }

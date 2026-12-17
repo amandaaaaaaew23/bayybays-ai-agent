@@ -38,6 +38,7 @@ final class VoiceCallEngine: NSObject {
     private var audioPlayer: AVAudioPlayer?
 
     private var silenceTimerTask: Task<Void, Never>?
+    private var asrRotationTask: Task<Void, Never>?
     private var activeTurnTask: Task<Void, Never>?
     private var lipSyncTimerTask: Task<Void, Never>?
     private var currentConfig = VoiceCallConfig()
@@ -45,6 +46,11 @@ final class VoiceCallEngine: NSObject {
     private var speechPulseTarget: Double = 0.0
     private var bargeInStreak: Int = 0
     private var isCommittingUtterance = false
+    private var isRotatingASRSegment = false
+    private var segmentTranscriptPrefix: String = ""
+    private var currentSegmentTranscript: String = ""
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
 
     // Buffer PCM 16kHz mono untuk opsi Cloud STT (Groq Whisper / Gemini)
     private let pcmCollector = PCM16MonoCollector()
@@ -52,6 +58,45 @@ final class VoiceCallEngine: NSObject {
     override init() {
         super.init()
         synthesizer.delegate = self
+        installAudioObservers()
+    }
+
+    private func installAudioObservers() {
+        let nc = NotificationCenter.default
+        interruptionObserver = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
+            if AVAudioSession.InterruptionType(rawValue: rawType) == .began {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCallActive else { return }
+                    self.statusText = "Audio dijeda sistem (telepon/alarm)…"
+                    self.stopAudioCapture()
+                    self.stopAllPlayback()
+                    self.expression = .idle
+                }
+            } else if AVAudioSession.InterruptionType(rawValue: rawType) == .ended {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCallActive else { return }
+                    await self.beginListeningTurn()
+                }
+            }
+        }
+        routeChangeObserver = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+            if AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCallActive, self.expression == .listening else { return }
+                    await self.beginListeningTurn()
+                }
+            }
+        }
     }
 
     static func availableVoices(preferredLanguage: String) -> [AVSpeechSynthesisVoice] {
@@ -130,13 +175,18 @@ final class VoiceCallEngine: NSObject {
 
     // MARK: - Mendengarkan (STT On-Device + Buffer Cloud)
 
-    private func beginListeningTurn() async {
+    private func beginListeningTurn(preserveExistingTranscript: Bool = false) async {
         guard isCallActive else { return }
         stopAllPlayback()
         stopAudioCapture()
         isCommittingUtterance = false
-        liveTranscript = ""
-        pcmCollector.reset()
+        isRotatingASRSegment = false
+        if !preserveExistingTranscript {
+            liveTranscript = ""
+            segmentTranscriptPrefix = ""
+            currentSegmentTranscript = ""
+            pcmCollector.reset()
+        }
 
         let lang = currentConfig.language.isEmpty ? "id-ID" : currentConfig.language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer()
@@ -148,14 +198,18 @@ final class VoiceCallEngine: NSObject {
 
             let engine = AVAudioEngine()
             let input = engine.inputNode
-            // Aktifkan hardware echo cancellation bila didukung perangkat
+            // Aktifkan hardware echo cancellation (AEC) pada mode .voiceChat
             try? input.setVoiceProcessingEnabled(true)
 
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
+            let usingOnDeviceASR: Bool
             if let recognizer, recognizer.supportsOnDeviceRecognition {
-                // Gunakan on-device bila mode onDevice agar hemat kuota & cepat
+                req.requiresOnDeviceRecognition = true
+                usingOnDeviceASR = true
+            } else {
                 req.requiresOnDeviceRecognition = false
+                usingOnDeviceASR = false
             }
 
             let wantPCM = currentConfig.sttMode != "onDevice"
@@ -176,22 +230,52 @@ final class VoiceCallEngine: NSObject {
             self.audioEngine = engine
             self.speechRequest = req
             self.expression = .listening
-            self.statusText = "Mendengarkan… (bicara sekarang)"
+            if currentConfig.sttMode == "onDevice" && !usingOnDeviceASR {
+                self.statusText = "Mendengarkan (Cloud Apple — bahasa belum ada on-device)…"
+            } else {
+                self.statusText = "Mendengarkan… (bicara sekarang)"
+            }
+
+            // Rotasi task ASR otomatis di detik ke-50 agar ucapan > 1 menit tidak diputus limit Apple
+            asrRotationTask?.cancel()
+            asrRotationTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000_000)
+                guard let self, !Task.isCancelled, self.isCallActive,
+                      self.expression == .listening, !self.isCommittingUtterance else { return }
+                self.isRotatingASRSegment = true
+                if !self.currentSegmentTranscript.isEmpty {
+                    self.segmentTranscriptPrefix = self.segmentTranscriptPrefix.isEmpty
+                        ? self.currentSegmentTranscript
+                        : (self.segmentTranscriptPrefix + " " + self.currentSegmentTranscript)
+                    self.currentSegmentTranscript = ""
+                }
+                await self.beginListeningTurn(preserveExistingTranscript: true)
+            }
 
             if let recognizer, recognizer.isAvailable {
                 speechTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                     Task { @MainActor [weak self] in
                         guard let self, self.isCallActive, self.expression == .listening else { return }
                         if let result {
-                            let text = result.bestTranscription.formattedString
-                            if !text.isEmpty {
-                                self.liveTranscript = text
+                            let segText = result.bestTranscription.formattedString
+                            self.currentSegmentTranscript = segText
+                            let combined: String
+                            if self.segmentTranscriptPrefix.isEmpty {
+                                combined = segText
+                            } else if segText.isEmpty {
+                                combined = self.segmentTranscriptPrefix
+                            } else {
+                                combined = self.segmentTranscriptPrefix + " " + segText
+                            }
+                            if !combined.isEmpty {
+                                self.liveTranscript = combined
                                 self.scheduleAutoEndpointSilence()
                             }
-                            if result.isFinal && !self.isCommittingUtterance && !text.isEmpty {
+                            if self.isRotatingASRSegment { return }
+                            if result.isFinal && !self.isCommittingUtterance && !combined.isEmpty {
                                 await self.finishListeningAndRespond()
                             }
-                        } else if error != nil && !self.liveTranscript.isEmpty && !self.isCommittingUtterance {
+                        } else if !self.isRotatingASRSegment && error != nil && !self.liveTranscript.isEmpty && !self.isCommittingUtterance {
                             await self.finishListeningAndRespond()
                         }
                     }
@@ -212,10 +296,13 @@ final class VoiceCallEngine: NSObject {
                 scheduleAutoEndpointSilence()
             }
         } else if expression == .speaking && currentConfig.bargeInEnabled {
-            // Deteksi suara user keras berturut-turut saat AI sedang bicara (voice barge-in)
-            if rms > 0.18 {
+            // Deteksi suara user keras berturut-turut saat AI sedang bicara (voice barge-in + anti-echo speaker)
+            let isBuiltInSpeaker = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+            let threshold = isBuiltInSpeaker ? 0.26 : 0.18
+            let requiredStreak = isBuiltInSpeaker ? 9 : 7
+            if rms > threshold {
                 bargeInStreak += 1
-                if bargeInStreak >= 7 {
+                if bargeInStreak >= requiredStreak {
                     bargeInStreak = 0
                     bargeIn()
                 }
@@ -243,6 +330,8 @@ final class VoiceCallEngine: NSObject {
     private func stopAudioCapture() {
         silenceTimerTask?.cancel()
         silenceTimerTask = nil
+        asrRotationTask?.cancel()
+        asrRotationTask = nil
         audioEngine?.stop()
         audioEngine?.inputNode.removeTap(onBus: 0)
         speechRequest?.endAudio()

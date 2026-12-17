@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Observation
 import Security
 import SwiftUI
@@ -6,7 +7,24 @@ import UIKit
 import WebKit
 import CryptoKit
 
-// MARK: - Helper Pembungkus Callback WebKit (Bebas Retain Cycle & Sendable Safe)
+// MARK: - Helper Pembungkus Callback WebKit (Bebas Retain Cycle, Hard-Timeout & Sendable Safe)
+
+private final class OnceContinuationBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    func resumeOnce(with value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
 
 private final class ScriptReplyBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -47,6 +65,19 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
         let name = message.name
+        let isMainFrame = message.frameInfo.isMainFrame
+        let secOrigin = message.frameInfo.securityOrigin
+        let proto = secOrigin.`protocol`.lowercased()
+        let host = secOrigin.host.lowercased()
+        let port = secOrigin.port
+        let verifiedOrigin: String = {
+            guard !proto.isEmpty, !host.isEmpty else { return "" }
+            if port > 0 && !((proto == "https" && port == 443) || (proto == "http" && port == 80)) {
+                return "\(proto)://\(host):\(port)"
+            }
+            return "\(proto)://\(host)"
+        }()
+
         let box = ScriptReplyBox(replyHandler)
         let payloadData: Data?
         if JSONSerialization.isValidJSONObject(message.body) {
@@ -64,7 +95,14 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
                 box.resolve(value: nil, error: "Tab browser sudah ditutup.")
                 return
             }
-            await s.handleScriptBridgeMessage(channel: name, payloadData: payloadData, tab: t, reply: box)
+            await s.handleScriptBridgeMessage(
+                channel: name,
+                payloadData: payloadData,
+                isMainFrame: isMainFrame,
+                verifiedOrigin: verifiedOrigin,
+                tab: t,
+                reply: box
+            )
         }
     }
 }
@@ -86,11 +124,38 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
-        let safeBase = suggestedFilename
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\\", with: "_")
+        let expectedLen = response.expectedContentLength
+        if expectedLen > 0,
+           let vals = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let avail = vals.volumeAvailableCapacityForImportantUsage,
+           avail < expectedLen + 32 * 1024 * 1024 {
+            let weakSession = session
+            let id = itemID
+            Task { @MainActor in
+                weakSession?.markDownloadFailed(id: id, error: "Ruang penyimpanan iPhone tidak mencukupi untuk unduhan ini.")
+            }
+            completionHandler(nil)
+            return
+        }
+
+        let leafName = (suggestedFilename as NSString).lastPathComponent
+        let cleanedScalars = leafName.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) &&
+            scalar != "/" && scalar != "\\" && scalar != ":" && scalar != "\0"
+        }
+        var safeBase = String(String.UnicodeScalarView(cleanedScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = safeBase.isEmpty ? "unduhan-\(Int(Date().timeIntervalSince1970)).bin" : safeBase
+        while safeBase.hasPrefix(".") {
+            safeBase.removeFirst()
+        }
+        if safeBase.count > 140 {
+            let ext = (safeBase as NSString).pathExtension
+            let stem = String(((safeBase as NSString).deletingPathExtension).prefix(110))
+            safeBase = ext.isEmpty ? stem : "\(stem).\(String(ext.prefix(16)))"
+        }
+        let finalName = (safeBase.isEmpty || safeBase == "." || safeBase == "..")
+            ? "unduhan-\(Int(Date().timeIntervalSince1970)).bin"
+            : safeBase
         var dest = PersistenceStore.downloadsDir.appendingPathComponent(finalName)
         if FileManager.default.fileExists(atPath: dest.path) {
             let ext = dest.pathExtension
@@ -102,7 +167,6 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
         }
         self.destinationURL = dest
         let resolvedName = dest.lastPathComponent
-        let expectedLen = response.expectedContentLength
         let weakSession = session
         let id = itemID
         Task { @MainActor in
@@ -161,8 +225,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 
     weak var owner: BrowserSessionStore?
     private(set) var webViewInstance: WKWebView?
+    private var savedInteractionState: Any? = nil
     private var progressPollingTask: Task<Void, Never>?
     private var loadCompletionContinuations: [CheckedContinuation<Void, Never>] = []
+    private var processCrashTimestamps: [Date] = []
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -188,6 +254,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
         config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
         config.defaultWebpagePreferences.allowsContentJavaScript = owner?.javaScriptEnabled ?? true
         config.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .mobile
 
@@ -206,13 +273,18 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         self.webViewInstance = wv
         self.isSuspended = false
 
-        if !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let savedState = savedInteractionState {
+            wv.interactionState = savedState
+            savedInteractionState = nil
+        }
+        if wv.url == nil && !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             load(urlString)
         }
         return wv
     }
 
     func suspendToSaveMemory() {
+        flushLoadContinuations()
         guard let wv = webViewInstance else { return }
         if let current = wv.url?.absoluteString, !current.isEmpty {
             urlString = current
@@ -220,10 +292,14 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         if let t = wv.title, !t.isEmpty {
             title = t
         }
+        savedInteractionState = wv.interactionState
         progressPollingTask?.cancel()
         wv.stopLoading()
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: "baysGM", contentWorld: .page)
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: "baysWeb3", contentWorld: .page)
+        wv.pauseAllMediaPlayback(completionHandler: nil)
+        let ucc = wv.configuration.userContentController
+        ucc.removeAllScriptMessageHandlers()
+        ucc.removeAllUserScripts()
+        ucc.removeAllContentRuleLists()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         webViewInstance = nil
@@ -261,10 +337,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func rebuildInjectedScripts() {
         guard let wv = webViewInstance, let owner else { return }
         let ucc = wv.configuration.userContentController
+        ucc.removeAllScriptMessageHandlers()
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
-        ucc.removeScriptMessageHandler(forName: "baysGM", contentWorld: .page)
-        ucc.removeScriptMessageHandler(forName: "baysWeb3", contentWorld: .page)
         owner.installScriptsAndRules(into: ucc, for: self)
     }
 
@@ -318,22 +393,28 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         for c in pending { c.resume() }
     }
 
-    func evalJSString(_ script: String) async -> String {
+    func evalJSString(_ script: String, timeoutSeconds: Double = 12) async -> String {
         guard let wv = webViewInstance else { return "" }
         return await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            let box = OnceContinuationBox(cont)
+            let clampedTimeout = min(max(timeoutSeconds, 2), 20)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+                box.resumeOnce(with: "JS Error: Eksekusi skrip halaman melewati batas waktu (\(Int(clampedTimeout)) detik).")
+            }
             wv.evaluateJavaScript(script) { result, error in
                 if let err = error {
-                    cont.resume(returning: "JS Error: \(err.localizedDescription)")
+                    box.resumeOnce(with: "JS Error: \(err.localizedDescription)")
                 } else if let str = result as? String {
-                    cont.resume(returning: str)
+                    box.resumeOnce(with: str)
                 } else if let num = result as? NSNumber {
-                    cont.resume(returning: num.stringValue)
+                    box.resumeOnce(with: num.stringValue)
                 } else if let dict = result as? [String: Any],
                           let data = try? JSONSerialization.data(withJSONObject: dict),
                           let json = String(data: data, encoding: .utf8) {
-                    cont.resume(returning: json)
+                    box.resumeOnce(with: json)
                 } else {
-                    cont.resume(returning: "")
+                    box.resumeOnce(with: "")
                 }
             }
         }
@@ -343,12 +424,18 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         guard let wv = webViewInstance else { return snapshotImage }
         let cfg = WKSnapshotConfiguration()
         cfg.snapshotWidth = NSNumber(value: Double(width))
+        let existingSnap = snapshotImage
         return await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
+            let box = OnceContinuationBox(cont)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                box.resumeOnce(with: existingSnap)
+            }
             wv.takeSnapshot(with: cfg) { [weak self] img, _ in
                 if let img {
                     self?.snapshotImage = img
                 }
-                cont.resume(returning: img)
+                box.resumeOnce(with: img)
             }
         }
     }
@@ -507,11 +594,15 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func triggerGMMenuCommand(_ cmd: BrowserGMMenuCommand) {
-        guard let idData = try? JSONEncoder().encode(cmd.commandID),
+        guard let wv = webViewInstance,
+              let idData = try? JSONEncoder().encode(cmd.commandID),
               let idJSON = String(data: idData, encoding: .utf8) else { return }
-        Task {
-            _ = await evalJSString("window.dispatchEvent(new CustomEvent('__bays_gm_cmd', { detail: \(idJSON) }));")
-        }
+        wv.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('__bays_gm_cmd', { detail: \(idJSON) }));",
+            in: nil,
+            in: BrowserSessionStore.userscriptContentWorld,
+            completionHandler: nil
+        )
     }
 
     private func startProgressMonitor() {
@@ -634,6 +725,25 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         handleNavError(error)
     }
 
+    /// Pemulihan otomatis saat proses WebContent dimatikan iOS karena tekanan memori / background (anti-layar-putih & anti-loop maks 2x).
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        syncNavState(loading: false)
+        flushLoadContinuations()
+        let now = Date()
+        processCrashTimestamps = processCrashTimestamps.filter { now.timeIntervalSince($0) < 30 }
+        if processCrashTimestamps.count < 2 {
+            processCrashTimestamps.append(now)
+            errorMessage = nil
+            if webView.url != nil {
+                webView.reload()
+            } else if !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                load(urlString)
+            }
+        } else {
+            errorMessage = "Halaman dihentikan iOS karena beban memori tinggi. Ketuk muat ulang untuk membuka kembali."
+        }
+    }
+
     private func handleNavError(_ error: Error) {
         syncNavState(loading: false)
         flushLoadContinuations()
@@ -672,6 +782,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 @Observable
 @MainActor
 final class BrowserSessionStore {
+    /// World terisolasi khusus Userscript (terpisah dari skrip halaman `.page` & bridge Web3 Wallet).
+    static let userscriptContentWorld = WKContentWorld.world(name: "baysUserscriptWorld")
+
     var tabs: [BrowserTabController] = []
     var activeTabID: UUID?
 
@@ -689,6 +802,7 @@ final class BrowserSessionStore {
     var customUserAgent: String = ""
     var blockPrivateHosts: Bool = true
     var adblockEnabled: Bool = true
+    var userscriptsEnabled: Bool = true
     var customBlockedDomains: [String] = []
     var walletConfig: Web3WalletConfig = Web3WalletConfig()
 
@@ -703,10 +817,11 @@ final class BrowserSessionStore {
     var pendingUserscriptInstall: BrowserUserscript? = nil
     var jsAlertMessage: String? = nil
 
-    // Web3 approval sheet
+    // Web3 approval sheet & per-session bridge nonce
     var pendingWeb3Request: Web3PendingRequest? = nil
     private var pendingWeb3Continuation: CheckedContinuation<Bool, Never>?
     private var approvedWeb3Origins: Set<String> = []
+    private let web3SessionBridgeNonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
     // AI Browser Operator + Ambil Alih (Muse-style)
     var controlMode: BrowserControlMode = .userIdle
@@ -716,7 +831,7 @@ final class BrowserSessionStore {
     /// Callback opsional ketika browser ingin dibuka ke layar user
     var onRequestPresentBrowser: (() -> Void)?
 
-    private let maxLiveWebViews = 6
+    private let maxLiveWebViews = 4
 
     init() {
         self.history = PersistenceStore.loadBrowserHistory()
@@ -755,6 +870,7 @@ final class BrowserSessionStore {
         let adblockChanged = (adblockEnabled != settings.browserAdblockEnabled)
             || (customBlockedDomains != settings.browserCustomBlockedDomains)
         let walletChanged = (walletConfig != settings.web3Wallet)
+        let scriptsToggleChanged = (userscriptsEnabled != settings.browserUserscriptsEnabled)
 
         homepage = adv.browserHomepage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "https://duckduckgo.com" : adv.browserHomepage
@@ -763,13 +879,22 @@ final class BrowserSessionStore {
         customUserAgent = adv.webUserAgent
         blockPrivateHosts = adv.blockPrivateHosts
         adblockEnabled = settings.browserAdblockEnabled
+        userscriptsEnabled = settings.browserUserscriptsEnabled
         customBlockedDomains = settings.browserCustomBlockedDomains
         walletConfig = settings.web3Wallet
 
         if adblockChanged {
             Task { await recompileAdblockRules() }
-        } else if walletChanged {
+        } else if walletChanged || scriptsToggleChanged {
             refreshAllLiveTabScripts()
+        }
+    }
+
+    func pauseBackgroundMedia(includeActiveTab: Bool = false) {
+        for tab in tabs {
+            if includeActiveTab || tab.id != activeTabID {
+                tab.webViewInstance?.pauseAllMediaPlayback(completionHandler: nil)
+            }
         }
     }
 
@@ -813,6 +938,7 @@ final class BrowserSessionStore {
     func selectTab(_ id: UUID) {
         guard tabs.contains(where: { $0.id == id }) else { return }
         activeTabID = id
+        pauseBackgroundMedia(includeActiveTab: false)
         if let tab = tabs.first(where: { $0.id == id }) {
             _ = tab.webView // Bangunkan bila sebelumnya disuspend
         }
@@ -1013,28 +1139,32 @@ final class BrowserSessionStore {
         }
 
         let bridge = WeakScriptReplyBridge(session: self, tab: tab)
-        ucc.addScriptMessageHandler(bridge, contentWorld: .page, name: "baysGM")
-        ucc.addScriptMessageHandler(bridge, contentWorld: .page, name: "baysWeb3")
+        // Isolasi bridge & skrip Userscript di WKContentWorld terpisah dari skrip halaman & Web3 Wallet
+        ucc.addScriptMessageHandler(bridge, contentWorld: Self.userscriptContentWorld, name: "baysGM")
 
-        if walletConfig.enabled {
+        // Matikan total wallet injector & bridge saat Browser Agent sedang bekerja
+        if walletConfig.enabled && controlMode != .agentWorking {
+            ucc.addScriptMessageHandler(bridge, contentWorld: .page, name: "baysWeb3")
             let web3JS = buildWeb3InpageScript()
             ucc.addUserScript(WKUserScript(
                 source: web3JS,
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
+                forMainFrameOnly: true,
                 in: .page
             ))
         }
 
-        for script in userscripts where script.enabled {
-            let wrapped = buildWrappedUserscript(script)
-            let time: WKUserScriptInjectionTime = (script.runAt == "document-start") ? .atDocumentStart : .atDocumentEnd
-            ucc.addUserScript(WKUserScript(
-                source: wrapped,
-                injectionTime: time,
-                forMainFrameOnly: true,
-                in: .page
-            ))
+        if userscriptsEnabled {
+            for script in userscripts where script.enabled {
+                let wrapped = buildWrappedUserscript(script)
+                let time: WKUserScriptInjectionTime = (script.runAt == "document-start") ? .atDocumentStart : .atDocumentEnd
+                ucc.addUserScript(WKUserScript(
+                    source: wrapped,
+                    injectionTime: time,
+                    forMainFrameOnly: true,
+                    in: Self.userscriptContentWorld
+                ))
+            }
         }
     }
 
@@ -1177,7 +1307,16 @@ final class BrowserSessionStore {
 
         return """
         (function() {
+          if (window.top !== window.self) return;
+          const __proto = (location.protocol || '').toLowerCase();
+          const __host = (location.hostname || '').toLowerCase();
+          if (__proto !== 'https:' && __host !== 'localhost' && __host !== '127.0.0.1') return;
           if (window.ethereum && window.ethereum.isBaysWallet) return;
+          const __bridgeNonce = '\(web3SessionBridgeNonce)';
+          const __postWeb3 = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.baysWeb3)
+            ? window.webkit.messageHandlers.baysWeb3
+            : null;
+          if (!__postWeb3) return;
           const listeners = {};
           let currentChainId = '\(chainHex)';
           let currentAccount = null;
@@ -1212,7 +1351,8 @@ final class BrowserSessionStore {
               if (!args || typeof args.method !== 'string') {
                 throw new Error('EIP-1193 request requires method string');
               }
-              const res = await window.webkit.messageHandlers.baysWeb3.postMessage({
+              const res = await __postWeb3.postMessage({
+                nonce: __bridgeNonce,
                 origin: location.origin || location.href || 'unknown',
                 method: args.method,
                 params: args.params || []
@@ -1268,6 +1408,8 @@ final class BrowserSessionStore {
     fileprivate func handleScriptBridgeMessage(
         channel: String,
         payloadData: Data?,
+        isMainFrame: Bool,
+        verifiedOrigin: String,
         tab: BrowserTabController,
         reply: ScriptReplyBox
     ) async {
@@ -1278,9 +1420,19 @@ final class BrowserSessionStore {
         }
 
         if channel == "baysGM" {
+            guard userscriptsEnabled, isMainFrame else {
+                reply.resolve(value: nil, error: "Userscript dinonaktifkan atau bukan main frame.")
+                return
+            }
             await handleGMMessage(dict, tab: tab, reply: reply)
         } else if channel == "baysWeb3" {
-            await handleWeb3Message(dict, tab: tab, reply: reply)
+            await handleWeb3Message(
+                dict,
+                isMainFrame: isMainFrame,
+                verifiedOrigin: verifiedOrigin,
+                tab: tab,
+                reply: reply
+            )
         } else {
             reply.resolve(value: nil, error: "Channel tidak dikenal.")
         }
@@ -1388,8 +1540,58 @@ final class BrowserSessionStore {
         }
     }
 
-    private func handleWeb3Message(_ dict: [String: Any], tab: BrowserTabController, reply: ScriptReplyBox) async {
-        let origin = dict["origin"] as? String ?? tab.urlString
+    private static func isSecureWeb3Origin(_ origin: String) -> Bool {
+        let lower = origin.lowercased()
+        if lower.hasPrefix("https://") { return true }
+        if lower.hasPrefix("http://localhost") || lower.hasPrefix("http://127.0.0.1") { return true }
+        return false
+    }
+
+    private func authenticateDeviceOwnerForSigning(reason: String) async -> Bool {
+        let context = LAContext()
+        var evalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &evalError) else {
+            // Bila perangkat tidak memasang passcode/biometrik sama sekali, persetujuan sheet native tetap berlaku
+            return true
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+                cont.resume(returning: success)
+            }
+        }
+    }
+
+    private func handleWeb3Message(
+        _ dict: [String: Any],
+        isMainFrame: Bool,
+        verifiedOrigin: String,
+        tab: BrowserTabController,
+        reply: ScriptReplyBox
+    ) async {
+        guard walletConfig.enabled else {
+            reply.resolve(value: nil, error: "Web3 Wallet sedang dinonaktifkan.")
+            return
+        }
+        // Kunci keras Web3 Wallet selama AI Browser Agent sedang bekerja demi mencegah prompt injection
+        guard controlMode != .agentWorking else {
+            reply.resolve(value: nil, error: "Web3 Wallet dikunci otomatis saat Browser Agent aktif demi keamanan. Tekan Ambil Alih bila kamu ingin bertransaksi manual.")
+            return
+        }
+        // Tolak semua panggilan dari iframe lintas-origin
+        guard isMainFrame else {
+            reply.resolve(value: nil, error: "Akses Web3 Wallet dari iframe tidak diizinkan (4100).")
+            return
+        }
+        guard (dict["nonce"] as? String) == web3SessionBridgeNonce else {
+            reply.resolve(value: nil, error: "Token sesi Web3 tidak valid. Muat ulang halaman.")
+            return
+        }
+        guard !verifiedOrigin.isEmpty, Self.isSecureWeb3Origin(verifiedOrigin) else {
+            reply.resolve(value: nil, error: "Web3 Wallet mewajibkan frame utama HTTPS terverifikasi (atau localhost).")
+            return
+        }
+
+        let origin = verifiedOrigin
         let method = dict["method"] as? String ?? ""
         let params = dict["params"] as? [Any] ?? []
 
@@ -1402,13 +1604,17 @@ final class BrowserSessionStore {
 
         case "eth_accounts":
             let addr = ensuredWalletAddress(autoCreate: false)
-            if !addr.isEmpty && approvedWeb3Origins.contains(origin) {
+            if Self.isSecureWeb3Origin(origin) && !addr.isEmpty && approvedWeb3Origins.contains(origin) {
                 reply.resolve(value: ["result": [addr.lowercased()]])
             } else {
                 reply.resolve(value: ["result": [String]()])
             }
 
         case "eth_requestAccounts":
+            guard Self.isSecureWeb3Origin(origin) else {
+                reply.resolve(value: nil, error: "Koneksi Web3 Wallet mewajibkan situs HTTPS (atau localhost).")
+                return
+            }
             let addr = ensuredWalletAddress(autoCreate: true)
             if approvedWeb3Origins.contains(origin) {
                 reply.resolve(value: ["result": [addr.lowercased()]])
@@ -1417,7 +1623,7 @@ final class BrowserSessionStore {
             let ok = await requestUserWeb3Approval(
                 origin: origin,
                 method: "Hubungkan Wallet (eth_requestAccounts)",
-                preview: "Situs \(origin) meminta izin membaca alamat publik walletmu:\n\(addr)"
+                preview: "Origin terverifikasi: \(origin)\nMeminta izin membaca alamat publik walletmu:\n\(addr)"
             )
             if ok {
                 approvedWeb3Origins.insert(origin)
@@ -1427,6 +1633,10 @@ final class BrowserSessionStore {
             }
 
         case "wallet_switchEthereumChain":
+            guard Self.isSecureWeb3Origin(origin) else {
+                reply.resolve(value: nil, error: "Pergantian jaringan Web3 mewajibkan situs HTTPS.")
+                return
+            }
             var requestedHex = walletConfig.activeChainHex
             if let firstObj = params.first as? [String: Any],
                let cid = firstObj["chainId"] as? String {
@@ -1449,15 +1659,29 @@ final class BrowserSessionStore {
             }
 
         case "personal_sign", "eth_signTypedData_v4", "eth_sign":
+            guard Self.isSecureWeb3Origin(origin), approvedWeb3Origins.contains(origin) else {
+                reply.resolve(value: nil, error: "Hubungkan wallet terlebih dahulu pada domain HTTPS resmi sebelum menandatangani pesan (4100).")
+                return
+            }
+            let nonceTag = UUID().uuidString.prefix(8)
+            let decodedHint = Self.decodeWeb3SignPreview(method: method, params: params)
             let previewData = (try? JSONSerialization.data(withJSONObject: params, options: [.prettyPrinted]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
+            let fullPreview = "Origin: \(origin)\nRequest Nonce: #\(nonceTag)\(decodedHint.isEmpty ? "" : "\n\n\(decodedHint)")\n\nPayload Mentah:\n\(String(previewData.prefix(1000)))"
             let ok = await requestUserWeb3Approval(
                 origin: origin,
                 method: "Tanda Tangan Pesan (\(method))",
-                preview: String(previewData.prefix(800))
+                preview: fullPreview
             )
             guard ok else {
                 reply.resolve(value: nil, error: "User rejected signing request (4001)")
+                return
+            }
+            let bioOK = await authenticateDeviceOwnerForSigning(
+                reason: "Sahkan tanda tangan Web3 (\(method)) untuk \(origin)"
+            )
+            guard bioOK else {
+                reply.resolve(value: nil, error: "Verifikasi Face ID / Passcode dibatalkan (4001)")
                 return
             }
             let secretSeed = ensuredKeychainVaultSeed()
@@ -1469,12 +1693,17 @@ final class BrowserSessionStore {
             reply.resolve(value: ["result": "0x\(rHex)\(sHex)1b"])
 
         case "eth_sendTransaction":
+            guard Self.isSecureWeb3Origin(origin) else {
+                reply.resolve(value: nil, error: "Transaksi Web3 mewajibkan situs HTTPS.")
+                return
+            }
+            let txDecoded = Self.decodeWeb3TxPreview(params: params, symbol: walletConfig.activeChain.symbol)
             let previewData = (try? JSONSerialization.data(withJSONObject: params, options: [.prettyPrinted]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
             _ = await requestUserWeb3Approval(
                 origin: origin,
                 method: "Permintaan Transaksi On-Chain (eth_sendTransaction)",
-                preview: "\(String(previewData.prefix(700)))\n\nCatatan Keamanan: Bridge lokal menggunakan vault ringan tanpa broadcast raw private key. Untuk broadcast transaksi mainnet dengan MetaMask/Rabby penuh, gunakan Mode Mises Cloud Chromium PC."
+                preview: "\(txDecoded)\n\nPayload Mentah:\n\(String(previewData.prefix(700)))\n\nCatatan Keamanan: Bridge lokal menggunakan vault ringan tanpa broadcast raw private key. Untuk broadcast transaksi mainnet dengan MetaMask/Rabby penuh, gunakan Mode Mises Cloud Chromium PC."
             )
             reply.resolve(value: nil, error: "Gunakan Mode Mises Cloud PC atau Wallet eksternal untuk broadcast transaksi on-chain penuh.")
 
@@ -1522,6 +1751,47 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: error.localizedDescription)
             }
         }
+    }
+
+    private static func decodeWeb3SignPreview(method: String, params: [Any]) -> String {
+        if method == "personal_sign", let hexMsg = params.first as? String, hexMsg.hasPrefix("0x") {
+            let cleanHex = String(hexMsg.dropFirst(2))
+            if cleanHex.count % 2 == 0, cleanHex.count <= 4000 {
+                var bytes: [UInt8] = []
+                bytes.reserveCapacity(cleanHex.count / 2)
+                var idx = cleanHex.startIndex
+                var okHex = true
+                while idx < cleanHex.endIndex {
+                    let next = cleanHex.index(idx, offsetBy: 2)
+                    if let b = UInt8(cleanHex[idx..<next], radix: 16) {
+                        bytes.append(b)
+                    } else {
+                        okHex = false
+                        break
+                    }
+                    idx = next
+                }
+                if okHex, let decodedText = String(bytes: bytes, encoding: .utf8) {
+                    return "Isi Pesan Ter-decode:\n\"\(String(decodedText.prefix(500)))\""
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func decodeWeb3TxPreview(params: [Any], symbol: String) -> String {
+        guard let tx = params.first as? [String: Any] else { return "Detail Transaksi: (format non-standar)" }
+        let toAddr = (tx["to"] as? String) ?? "(Deploy Kontrak Baru)"
+        let rawVal = (tx["value"] as? String) ?? "0x0"
+        let cleanHex = rawVal.lowercased().hasPrefix("0x") ? String(rawVal.dropFirst(2)) : rawVal
+        var valueDisplay = "\(rawVal)"
+        if let wei = UInt64(cleanHex, radix: 16) {
+            let eth = Double(wei) / 1_000_000_000_000_000_000.0
+            valueDisplay = String(format: "%.6f %@ (%@)", eth, symbol, rawVal)
+        }
+        let callData = (tx["data"] as? String) ?? "0x"
+        let selectorInfo = callData.count >= 10 ? "Kontrak Call (\(callData.prefix(10))…)" : "Transfer Native"
+        return "Tujuan (To): \(toAddr)\nNominal: \(valueDisplay)\nTipe Aksi: \(selectorInfo)"
     }
 
     func ensuredWalletAddress(autoCreate: Bool) -> String {
@@ -1685,8 +1955,12 @@ final class BrowserSessionStore {
     // MARK: - AI Browser Operator + Ambil Alih seperti Muse
 
     func takeOverByUser() {
+        let wasAgent = (controlMode == .agentWorking)
         controlMode = .userTakeover
         currentAgentActionLabel = "Diambil alih oleh kamu"
+        if wasAgent && walletConfig.enabled {
+            refreshAllLiveTabScripts()
+        }
         recordAgentLog(tool: "ambil_alih", summary: "User mengambil alih kendali tab '\(activeTab.title)'", succeeded: true)
     }
 
@@ -1700,6 +1974,9 @@ final class BrowserSessionStore {
         if controlMode == .agentWorking {
             controlMode = .userIdle
             currentAgentActionLabel = ""
+            if walletConfig.enabled {
+                refreshAllLiveTabScripts()
+            }
         }
     }
 
@@ -1729,7 +2006,12 @@ final class BrowserSessionStore {
             return (blocked, true)
         }
 
-        controlMode = .agentWorking
+        if controlMode != .agentWorking {
+            controlMode = .agentWorking
+            if walletConfig.enabled {
+                refreshAllLiveTabScripts()
+            }
+        }
 
         switch name {
         case "browser_navigate":
@@ -1768,7 +2050,7 @@ final class BrowserSessionStore {
         case "browser_read_dom":
             let mode = (args["mode"] as? String ?? "interactive").lowercased()
             let selector = args["selector"] as? String ?? ""
-            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 9000), 500), 30_000)
+            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 8500), 500), 14_000)
             currentAgentActionLabel = "Membaca isi halaman…"
             let tab = resolveTargetTab(args["tab_id"] as? String)
             _ = tab.webView
@@ -1962,9 +2244,13 @@ final class BrowserSessionStore {
                 recordAgentLog(tool: name, summary: "Gagal snapshot tab", succeeded: false)
                 return ("Gagal mengambil tangkapan layar tab browser.", true)
             }
+            if let stored = MediaVaultHelper.storeLRUScreenshot(rawData: jpeg, prefix: "browser_snap") {
+                recordAgentLog(tool: name, summary: "Snapshot \(stored.kbSize) KB -> \(stored.aliasName)", succeeded: true)
+                return ("Screenshot tab '\(tab.title)' (\(tab.urlString)) berhasil disimpan ke workspace: \(stored.aliasName) (arsip LRU: \(stored.relativePath), \(stored.kbSize) KB, \(Int(img.size.width))x\(Int(img.size.height))).", false)
+            }
             let fileName = "browser_snapshot.jpg"
             let dest = PersistenceStore.agentWorkspace.appendingPathComponent(fileName)
-            try? jpeg.write(to: dest, options: .atomic)
+            PersistenceStore.writeProtectedAtomic(jpeg, to: dest)
             recordAgentLog(tool: name, summary: "Snapshot \(jpeg.count / 1024) KB -> \(fileName)", succeeded: true)
             return ("Screenshot tab '\(tab.title)' (\(tab.urlString)) berhasil disimpan ke workspace: \(fileName) (\(jpeg.count / 1024) KB, \(Int(img.size.width))x\(Int(img.size.height))).", false)
 
@@ -2049,8 +2335,15 @@ final class BrowserSessionStore {
           const controls = interactive.map(function(el, idx) {
             el.setAttribute('data-bays-idx', String(idx));
             const tag = el.tagName.toLowerCase();
+            const rawType = (el.type || '').toLowerCase();
+            const autoComp = (el.getAttribute('autocomplete') || '').toLowerCase();
+            const isSensitive = rawType === 'password'
+              || autoComp.includes('password')
+              || autoComp.includes('cc-')
+              || autoComp === 'one-time-code';
             const type = el.type ? (' type=' + el.type) : '';
-            const label = ((el.innerText || el.placeholder || el.value || el.getAttribute('aria-label') || el.name || '') + '')
+            const safeVal = isSensitive ? '[kolom sensitif/password — minta user Ambil Alih]' : (el.value || '');
+            const label = ((el.innerText || el.placeholder || safeVal || el.getAttribute('aria-label') || el.name || '') + '')
               .replace(/\\s+/g, ' ').trim().slice(0, 65);
             return '[' + idx + '] <' + tag + type + '> "' + label + '"';
           }).join('\\n');

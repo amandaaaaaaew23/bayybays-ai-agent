@@ -1163,7 +1163,15 @@ struct BrowserExtensionsAndWeb3Sheet: View {
 
                 if tab == 0 {
                     List {
-                        if !browser.activeTab.gmMenuCommands.isEmpty {
+                        Section {
+                            Toggle("Aktifkan Mesin Userscript (GM_*)", isOn: $store.settings.browserUserscriptsEnabled)
+                        } header: {
+                            Text("Kill-Switch Global & Isolasi")
+                        } footer: {
+                            Text("Semua Userscript berjalan di WKContentWorld terisolasi, terpisah penuh dari skrip halaman web & bridge Web3 Wallet.")
+                        }
+
+                        if !browser.activeTab.gmMenuCommands.isEmpty && store.settings.browserUserscriptsEnabled {
                             Section("Aksi Script di Halaman Ini") {
                                 ForEach(browser.activeTab.gmMenuCommands) { cmd in
                                     Button {
@@ -1403,24 +1411,50 @@ struct UserscriptInstallConfirmSheet: View {
     let script: BrowserUserscript
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var acknowledgeWildcardRisk = false
+
+    private var hasGlobalWildcardMatch: Bool {
+        guard !script.isBuiltIn else { return false }
+        let wildcards: Set<String> = ["*", "*://*/*", "<all_urls>", "http*://*/*", "https://*/*", "http://*/*"]
+        return script.matches.contains { wildcards.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+            || script.connectDomains.contains("*")
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if hasGlobalWildcardMatch {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Peringatan Cakupan Semua Domain (Wildcard Global)", systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.orange)
+                            Text("Userscript ini meminta izin berjalan lintas semua situs (*://*/*) atau XHR bebas (@connect *). Meski sudah diisolasi di WKContentWorld terpisah dari bridge Web3 Wallet, skrip tetap dapat membaca DOM halaman yang dibuka. Pastikan sumber skrip tepercaya.")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(nil)
+                            Toggle("Saya memahami risiko & mengizinkan wildcard domain ini", isOn: $acknowledgeWildcardRisk)
+                                .font(.caption.weight(.semibold))
+                                .tint(.orange)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
                 Section("Metadata Userscript") {
                     LabeledContent("Nama", value: script.name)
                     LabeledContent("Versi", value: script.version)
                     LabeledContent("Injeksi", value: script.runAt)
-                    LabeledContent("Target Domain", value: script.matches.joined(separator: ", "))
+                    LabeledContent("Target Domain (@match)", value: script.matches.joined(separator: ", "))
                     if !script.connectDomains.isEmpty {
                         LabeledContent("Izin @connect XHR", value: script.connectDomains.joined(separator: ", "))
                     }
                     if !script.summary.isEmpty {
-                        Text(script.summary).font(.caption).foregroundStyle(.secondary)
+                        Text(script.summary).font(.caption).foregroundStyle(.secondary).lineLimit(nil)
                     }
                 }
                 Section("Pratinjau Kode (\(script.code.count) chars)") {
-                    Text(String(script.code.prefix(3000)))
+                    Text(String(script.code.prefix(4000)))
                         .font(.caption2.monospaced())
                         .textSelection(.enabled)
                 }
@@ -1440,6 +1474,7 @@ struct UserscriptInstallConfirmSheet: View {
                         dismiss()
                     }
                     .fontWeight(.bold)
+                    .disabled(hasGlobalWildcardMatch && !acknowledgeWildcardRisk)
                 }
             }
         }
@@ -1454,51 +1489,59 @@ struct Web3RequestApprovalSheet: View {
     var onSwitchToMisesCloud: () -> Void
     @Environment(AppStore.self) private var store
 
+    private var isSigningMethod: Bool {
+        request.method.contains("Tanda Tangan") || request.method.contains("sign")
+    }
+
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "shield.checkered")
                         .font(.title2)
                         .foregroundStyle(ColorHex.color("#0A84FF"))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(request.method)
                             .font(.headline)
+                            .lineLimit(nil)
                         Text(request.origin)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
+                            .lineLimit(nil)
                     }
+                }
+
+                if isSigningMethod {
+                    Label("Akan diverifikasi dengan Face ID / Passcode perangkat setelah disetujui.", systemImage: "faceid")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil)
                 }
 
                 ScrollView {
                     Text(request.paramsPreview)
                         .font(.caption.monospaced())
+                        .lineLimit(nil)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
                         .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                 }
 
-                HStack(spacing: 12) {
-                    Button(role: .cancel, action: onReject) {
-                        Text("Tolak")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        rejectButton
+                        approveButton
                     }
-                    .buttonStyle(.bordered)
-
-                    Button(action: onApprove) {
-                        Text("Setujui")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                    VStack(spacing: 10) {
+                        approveButton
+                        rejectButton
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ColorHex.color("#0A84FF"))
                 }
 
                 Button(action: onSwitchToMisesCloud) {
                     Label("Buka dApp di Mises Cloud Chromium PC", systemImage: "cloud")
                         .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 38)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -1508,7 +1551,26 @@ struct Web3RequestApprovalSheet: View {
             .navigationTitle("Konfirmasi Web3 Wallet")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+    }
+
+    private var rejectButton: some View {
+        Button(role: .cancel, action: onReject) {
+            Text("Tolak")
+                .fontWeight(.semibold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var approveButton: some View {
+        Button(action: onApprove) {
+            Text(isSigningMethod ? "Setujui & Verifikasi" : "Setujui")
+                .fontWeight(.bold)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(ColorHex.color("#0A84FF"))
     }
 }
 

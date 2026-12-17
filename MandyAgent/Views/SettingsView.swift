@@ -77,6 +77,9 @@ struct SettingsView: View {
                     Section {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 10) {
+                                quickHubTile("Aktivitas", subtitle: "\(store.activityItems.count) log", icon: "waveform.path.ecg") {
+                                    store.showActivitySheet = true
+                                }
                                 quickHubTile("Browser", subtitle: "\(store.browser.tabs.count) tab · Mises", icon: "globe") {
                                     store.openBrowser()
                                 }
@@ -141,7 +144,7 @@ struct SettingsView: View {
                     } header: { Text("Tampilan, Nav Bar & Suara") }
                 }
 
-                if matches("Model", "Gratis", "Health", "Privacy", "Secret", "Provider", "API Key", "Persona", "Parameter", "Temperature") {
+                if matches("Model", "Gratis", "Health", "Privacy", "Secret", "Provider", "API Key", "Persona", "Pengetahuan", "Knowledge", "Parameter", "Temperature") {
                     Section {
                         if matches("Pilih Model", "Gratis", "OpenRouter", "Gemini", "Groq") {
                             Button {
@@ -168,6 +171,14 @@ struct SettingsView: View {
                             NavigationLink { PersonaSettingsView() } label: {
                                 settingRow("person.text.rectangle", "Persona & System Prompt",
                                            "\(store.settings.activePersona.emoji) \(store.settings.activePersona.name)")
+                            }
+                        }
+                        if matches("Pengetahuan", "Knowledge", "Bawaan", "bays.Ai", "Persona", "System") {
+                            NavigationLink { BaysKnowledgeInspectorView() } label: {
+                                settingRow("book.closed.fill", "Pengetahuan Bawaan bays.Ai",
+                                           store.settings.injectAppKnowledge
+                                               ? "Aktif (v\(BaysAppKnowledgeBase.version) · \(store.settings.appKnowledgeMode))"
+                                               : "Nonaktif")
                             }
                         }
                         if matches("Parameter", "Gaya Jawaban", "Temperature", "Token", "Reasoning") {
@@ -574,7 +585,31 @@ struct PersonaSettingsView: View {
                     }
                 }
             } header: { Text("Persona — geser untuk memakai") }
-            footer: { Text("System prompt dikirim apa adanya ke model, ditambah waktu saat ini dan memori jangka panjang (bila aktif). Tidak ada instruksi tersembunyi lain.") }
+            footer: { Text("System prompt dikirim apa adanya ke model, ditambah pengetahuan bawaan bays.Ai, waktu saat ini, dan memori jangka panjang (bila masing-masing aktif di Pengaturan).") }
+
+            Section {
+                Toggle("Suntikkan pengetahuan bawaan bays.Ai", isOn: Binding(
+                    get: { store.settings.injectAppKnowledge },
+                    set: { store.settings.injectAppKnowledge = $0 }
+                ))
+                .disabled(store.settings.systemPromptOverrideEnabled)
+
+                NavigationLink {
+                    BaysKnowledgeInspectorView()
+                } label: {
+                    HStack {
+                        Label("Atur Kedalaman & Lihat Isi Basis Pengetahuan", systemImage: "book.closed")
+                        Spacer()
+                        Text("v\(BaysAppKnowledgeBase.version)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Pengetahuan Bawaan bays.Ai (Semua Persona)")
+            } footer: {
+                Text("Membuat semua persona mengenali fitur, navigasi, tool, dan batas jujur bays.Ai secara menyeluruh tanpa membengkakkan konteks (< 2.500 token).")
+            }
 
             Section {
                 Button {
@@ -816,16 +851,17 @@ struct AgentSettingsView: View {
     var body: some View {
         @Bindable var store = store
         Form {
-            Section("Agent loop") {
+            Section {
                 Toggle("Tools aktif", isOn: $store.settings.toolsEnabled)
                 Toggle("Minta izin sebelum tool mutasi", isOn: $store.settings.confirmMutatingTools)
                 Stepper("Maks iterasi tool: \(store.settings.maxToolIterations)",
-                        value: $store.settings.maxToolIterations, in: 1...20)
+                        value: $store.settings.maxToolIterations, in: 1...100)
                 Stepper("Timeout per tool: \(Int(store.settings.toolTimeoutSeconds)) detik",
                         value: $store.settings.toolTimeoutSeconds, in: 5...120, step: 5)
                 NumberInputRow(label: "Batas output tool", unit: "chars",
                                value: $store.settings.toolOutputLimit, range: 1000...100_000)
-            }
+            } header: { Text("Agent loop") }
+            footer: { Text("Default 25 iterasi. Saat batas iterasi tercapai, agent otomatis menyusun jawaban ringkas dari hasil tool yang sudah terkumpul.") }
             Section {
                 ForEach(LocalTools.allAvailableSpecs(settings: store.settings)) { tool in
                     Toggle(isOn: Binding(
@@ -1151,11 +1187,11 @@ struct DebugSettingsView: View {
                     Text("Belum ada request di sesi ini. Kirim satu pesan dulu.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(String(store.lastDebugPayload.prefix(6000)))
+                    Text(String(PrivacyGate.redactForDiagnosticExport(store.lastDebugPayload).prefix(6000)))
                         .font(.caption2.monospaced()).textSelection(.enabled)
                     Button {
-                        UIPasteboard.general.string = store.lastDebugPayload
-                    } label: { Label("Copy payload", systemImage: "doc.on.doc") }
+                        UIPasteboard.general.string = PrivacyGate.redactForDiagnosticExport(store.lastDebugPayload)
+                    } label: { Label("Copy payload (tersensor aman)", systemImage: "doc.on.doc") }
                 }
             }
             Section("Log stream mentah (\(store.rawStreamLines.count) baris)") {
@@ -1163,13 +1199,13 @@ struct DebugSettingsView: View {
                     Text(store.settings.showRawStreamLog ? "Belum ada stream tercatat." : "Aktifkan 'Log stream mentah (SSE)' untuk merekam baris stream.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    let joined = store.rawStreamLines.joined(separator: "\n")
+                    let joined = PrivacyGate.redactForDiagnosticExport(store.rawStreamLines.joined(separator: "\n"))
                     Text(String(joined.suffix(6000)))
                         .font(.caption2.monospaced()).textSelection(.enabled)
                     HStack {
                         Button {
                             UIPasteboard.general.string = joined
-                        } label: { Label("Copy SSE", systemImage: "doc.on.doc") }
+                        } label: { Label("Copy SSE (tersensor aman)", systemImage: "doc.on.doc") }
                         Spacer()
                         Button(role: .destructive) {
                             store.rawStreamLines.removeAll()
@@ -1182,13 +1218,13 @@ struct DebugSettingsView: View {
                     Text(store.settings.advanced.logEnabled ? "Belum ada aktivitas di sesi ini." : "Log aktivitas dimatikan.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    let joined = store.activityLogs.joined(separator: "\n")
+                    let joined = PrivacyGate.redactForDiagnosticExport(store.activityLogs.joined(separator: "\n"))
                     Text(joined)
                         .font(.caption2.monospaced()).textSelection(.enabled)
                     HStack {
                         Button {
                             UIPasteboard.general.string = joined
-                        } label: { Label("Copy log", systemImage: "doc.on.doc") }
+                        } label: { Label("Copy log (tersensor aman)", systemImage: "doc.on.doc") }
                         Spacer()
                         Button(role: .destructive) {
                             store.activityLogs.removeAll()
@@ -1230,6 +1266,21 @@ struct SystemSettingsView: View {
             } header: { Text("System prompt mentah") }
 
             Section {
+                Toggle("Suntikkan pengetahuan bawaan bays.Ai", isOn: $store.settings.injectAppKnowledge)
+                    .disabled(store.settings.systemPromptOverrideEnabled)
+                if store.settings.injectAppKnowledge {
+                    Picker("Kedalaman pengetahuan", selection: $store.settings.appKnowledgeMode) {
+                        ForEach(BaysAppKnowledgeMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .disabled(store.settings.systemPromptOverrideEnabled)
+                }
+                NavigationLink {
+                    BaysKnowledgeInspectorView()
+                } label: {
+                    Label("Inspeksi Pengetahuan Bawaan (v\(BaysAppKnowledgeBase.version))", systemImage: "book.closed")
+                }
                 Toggle("Suntikkan tanggal & waktu", isOn: $store.settings.injectDateTime)
                     .disabled(store.settings.systemPromptOverrideEnabled)
                 Toggle("Suntikkan memori jangka panjang", isOn: $store.settings.injectMemory)
@@ -1237,7 +1288,7 @@ struct SystemSettingsView: View {
                 Toggle("Suntikkan instruksi tools", isOn: $store.settings.injectToolsInstruction)
                     .disabled(store.settings.systemPromptOverrideEnabled)
             } header: { Text("Injeksi konteks otomatis") }
-            footer: { Text("Matikan semuanya kalau mau system prompt persona dikirim apa adanya, tanpa tambahan apa pun.") }
+            footer: { Text("Matikan semuanya kalau mau system prompt persona dikirim apa adanya, tanpa tambahan apa pun. Bila Override system prompt total aktif, pengetahuan bawaan dan konteks otomatis tidak disuntikkan.") }
 
             Section("System prompt yang benar-benar dikirim") {
                 Text(store.assembledSystemPrompt())
@@ -1252,6 +1303,7 @@ struct SystemSettingsView: View {
                                value: PayloadBuilder.endpoint(profile: store.settings.activeProfile,
                                                               stream: store.settings.streamEnabled))
                     .font(.caption)
+                Toggle("Gate Redaksi Rahasia ke Gateway Gratis", isOn: $store.settings.egressRedactFreeGateway)
                 Toggle("Tampilkan payload debug", isOn: $store.settings.debugShowRawPayload)
                 Toggle("Log stream mentah", isOn: $store.settings.showRawStreamLog)
                 NavigationLink { ParameterSettingsView() } label: {

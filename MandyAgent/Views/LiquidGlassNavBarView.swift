@@ -575,7 +575,6 @@ struct ShimmerStatusRow: View {
     let text: String
     let accentColor: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = -0.6
 
     var body: some View {
         HStack(spacing: 9) {
@@ -591,21 +590,30 @@ struct ShimmerStatusRow: View {
             Text(text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
                 .overlay {
                     if !reduceMotion {
-                        GeometryReader { geo in
-                            LinearGradient(
-                                colors: [.clear, accentColor.opacity(0.45), .clear],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: max(geo.size.width * 0.55, 40))
-                            .offset(x: phase * geo.size.width)
+                        TimelineView(.animation(minimumInterval: 0.05)) { timeline in
+                            let raw = (timeline.date.timeIntervalSinceReferenceDate / 1.5)
+                                .truncatingRemainder(dividingBy: 1.0)
+                            let phase = CGFloat(raw) * 1.85 - 0.6
+                            GeometryReader { geo in
+                                LinearGradient(
+                                    colors: [.clear, accentColor.opacity(0.45), .clear],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: max(geo.size.width * 0.55, 40))
+                                .offset(x: phase * geo.size.width)
+                            }
+                            .clipped()
                         }
                         .mask(
                             Text(text)
                                 .font(.caption.weight(.medium))
+                                .lineLimit(1)
                         )
+                        .allowsHitTesting(false)
                     }
                 }
         }
@@ -613,12 +621,6 @@ struct ShimmerStatusRow: View {
         .padding(.vertical, 7)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
         .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 1.45).repeatForever(autoreverses: false)) {
-                phase = 1.25
-            }
-        }
     }
 }
 
