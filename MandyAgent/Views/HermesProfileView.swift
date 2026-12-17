@@ -231,7 +231,7 @@ struct HermesProfileView: View {
                 HermesDivider()
             }
             if matches("Profil Google Backup") {
-                NavigationLink { GoogleProfileSettingsView() } label {
+                NavigationLink(destination: GoogleProfileSettingsView()) {
                     HermesRow(icon: "person.crop.circle", title: "Profil Google",
                               value: store.googleBackup.isLoggedIn ? store.googleBackup.profileEmail : "Backup Drive")
                 }
