@@ -838,6 +838,13 @@ struct ChatThreadView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
+                if !store.activeModelUsageBadge.isEmpty {
+                    Text(store.activeModelUsageBadge)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(store.activeModelUsageBadge.contains("429") ? .red : .secondary)
+                        .lineLimit(1)
+                }
+
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.secondary)

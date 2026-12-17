@@ -2,6 +2,7 @@ import Foundation
 
 enum StreamEvent {
     case text(String)
+    case usage(TokenUsage)
     case reasoning(String)
     case toolCall(ToolCallRecord)
     case thinkingBlock(ThinkingBlock)
@@ -12,7 +13,79 @@ struct LLMError: LocalizedError {
     let message: String
     var statusCode: Int? = nil
     var retryAfterSeconds: Int? = nil
+    var limitHeaderInfo: String? = nil
+    var limitResetAt: Date? = nil
     var errorDescription: String? { message }
+}
+
+/// Parse header limit provider apa adanya; tidak mengarang kuota.
+enum RateLimitHeaders {
+    static func parse(_ resp: HTTPURLResponse?) -> (info: String?, resetAt: Date?, retryAfter: Int?) {
+        guard let resp else { return (nil, nil, nil) }
+        var parts: [String] = []
+        var resetAt: Date? = nil
+        let retryAfter = resp.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+        let keys = [
+            "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
+            "x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
+            "x-ratelimit-limit", "x-ratelimit-remaining",
+            "anthropic-ratelimit-requests-limit", "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-tokens-limit", "anthropic-ratelimit-tokens-remaining",
+        ]
+        for k in keys {
+            if let v = resp.value(forHTTPHeaderField: k), !v.isEmpty {
+                let short = k.replacingOccurrences(of: "x-ratelimit-", with: "")
+                    .replacingOccurrences(of: "anthropic-ratelimit-", with: "")
+                parts.append("\(short)=\(v)")
+            }
+        }
+        for k in ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens", "x-ratelimit-reset",
+                  "anthropic-ratelimit-requests-reset", "anthropic-ratelimit-tokens-reset"] {
+            if let v = resp.value(forHTTPHeaderField: k), let d = parseReset(v) {
+                resetAt = d
+                break
+            }
+        }
+        if resetAt == nil, let retryAfter, retryAfter > 0 {
+            resetAt = Date().addingTimeInterval(TimeInterval(retryAfter))
+        }
+        return (parts.isEmpty ? nil : parts.joined(separator: " "), resetAt, retryAfter)
+    }
+
+    private static func parseReset(_ raw: String) -> Date? {
+        let v = raw.trimmingCharacters(in: .whitespaces)
+        if let epoch = Double(v), epoch > 1_000_000_000 {
+            return Date(timeIntervalSince1970: epoch)
+        }
+        if let d = ISO8601DateFormatter().date(from: v) { return d }
+        // Format durasi OpenAI: "6m0s", "1h2m3s", "30s", "500ms"
+        var total: Double = 0
+        var num = ""
+        var matched = false
+        var i = v.startIndex
+        while i < v.endIndex {
+            let c = v[i]
+            if c.isNumber || c == "." {
+                num.append(c)
+                i = v.index(after: i)
+            } else if c == "h" || c == "m" || c == "s" {
+                guard let n = Double(num) else { return nil }
+                let next = v.index(after: i)
+                if c == "m", next < v.endIndex, v[next] == "s" {
+                    total += n / 1000
+                    i = v.index(after: next)
+                } else {
+                    total += n * (c == "h" ? 3600 : c == "m" ? 60 : 1)
+                    i = next
+                }
+                num = ""
+                matched = true
+            } else {
+                return nil
+            }
+        }
+        return matched && total > 0 ? Date().addingTimeInterval(total) : nil
+    }
 }
 
 /// Pemisah tag inline <think>...</think> & <reasoning>...</reasoning> menjadi event .reasoning dan .text bersih.
@@ -340,6 +413,9 @@ enum PayloadBuilder {
             "messages": msgs,
             "stream": settings.streamEnabled,
         ]
+        if settings.streamEnabled {
+            body["stream_options"] = ["include_usage": true]
+        }
         if isReasoning && !isFreeGateway {
             if settings.useMaxTokens { body["max_completion_tokens"] = settings.maxTokens }
         } else {
@@ -713,10 +789,10 @@ enum LLMClient {
                     }
                     let rawLogger: ((String) -> Void)? = settings.showRawStreamLog ? onRawStreamLine : nil
                     if settings.streamEnabled {
-                        try await streamRequest(req: req, kind: profile.kind,
+                        try await streamRequest(req: req, profile: profile,
                                                 continuation: continuation, onRawLine: rawLogger)
                     } else {
-                        try await singleRequest(req: req, kind: profile.kind,
+                        try await singleRequest(req: req, profile: profile,
                                                 continuation: continuation, onRawLine: rawLogger)
                     }
                     continuation.finish()
@@ -730,22 +806,31 @@ enum LLMClient {
         }
     }
 
-    private static func streamRequest(req: URLRequest, kind: ProviderKind,
+    private static func streamRequest(req: URLRequest, profile: ProviderProfile,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
+        let kind = profile.kind
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
+        let limitHeaders = RateLimitHeaders.parse(httpResp)
         if !(200...299).contains(status) {
-            let retryHeader = httpResp?.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
             var body = ""
             for try await line in bytes.lines {
                 body += line + "\n"
                 if body.count > 4000 { break }
             }
-            throw LLMError(message: "HTTP \(status)\n\(String(body.prefix(2000)))",
-                           statusCode: status, retryAfterSeconds: retryHeader)
+            let msg = "HTTP \(status)\n\(String(body.prefix(2000)))"
+            await ModelUsageStore.shared.recordError(
+                provider: profile.name, model: profile.model, statusCode: status,
+                message: msg, retryAfterSeconds: limitHeaders.retryAfter,
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+            throw LLMError(message: msg, statusCode: status,
+                           retryAfterSeconds: limitHeaders.retryAfter,
+                           limitHeaderInfo: limitHeaders.info,
+                           limitResetAt: limitHeaders.resetAt)
         }
+        var collectedUsage: TokenUsage? = nil
         var openAIToolCalls: [Int: ToolCallRecord] = [:]
         var anthropicBlocks: [Int: ToolCallRecord] = [:]
         var anthropicThinking: [Int: ThinkingBlock] = [:]
@@ -769,6 +854,18 @@ enum LLMClient {
                 let errCode = (err["code"] as? NSNumber)?.intValue
                 throw LLMError(message: "Error dari provider: \(err["message"] as? String ?? "\(err)")",
                                statusCode: errCode)
+            }
+            if let u = Self.parseUsage(obj: obj, kind: kind) {
+                // Anthropic: input di message_start, output di message_delta -> gabung.
+                // OpenAI/Gemini: nilai kumulatif terakhir menang.
+                if kind == .anthropic, var prev = collectedUsage {
+                    if u.inputTokens > 0 { prev.inputTokens = u.inputTokens }
+                    if u.outputTokens > 0 { prev.outputTokens = u.outputTokens }
+                    prev.totalTokens = prev.inputTokens + prev.outputTokens
+                    collectedUsage = prev
+                } else {
+                    collectedUsage = u
+                }
             }
             switch kind {
             case .openAI:
@@ -924,23 +1021,75 @@ enum LLMClient {
             }
             continuation.yield(.toolCall(r))
         }
+        if let collectedUsage, !collectedUsage.isEmpty {
+            continuation.yield(.usage(collectedUsage))
+        }
+        await ModelUsageStore.shared.recordSuccess(
+            provider: profile.name, model: profile.model, usage: collectedUsage,
+            limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
     }
 
-    private static func singleRequest(req: URLRequest, kind: ProviderKind,
+    private static func parseUsage(obj: [String: Any], kind: ProviderKind) -> TokenUsage? {
+        func intVal(_ dict: [String: Any]?, _ key: String) -> Int {
+            (dict?[key] as? NSNumber)?.intValue ?? 0
+        }
+        switch kind {
+        case .openAI:
+            guard let u = obj["usage"] as? [String: Any] else { return nil }
+            let usage = TokenUsage(inputTokens: intVal(u, "prompt_tokens"),
+                                   outputTokens: intVal(u, "completion_tokens"),
+                                   totalTokens: intVal(u, "total_tokens"))
+            return usage.isEmpty ? nil : usage
+        case .anthropic:
+            let u = (obj["usage"] as? [String: Any])
+                ?? ((obj["message"] as? [String: Any])?["usage"] as? [String: Any])
+            guard let u else { return nil }
+            let usage = TokenUsage(inputTokens: intVal(u, "input_tokens"),
+                                   outputTokens: intVal(u, "output_tokens"),
+                                   totalTokens: 0)
+            return usage.isEmpty ? nil : usage
+        case .gemini:
+            guard let u = obj["usageMetadata"] as? [String: Any] else { return nil }
+            let usage = TokenUsage(inputTokens: intVal(u, "promptTokenCount"),
+                                   outputTokens: intVal(u, "candidatesTokenCount"),
+                                   totalTokens: intVal(u, "totalTokenCount"))
+            return usage.isEmpty ? nil : usage
+        }
+    }
+
+    private static func singleRequest(req: URLRequest, profile: ProviderProfile,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
+        let kind = profile.kind
         let (data, response) = try await URLSession.shared.data(for: req)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let rawText = String(decoding: data, as: UTF8.self)
         if !rawText.isEmpty { onRawLine?(String(rawText.prefix(1000))) }
+        let limitHeaders = RateLimitHeaders.parse(httpResp)
         guard (200...299).contains(status) else {
-            let retryHeader = httpResp?.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            throw LLMError(message: "HTTP \(status)\n\(String(rawText.prefix(2000)))",
-                           statusCode: status, retryAfterSeconds: retryHeader)
+            let msg = "HTTP \(status)\n\(String(rawText.prefix(2000)))"
+            await ModelUsageStore.shared.recordError(
+                provider: profile.name, model: profile.model, statusCode: status,
+                message: msg, retryAfterSeconds: limitHeaders.retryAfter,
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+            throw LLMError(message: msg, statusCode: status,
+                           retryAfterSeconds: limitHeaders.retryAfter,
+                           limitHeaderInfo: limitHeaders.info,
+                           limitResetAt: limitHeaders.resetAt)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons bukan JSON valid.")
+        }
+        if let usage = Self.parseUsage(obj: obj, kind: kind), !usage.isEmpty {
+            continuation.yield(.usage(usage))
+            await ModelUsageStore.shared.recordSuccess(
+                provider: profile.name, model: profile.model, usage: usage,
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+        } else {
+            await ModelUsageStore.shared.recordSuccess(
+                provider: profile.name, model: profile.model, usage: nil,
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
         }
         switch kind {
         case .openAI:

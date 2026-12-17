@@ -84,6 +84,7 @@ enum BaysAppKnowledgeBase {
 
     [4. JALUR PENGATURAN PERSIS]
     - Ganti model / Mode Gratis / Free-Key: ketuk Pil Model di tengah atas Chat, atau tab Atur > Pilih Model & Mode Gratis.
+    - Penggunaan & Limit Model: tab Atur > Penggunaan & Limit Model. Request/token per model dicatat dari usage respons API; limit hanya diketahui dari header provider/HTTP 429 (+retry-after/reset), selebihnya tidak diketahui dan tidak boleh dikarang. Ringkas tampil di pil model dan app_control get_state; statistik bisa direset manual.
     - Pasang API key custom & izin Secret: tab Atur > Provider & API Key Custom > [pilih profil] > isi API key (& aktifkan "Izinkan profil ini untuk Chat Mode Secret" bila perlu).
     - Privasi chat, Persona, Tim Agent (Riset+Coder+Reviewer), & Skills per chat: tombol '+' di kiri kolom ketik Chat > Mode, Persona & Skills… (atau tahan lama Pil Model atas).
     - Tema, warna hex, wallpaper & font: tab Atur > Tampilan, atau Atur > Studio Tema & Geometri Chat.

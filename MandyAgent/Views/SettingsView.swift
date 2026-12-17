@@ -155,6 +155,14 @@ struct SettingsView: View {
                             }
                             .foregroundStyle(.primary)
                         }
+                        if matches("Penggunaan", "Limit", "Kuota", "Token", "Usage", "Rate Limit", "429") {
+                            NavigationLink { ModelUsageSettingsView() } label: {
+                                settingRow("chart.bar.fill", "Penggunaan & Limit Model",
+                                           store.activeModelUsageBadge.isEmpty
+                                               ? "Request, token, limit per model"
+                                               : "\(store.activeModelPillTitle) · \(store.activeModelUsageBadge)")
+                            }
+                        }
                         if matches("Health", "Privacy", "Secret", "Ollama", "Circuit Breaker") {
                             NavigationLink { SystemHealthView() } label: {
                                 settingRow("waveform.path.ecg", "Health Dashboard & Privacy Gate",

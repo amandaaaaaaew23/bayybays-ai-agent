@@ -38,6 +38,7 @@ extension AppStore {
             "lastUsedFreeModelID": freeRouter.lastUsedFreeModelID,
             "customProfileStored": customStored,
             "customProfileActive": mode != "free",
+            "activeModelUsage": activeModelUsageSummary,
         ]
         if let at = freeRouter.lastUsedFreeModelAt {
             obj["lastUsedFreeModelAt"] = ISO8601DateFormatter().string(from: at)
@@ -67,6 +68,7 @@ extension AppStore {
                 "bays.Ai v3 — analisis diri",
             ]
             lines += modelIdentityLines
+            lines.append(activeModelUsageSummary)
             lines += [
                 "Persona: \(persona.name)",
                 "Tema: accent=\(s.theme.accentHex) bg=\(s.theme.backgroundHex) font=\(s.theme.fontFamily) \(Int(s.theme.fontSize))pt customColors=\(s.theme.useCustomColors)",

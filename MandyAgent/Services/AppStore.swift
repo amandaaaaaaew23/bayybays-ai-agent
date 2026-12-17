@@ -620,6 +620,25 @@ final class AppStore {
         return "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
     }
 
+    /// Provider+model yang sedang aktif sesuai mode, untuk statistik penggunaan.
+    var activeUsageProviderModel: (provider: String, model: String) {
+        if isFreeMode {
+            let cand = freeRouter.primaryDisplayCandidate(settings: settings)
+            return (cand.providerName, cand.model)
+        }
+        return (settings.activeProfile.name, settings.activeProfile.model)
+    }
+
+    var activeModelUsageSummary: String {
+        let pm = activeUsageProviderModel
+        return ModelUsageStore.shared.summaryLine(provider: pm.provider, model: pm.model)
+    }
+
+    var activeModelUsageBadge: String {
+        let pm = activeUsageProviderModel
+        return ModelUsageStore.shared.pillBadge(provider: pm.provider, model: pm.model)
+    }
+
     var compactHeaderModelTitle: String {
         if isFreeMode {
             let cand = freeRouter.primaryDisplayCandidate(settings: settings)
@@ -1369,6 +1388,8 @@ final class AppStore {
                             thinkingBlocks.append(tb)
                         case .thoughtSignature(let sig):
                             assistant.thoughtSignature = sig
+                        case .usage:
+                            break // sudah dicatat ModelUsageStore di LLMClient
                         }
                     }
                     if hasUnflushedText {
@@ -1442,6 +1463,8 @@ final class AppStore {
                                 thinkingBlocks.append(tb)
                             case .thoughtSignature(let sig):
                                 assistant.thoughtSignature = sig
+                            case .usage:
+                                break // sudah dicatat ModelUsageStore di LLMClient
                             }
                         }
                         if hasUnflushedText {
