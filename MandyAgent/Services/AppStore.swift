@@ -90,6 +90,9 @@ final class AppStore {
     var activityLogs: [String] = []
     var activityItems: [AgentActivityItem] = []
     var errorBanner: String?
+    /// Error model asli terakhir (termasuk respons kosong sesudah retry/fallback),
+    /// agar Remote Test dan UI tidak melaporkan kegagalan tanpa sebab.
+    var lastModelErrorDescription: String?
     var composerDraft: String = ""
 
     /// Dipanggil saat balasan final selesai dan autoSpeakReplies aktif: (teks, bahasa, rate, messageID)
@@ -1140,6 +1143,7 @@ final class AppStore {
         generatingChatID = targetChatID
         errorBanner = nil
         lastHumanError = nil
+        lastModelErrorDescription = nil
         beginBackgroundTask()
         background.acquire(reason: "tugas agent")
         let taskTitle = chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content ?? "Tugas bays.Ai"
@@ -1242,6 +1246,10 @@ final class AppStore {
         // (mis. agent baru membuat pembalik_teks lalu langsung memanggilnya,
         // atau batch yang sama terulang karena model mengira belum jalan).
         var executedCustomToolNames: Set<String> = []
+        // Retry khusus respons model kosong / tool call tidak valid (maks 3x),
+        // tidak membakar iterasi tool. Mode gratis: fallback kandidat sudah
+        // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
+        var emptyResponseRetryCount = 0
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1501,6 +1509,7 @@ final class AppStore {
                     messageID: assistant.id
                 )
                 errorBanner = "\(mapped.title): \(mapped.message)"
+                lastModelErrorDescription = lastError?.localizedDescription ?? "\(mapped.title): \(mapped.message)"
                 hapticError()
                 logActivity("Gagal: \(lastError?.localizedDescription ?? mapped.title)")
                 return
@@ -1528,7 +1537,61 @@ final class AppStore {
             }
             persistChat(id: targetChatID)
 
-            if toolCalls.isEmpty && settings.toolsEnabled && intent.isActionTask {
+            // Gate Respons Kosong: model selesai tanpa teks dan tanpa tool call
+            // valid. Retry maks 3x dengan koreksi (mode gratis sudah fallback
+            // kandidat di router), sesudah itu sintesis dari hasil tool
+            // terakhir atau error jujur — jawaban akhir kosong DILARANG.
+            let hasValidToolCall = toolCalls.contains { call in
+                !call.name.trimmingCharacters(in: .whitespaces).isEmpty &&
+                (call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                 (try? JSONSerialization.jsonObject(
+                    with: Data(call.argumentsJSON.utf8))) as? [String: Any] != nil)
+            }
+            if !hasValidToolCall &&
+                assistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if emptyResponseRetryCount < 3 {
+                    emptyResponseRetryCount += 1
+                    lastModelErrorDescription = "Model mengembalikan respons kosong (tanpa teks, tanpa tool call valid), retry \(emptyResponseRetryCount)/3."
+                    logActivity("Respons model kosong — retry \(emptyResponseRetryCount)/3 dengan koreksi")
+                    mutateChat(id: targetChatID) { chat in
+                        chat.messages.removeAll { $0.id == assistant.id }
+                    }
+                    correctionDirective = """
+                    KOREKSI RESPONS KOSONG: Giliran sebelumnya kamu mengembalikan respons KOSONG (tanpa teks, tanpa tool call). Itu DITOLAK. SEKARANG wajib salah satu: (a) panggil tool yang relevan untuk mengerjakan permintaan user (untuk install plugin/tool: app_control action create_js_tool, lalu panggil tool barunya), atau (b) tulis jawaban teks yang nyata dan lengkap. Jangan mengembalikan respons kosong lagi.
+                    """
+                    iteration -= 1
+                    continue
+                }
+                let toolFacts = (chat(for: targetChatID)?.messages ?? [])
+                    .filter { $0.role == .tool && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .suffix(6)
+                    .map { "- \(Self.compactSingleLineSummary($0.content, fallback: "Hasil langkah tool"))" }
+                if !toolFacts.isEmpty {
+                    assistant.content = """
+                    Berikut hasil dari langkah yang sudah dijalankan:
+
+                    \(toolFacts.joined(separator: "\n"))
+
+                    _Model tidak mengembalikan rangkuman akhir sesudah 3x retry, jadi ringkasan ini disusun dari hasil tool terakhir. Rincian lengkap ada di halaman Aktivitas._
+                    """
+                } else {
+                    assistant.isError = true
+                    assistant.content = """
+                    **Model tidak mengembalikan jawaban**
+
+                    Model mengembalikan respons kosong 3x berturut-turut (tanpa teks, tanpa tool call valid) dan belum ada langkah tool yang menghasilkan data. Coba kirim ulang, atau ganti model di pemilih model.
+                    """
+                    errorBanner = "Model mengembalikan respons kosong sesudah 3x retry."
+                }
+                lastModelErrorDescription = "Model mengembalikan respons kosong sesudah 3x retry (langkah tool tereksekusi: \(runState.executedToolCount))."
+                toolCalls = []
+                assistant.toolCalls = []
+                updateStreamingMessage(assistant, in: targetChatID)
+                persistChat(id: targetChatID)
+            }
+
+            if toolCalls.isEmpty && settings.toolsEnabled && intent.isActionTask &&
+                !assistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let validNames = Set(LocalTools.allAvailableSpecs(settings: settings).map(\.name))
                 let decision = AgentVerifierGate.evaluatePlainTextTurn(
                     assistantText: assistant.content, state: &runState,

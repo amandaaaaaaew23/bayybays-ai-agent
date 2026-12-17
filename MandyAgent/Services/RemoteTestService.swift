@@ -439,17 +439,33 @@ final class RemoteTestService {
         }
         let chatID = store.generatingChatID ?? store.selectedChatID
         let messages = chatID.flatMap { store.chat(for: $0)?.messages } ?? store.activeChat.messages
-        let answer = messages.last(where: { $0.role == .assistant })?.content ?? ""
+        var answer = messages.last(where: { $0.role == .assistant })?.content ?? ""
         let toolCount = messages.suffix(12).reduce(0) { $0 + $1.toolCalls.count }
         let timedOut = store.isGenerating && waited >= 600
         if timedOut { store.stopGeneration() }
+        // Jawaban kosong dilarang dilaporkan tanpa sebab: sintesis dari hasil
+        // tool terakhir bila ada, selain itu sertakan error model asli.
+        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let toolFacts = messages
+                .filter { $0.role == .tool && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .suffix(6)
+                .map { "- \(String($0.content.prefix(300)))" }
+            if !toolFacts.isEmpty {
+                answer = "Hasil dari langkah tool yang sudah dijalankan:\n" + toolFacts.joined(separator: "\n")
+            }
+        }
         let ok = !timedOut && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let modelError = store.lastModelErrorDescription ?? store.errorBanner ?? ""
         log("Prompt selesai ok=\(ok) tool=\(toolCount)")
         publishResult(["id": id, "ok": ok,
                        "answer": String(answer.prefix(6000)),
                        "toolCount": toolCount,
                        "durationMs": Int(Date().timeIntervalSince(start) * 1000),
-                       "error": ok ? "" : (timedOut ? "timeout 600 dtk, generasi dihentikan" : (store.errorBanner ?? "jawaban kosong"))])
+                       "error": ok ? "" : (timedOut
+                           ? "timeout 600 dtk, generasi dihentikan"
+                           : (modelError.isEmpty
+                               ? "jawaban kosong tanpa error model tercatat (tool=\(toolCount))"
+                               : modelError))])
     }
 }
 

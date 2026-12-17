@@ -311,6 +311,12 @@ final class FreeModelRouter {
             private let lock = NSLock()
             private var _emitted = false
             private var _timedOut = false
+            private var _meaningful = false
+            private var _invalidToolCall = false
+            var meaningful: Bool { lock.lock(); defer { lock.unlock() }; return _meaningful }
+            var invalidToolCall: Bool { lock.lock(); defer { lock.unlock() }; return _invalidToolCall }
+            func markMeaningful() { lock.lock(); _meaningful = true; lock.unlock() }
+            func markInvalidToolCall() { lock.lock(); _invalidToolCall = true; lock.unlock() }
 
             var emitted: Bool {
                 lock.lock(); defer { lock.unlock() }
@@ -352,6 +358,26 @@ final class FreeModelRouter {
                 onRawStreamLine: onRawStreamLine
             )
             for try await ev in stream {
+                // Hanya teks nyata / tool call valid yang dihitung berhasil.
+                // Reasoning saja, teks kosong, atau tool call rusak = respons
+                // kosong -> fallback ke model gratis berikutnya.
+                switch ev {
+                case .text(let chunk):
+                    if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        flag.markMeaningful()
+                    }
+                case .toolCall(let call):
+                    let args = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let argsValid = args.isEmpty ||
+                        ((try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any]) != nil
+                    if !call.name.trimmingCharacters(in: .whitespaces).isEmpty && argsValid {
+                        flag.markMeaningful()
+                    } else {
+                        flag.markInvalidToolCall()
+                    }
+                default:
+                    break
+                }
                 if flag.markEmitted() {
                     onFirstEvent()
                 }
@@ -371,6 +397,14 @@ final class FreeModelRouter {
 
         do {
             try await streamTask.value
+            if !flag.meaningful {
+                let sebab = flag.invalidToolCall
+                    ? "tool call tidak valid (nama kosong / argumen bukan JSON object)"
+                    : "konten kosong tanpa teks dan tanpa tool call"
+                return .failedBeforeFirstToken(
+                    LLMError(message: "Model \(candidate.providerName) \(candidate.shortName) mengembalikan respons kosong: \(sebab). Beralih ke model gratis berikutnya.", statusCode: 502)
+                )
+            }
             return .completed
         } catch is CancellationError {
             if flag.timedOut {
