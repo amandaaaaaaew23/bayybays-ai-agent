@@ -2,12 +2,94 @@ import SwiftUI
 
 struct RootSplitView: View {
     @Environment(AppStore.self) private var store
+    @State private var keyboardObserver = KeyboardStateObserver()
+
+    private var activeFourTab: AppTabKind {
+        if AppTabKind.primaryFourTabs.contains(store.selectedTab) {
+            return store.selectedTab
+        }
+        if store.selectedTab == .vm { return .pc }
+        return .chat
+    }
+
+    private var shouldHideNavBarForKeyboard: Bool {
+        keyboardObserver.isVisible
+            && store.settings.navBar.autoHideOnKeyboard
+            && (activeFourTab == .chat || activeFourTab == .terminal)
+    }
+
+    private var isAnyPCOnline: Bool {
+        guard let pc = store.settings.activePC else { return false }
+        return store.pcService.onlineByPC[pc.id] == true
+    }
+
+    var body: some View {
+        @Bindable var store = store
+
+        ZStack {
+            currentTabBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 6) {
+                if let notice = store.toast {
+                    ToastOverlayView(
+                        notice: notice,
+                        accentColor: store.accentColor,
+                        onUndo: { store.undoDeleteChat() },
+                        onDismiss: { store.toast = nil }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if !shouldHideNavBarForKeyboard {
+                    LiquidGlassNavBar(
+                        selectedTab: Binding(
+                            get: { activeFourTab },
+                            set: { store.selectedTab = $0 }
+                        ),
+                        config: store.settings.navBar,
+                        isGeneratingChat: store.isGenerating,
+                        isPCOnline: isAnyPCOnline
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: shouldHideNavBarForKeyboard)
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: store.toast?.id)
+        }
+        .tint(store.accentColor)
+        .onAppear {
+            if !AppTabKind.primaryFourTabs.contains(store.selectedTab) {
+                store.selectedTab = (store.selectedTab == .vm) ? .pc : .chat
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var currentTabBody: some View {
+        switch activeFourTab {
+        case .chat:
+            ChatSplitNavigationView()
+        case .terminal:
+            LocalTerminalView()
+        case .pc:
+            PCAndVMCombinedView()
+        case .settings:
+            SettingsView(isEmbeddedInTab: true)
+        default:
+            ChatSplitNavigationView()
+        }
+    }
+}
+
+// MARK: - Sidebar Chat & Detail Thread (bays.Ai v3.0 Poles Final)
+
+struct ChatSplitNavigationView: View {
+    @Environment(AppStore.self) private var store
     @State private var preferredColumn: NavigationSplitViewColumn = .detail
     @State private var search = ""
-    @State private var showSettings = false
     @State private var showProviderEditor = false
-    @State private var showBrowser = false
-    @State private var keyCheckTick = 0
     @State private var renamingChat: Chat?
     @State private var renameText = ""
 
@@ -21,93 +103,130 @@ struct RootSplitView: View {
     private var pinned: [Chat] { filtered.filter(\.pinned) }
     private var regular: [Chat] { filtered.filter { !$0.pinned } }
 
-    private var activeProfileNeedsKey: Bool {
-        _ = keyCheckTick
-        let profile = store.settings.activeProfile
-        let lowerURL = profile.baseURL.lowercased()
-        let isLocal = lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1")
-        if isLocal { return false }
-        return KeychainStore.load(account: profile.keychainAccount).isEmpty
-    }
-
     var body: some View {
         @Bindable var store = store
         NavigationSplitView(preferredCompactColumn: $preferredColumn) {
             List(selection: $store.selectedChatID) {
                 Section {
                     HStack(spacing: 12) {
-                        Text(store.displayEmoji())
-                            .font(.system(size: 24))
-                            .frame(width: 46, height: 46)
-                            .background(store.accentColor.opacity(0.16), in: Circle())
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(store.settings.activePersona.name)
+                        sidebarAvatarView
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(store.displayPersonaName())
                                 .font(.headline)
-                            Text("\(store.settings.activeProfile.name) · \(store.settings.activeProfile.model)")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Button {
+                                store.showModelSelectorSheet = true
+                                store.hapticSelection()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(store.activeModelPillTitle)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
                             sidebarStatusView
                         }
                         Spacer()
-                        Button { showSettings = true } label: {
-                            Image(systemName: "gearshape")
+                        Button {
+                            store.selectedTab = .settings
+                            store.hapticSelection()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Buka tab Atur")
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
 
                     Button {
                         store.newChat()
                         preferredColumn = .detail
                     } label: {
-                        Label("Chat baru", systemImage: "plus.circle.fill")
+                        Label(store.isInEmptyDraft ? "Buka Draft Aktif" : "Chat Baru", systemImage: "plus.circle.fill")
                             .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, minHeight: 40)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(store.accentColor)
+                    .tint(ColorHex.color(store.settings.navBar.activeColorHex))
+                    .listRowSeparator(.hidden)
+
+                    // Pintasan cepat Browser Mises + Fitur v3
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            quickActionPill(
+                                store.browser.controlMode == .agentWorking
+                                    ? "Browser (Agent Aktif)"
+                                    : "Browser (\(store.browser.tabs.count))",
+                                icon: "globe"
+                            ) {
+                                store.openBrowser()
+                            }
+                            quickActionPill("Suara", icon: "waveform") { store.showVoiceCallSheet = true }
+                            quickActionPill("Memori (\(store.memoriesV3.count))", icon: "brain.head.profile") { store.showMemorySheet = true }
+                            quickActionPill("Jobs 24/7", icon: "clock.badge.checkmark") { store.showJobsSheet = true }
+                            quickActionPill("Market", icon: "shippingbox") { store.showMarketplaceSheet = true }
+                            quickActionPill("Evaluasi", icon: "chart.bar.doc.horizontal") { store.showEvaluationSheet = true }
+                        }
+                        .padding(.vertical, 2)
+                    }
                     .listRowSeparator(.hidden)
                 }
+
                 if !pinned.isEmpty {
                     Section("Disematkan") { rows(pinned) }
                 }
-                Section("Chat") { rows(regular) }
+                Section("Riwayat Chat (\(regular.count))") {
+                    if regular.isEmpty && pinned.isEmpty {
+                        if !search.isEmpty {
+                            ContentUnavailableView.search(text: search)
+                        } else {
+                            Text("Belum ada riwayat tersimpan. Ketik pesan pertama di chat untuk menyimpannya.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    rows(regular)
+                }
             }
-            .searchable(text: $search, prompt: "Cari chat")
-            .navigationTitle("Mandy Agent")
+            .searchable(text: $search, prompt: "Cari percakapan")
+            .navigationTitle("bays.Ai")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        store.openBrowser()
+                    } label: {
+                        Image(systemName: "globe")
+                            .frame(minWidth: 40, minHeight: 44)
+                    }
+                    .accessibilityLabel("Buka Browser")
+
                     Button {
                         store.newChat()
                         preferredColumn = .detail
-                    } label: { Image(systemName: "square.and.pencil") }
-                }
-                ToolbarItem(placement: .bottomBar) {
-                    HStack {
-                        Button { showSettings = true } label: {
-                            Label("Pengaturan", systemImage: "gearshape")
-                        }
-                        Spacer()
-                        Button { showBrowser = true } label: {
-                            Label("Browser", systemImage: "globe")
-                        }
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .frame(minWidth: 40, minHeight: 44)
                     }
+                    .accessibilityLabel("Chat baru")
                 }
             }
         } detail: {
             ChatThreadView()
         }
-        .tint(store.accentColor)
         .onChange(of: store.selectedChatID) { _, newValue in
             if newValue != nil {
                 preferredColumn = .detail
             }
         }
-        .sheet(isPresented: $showSettings, onDismiss: { keyCheckTick += 1 }) {
-            SettingsView()
-        }
-        .sheet(isPresented: $showProviderEditor, onDismiss: { keyCheckTick += 1 }) {
+        .sheet(isPresented: $showProviderEditor) {
             NavigationStack {
                 ProviderEditorView(profileID: store.settings.activeProfile.id)
                     .toolbar {
@@ -116,13 +235,13 @@ struct RootSplitView: View {
                         }
                     }
             }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showBrowser) {
-            BrowserView(initialURL: store.settings.advanced.browserHomepage)
-        }
-        .alert("Ganti nama chat", isPresented: Binding(
+        .alert("Ganti Nama Chat", isPresented: Binding(
             get: { renamingChat != nil },
-            set: { if !$0 { renamingChat = nil } })) {
+            set: { if !$0 { renamingChat = nil } }
+        )) {
             TextField("Nama chat", text: $renameText)
             Button("Batal", role: .cancel) { renamingChat = nil }
             Button("Simpan") {
@@ -133,20 +252,57 @@ struct RootSplitView: View {
     }
 
     @ViewBuilder
+    private var sidebarAvatarView: some View {
+        if let customImg = PersistenceStore.loadMediaImage(fileName: store.settings.theme.customAvatarImageFileName) {
+            Image(uiImage: customImg)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 46, height: 46)
+                .clipShape(Circle())
+        } else {
+            Text(store.displayEmoji())
+                .font(.system(size: 24))
+                .frame(width: 46, height: 46)
+                .background(store.accentColor.opacity(0.16), in: Circle())
+        }
+    }
+
+    private func quickActionPill(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
+        .frame(minHeight: 38)
+    }
+
+    @ViewBuilder
     private var sidebarStatusView: some View {
         if store.isGenerating {
             HStack(spacing: 5) {
                 Circle().fill(.blue).frame(width: 7, height: 7)
                 Text("Berjalan…").font(.caption2).foregroundStyle(.blue)
             }
-        } else if activeProfileNeedsKey {
+        } else if !store.syncService.isOnline {
+            HStack(spacing: 5) {
+                Circle().fill(.orange).frame(width: 7, height: 7)
+                Text("Offline\(store.syncService.outbox.isEmpty ? "" : " (\(store.syncService.outbox.count) Outbox)")")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+        } else if store.activeProfileNeedsKey {
             Button {
                 showProviderEditor = true
             } label: {
                 HStack(spacing: 5) {
-                    Circle().fill(.orange).frame(width: 7, height: 7)
-                    Text("Belum ada API key")
-                        .font(.caption2.weight(.medium))
+                    Image(systemName: "key.slash.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                    Text("Perlu API Key")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
@@ -157,7 +313,8 @@ struct RootSplitView: View {
         } else {
             HStack(spacing: 5) {
                 Circle().fill(.green).frame(width: 7, height: 7)
-                Text("Siap").font(.caption2).foregroundStyle(.secondary)
+                Text("Siap · \(store.syncService.connectionLabel)")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
     }
@@ -173,6 +330,16 @@ struct RootSplitView: View {
                                 .font(.caption2)
                                 .foregroundStyle(store.accentColor)
                         }
+                        if chat.privacyLevel == .secret {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+                        if chat.teamModeEnabled {
+                            Image(systemName: "person.3.fill")
+                                .font(.caption2)
+                                .foregroundStyle(store.accentColor)
+                        }
                         Text(chat.title)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
@@ -184,29 +351,50 @@ struct RootSplitView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
-                    Text(chat.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                    Text(chat.updatedAt.formatted(.relative(presentation: .named)))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
-            .swipeActions(edge: .trailing) {
-                Button(role: .destructive) { store.deleteChat(chat) } label: {
-                    Label("Hapus", systemImage: "trash")
-                }
-                Button { store.togglePin(chat) } label: {
-                    Label(chat.pinned ? "Lepas" : "Sematkan", systemImage: "pin")
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    store.togglePin(chat)
+                    store.hapticSelection()
+                } label: {
+                    Label(chat.pinned ? "Lepas" : "Sematkan", systemImage: chat.pinned ? "pin.slash" : "pin")
                 }
                 .tint(.orange)
             }
-            .contextMenu {
-                Button { renamingChat = chat; renameText = chat.title } label: {
-                    Label("Ganti nama", systemImage: "pencil")
-                }
-                Button { store.togglePin(chat) } label: {
-                    Label(chat.pinned ? "Lepas sematan" : "Sematkan", systemImage: "pin")
-                }
-                Button(role: .destructive) { store.deleteChat(chat) } label: {
+            .swipeActions(edge: .trailing) {
+                Button(role: .destructive) {
+                    store.deleteChatWithUndo(chat)
+                } label: {
                     Label("Hapus", systemImage: "trash")
+                }
+                Button {
+                    renamingChat = chat
+                    renameText = chat.title
+                } label: {
+                    Label("Nama", systemImage: "pencil")
+                }
+                .tint(.blue)
+            }
+            .contextMenu {
+                Button {
+                    store.togglePin(chat)
+                } label: {
+                    Label(chat.pinned ? "Lepas Sematan" : "Sematkan", systemImage: chat.pinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    renamingChat = chat
+                    renameText = chat.title
+                } label: {
+                    Label("Ganti Nama", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    store.deleteChatWithUndo(chat)
+                } label: {
+                    Label("Hapus Chat", systemImage: "trash")
                 }
             }
         }
@@ -217,7 +405,7 @@ struct RootSplitView: View {
             return "Belum ada pesan"
         }
         if !last.content.isEmpty { return last.content }
-        if let firstAtt = last.attachments.first { return "📎 \(firstAtt.fileName)" }
+        if let firstAtt = last.attachments.first { return "Lampiran: \(firstAtt.fileName)" }
         return "Belum ada pesan"
     }
 }

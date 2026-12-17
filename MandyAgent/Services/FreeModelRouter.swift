@@ -1,0 +1,478 @@
+import Foundation
+import Observation
+
+/// Router model gratis keyless dengan circuit breaker, TTFT watchdog 15 detik, dan fallback otomatis.
+@Observable
+@MainActor
+final class FreeModelRouter {
+    struct CircuitState {
+        var cooldownUntil: Date? = nil
+        var consecutiveFailures: Int = 0
+        var lastError: String? = nil
+        var lastLatencyMs: Int? = nil
+    }
+
+    var states: [String: CircuitState] = [:]
+    var lastUsedCandidate: FreeModelCandidate?
+    var isRefreshingCatalog = false
+    var catalogStatus: String?
+    var didFallbackRecently = false
+
+    func cooldownRemaining(for candidateID: String, now: Date = Date()) -> Int {
+        guard let until = states[candidateID]?.cooldownUntil else { return 0 }
+        let diff = Int(ceil(until.timeIntervalSince(now)))
+        return max(diff, 0)
+    }
+
+    func resetAllCooldowns() {
+        states.removeAll()
+        didFallbackRecently = false
+    }
+
+    /// Health probe ringan untuk Provider Health Dashboard di Pengaturan v3.
+    func probeCandidate(_ candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, note: String) {
+        let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/models") else {
+            return (false, 0, "URL tidak valid")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        if candidate.requiresDummyAuth {
+            req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
+        }
+        let start = Date()
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) {
+                var st = states[candidate.id] ?? CircuitState()
+                st.lastLatencyMs = ms
+                st.lastError = nil
+                states[candidate.id] = st
+                return (true, ms, "HTTP \(code) OK")
+            } else {
+                recordFailure(for: candidate, error: LLMError(message: "Probe HTTP \(code)", statusCode: code))
+                return (false, ms, "HTTP \(code)")
+            }
+        } catch {
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            recordFailure(for: candidate, error: error)
+            return (false, ms, error.localizedDescription)
+        }
+    }
+
+    func primaryDisplayCandidate(settings: AppSettings) -> FreeModelCandidate {
+        if !settings.pinnedFreeModelID.isEmpty,
+           let pinned = settings.freeModels.first(where: { $0.id == settings.pinnedFreeModelID && $0.enabled }) {
+            return pinned
+        }
+        if let last = lastUsedCandidate,
+           settings.freeModels.contains(where: { $0.id == last.id && $0.enabled }),
+           cooldownRemaining(for: last.id) == 0 {
+            return last
+        }
+        return orderedCandidates(settings: settings, needsVision: false).first
+            ?? settings.freeModels.first
+            ?? FreeModelCandidate.defaults[0]
+    }
+
+    func orderedCandidates(settings: AppSettings, needsVision: Bool) -> [FreeModelCandidate] {
+        var base = settings.freeModels.filter(\.enabled)
+        if base.isEmpty { base = FreeModelCandidate.defaults }
+
+        // Prioritaskan OVH (Zero Data Retention EU) bila user mengaktifkan freePrivacyFirst
+        if settings.freePrivacyFirst {
+            let privat = base.filter(\.isZeroRetention)
+            let standard = base.filter { !$0.isZeroRetention }
+            base = privat + standard
+        }
+
+        // Prioritaskan model vision bila pesan membawa gambar
+        if needsVision {
+            let visionCapable = base.filter(\.supportsVision)
+            let textOnly = base.filter { !$0.supportsVision }
+            base = visionCapable + textOnly
+        }
+
+        // Pinned model ditaruh paling depan bila disetel manual
+        if !settings.pinnedFreeModelID.isEmpty,
+           let idx = base.firstIndex(where: { $0.id == settings.pinnedFreeModelID }) {
+            let pinned = base.remove(at: idx)
+            base.insert(pinned, at: 0)
+        }
+
+        let now = Date()
+        let healthy = base.filter { cooldownRemaining(for: $0.id, now: now) == 0 }
+        let cooling = base
+            .filter { cooldownRemaining(for: $0.id, now: now) > 0 }
+            .sorted { cooldownRemaining(for: $0.id, now: now) < cooldownRemaining(for: $1.id, now: now) }
+        return healthy + cooling
+    }
+
+    private func recordSuccess(for candidate: FreeModelCandidate, latencyMs: Int) {
+        var st = states[candidate.id] ?? CircuitState()
+        st.cooldownUntil = nil
+        st.consecutiveFailures = 0
+        st.lastError = nil
+        st.lastLatencyMs = latencyMs
+        states[candidate.id] = st
+        lastUsedCandidate = candidate
+    }
+
+    private func recordFailure(for candidate: FreeModelCandidate, error: Error) {
+        var st = states[candidate.id] ?? CircuitState()
+        st.consecutiveFailures += 1
+        st.lastError = error.localizedDescription
+
+        let now = Date()
+        var cooldownSec: TimeInterval = 120
+
+        if let llmErr = error as? LLMError {
+            if let retry = llmErr.retryAfterSeconds, retry > 0 {
+                cooldownSec = TimeInterval(min(max(retry, 15), 900))
+            } else if llmErr.statusCode == 429 {
+                cooldownSec = candidate.providerName.uppercased() == "OVH" ? 65 : 180
+            } else if llmErr.statusCode == 404 || llmErr.statusCode == 410 {
+                cooldownSec = 3600
+            } else if let code = llmErr.statusCode, (500...599).contains(code) {
+                cooldownSec = 120
+            }
+        }
+        if st.consecutiveFailures >= 3 {
+            cooldownSec = max(cooldownSec, 600)
+        }
+        st.cooldownUntil = now.addingTimeInterval(cooldownSec)
+        states[candidate.id] = st
+    }
+
+    /// Stream dengan TTFT watchdog 15 detik & fallback otomatis sebelum token pertama.
+    func streamWithFallback(
+        settings: AppSettings,
+        systemPrompt: String,
+        messages: [Message],
+        activeSkills: [AgentSkill],
+        onCandidateSelected: @escaping @MainActor (FreeModelCandidate, Bool) -> Void,
+        onFailoverLog: @escaping @MainActor (String) -> Void,
+        onDebugPayload: @escaping (String) -> Void,
+        onRawStreamLine: ((String) -> Void)?
+    ) -> AsyncThrowingStream<StreamEvent, Error> {
+        let needsVision = messages.contains { msg in
+            msg.attachments.contains { $0.kind == "image" && $0.imageBase64 != nil }
+        }
+        let candidates = orderedCandidates(settings: settings, needsVision: needsVision)
+
+        return AsyncThrowingStream { continuation in
+            let outerTask = Task {
+                var lastErr: Error = LLMError(message: "Tidak ada kandidat model gratis yang aktif.")
+                for (index, candidate) in candidates.enumerated() {
+                    if Task.isCancelled {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    let isFallback = index > 0
+                    await MainActor.run {
+                        self.didFallbackRecently = isFallback
+                        onCandidateSelected(candidate, isFallback)
+                    }
+
+                    // Coba kandidat; jika HTTP 400 saat tools aktif, retry 1x tanpa tools
+                    let toolModes: [Bool] = (!candidate.supportsTools) ? [true] :
+                        (settings.toolsEnabled ? [false, true] : [true])
+
+                    var tryNextToolMode = false
+                    for disableTools in toolModes {
+                        tryNextToolMode = false
+                        let startTime = Date()
+                        let result = await Self.runSingleCandidateAttempt(
+                            candidate: candidate,
+                            settings: settings,
+                            systemPrompt: systemPrompt,
+                            messages: messages,
+                            activeSkills: activeSkills,
+                            forceDisableTools: disableTools,
+                            ttftTimeoutSeconds: 15,
+                            onFirstEvent: {
+                                let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                                Task { @MainActor in
+                                    self.recordSuccess(for: candidate, latencyMs: ms)
+                                }
+                            },
+                            onEvent: { ev in
+                                continuation.yield(ev)
+                            },
+                            onDebugPayload: onDebugPayload,
+                            onRawStreamLine: onRawStreamLine
+                        )
+
+                        switch result {
+                        case .completed:
+                            continuation.finish()
+                            return
+                        case .cancelled:
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        case .failedAfterFirstToken(let err):
+                            // Aturan keras: jangan fallback sesudah token pertama tampil ke user
+                            continuation.finish(throwing: err)
+                            return
+                        case .failedBeforeFirstToken(let err):
+                            lastErr = err
+                            if !disableTools,
+                               let llmErr = err as? LLMError,
+                               llmErr.statusCode == 400 {
+                                await MainActor.run {
+                                    onFailoverLog("Model \(candidate.shortName) menolak skema tools (HTTP 400), mencoba ulang mode teks…")
+                                }
+                                tryNextToolMode = true
+                                break
+                            }
+                            await MainActor.run {
+                                self.recordFailure(for: candidate, error: err)
+                                onFailoverLog("Failover dari \(candidate.providerName) \(candidate.shortName): \(err.localizedDescription)")
+                            }
+                        }
+                        if !tryNextToolMode { break }
+                    }
+                }
+                continuation.finish(throwing: lastErr)
+            }
+            continuation.onTermination = { _ in outerTask.cancel() }
+        }
+    }
+
+    private enum AttemptOutcome {
+        case completed
+        case cancelled
+        case failedBeforeFirstToken(Error)
+        case failedAfterFirstToken(Error)
+    }
+
+    nonisolated private static func runSingleCandidateAttempt(
+        candidate: FreeModelCandidate,
+        settings: AppSettings,
+        systemPrompt: String,
+        messages: [Message],
+        activeSkills: [AgentSkill],
+        forceDisableTools: Bool,
+        ttftTimeoutSeconds: Double,
+        onFirstEvent: @escaping @Sendable () -> Void,
+        onEvent: @escaping (StreamEvent) -> Void,
+        onDebugPayload: @escaping (String) -> Void,
+        onRawStreamLine: ((String) -> Void)?
+    ) async -> AttemptOutcome {
+        let tempProfile = ProviderProfile(
+            name: candidate.providerName,
+            kind: .openAI,
+            baseURL: candidate.baseURL,
+            model: candidate.model
+        )
+
+        final class FirstTokenState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _emitted = false
+            private var _timedOut = false
+
+            var emitted: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return _emitted
+            }
+            func markEmitted() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if _emitted { return false }
+                _emitted = true
+                return true
+            }
+            var timedOut: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return _timedOut
+            }
+            func markTimedOutIfNotEmitted() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if _emitted { return false }
+                _timedOut = true
+                return true
+            }
+        }
+
+        let flag = FirstTokenState()
+
+        let streamTask = Task {
+            let stream = LLMClient.stream(
+                settings: settings,
+                profile: tempProfile,
+                apiKey: "",
+                systemPrompt: systemPrompt,
+                messages: messages,
+                activeSkills: activeSkills,
+                isFreeGateway: true,
+                dummyBearerToken: candidate.requiresDummyAuth,
+                supportsVision: candidate.supportsVision,
+                forceDisableTools: forceDisableTools,
+                onDebugPayload: onDebugPayload,
+                onRawStreamLine: onRawStreamLine
+            )
+            for try await ev in stream {
+                if flag.markEmitted() {
+                    onFirstEvent()
+                }
+                onEvent(ev)
+            }
+        }
+
+        let watchdogTask = Task {
+            let ns = UInt64(max(ttftTimeoutSeconds, 3) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            if !Task.isCancelled && flag.markTimedOutIfNotEmitted() {
+                streamTask.cancel()
+            }
+        }
+
+        defer { watchdogTask.cancel() }
+
+        do {
+            try await streamTask.value
+            return .completed
+        } catch is CancellationError {
+            if flag.timedOut {
+                return .failedBeforeFirstToken(
+                    LLMError(message: "Timeout TTFT \(Int(ttftTimeoutSeconds)) detik pada \(candidate.shortName).", statusCode: 408)
+                )
+            }
+            return .cancelled
+        } catch {
+            if flag.timedOut {
+                return .failedBeforeFirstToken(
+                    LLMError(message: "Timeout TTFT \(Int(ttftTimeoutSeconds)) detik pada \(candidate.shortName).", statusCode: 408)
+                )
+            }
+            if flag.emitted {
+                return .failedAfterFirstToken(error)
+            }
+            return .failedBeforeFirstToken(error)
+        }
+    }
+
+    // MARK: - Refresh Katalog Model Gratis Dinamis
+
+    func refreshCatalog(settings: inout AppSettings) async {
+        isRefreshingCatalog = true
+        catalogStatus = nil
+        defer { isRefreshingCatalog = false }
+
+        var added = 0
+        var existingIDs = Set(settings.freeModels.map { "\($0.providerName.lowercased()):\($0.model)" })
+
+        // 1. Kilo Gateway /models
+        if let kiloURL = URL(string: "https://api.kilo.ai/api/gateway/v1/models") {
+            var req = URLRequest(url: kiloURL)
+            req.timeoutInterval = 15
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let arr = obj["data"] as? [[String: Any]] {
+                for item in arr {
+                    guard let modelID = item["id"] as? String else { continue }
+                    let lower = modelID.lowercased()
+                    // Tolak model constrained-decoding tool-only dan auto router lambat
+                    if lower.contains("scaledown/") || lower == "kilo-auto/free" { continue }
+                    let isFreeFlag = (item["isFree"] as? Bool == true) || lower.hasSuffix(":free") || lower.hasSuffix("-free")
+                    guard isFreeFlag else { continue }
+                    let key = "kilo:\(modelID)"
+                    if !existingIDs.contains(key) {
+                        let leaf = modelID.split(separator: "/").last.map(String.init) ?? modelID
+                        let cleanShort = leaf.replacingOccurrences(of: ":free", with: "")
+                        let isVision = lower.contains("-vl") || lower.contains("vision") || lower.contains("omni")
+                        settings.freeModels.append(FreeModelCandidate(
+                            id: key,
+                            providerName: "Kilo",
+                            baseURL: "https://api.kilo.ai/api/gateway/v1",
+                            model: modelID,
+                            shortName: String(cleanShort.prefix(22)),
+                            supportsVision: isVision,
+                            supportsTools: true,
+                            isZeroRetention: false,
+                            enabled: true
+                        ))
+                        existingIDs.insert(key)
+                        added += 1
+                        if added >= 8 { break }
+                    }
+                }
+            }
+        }
+
+        // 2. OVH AI Endpoints /models
+        if let ovhURL = URL(string: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models") {
+            var req = URLRequest(url: ovhURL)
+            req.timeoutInterval = 15
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let arr = obj["data"] as? [[String: Any]] {
+                for item in arr {
+                    guard let modelID = item["id"] as? String else { continue }
+                    let lower = modelID.lowercased()
+                    // Lewati model embedding/audio/whisper/bge
+                    if lower.contains("embed") || lower.contains("whisper") || lower.contains("bge") || lower.contains("tts") || lower.contains("rerank") {
+                        continue
+                    }
+                    let key = "ovh:\(modelID)"
+                    if !existingIDs.contains(key) && added < 14 {
+                        let isVision = lower.contains("vl") || lower.contains("omni") || lower.contains("qwen3.5") || lower.contains("qwen3.8") || lower.contains("deepseek-v4")
+                        settings.freeModels.append(FreeModelCandidate(
+                            id: key,
+                            providerName: "OVH",
+                            baseURL: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+                            model: modelID,
+                            shortName: String(modelID.prefix(22)),
+                            supportsVision: isVision,
+                            supportsTools: true,
+                            isZeroRetention: true,
+                            enabled: false
+                        ))
+                        existingIDs.insert(key)
+                        added += 1
+                    }
+                }
+            }
+        }
+
+        catalogStatus = added > 0
+            ? "Berhasil memuat \(added) model gratis baru ke katalog."
+            : "Katalog sudah mutakhir (\(settings.freeModels.count) model gratis terdaftar)."
+    }
+
+    // MARK: - Health Probe untuk Dashboard Kesehatan Provider (v3)
+
+    func probeProviderHealth(candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, detail: String) {
+        let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/models") else {
+            return (false, 0, "URL tidak valid")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        if candidate.requiresDummyAuth {
+            req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
+        }
+        let start = Date()
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) {
+                var st = states[candidate.id] ?? CircuitState()
+                st.lastLatencyMs = ms
+                states[candidate.id] = st
+                return (true, ms, "HTTP \(code) OK")
+            } else {
+                recordFailure(for: candidate, error: LLMError(message: "HTTP \(code)", statusCode: code))
+                return (false, ms, "HTTP \(code)")
+            }
+        } catch {
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            recordFailure(for: candidate, error: error)
+            return (false, ms, error.localizedDescription)
+        }
+    }
+}

@@ -2,34 +2,147 @@ import SwiftUI
 
 @main
 struct MandyAgentApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store = AppStore()
     @State private var speech = SpeechService()
 
     var body: some Scene {
         WindowGroup {
-            RootSplitView()
-                .environment(store)
-                .environment(speech)
-                .preferredColorScheme(store.colorScheme)
-                .task {
-                    let speechRef = speech
-                    store.onReplyFinished = { text, lang, rate, msgID in
-                        speechRef.speak(text, language: lang, rate: rate, messageID: msgID)
+            ZStack {
+                RootSplitView()
+                    .environment(store)
+                    .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
+
+                if store.mcpServer.showOLEDDimmer {
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        VStack(spacing: 10) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.title)
+                                .foregroundStyle(.white.opacity(0.25))
+                            Text("bays.Ai MCP Server Aktif (Mode Hemat OLED)")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.30))
+                            Text("Ketuk dua kali layar untuk kembali")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.20))
+                        }
                     }
-                    if store.settings.advanced.sideloadReminder {
-                        await store.syncSideloadReminder()
+                    .onTapGesture(count: 2) {
+                        store.mcpServer.showOLEDDimmer = false
                     }
                 }
-                .onOpenURL { url in
-                    // mandyagent://chat?q=halo — isi ke draft composer tanpa auto-send
-                    guard url.scheme?.lowercased() == "mandyagent",
-                          url.host?.lowercased() == "chat",
-                          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                          let query = components.queryItems?.first(where: { $0.name == "q" })?.value,
-                          !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            }
+            .task {
+                let speechRef = speech
+                store.onReplyFinished = { text, lang, rate, msgID in
+                    speechRef.speak(text, language: lang, rate: rate, messageID: msgID)
+                }
+                consumePendingShortcutPrompt()
+                if store.settings.advanced.sideloadReminder {
+                    await store.syncSideloadReminder()
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    store.mcpServer.handleSceneBecameActive()
+                    consumePendingShortcutPrompt()
+                    Task { await store.flushOfflineOutbox() }
+                } else if newPhase == .inactive || newPhase == .background {
+                    store.flushStateToDisk()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mandyShortcutPrompt)) { note in
+                if let prompt = note.object as? String, !prompt.isEmpty {
+                    UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
+                    store.selectedTab = .chat
                     store.newChat()
-                    store.composerDraft = query
+                    store.composerDraft = prompt
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mandyOpenBrowser)) { note in
+                let target = note.object as? String
+                store.openBrowser(url: target)
+            }
+            .onOpenURL { url in
+                store.handleIncomingURL(url)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showModelSelectorSheet },
+                set: { store.showModelSelectorSheet = $0 }
+            )) {
+                ModelSelectorSheet()
+                    .environment(store)
+                    .environment(speech)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showBrowserSheet },
+                set: { store.showBrowserSheet = $0 }
+            )) {
+                BrowserView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showVoiceCallSheet },
+                set: { store.showVoiceCallSheet = $0 }
+            )) {
+                VoiceCallView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showMemorySheet },
+                set: { store.showMemorySheet = $0 }
+            )) {
+                MemoryView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showJobsSheet },
+                set: { store.showJobsSheet = $0 }
+            )) {
+                JobsView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showMarketplaceSheet },
+                set: { store.showMarketplaceSheet = $0 }
+            )) {
+                MarketplaceView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(isPresented: Binding(
+                get: { store.showEvaluationSheet },
+                set: { store.showEvaluationSheet = $0 }
+            )) {
+                EvaluationView()
+                    .environment(store)
+                    .environment(speech)
+            }
+            .sheet(item: Binding(
+                get: { store.mcpServer.pendingApproval },
+                set: { if $0 == nil { store.mcpServer.resolvePendingApproval(false) } }
+            )) { approval in
+                MCPApprovalSheet(approval: approval)
+                    .environment(store)
+            }
+        }
+    }
+
+    private func consumePendingShortcutPrompt() {
+        if let pending = UserDefaults.standard.string(forKey: "bayybays_pending_shortcut_prompt"),
+           !pending.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
+            store.selectedTab = .chat
+            store.newChat()
+            store.composerDraft = pending
         }
     }
 }

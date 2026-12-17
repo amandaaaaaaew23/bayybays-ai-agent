@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 struct ComposerView: View {
     @Environment(AppStore.self) private var store
     @Environment(SpeechService.self) private var speech
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .body) private var dynamicScale: CGFloat = 1.0
+
     @State private var text = ""
     @State private var dictationBaseText = ""
     @State private var attachments: [Attachment] = []
@@ -13,10 +16,30 @@ struct ComposerView: View {
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @State private var showFilePicker = false
+    @State private var isSyncingDraftFromStore = false
     @FocusState private var focused: Bool
 
+    private var theme: ThemeConfig { store.settings.theme }
+
+    private enum PrimaryActionState: Equatable {
+        case stop
+        case send
+        case mic(recording: Bool)
+    }
+
+    private var primaryState: PrimaryActionState {
+        if store.isGenerating { return .stop }
+        if speech.isRecording { return .mic(recording: true) }
+        if canSend { return .send }
+        return .mic(recording: false)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isDocked = (theme.composerStyle == "docked")
+        let radius = CGFloat(theme.composerCornerRadius)
+        let scaledFontSize = min(max(theme.fontSize * Double(min(max(dynamicScale, 0.85), 1.35)), 13), 26)
+
+        VStack(alignment: .leading, spacing: 6) {
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -24,13 +47,19 @@ struct ComposerView: View {
                             attachmentPreview(att)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 4) {
                 Menu {
+                    Button {
+                        store.openBrowser()
+                    } label: {
+                        Label("Buka Browser Mises", systemImage: "globe")
+                    }
+                    Divider()
                     Button {
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
                             showCameraPicker = true
@@ -41,33 +70,51 @@ struct ComposerView: View {
                         Label("Kamera", systemImage: "camera")
                     }
                     Button { showPhotoPicker = true } label: {
-                        Label("Galeri foto", systemImage: "photo")
+                        Label("Galeri Foto", systemImage: "photo")
                     }
                     Button { showFilePicker = true } label: {
-                        Label("File teks", systemImage: "doc")
+                        Label("File Teks / Kode", systemImage: "doc")
                     }
                     Button {
                         Task { await pasteFromClipboard() }
                     } label: {
-                        Label("Tempel clipboard (teks/gambar)", systemImage: "doc.on.clipboard")
+                        Label("Tempel Clipboard (Teks/Gambar)", systemImage: "doc.on.clipboard")
                     }
                     Divider()
                     Button {
-                        NotificationCenter.default.post(
-                            name: .mandyOpenBrowser,
-                            object: store.settings.advanced.browserHomepage)
+                        store.showVoiceCallSheet = true
                     } label: {
-                        Label("Buka browser", systemImage: "globe")
+                        Label("Panggilan Suara 2-Arah", systemImage: "phone.fill")
+                    }
+                    Button {
+                        store.toggleCurrentChatTeamMode()
+                    } label: {
+                        Label(store.currentChatTeamMode ? "Matikan Mode Tim Agent" : "Aktifkan Mode Tim Agent",
+                              systemImage: "person.3.fill")
+                    }
+                    Menu("Privasi Chat: \(store.currentChatPrivacy.shortBadge)") {
+                        ForEach(PrivacyLevel.allCases) { lvl in
+                            Button {
+                                store.setCurrentChatPrivacy(lvl)
+                            } label: {
+                                Label(lvl.label, systemImage: store.currentChatPrivacy == lvl ? "checkmark" : lvl.icon)
+                            }
+                        }
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: 26))
+                        .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Tambah lampiran atau buka menu cepat")
 
-                TextField(speech.isRecording ? "Mendengarkan…" : "Tulis pesan ke \(store.persona(for: store.selectedChat).name)…",
+                TextField(speech.isRecording ? "Mendengarkan…" : "Tanya \(store.displayPersonaName())…",
                           text: $text, axis: .vertical)
                     .lineLimit(1...6)
+                    .font(.system(size: scaledFontSize, design: theme.fontDesign))
                     .focused($focused)
                     .submitLabel(store.settings.sendOnReturn ? .send : .return)
                     .onSubmit {
@@ -75,59 +122,100 @@ struct ComposerView: View {
                             send()
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 10)
 
+                // Tombol mic sekunder hanya muncul saat sudah ada ketikan agar user tetap bisa lanjut dikte
+                if canSend && !store.isGenerating && !speech.isRecording {
+                    Button {
+                        toggleDictation()
+                    } label: {
+                        Image(systemName: "mic")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Lanjutkan dengan dikte suara")
+                }
+
+                // State Machine 1 Slot Utama (Stop / Kirim / Mic) — Target Sentuh 44x44pt
                 Button {
-                    Task {
-                        if speech.isRecording {
-                            speech.stopDictation()
-                        } else {
-                            dictationBaseText = text
-                            let ok = await speech.startDictation(language: store.settings.dictationLanguage)
-                            if !ok {
-                                store.errorBanner = "Izin mic / speech ditolak. Aktifkan di Pengaturan iOS > Mandy Agent."
-                            }
-                        }
+                    switch primaryState {
+                    case .stop:
+                        store.stopGeneration()
+                    case .send:
+                        send()
+                    case .mic:
+                        toggleDictation()
                     }
                 } label: {
-                    Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(speech.isRecording ? .red : .secondary)
-                        .symbolEffect(.pulse, isActive: speech.isRecording)
+                    ZStack {
+                        switch primaryState {
+                        case .stop:
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 34, height: 34)
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                        case .send:
+                            Circle()
+                                .fill(ColorHex.color(store.settings.navBar.activeColorHex))
+                                .frame(width: 34, height: 34)
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                        case .mic(let recording):
+                            Circle()
+                                .fill(recording ? Color.red : Color.primary.opacity(0.08))
+                                .frame(width: 34, height: 34)
+                            Image(systemName: recording ? "waveform" : "mic.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(recording ? .white : .primary)
+                                .symbolEffect(.pulse, isActive: recording)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .animation(.snappy(duration: 0.2), value: primaryState)
+                .accessibilityLabel(primaryAccessibilityLabel)
+            }
 
-                if store.isGenerating {
-                    Button { store.stopGeneration() } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.red, in: Circle())
-                    }
-                } else {
-                    Button { send() } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(canSend ? store.accentColor : Color.secondary.opacity(0.35), in: Circle())
-                    }
-                    .disabled(!canSend)
+            // Shortcut Cmd+Return untuk keyboard fisik eksternal
+            Button("") {
+                if canSend && !store.isGenerating {
+                    send()
                 }
             }
+            .keyboardShortcut(.return, modifiers: .command)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.horizontal, 8)
+        .padding(.vertical, isDocked ? 6 : 4)
+        .background {
+            if theme.useCustomColors {
+                RoundedRectangle(cornerRadius: isDocked ? 0 : radius, style: .continuous)
+                    .fill(ColorHex.color(theme.surfaceHex))
+            } else {
+                RoundedRectangle(cornerRadius: isDocked ? 0 : radius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+            }
+        }
         .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.primary.opacity(0.09), lineWidth: 1)
+            RoundedRectangle(cornerRadius: isDocked ? 0 : radius, style: .continuous)
+                .stroke(Color.primary.opacity(0.09), lineWidth: isDocked ? 0.5 : 0.9)
         )
-        .shadow(color: .black.opacity(0.08), radius: 12, x: 0, y: 4)
-        .padding(.horizontal, 12)
+        .shadow(color: .black.opacity((isDocked || colorScheme == .dark) ? 0 : 0.06), radius: 10, x: 0, y: 3)
+        .frame(maxWidth: 760)
+        .padding(.horizontal, isDocked ? 0 : 12)
         .padding(.top, 4)
-        .padding(.bottom, 8)
+        .padding(.bottom, isDocked ? 0 : 6)
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, matching: .images)
         .onChange(of: photoItems) { _, items in
             Task { await loadPhotos(items) }
@@ -152,6 +240,9 @@ struct ComposerView: View {
             }
         }
         .onChange(of: text) { oldValue, newValue in
+            if !isSyncingDraftFromStore {
+                store.updateCurrentDraftText(newValue)
+            }
             if store.settings.sendOnReturn, !speech.isRecording,
                newValue.hasSuffix("\n"), newValue.count == oldValue.count + 1 {
                 text = String(newValue.dropLast())
@@ -160,12 +251,52 @@ struct ComposerView: View {
                 }
             }
         }
+        .onChange(of: store.activeDraftKey) { _, _ in
+            loadPersistedDraftForActiveChat()
+        }
+        .onChange(of: store.requestComposerFocusCounter) { _, _ in
+            focused = true
+        }
         .onAppear {
+            loadPersistedDraftForActiveChat()
             consumeComposerDraft()
         }
         .onChange(of: store.composerDraft) { _, _ in
             consumeComposerDraft()
         }
+    }
+
+    private var primaryAccessibilityLabel: String {
+        switch primaryState {
+        case .stop: return "Hentikan jawaban AI"
+        case .send: return "Kirim pesan"
+        case .mic(let rec): return rec ? "Hentikan dikte suara" : "Mulai dikte suara"
+        }
+    }
+
+    private func toggleDictation() {
+        Task {
+            if speech.isRecording {
+                speech.stopDictation()
+                store.hapticSelection()
+            } else {
+                dictationBaseText = text
+                let ok = await speech.startDictation(language: store.settings.dictationLanguage)
+                if !ok {
+                    store.errorBanner = "Izin mikrofon atau pengenalan suara belum aktif. Buka Pengaturan iOS > bays.Ai."
+                } else {
+                    store.hapticSelection()
+                }
+            }
+        }
+    }
+
+    private func loadPersistedDraftForActiveChat() {
+        let saved = store.currentDraftText()
+        guard saved != text else { return }
+        isSyncingDraftFromStore = true
+        text = saved
+        isSyncingDraftFromStore = false
     }
 
     @ViewBuilder
@@ -180,8 +311,9 @@ struct ComposerView: View {
                         .font(.system(size: 18))
                         .symbolRenderingMode(.palette)
                         .foregroundStyle(.white, Color.black.opacity(0.65))
+                        .frame(width: 28, height: 28)
                 }
-                .offset(x: 5, y: -5)
+                .offset(x: 6, y: -6)
             }
             .padding(.top, 4)
             .padding(.trailing, 4)
@@ -191,16 +323,20 @@ struct ComposerView: View {
                 Text(att.fileName).lineLimit(1).font(.caption)
                 Button {
                     attachments.removeAll { $0.id == att.id }
-                } label: { Image(systemName: "xmark.circle.fill") }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 24, height: 24)
+                }
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Color.primary.opacity(0.07), in: Capsule())
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
         }
     }
 
     private func consumeComposerDraft() {
         guard !store.composerDraft.isEmpty else { return }
         text = store.composerDraft
+        store.updateCurrentDraftText(text)
         store.composerDraft = ""
         focused = true
     }
@@ -216,7 +352,10 @@ struct ComposerView: View {
         dictationBaseText = ""
         let toSend = text
         let filesToSend = attachments
+        isSyncingDraftFromStore = true
         text = ""
+        isSyncingDraftFromStore = false
+        store.updateCurrentDraftText("")
         attachments = []
         photoItems = []
         store.send(text: toSend, attachments: filesToSend)
@@ -232,7 +371,7 @@ struct ComposerView: View {
             text += (text.isEmpty ? "" : "\n") + clip
             didPaste = true
         }
-        if didPaste { store.haptic() }
+        if didPaste { store.hapticSuccess() }
     }
 
     private func loadPhotos(_ items: [PhotosPickerItem]) async {

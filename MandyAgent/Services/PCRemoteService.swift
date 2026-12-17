@@ -1,0 +1,595 @@
+import Foundation
+import Observation
+
+struct PCExecResponse {
+    var exitCode: Int
+    var stdout: String
+    var stderr: String
+    var truncated: Bool
+}
+
+struct PCScreenshotResponse {
+    var ok: Bool
+    var status: String
+    var imageBase64: String?
+    var errorMessage: String?
+}
+
+/// Klien REST & WebSocket PTY ke PC Ubuntu Daemon (Tailscale / LAN).
+@Observable
+@MainActor
+final class PCRemoteService {
+    var statusByPC: [UUID: PCSystemStatus] = [:]
+    var onlineByPC: [UUID: Bool] = [:]
+    var latencyMsByPC: [UUID: Int] = [:]
+    var lastErrorByPC: [UUID: String] = [:]
+    var vmInstancesByPC: [UUID: [VMInstanceInfo]] = [:]
+    var cronJobsByPC: [UUID: [PCCronJob]] = [:]
+    var v3JobsByPC: [UUID: [PCJobItem]] = [:]
+    var ollamaStatusByPC: [UUID: PCOllamaStatus] = [:]
+    var notifierByPC: [UUID: PCNotifierConfig] = [:]
+
+    func token(for pc: PCProfile) -> String {
+        KeychainStore.load(account: pc.keychainAccount)
+    }
+
+    func saveToken(_ value: String, for pc: PCProfile) {
+        KeychainStore.save(value.trimmingCharacters(in: .whitespacesAndNewlines), account: pc.keychainAccount)
+    }
+
+    // MARK: - HTTP Helper
+
+    func makeRequest(pc: PCProfile, path: String, method: String = "GET",
+                     body: [String: Any]? = nil, timeout: Double = 25) throws -> URLRequest {
+        guard let url = URL(string: pc.baseHTTPURL + path) else {
+            throw NSError(domain: "pc", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Alamat PC tidak valid: \(pc.baseHTTPURL)\(path)"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        let tok = token(for: pc)
+        if !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
+    func sendJSON(pc: PCProfile, path: String, method: String = "GET",
+                  body: [String: Any]? = nil, timeout: Double = 25) async throws -> [String: Any] {
+        let req = try makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
+        let start = Date()
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+
+        if !(200...299).contains(code) {
+            let errText = (obj["error"] as? String) ?? String(decoding: data.prefix(500), as: UTF8.self)
+            onlineByPC[pc.id] = (code == 401 || code == 403) ? true : false
+            let msg = "HTTP \(code): \(errText)"
+            lastErrorByPC[pc.id] = msg
+            throw NSError(domain: "pc", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        onlineByPC[pc.id] = true
+        latencyMsByPC[pc.id] = ms
+        lastErrorByPC[pc.id] = nil
+        return obj
+    }
+
+    // MARK: - Status & Health
+
+    @discardableResult
+    func refreshStatus(for pc: PCProfile) async -> PCSystemStatus? {
+        do {
+            let req = try makeRequest(pc: pc, path: "/status", timeout: 10)
+            let start = Date()
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code) else {
+                let raw = String(decoding: data.prefix(300), as: UTF8.self)
+                onlineByPC[pc.id] = false
+                lastErrorByPC[pc.id] = "HTTP \(code): \(raw)"
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(PCSystemStatus.self, from: data)
+            statusByPC[pc.id] = decoded
+            onlineByPC[pc.id] = true
+            latencyMsByPC[pc.id] = ms
+            lastErrorByPC[pc.id] = nil
+            return decoded
+        } catch {
+            onlineByPC[pc.id] = false
+            lastErrorByPC[pc.id] = error.localizedDescription
+            return nil
+        }
+    }
+
+    // MARK: - Exec Command
+
+    func execCommand(pc: PCProfile, command: String, cwd: String = "",
+                     timeoutSec: Int = 30, origin: String = "user") async throws -> PCExecResponse {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/exec",
+            method: "POST",
+            body: [
+                "command": command,
+                "cwd": cwd,
+                "timeoutSec": timeoutSec,
+                "origin": origin,
+            ],
+            timeout: Double(max(timeoutSec + 8, 15))
+        )
+        return PCExecResponse(
+            exitCode: (obj["exitCode"] as? NSNumber)?.intValue ?? -1,
+            stdout: obj["stdout"] as? String ?? "",
+            stderr: obj["stderr"] as? String ?? "",
+            truncated: obj["truncated"] as? Bool ?? false
+        )
+    }
+
+    // MARK: - File Browser
+
+    func listFiles(pc: PCProfile, path: String, origin: String = "user") async throws -> (String, [PCFileItem]) {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "list", "path": path, "origin": origin]
+        )
+        let resolvedCwd = obj["cwd"] as? String ?? path
+        let rawItems = obj["items"] as? [[String: Any]] ?? []
+        let items: [PCFileItem] = rawItems.map { d in
+            PCFileItem(
+                name: d["name"] as? String ?? "?",
+                path: d["path"] as? String ?? "",
+                isDir: d["isDir"] as? Bool ?? false,
+                size: (d["size"] as? NSNumber)?.int64Value ?? 0,
+                modifiedAt: d["modifiedAt"] as? String ?? ""
+            )
+        }
+        return (resolvedCwd, items)
+    }
+
+    func readFile(pc: PCProfile, path: String, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "read", "path": path, "origin": origin]
+        )
+        return obj["content"] as? String ?? ""
+    }
+
+    func writeFile(pc: PCProfile, path: String, content: String, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "write", "path": path, "content": content, "origin": origin]
+        )
+        return obj["message"] as? String ?? "Tersimpan."
+    }
+
+    func makeDir(pc: PCProfile, path: String, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "mkdir", "path": path, "origin": origin]
+        )
+        return obj["message"] as? String ?? "Folder dibuat."
+    }
+
+    func deleteFile(pc: PCProfile, path: String, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "delete", "path": path, "origin": origin]
+        )
+        return obj["message"] as? String ?? "Dihapus."
+    }
+
+    func uploadSmallFile(pc: PCProfile, targetPath: String, data: Data) async throws -> String {
+        guard data.count <= 8 * 1024 * 1024 else {
+            throw NSError(domain: "pc", code: 413,
+                          userInfo: [NSLocalizedDescriptionKey: "Ukuran upload cepat maksimal 8 MB."])
+        }
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: [
+                "op": "upload",
+                "path": targetPath,
+                "base64": data.base64EncodedString(),
+            ],
+            timeout: 45
+        )
+        return obj["message"] as? String ?? "Terunggah."
+    }
+
+    func downloadSmallFile(pc: PCProfile, path: String) async throws -> (String, Data) {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/files",
+            method: "POST",
+            body: ["op": "download", "path": path],
+            timeout: 45
+        )
+        let name = obj["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
+        guard let b64 = obj["base64"] as? String, let data = Data(base64Encoded: b64) else {
+            throw NSError(domain: "pc", code: 500,
+                          userInfo: [NSLocalizedDescriptionKey: "Data unduhan base64 tidak valid."])
+        }
+        return (name, data)
+    }
+
+    // MARK: - Screenshot
+
+    func captureScreenshot(pc: PCProfile, maxWidth: Int = 1280) async throws -> PCScreenshotResponse {
+        let req = try makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        if code == 401 || code == 403 {
+            throw NSError(domain: "pc", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: obj["error"] as? String ?? "Akses screenshot ditolak."])
+        }
+        let ok = obj["ok"] as? Bool ?? false
+        let status = obj["status"] as? String ?? (ok ? "OK" : "ERROR")
+        return PCScreenshotResponse(
+            ok: ok,
+            status: status,
+            imageBase64: obj["imageBase64"] as? String,
+            errorMessage: obj["error"] as? String
+        )
+    }
+
+    // MARK: - VM Orchestrator (Incus & Docker)
+
+    @discardableResult
+    func refreshVMs(for pc: PCProfile) async throws -> [VMInstanceInfo] {
+        let obj = try await sendJSON(pc: pc, path: "/vm/list", timeout: 20)
+        let rawList = obj["instances"] as? [[String: Any]] ?? []
+        let list: [VMInstanceInfo] = rawList.map { d in
+            VMInstanceInfo(
+                name: d["name"] as? String ?? "instance",
+                engine: d["engine"] as? String ?? "docker",
+                status: d["status"] as? String ?? "unknown",
+                ipv4: d["ipv4"] as? String ?? "—",
+                image: d["image"] as? String ?? "",
+                cpuLimit: d["cpuLimit"] as? String ?? "auto",
+                ramLimit: d["ramLimit"] as? String ?? "auto",
+                diskLimit: d["diskLimit"] as? String ?? "auto",
+                isEphemeral: d["isEphemeral"] as? Bool ?? false
+            )
+        }
+        vmInstancesByPC[pc.id] = list
+        return list
+    }
+
+    func createVM(pc: PCProfile, engine: String, name: String, template: String,
+                  customImage: String, cpus: Int, ramMB: Int, diskGB: Int,
+                  networkMode: String, ttlMinutes: Int) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/vm/create",
+            method: "POST",
+            body: [
+                "engine": engine,
+                "name": name,
+                "template": template,
+                "customImage": customImage,
+                "cpus": cpus,
+                "ramMB": ramMB,
+                "diskGB": diskGB,
+                "networkMode": networkMode,
+                "ttlMinutes": ttlMinutes,
+            ],
+            timeout: 120
+        )
+        _ = try? await refreshVMs(for: pc)
+        return obj["message"] as? String ?? "Instance dibuat."
+    }
+
+    func vmAction(pc: PCProfile, engine: String, name: String, action: String) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/vm/action",
+            method: "POST",
+            body: ["engine": engine, "name": name, "action": action],
+            timeout: 60
+        )
+        _ = try? await refreshVMs(for: pc)
+        return obj["message"] as? String ?? "Aksi \(action) selesai."
+    }
+
+    func vmSnapshots(pc: PCProfile, engine: String, name: String,
+                     op: String = "list", snapshotName: String = "") async throws -> ([VMSnapshotInfo], String) {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/vm/snapshot",
+            method: "POST",
+            body: [
+                "engine": engine,
+                "name": name,
+                "op": op,
+                "snapshotName": snapshotName,
+            ],
+            timeout: 60
+        )
+        let rawSnaps = obj["snapshots"] as? [[String: Any]] ?? []
+        let snaps = rawSnaps.map {
+            VMSnapshotInfo(
+                name: $0["name"] as? String ?? "snap",
+                createdAt: $0["createdAt"] as? String ?? ""
+            )
+        }
+        return (snaps, obj["message"] as? String ?? "Selesai.")
+    }
+
+    func runEphemeralSandbox(pc: PCProfile, engine: String = "auto", template: String = "alpine",
+                             command: String, cpus: Int = 1, ramMB: Int = 1024,
+                             airgap: Bool = true, timeoutSec: Int = 45) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/vm/sandbox",
+            method: "POST",
+            body: [
+                "engine": engine,
+                "template": template,
+                "command": command,
+                "cpus": cpus,
+                "ramMB": ramMB,
+                "airgap": airgap,
+                "timeoutSec": timeoutSec,
+            ],
+            timeout: Double(max(timeoutSec + 45, 75))
+        )
+        let eng = obj["engineUsed"] as? String ?? engine
+        let code = (obj["exitCode"] as? NSNumber)?.intValue ?? -1
+        let out = obj["stdout"] as? String ?? ""
+        let err = obj["stderr"] as? String ?? ""
+        let wiped = (obj["destroyed"] as? Bool ?? false) ? "TERHAPUS BERSIH" : "PERIKSA MANUAL"
+        return """
+        [Sandbox Sekali Pakai • \(eng) • Exit \(code) • Status: \(wiped)]
+        \(out.isEmpty ? "" : out)\(!err.isEmpty ? "\n[STDERR]\n\(err)" : "")
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Cron 24/7 PC
+
+    @discardableResult
+    func refreshCronJobs(for pc: PCProfile) async throws -> [PCCronJob] {
+        let obj = try await sendJSON(pc: pc, path: "/cron", timeout: 15)
+        let jobs = Self.parseCronList(obj["jobs"])
+        cronJobsByPC[pc.id] = jobs
+        return jobs
+    }
+
+    func mutateCron(pc: PCProfile, op: String, id: String = "", name: String = "",
+                    schedule: String = "", command: String = "", enabled: Bool = true) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/cron",
+            method: "POST",
+            body: [
+                "op": op,
+                "id": id,
+                "name": name,
+                "schedule": schedule,
+                "command": command,
+                "enabled": enabled,
+            ],
+            timeout: 35
+        )
+        cronJobsByPC[pc.id] = Self.parseCronList(obj["jobs"])
+        return obj["output"] as? String ?? "OK"
+    }
+
+    private static func parseCronList(_ any: Any?) -> [PCCronJob] {
+        guard let arr = any as? [[String: Any]] else { return [] }
+        return arr.map { d in
+            PCCronJob(
+                id: d["id"] as? String ?? UUID().uuidString,
+                name: d["name"] as? String ?? "Cron Job",
+                schedule: d["schedule"] as? String ?? "every:60m",
+                command: d["command"] as? String ?? "",
+                enabled: d["enabled"] as? Bool ?? true,
+                lastRunAt: d["lastRunAt"] as? String,
+                lastStatus: d["lastStatus"] as? String
+            )
+        }
+    }
+}
+
+// MARK: - WebSocket PTY Session (Terminal Remote PC & VM Console)
+
+@Observable
+@MainActor
+final class PCPTYSession {
+    var screenText: String = ""
+    var isConnected = false
+    var statusMessage = "Terputus"
+    var ctrlArmed = false
+
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var currentPC: PCProfile?
+    private var currentToken: String = ""
+    private var currentTarget: String = ""
+    private var cols: Int = 82
+    private var rows: Int = 28
+
+    func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28) {
+        disconnect()
+        self.currentPC = pc
+        self.currentToken = token
+        self.currentTarget = target
+        self.cols = cols
+        self.rows = rows
+
+        let encTarget = target.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let urlStr = "\(pc.baseWSURL)/ws/pty?cols=\(cols)&rows=\(rows)&session=main&target=\(encTarget)"
+        guard let url = URL(string: urlStr) else {
+            statusMessage = "URL WebSocket PTY tidak valid."
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        statusMessage = "Menghubungkan ke \(pc.name)…"
+        let task = URLSession.shared.webSocketTask(with: req)
+        self.wsTask = task
+        task.resume()
+        isConnected = true
+        statusMessage = target.isEmpty ? "Terhubung (\(pc.name))" : "Console \(target)"
+
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop(task: task)
+        }
+    }
+
+    func reconnect() {
+        guard let pc = currentPC else { return }
+        connect(pc: pc, token: currentToken, target: currentTarget, cols: cols, rows: rows)
+    }
+
+    func disconnect() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        isConnected = false
+        statusMessage = "Terputus"
+    }
+
+    func sendText(_ str: String) {
+        guard let wsTask else { return }
+        var toSend = str
+        if ctrlArmed, let first = str.uppercased().first, let ascii = first.asciiValue {
+            ctrlArmed = false
+            if ascii >= 64 && ascii <= 95 {
+                let ctrlChar = Character(UnicodeScalar(ascii - 64))
+                let rest = String(str.dropFirst())
+                toSend = String(ctrlChar) + rest
+            }
+        }
+        wsTask.send(.string(toSend)) { [weak self] err in
+            if let err {
+                Task { @MainActor in
+                    self?.isConnected = false
+                    self?.statusMessage = "Terputus: \(err.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func sendSpecialKey(_ key: String) {
+        switch key {
+        case "ESC": sendRaw("\u{001B}")
+        case "TAB": sendRaw("\t")
+        case "UP": sendRaw("\u{001B}[A")
+        case "DOWN": sendRaw("\u{001B}[B")
+        case "RIGHT": sendRaw("\u{001B}[C")
+        case "LEFT": sendRaw("\u{001B}[D")
+        case "CTRL_C": sendRaw("\u{0003}")
+        case "CTRL_D": sendRaw("\u{0004}")
+        case "CTRL_Z": sendRaw("\u{001A}")
+        case "CTRL_L": sendRaw("\u{000C}")
+        default: sendRaw(key)
+        }
+    }
+
+    func resize(cols: Int, rows: Int) {
+        self.cols = cols
+        self.rows = rows
+        sendRaw("\u{0000}RESIZE:\(cols),\(rows)")
+    }
+
+    private func sendRaw(_ s: String) {
+        wsTask?.send(.string(s)) { _ in }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let msg = try await task.receive()
+                let chunk: String
+                switch msg {
+                case .string(let s):
+                    chunk = s
+                case .data(let d):
+                    chunk = String(decoding: d, as: UTF8.self)
+                @unknown default:
+                    chunk = ""
+                }
+                if !chunk.isEmpty {
+                    appendPTYChunk(chunk)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    isConnected = false
+                    statusMessage = "Koneksi PTY terputus."
+                }
+                break
+            }
+        }
+    }
+
+    private func appendPTYChunk(_ raw: String) {
+        // Tangani clear screen ANSI (\x1b[2J / \x1b[H\x1b[2J)
+        var text = raw
+        if text.contains("\u{001B}[2J") {
+            if let lastClear = text.range(of: "\u{001B}[2J", options: .backwards) {
+                screenText = ""
+                text = String(text[lastClear.upperBound...])
+            }
+        }
+        // Bersihkan escape sequence kursor/OSC non-warna agar teks terminal rapi
+        text = text.replacingOccurrences(of: #"\u{001B}\][^\u{0007}\u{001B}]*(\u{0007}|\u{001B}\\)"#,
+                                         with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\u{001B}\[\?[0-9;]*[a-zA-Z]"#,
+                                         with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\u{001B}\[[0-9;]*[ABCDEFGHJKSTfsu]"#,
+                                         with: "", options: .regularExpression)
+
+        var buf = screenText
+        let chars = Array(text)
+        var idx = 0
+        while idx < chars.count {
+            let c = chars[idx]
+            if c == "\u{0008}" || c == "\u{007F}" {
+                if !buf.isEmpty && buf.last != "\n" {
+                    buf.removeLast()
+                }
+            } else if c == "\r" {
+                if idx + 1 < chars.count && chars[idx + 1] == "\n" {
+                    buf.append("\n")
+                    idx += 1
+                }
+            } else if c == "\u{0007}" {
+                // Bell diabaikan
+            } else {
+                buf.append(c)
+            }
+            idx += 1
+        }
+        if buf.count > 40_000 {
+            buf = String(buf.suffix(32_000))
+        }
+        screenText = buf
+    }
+}

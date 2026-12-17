@@ -1,0 +1,16 @@
+[Unit]
+Description=bays.Ai Personal Ubuntu Daemon 24/7 (HTTP + WebSocket PTY + Jobs + Ollama Proxy)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/bays-daemon/bays_daemon.py
+WorkingDirectory=%h
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

@@ -3,15 +3,77 @@ import Observation
 import SwiftUI
 import UIKit
 import UserNotifications
+import AudioToolbox
 
 @Observable
 @MainActor
 final class AppStore {
     var settings: AppSettings {
-        didSet { PersistenceStore.saveSettings(settings) }
+        didSet {
+            PersistenceStore.saveSettings(settings)
+            browser.syncConfiguration(from: settings)
+        }
     }
+    /// Hanya berisi chat yang punya >= 1 pesan (tersimpan di disk).
     var chats: [Chat] = []
-    var selectedChatID: UUID?
+    /// nil berarti user sedang berada di Ephemeral Draft kosong tunggal (anti-numpuk).
+    var selectedChatID: UUID? {
+        didSet {
+            if oldValue != selectedChatID {
+                cleanupEmptyPersistedChats()
+                let savedID = selectedChatID?.uuidString ?? ""
+                UserDefaults.standard.set(savedID, forKey: "bays_last_selected_chat_id")
+            }
+        }
+    }
+    var draftChat: Chat
+
+    // Navigasi & sheet global v2 + v3 + Poles Final
+    var selectedTab: AppTabKind = .chat {
+        didSet {
+            UserDefaults.standard.set(selectedTab.rawValue, forKey: "bays_last_selected_tab")
+        }
+    }
+    var showModelSelectorSheet = false
+    var showPreFlightKeyAlert = false
+    var showVoiceCallSheet = false
+    var showMemorySheet = false
+    var showJobsSheet = false
+    var showMarketplaceSheet = false
+    var showEvaluationSheet = false
+    var showBrowserSheet = false
+    var pendingSecretWarningText: String?
+    var pendingSecretWarningAttachments: [Attachment] = []
+    var detectedSecretsInDraft: [String] = []
+    var deepLinkJobID: String? = nil
+
+    // Poles UX: Draft per chat, Fokus Composer, Error Manusiawi, Toast & Undo Hapus
+    var chatDrafts: [String: String] = [:]
+    var requestComposerFocusCounter: Int = 0
+    var lastHumanError: HumanErrorInfo? = nil
+    var toast: ToastNotice? = nil
+    var recentlyDeletedChat: Chat? = nil
+    private var toastDismissTask: Task<Void, Never>?
+
+    // Sub-services v2 + v3 + Browser Mises
+    let freeRouter = FreeModelRouter()
+    let shell = MiniShellEngine()
+    let mcpServer = MCPServerService()
+    let pcService = PCRemoteService()
+    let automation = AutomationService()
+    let syncService = NetworkSyncService()
+    let evalService = EvaluationService()
+    let voiceCall = VoiceCallEngine()
+    let browser = BrowserSessionStore()
+
+    var memoriesV3: [MemoryItem] = [] {
+        didSet {
+            PersistenceStore.saveMemoriesV3(memoriesV3)
+        }
+    }
+    var teamProgress: [TeamAgentProgressItem] = []
+
+    // Status generasi
     var isGenerating = false
     var generatingChatID: UUID?
     var streamingMessageID: UUID?
@@ -27,113 +89,297 @@ final class AppStore {
 
     // Konfirmasi tool mutasi
     var pendingToolConfirmation: ToolCallRecord?
+    var pendingToolTargetBanner: String?
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
 
     private var generationTask: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     init() {
-        let loadedSettings = PersistenceStore.loadSettings()
-        settings = loadedSettings
-        if settings.activeProfileID == nil { settings.activeProfileID = settings.profiles.first?.id }
-        if settings.activePersonaID == nil { settings.activePersonaID = settings.personas.first?.id }
-        chats = PersistenceStore.loadChats()
-        if chats.isEmpty {
-            let chat = Chat(personaID: settings.activePersonaID)
-            chats = [chat]
-            PersistenceStore.saveChat(chat)
+        var loadedSettings = PersistenceStore.loadSettings()
+        if loadedSettings.activeProfileID == nil {
+            loadedSettings.activeProfileID = loadedSettings.profiles.first?.id
         }
+        if loadedSettings.activePersonaID == nil {
+            loadedSettings.activePersonaID = loadedSettings.personas.first?.id
+        }
+        if loadedSettings.freeModels.isEmpty {
+            loadedSettings.freeModels = FreeModelCandidate.defaults
+        }
+        if loadedSettings.skills.isEmpty {
+            loadedSettings.skills = AgentSkill.defaults
+        }
+
+        // Migrasi v1 -> v2: user tanpa API key otomatis ke mode Gratis (Otomatis) agar bebas error 401
+        if !loadedSettings.migratedFreeDefaultV2 {
+            let prof = loadedSettings.activeProfile
+            let lowerURL = prof.baseURL.lowercased()
+            let isLocal = lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1")
+            let hasActiveKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+            if hasActiveKey || isLocal {
+                loadedSettings.modelMode = "custom"
+            } else {
+                loadedSettings.modelMode = "free"
+            }
+            loadedSettings.migratedFreeDefaultV2 = true
+            PersistenceStore.saveSettings(loadedSettings)
+        }
+
+        var loadedMems = PersistenceStore.loadMemoriesV3()
+        if !loadedSettings.migratedMemoriesV3 {
+            let existingTexts = Set(loadedMems.map { $0.content.lowercased() })
+            for raw in loadedSettings.memories {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !existingTexts.contains(clean.lowercased()) {
+                    loadedMems.append(MemoryItem(
+                        category: .fact,
+                        content: clean,
+                        sensitivity: .personal,
+                        pinned: false,
+                        sourceRef: "migrasi-v1"
+                    ))
+                }
+            }
+            loadedSettings.migratedMemoriesV3 = true
+            PersistenceStore.saveMemoriesV3(loadedMems)
+            PersistenceStore.saveSettings(loadedSettings)
+        }
+
+        self.settings = loadedSettings
+        self.memoriesV3 = loadedMems
+        self.chatDrafts = PersistenceStore.loadChatDrafts()
+        self.draftChat = Chat(personaID: loadedSettings.activePersonaID,
+                              privacyLevel: loadedSettings.defaultPrivacyLevel)
+        self.chats = PersistenceStore.loadChats()
+        if let savedTabRaw = UserDefaults.standard.string(forKey: "bays_last_selected_tab"),
+           let restoredTab = AppTabKind(rawValue: savedTabRaw),
+           AppTabKind.primaryFourTabs.contains(restoredTab) {
+            self.selectedTab = restoredTab
+        } else {
+            self.selectedTab = .chat
+        }
+        self.selectedChatID = nil // Cold start masuk ke draft kosong tunggal siap ketik (0 chat kosong baru)
         sortChats()
-        selectedChatID = chats.first?.id
+        browser.syncConfiguration(from: loadedSettings)
+        wireServices()
     }
+
+    private func wireServices() {
+        shell.blockPrivateHostsProvider = { [weak self] in
+            self?.settings.advanced.blockPrivateHosts ?? true
+        }
+        shell.agentAskHandler = { [weak self] prompt in
+            guard let self else { return "AppStore tidak tersedia." }
+            return await self.quickHeadlessAsk(prompt: prompt)
+        }
+
+        mcpServer.availableToolsProvider = { [weak self] in
+            guard let self else { return LocalTools.all }
+            return LocalTools.allAvailableSpecs(settings: self.settings)
+        }
+        mcpServer.executeToolHandler = { [weak self] name, argsJSON in
+            guard let self else { return ("AppStore tidak tersedia.", true) }
+            return await self.executeSingleToolDirect(name: name, argumentsJSON: argsJSON)
+        }
+        if settings.mcpServer.enabled {
+            mcpServer.applyConfig(settings.mcpServer)
+        }
+
+        automation.rulesProvider = { [weak self] in
+            self?.settings.automations ?? []
+        }
+        automation.updateRuleStateHandler = { [weak self] id, runDate, summary in
+            guard let self,
+                  let idx = self.settings.automations.firstIndex(where: { $0.id == id }) else { return }
+            self.settings.automations[idx].lastRunAt = runDate
+            self.settings.automations[idx].lastResultSummary = summary
+        }
+        automation.executeRuleHandler = { [weak self] rule in
+            guard let self else { return "AppStore tidak tersedia." }
+            return await self.executeAutomationRule(rule)
+        }
+        automation.startForegroundScheduler()
+
+        syncService.onAutoFlushOutbox = { [weak self] in
+            Task { @MainActor in
+                await self?.flushOfflineOutbox()
+            }
+        }
+
+        voiceCall.askModelStreamHandler = { [weak self] userSpeech, onChunk in
+            guard let self else { return "AppStore tidak tersedia." }
+            return await self.streamVoiceCallReply(userSpeech: userSpeech, onChunk: onChunk)
+        }
+        voiceCall.appendTurnToChatHandler = { [weak self] userText, replyText in
+            guard let self else { return }
+            self.appendVoiceExchangeToActiveChat(userText: userText, replyText: replyText)
+        }
+
+        browser.onRequestPresentBrowser = { [weak self] in
+            self?.showBrowserSheet = true
+        }
+    }
+
+    // MARK: - Chat Aktif & Ephemeral Draft (Fix Chat Numpuk)
 
     var selectedChat: Chat? {
-        get { chats.first(where: { $0.id == selectedChatID }) }
+        get {
+            guard let id = selectedChatID else { return nil }
+            return chats.first(where: { $0.id == id })
+        }
         set {
-            guard let newValue, let idx = chats.firstIndex(where: { $0.id == newValue.id }) else { return }
-            chats[idx] = newValue
+            guard let newValue else { return }
+            if let idx = chats.firstIndex(where: { $0.id == newValue.id }) {
+                chats[idx] = newValue
+            } else if newValue.id == draftChat.id {
+                draftChat = newValue
+            }
         }
     }
 
-    var accentColor: Color {
-        switch settings.accentName {
-        case "blue": return .blue
-        case "green": return .green
-        case "orange": return .orange
-        case "pink": return .pink
-        case "teal": return .teal
-        case "red": return .red
-        default: return .purple
+    /// Selalu mengembalikan chat yang sedang dilihat (persisted atau draft tunggal).
+    var activeChat: Chat {
+        selectedChat ?? draftChat
+    }
+
+    var isInEmptyDraft: Bool {
+        selectedChat == nil || (selectedChat?.messages.isEmpty ?? true)
+    }
+
+    private func cleanupEmptyPersistedChats() {
+        let emptyIDs = chats.filter { $0.messages.isEmpty && $0.id != generatingChatID }.map(\.id)
+        guard !emptyIDs.isEmpty else { return }
+        for id in emptyIDs {
+            PersistenceStore.deleteChat(id: id)
         }
+        chats.removeAll { emptyIDs.contains($0.id) }
     }
-
-    var colorScheme: ColorScheme? {
-        switch settings.appearance {
-        case "light": return .light
-        case "dark": return .dark
-        default: return nil
-        }
-    }
-
-    func persona(for chat: Chat?) -> Persona {
-        if let pid = chat?.personaID,
-           let found = settings.personas.first(where: { $0.id == pid }) {
-            return found
-        }
-        return settings.activePersona
-    }
-
-    func displayEmoji(for chat: Chat? = nil) -> String {
-        let custom = settings.advanced.customAvatarEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty { return custom }
-        return persona(for: chat ?? selectedChat).emoji
-    }
-
-    func selectPersona(_ personaID: UUID) {
-        settings.activePersonaID = personaID
-        if let id = selectedChatID {
-            mutateChat(id: id) { $0.personaID = personaID }
-            persistChat(id: id)
-        }
-    }
-
-    // MARK: Logging & debug
-
-    func logActivity(_ entry: String) {
-        guard settings.advanced.logEnabled else { return }
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        activityLogs.append("\(df.string(from: Date())) \(entry)")
-        if activityLogs.count > 200 {
-            activityLogs.removeFirst(activityLogs.count - 200)
-        }
-    }
-
-    private func appendRawStreamLine(_ line: String) {
-        guard settings.showRawStreamLog else { return }
-        rawStreamLines.append(line)
-        if rawStreamLines.count > 120 {
-            rawStreamLines.removeFirst(rawStreamLines.count - 120)
-        }
-    }
-
-    // MARK: Chat management
 
     func newChat() {
-        let chat = Chat(personaID: settings.activePersonaID)
-        chats.insert(chat, at: 0)
-        sortChats()
-        selectedChatID = chat.id
-        PersistenceStore.saveChat(chat)
+        cleanupEmptyPersistedChats()
+        lastHumanError = nil
+        if isInEmptyDraft {
+            // Idempoten: sudah di draft kosong, cukup fokuskan composer tanpa membuat record baru!
+            selectedChatID = nil
+            requestComposerFocusCounter += 1
+            haptic()
+            return
+        }
+        draftChat = Chat(personaID: settings.activePersonaID, privacyLevel: settings.defaultPrivacyLevel)
+        selectedChatID = nil
+        requestComposerFocusCounter += 1
+        haptic()
+    }
+
+    var currentChatPrivacy: PrivacyLevel {
+        activeChat.privacyLevel
+    }
+
+    var currentChatTeamMode: Bool {
+        activeChat.teamModeEnabled
+    }
+
+    func setCurrentChatPrivacy(_ level: PrivacyLevel) {
+        if let id = selectedChatID, chat(for: id) != nil {
+            mutateChat(id: id) { $0.privacyLevel = level }
+            persistChat(id: id)
+        } else {
+            draftChat.privacyLevel = level
+        }
+        haptic()
+    }
+
+    func toggleCurrentChatTeamMode() {
+        if let id = selectedChatID, chat(for: id) != nil {
+            mutateChat(id: id) { $0.teamModeEnabled.toggle() }
+            persistChat(id: id)
+        } else {
+            draftChat.teamModeEnabled.toggle()
+        }
         haptic()
     }
 
     func deleteChat(_ chat: Chat) {
+        deleteChatWithUndo(chat)
+    }
+
+    func deleteChatWithUndo(_ chat: Chat) {
         if generatingChatID == chat.id { stopGeneration() }
+        recentlyDeletedChat = chat
         chats.removeAll { $0.id == chat.id }
         PersistenceStore.deleteChat(id: chat.id)
-        if selectedChatID == chat.id { selectedChatID = chats.first?.id }
-        if chats.isEmpty { newChat() }
+        if selectedChatID == chat.id {
+            selectedChatID = chats.first?.id
+        }
+        haptic()
+        showToast("Chat '\(String(chat.title.prefix(24)))' dihapus", icon: "trash.fill", isError: false, canUndo: true)
+    }
+
+    func undoDeleteChat() {
+        guard let restored = recentlyDeletedChat else { return }
+        recentlyDeletedChat = nil
+        toastDismissTask?.cancel()
+        toast = nil
+        if !chats.contains(where: { $0.id == restored.id }) {
+            chats.insert(restored, at: 0)
+            PersistenceStore.saveChat(restored)
+            sortChats()
+        }
+        selectedChatID = restored.id
+        hapticSuccess()
+        showToast("Chat dipulihkan", icon: "arrow.uturn.backward.circle.fill")
+    }
+
+    func deleteMessage(chatID: UUID, messageID: UUID) {
+        mutateChat(id: chatID) { chat in
+            chat.messages.removeAll { $0.id == messageID }
+        }
+        persistChat(id: chatID)
+        haptic()
+        showToast("Pesan dihapus", icon: "trash")
+    }
+
+    func showToast(_ message: String, icon: String = "checkmark.circle.fill", isError: Bool = false, canUndo: Bool = false) {
+        toastDismissTask?.cancel()
+        let notice = ToastNotice(message: message, icon: icon, isError: isError, canUndo: canUndo)
+        toast = notice
+        let durationNs: UInt64 = canUndo ? 5_500_000_000 : 2_400_000_000
+        let id = notice.id
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled, self?.toast?.id == id else { return }
+            self?.toast = nil
+            if canUndo { self?.recentlyDeletedChat = nil }
+        }
+    }
+
+    // MARK: - Draft Ketikan Persisten per Chat (Anti Hilang Pindah Tab / Background)
+
+    var activeDraftKey: String {
+        selectedChatID?.uuidString ?? "__draft__"
+    }
+
+    func currentDraftText() -> String {
+        chatDrafts[activeDraftKey] ?? ""
+    }
+
+    func updateCurrentDraftText(_ value: String) {
+        let key = activeDraftKey
+        if value.isEmpty {
+            if chatDrafts[key] != nil {
+                chatDrafts.removeValue(forKey: key)
+                PersistenceStore.saveChatDrafts(chatDrafts)
+            }
+        } else if chatDrafts[key] != value {
+            chatDrafts[key] = value
+            PersistenceStore.saveChatDrafts(chatDrafts)
+        }
+    }
+
+    func flushStateToDisk() {
+        PersistenceStore.saveSettings(settings)
+        PersistenceStore.saveChatDrafts(chatDrafts)
+        browser.persistTabsSnapshot()
     }
 
     func renameChat(_ chat: Chat, title: String) {
@@ -162,15 +408,23 @@ final class AppStore {
     }
 
     private func mutateChat(id: UUID, _ transform: (inout Chat) -> Void) {
-        guard let idx = chats.firstIndex(where: { $0.id == id }) else { return }
-        var copy = chats[idx]
-        transform(&copy)
-        chats[idx] = copy
+        if let idx = chats.firstIndex(where: { $0.id == id }) {
+            var copy = chats[idx]
+            transform(&copy)
+            chats[idx] = copy
+        } else if draftChat.id == id {
+            transform(&draftChat)
+        }
     }
 
     private func persistChat(id: UUID) {
         guard let idx = chats.firstIndex(where: { $0.id == id }) else { return }
         var chat = chats[idx]
+        if chat.messages.isEmpty {
+            chats.remove(at: idx)
+            PersistenceStore.deleteChat(id: id)
+            return
+        }
         chat.updatedAt = Date()
         if chat.title == "Chat baru",
            let firstUser = chat.messages.first(where: { $0.role == .user }) {
@@ -186,9 +440,168 @@ final class AppStore {
         sortChats()
     }
 
+    // MARK: - Theme, Persona, Skills & Feel
+
+    var accentColor: Color {
+        if settings.theme.useCustomColors {
+            return ColorHex.color(settings.theme.accentHex)
+        }
+        switch settings.accentName {
+        case "blue": return .blue
+        case "green": return .green
+        case "orange": return .orange
+        case "pink": return .pink
+        case "teal": return .teal
+        case "red": return .red
+        case "custom": return ColorHex.color(settings.theme.accentHex)
+        default: return .purple
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch settings.appearance {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
+    var isFreeMode: Bool {
+        settings.modelMode == "free"
+    }
+
+    var activeModelPillTitle: String {
+        if isFreeMode {
+            let cand = freeRouter.primaryDisplayCandidate(settings: settings)
+            return "✦ Gratis • \(cand.shortName)"
+        }
+        return "\(settings.activeProfile.name) • \(settings.activeProfile.model)"
+    }
+
+    var activeProfileNeedsKey: Bool {
+        if isFreeMode { return false }
+        let profile = settings.activeProfile
+        let lowerURL = profile.baseURL.lowercased()
+        if lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1") || lowerURL.contains("192.168.") || lowerURL.contains("100.") {
+            return false
+        }
+        return KeychainStore.load(account: profile.keychainAccount).isEmpty
+    }
+
+    func persona(for chat: Chat?) -> Persona {
+        let target = chat ?? activeChat
+        if let pid = target.personaID,
+           let found = settings.personas.first(where: { $0.id == pid }) {
+            return found
+        }
+        return settings.activePersona
+    }
+
+    func displayPersonaName(for chat: Chat? = nil) -> String {
+        let custom = settings.theme.customPersonaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty { return custom }
+        return persona(for: chat).name
+    }
+
+    func displayEmoji(for chat: Chat? = nil) -> String {
+        let themeEmoji = settings.theme.customAvatarEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !themeEmoji.isEmpty { return themeEmoji }
+        let advEmoji = settings.advanced.customAvatarEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !advEmoji.isEmpty { return advEmoji }
+        return persona(for: chat).emoji
+    }
+
+    func selectPersona(_ personaID: UUID) {
+        settings.activePersonaID = personaID
+        if let id = selectedChatID {
+            mutateChat(id: id) { $0.personaID = personaID }
+            persistChat(id: id)
+        } else {
+            draftChat.personaID = personaID
+        }
+    }
+
+    func activeSkills(for chat: Chat? = nil) -> [AgentSkill] {
+        let target = chat ?? activeChat
+        let activeP = persona(for: target)
+        let idSet: Set<UUID>
+        if let overrideIDs = target.skillIDs {
+            idSet = Set(overrideIDs)
+        } else {
+            idSet = Set(settings.activeSkillIDs).union(activeP.defaultSkillIDs)
+        }
+        return settings.skills.filter { idSet.contains($0.id) }
+    }
+
+    func toggleSkillForCurrentChat(_ skillID: UUID) {
+        if let id = selectedChatID, let existing = chat(for: id) {
+            var currentIDs = existing.skillIDs ?? Array(Set(settings.activeSkillIDs).union(persona(for: existing).defaultSkillIDs))
+            if currentIDs.contains(skillID) {
+                currentIDs.removeAll { $0 == skillID }
+            } else {
+                currentIDs.append(skillID)
+            }
+            mutateChat(id: id) { $0.skillIDs = currentIDs }
+            persistChat(id: id)
+        } else {
+            if settings.activeSkillIDs.contains(skillID) {
+                settings.activeSkillIDs.removeAll { $0 == skillID }
+            } else {
+                settings.activeSkillIDs.append(skillID)
+            }
+        }
+        haptic()
+    }
+
     func haptic() {
-        guard settings.hapticsEnabled else { return }
+        guard settings.hapticsEnabled && settings.theme.hapticsEnabled else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func hapticSelection() {
+        guard settings.hapticsEnabled && settings.theme.hapticsEnabled else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func hapticRigid() {
+        guard settings.hapticsEnabled && settings.theme.hapticsEnabled else { return }
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+    }
+
+    func hapticSuccess() {
+        guard settings.hapticsEnabled && settings.theme.hapticsEnabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    func hapticError() {
+        guard settings.hapticsEnabled && settings.theme.hapticsEnabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+    }
+
+    func playSoundEffect(send: Bool) {
+        guard settings.theme.soundEffectsEnabled else { return }
+        let soundID: SystemSoundID = send ? 1004 : 1003
+        AudioServicesPlaySystemSound(soundID)
+    }
+
+    // MARK: Logging & debug
+
+    func logActivity(_ entry: String) {
+        guard settings.advanced.logEnabled else { return }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        activityLogs.append("\(df.string(from: Date())) \(entry)")
+        if activityLogs.count > 200 {
+            activityLogs.removeFirst(activityLogs.count - 200)
+        }
+    }
+
+    private func appendRawStreamLine(_ line: String) {
+        guard settings.showRawStreamLog else { return }
+        rawStreamLines.append(line)
+        if rawStreamLines.count > 120 {
+            rawStreamLines.removeFirst(rawStreamLines.count - 120)
+        }
     }
 
     // MARK: Sideload reminder
@@ -208,35 +621,77 @@ final class AppStore {
         center.removePendingNotificationRequests(withIdentifiers: ["sideload-refresh"])
         _ = try? await center.requestAuthorization(options: [.alert, .sound])
         let content = UNMutableNotificationContent()
-        content.title = "Refresh Mandy Agent"
-        content.body = "Buka AltStore/SideStore dan refresh aplikasi sebelum kedaluwarsa 7 hari."
+        content.title = "Refresh bays.Ai"
+        content.body = "Buka AltStore/SideStore dan refresh bays.Ai sebelum kedaluwarsa 7 hari."
         content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 6 * 24 * 3600, repeats: true)
         try? await center.add(UNNotificationRequest(identifier: "sideload-refresh",
                                                     content: content, trigger: trigger))
     }
 
-    // MARK: System prompt
+    // MARK: System prompt + Skills Injection
 
     func assembledSystemPrompt(for chat: Chat? = nil, personaOverride: Persona? = nil) -> String {
+        assembledSystemPromptWithStats(
+            for: chat,
+            personaOverride: personaOverride,
+            isSendingToFreeGateway: isFreeMode && (chat ?? activeChat).privacyLevel != .secret,
+            isZeroRetentionFree: settings.freePrivacyFirst || (chat ?? activeChat).privacyLevel == .personal
+        ).prompt
+    }
+
+    func assembledSystemPromptWithStats(
+        for chat: Chat? = nil,
+        personaOverride: Persona? = nil,
+        isSendingToFreeGateway: Bool,
+        isZeroRetentionFree: Bool
+    ) -> (prompt: String, injectedMemoryCount: Int) {
         if settings.systemPromptOverrideEnabled {
-            return settings.systemPromptOverride
+            return (settings.systemPromptOverride, 0)
         }
-        let targetChat = chat ?? selectedChat
+        let targetChat = chat ?? activeChat
         let activeP = personaOverride ?? persona(for: targetChat)
         var prompt = activeP.systemPrompt
+        var usedMemCount = 0
+
         if settings.injectDateTime {
             let f = DateFormatter()
             f.locale = Locale(identifier: "id_ID")
             f.dateFormat = "EEEE, d MMMM yyyy HH:mm"
             prompt += "\n\nWaktu saat ini: \(f.string(from: Date())) (\(TimeZone.current.identifier))."
         }
-        if settings.injectMemory && settings.memoryEnabled && !settings.memories.isEmpty {
-            prompt += "\n\nMemori jangka panjang tentang user:\n"
-            prompt += settings.memories.map { "- \($0)" }.joined(separator: "\n")
+        if settings.injectMemory && settings.memoryEnabled {
+            let lastQuery = targetChat.messages.last(where: { $0.role == .user })?.content ?? ""
+            if !memoriesV3.isEmpty {
+                let (memBlock, count) = MemoryManager.assemblePromptBlock(
+                    items: memoriesV3,
+                    recentUserQuery: lastQuery,
+                    chatPrivacy: targetChat.privacyLevel,
+                    isSendingToFreeGateway: isSendingToFreeGateway,
+                    isZeroRetentionFree: isZeroRetentionFree,
+                    maxChars: settings.memoryMaxChars
+                )
+                if !memBlock.isEmpty {
+                    prompt += memBlock
+                    usedMemCount = count
+                }
+            } else if !settings.memories.isEmpty {
+                prompt += "\n\nMemori jangka panjang tentang user:\n"
+                prompt += settings.memories.map { "- \($0)" }.joined(separator: "\n")
+                usedMemCount = settings.memories.count
+            }
+        }
+        let skills = activeSkills(for: targetChat)
+        if !skills.isEmpty {
+            prompt += "\n\n=== SKILLS AKTIF ===\n"
+            prompt += skills.map { "\($0.emoji) \($0.name):\n\($0.instruction)" }.joined(separator: "\n\n")
         }
         if settings.injectToolsInstruction && settings.toolsEnabled {
-            prompt += "\n\nKamu punya tools lokal di iPhone user. Pakai tool bila butuh data nyata (waktu, hitungan, web, file, clipboard, memori). Setelah tool selesai, jawab berdasarkan hasilnya."
+            prompt += "\n\nKamu punya tools lokal di iPhone user (termasuk workspace mini-shell, JavaScriptCore, EventKit, MCP Client Hub, dan Browser interaktif multi-tab: browser_navigate, browser_read_dom, browser_click, browser_type, browser_scroll, browser_screenshot, browser_tabs). Bila perlu login/CAPTCHA di browser, beritahu user agar menekan 'Ambil Alih' pada tab yang sama. Jangan panggil tool pc_* atau gmail_pc kecuali user meminta operasi di PC Ubuntu jarak jauh."
+            if !settings.pcProfiles.isEmpty && settings.pcTargetMode != "phoneOnly" {
+                let pcNames = settings.pcProfiles.map(\.name).joined(separator: ", ")
+                prompt += " PC Ubuntu terdaftar: \(pcNames)."
+            }
         }
         let adv = settings.advanced
         if adv.planMode {
@@ -254,26 +709,125 @@ final class AppStore {
             prompt += "\n\nBahasa jawaban: \(adv.responseLanguage)."
         }
         if adv.autoSaveMemory {
-            prompt += "\n\nBila user menyebut fakta penting tentang dirinya, simpan otomatis dengan tool memory."
+            prompt += "\n\nBila user menyebut fakta/preferensi penting tentang dirinya, simpan otomatis dengan tool memory."
         }
-        if personaOverride == nil, let summary = targetChat?.contextSummary, !summary.isEmpty {
+        if personaOverride == nil, let summary = targetChat.contextSummary, !summary.isEmpty {
             prompt += "\n\nRingkasan percakapan sebelumnya:\n\(summary)"
         }
-        return prompt
+        return (prompt, usedMemCount)
     }
 
-    // MARK: Send / agent loop
+    // MARK: Send / Pre-Flight Guard / Privacy Gate / Offline Outbox / Agent Loop
 
-    func send(text: String, attachments: [Attachment]) {
-        guard !isGenerating, let targetID = selectedChatID, chat(for: targetID) != nil else { return }
+    static func looksLikeRawSecret(_ text: String) -> Bool {
+        !PrivacyGate.detectSecrets(in: text).isEmpty
+    }
+
+    var pcHasOnlineOllama: Bool {
+        guard let pc = settings.activePC else { return false }
+        if let st = pcService.ollamaStatusByPC[pc.id], st.running { return true }
+        return pcService.onlineByPC[pc.id] == true
+    }
+
+    func send(text: String, attachments: [Attachment], bypassSecretWarning: Bool = false) {
+        guard !isGenerating else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        mutateChat(id: targetID) {
-            $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
+
+        let targetPrivacy = activeChat.privacyLevel
+
+        // 1. Offline Outbox Gate: bila iPhone offline dan target bukan localhost on-device
+        let isLocalhostOnPhone = !isFreeMode && (
+            settings.activeProfile.baseURL.lowercased().contains("localhost") ||
+            settings.activeProfile.baseURL.lowercased().contains("127.0.0.1")
+        )
+        if !syncService.isOnline && !isLocalhostOnPhone {
+            syncService.enqueue(chatID: selectedChatID, text: trimmed, attachments: attachments, privacy: targetPrivacy)
+            errorBanner = "📡 Offline — pesan masuk Antrean Outbox (\(syncService.outbox.count)) dan akan terkirim otomatis saat sinyal kembali."
+            haptic()
+            return
         }
+
+        // 2. Hard Privacy Gate untuk Mode SECRET (0% bocor ke gateway gratis!)
+        let routeDecision = PrivacyGate.evaluateRoute(
+            chatPrivacy: targetPrivacy,
+            settings: settings,
+            pcHasOnlineOllama: pcHasOnlineOllama
+        )
+        if case .blockedSecret(let reason) = routeDecision {
+            composerDraft = trimmed
+            errorBanner = reason
+            haptic()
+            return
+        }
+
+        // 3. Pre-flight guard: cegah HTTP 401 mentah bila mode Custom API tapi key belum diisi
+        if case .allowStandard = routeDecision, !isFreeMode && activeProfileNeedsKey {
+            composerDraft = trimmed
+            showPreFlightKeyAlert = true
+            return
+        }
+
+        // 4. Peringatan pola secret (sk-, ghp_, AIzaSy, private key, seed phrase 12/24 kata) sebelum kirim ke gateway gratis
+        let goingToFree = isFreeMode && targetPrivacy != .secret
+        if goingToFree && !bypassSecretWarning {
+            let detected = PrivacyGate.detectSecrets(in: trimmed)
+            if !detected.isEmpty {
+                detectedSecretsInDraft = detected
+                pendingSecretWarningText = trimmed
+                pendingSecretWarningAttachments = attachments
+                return
+            }
+        }
+
+        let targetID: UUID
+        if let existingID = selectedChatID, chat(for: existingID) != nil {
+            targetID = existingID
+            mutateChat(id: targetID) {
+                $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
+            }
+        } else {
+            // Lazy persistence: baru buat chat di daftar & disk saat pesan pertama benar-benar dikirim!
+            var created = draftChat
+            created.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
+            chats.insert(created, at: 0)
+            selectedChatID = created.id
+            targetID = created.id
+            draftChat = Chat(personaID: settings.activePersonaID, privacyLevel: settings.defaultPrivacyLevel)
+        }
+
         persistChat(id: targetID)
         haptic()
+        playSoundEffect(send: true)
         runAgentLoop(targetChatID: targetID)
+    }
+
+    func switchToSecretFromWarning() {
+        setCurrentChatPrivacy(.secret)
+        if let text = pendingSecretWarningText {
+            composerDraft = text
+        }
+        pendingSecretWarningText = nil
+        pendingSecretWarningAttachments = []
+        detectedSecretsInDraft = []
+    }
+
+    func confirmSendDespiteSecretWarning() {
+        guard let text = pendingSecretWarningText else { return }
+        let atts = pendingSecretWarningAttachments
+        pendingSecretWarningText = nil
+        pendingSecretWarningAttachments = []
+        detectedSecretsInDraft = []
+        send(text: text, attachments: atts, bypassSecretWarning: true)
+    }
+
+    func cancelSecretWarning() {
+        if let text = pendingSecretWarningText {
+            composerDraft = text
+        }
+        pendingSecretWarningText = nil
+        pendingSecretWarningAttachments = []
+        detectedSecretsInDraft = []
     }
 
     func regenerateLast() {
@@ -311,12 +865,54 @@ final class AppStore {
     func stopGeneration() {
         generationTask?.cancel()
         resolveToolConfirmation(false)
+        browser.finishAgentTurnIfIdle()
+        hapticRigid()
+    }
+
+    func continueInterruptedGeneration() {
+        guard !isGenerating else { return }
+        send(text: "Lanjutkan tepat dari kalimat terakhirmu tanpa mengulang bagian awal.", attachments: [])
+    }
+
+    func openBrowser(url: String? = nil) {
+        if let u = url?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+            browser.activeTab.load(u)
+        }
+        showBrowserSheet = true
+        hapticSelection()
+    }
+
+    func takeOverBrowserFromAgent() {
+        browser.takeOverByUser()
+        if isGenerating {
+            generationTask?.cancel()
+            resolveToolConfirmation(false)
+        }
+        hapticRigid()
+        showToast("Kendali tab diambil alih oleh kamu", icon: "hand.raised.fill")
+    }
+
+    func handOverBrowserToAgent(autoContinueInChat: Bool = false) {
+        let tabTitle = browser.activeTab.title
+        let tabURL = browser.activeTab.urlString
+        browser.handBackToAgent()
+        hapticSuccess()
+        showToast("Kendali diserahkan kembali ke Agent", icon: "sparkles")
+        if autoContinueInChat && !isGenerating {
+            showBrowserSheet = false
+            selectedTab = .chat
+            send(
+                text: "Aku sudah selesai mengambil alih di tab browser '\(tabTitle)' (\(tabURL)). Silakan baca halaman saat ini dengan browser_read_dom dan lanjutkan tugasmu.",
+                attachments: []
+            )
+        }
     }
 
     func resolveToolConfirmation(_ approved: Bool) {
         let continuation = confirmationContinuation
         confirmationContinuation = nil
         pendingToolConfirmation = nil
+        pendingToolTargetBanner = nil
         continuation?.resume(returning: approved)
     }
 
@@ -324,6 +920,7 @@ final class AppStore {
         isGenerating = true
         generatingChatID = targetChatID
         errorBanner = nil
+        lastHumanError = nil
         beginBackgroundTask()
         generationTask = Task { [weak self] in
             await self?.agentLoop(targetChatID: targetChatID)
@@ -331,64 +928,123 @@ final class AppStore {
             self?.generatingChatID = nil
             self?.streamingMessageID = nil
             self?.toolStatus = nil
+            self?.browser.finishAgentTurnIfIdle()
             self?.endBackgroundTask()
             self?.persistChat(id: targetChatID)
         }
     }
 
     private func agentLoop(targetChatID: UUID) async {
-        let profile = settings.activeProfile
-        let apiKey = KeychainStore.load(account: profile.keychainAccount)
+        guard let initialChat = chat(for: targetChatID) else { return }
+
+        // Mode Multi-Agent Ringan ("Tim Agent" paralel maks 3 peran)
+        if initialChat.teamModeEnabled {
+            await runTeamAgentTurn(targetChatID: targetChatID)
+            return
+        }
+
+        let routeDecision = PrivacyGate.evaluateRoute(
+            chatPrivacy: initialChat.privacyLevel,
+            settings: settings,
+            pcHasOnlineOllama: pcHasOnlineOllama
+        )
+        if case .blockedSecret(let reason) = routeDecision {
+            mutateChat(id: targetChatID) {
+                $0.messages.append(Message(role: .assistant, content: "🔒 \(reason)", isError: true))
+            }
+            errorBanner = reason
+            return
+        }
+
+        let useFree: Bool
+        let profile: ProviderProfile
+        let apiKey: String
+        var effectiveSettings = settings
+
+        switch routeDecision {
+        case .rerouteToPCOllama(let pc):
+            useFree = false
+            let chosenModel = !settings.pcOllamaModel.isEmpty
+                ? settings.pcOllamaModel
+                : (pcService.ollamaStatusByPC[pc.id]?.models.first ?? "gemma4:e4b")
+            profile = pcService.makeOllamaProxyProfile(pc: pc, model: chosenModel)
+            apiKey = pcService.token(for: pc)
+            logActivity("Privacy Gate SECRET -> Rute Ollama PC (\(pc.name) · \(chosenModel))")
+        case .allowStandard:
+            useFree = isFreeMode
+            profile = settings.activeProfile
+            apiKey = useFree ? "" : KeychainStore.load(account: profile.keychainAccount)
+            if useFree && initialChat.privacyLevel == .personal {
+                effectiveSettings.freePrivacyFirst = true
+            }
+        case .blockedSecret:
+            return
+        }
+
         var iteration = 0
         var lastCallSignature = ""
-        logActivity("Mulai request ke \(profile.name) (\(profile.model))")
+
+        if useFree {
+            logActivity("Mulai request Mode Gratis (Otomatis)")
+        } else {
+            logActivity("Mulai request ke \(profile.name) (\(profile.model))")
+        }
 
         while iteration < max(settings.maxToolIterations, 1) {
             iteration += 1
+            let turnStart = Date()
             guard let existingChat = chat(for: targetChatID) else { return }
 
-            // Siapkan histori sebelum menambahkan placeholder assistant
             let history = await prepareHistory(for: existingChat, targetChatID: targetChatID,
                                                profile: profile, apiKey: apiKey)
             guard let refreshedChat = chat(for: targetChatID) else { return }
-            let sysPrompt = assembledSystemPrompt(for: refreshedChat)
+            let (sysPrompt, injectedMemCount) = assembledSystemPromptWithStats(
+                for: refreshedChat,
+                isSendingToFreeGateway: useFree,
+                isZeroRetentionFree: effectiveSettings.freePrivacyFirst
+            )
+            let chatSkills = activeSkills(for: refreshedChat)
 
-            // Placeholder pesan assistant untuk streaming di chat target
-            var assistant = Message(role: .assistant, content: "", modelUsed: "\(profile.name) · \(profile.model)")
+            let initialModelBadge = useFree
+                ? "✦ Gratis · \(freeRouter.primaryDisplayCandidate(settings: effectiveSettings).shortName)"
+                : "\(profile.name) · \(profile.model)"
+
+            var assistant = Message(role: .assistant, content: "", modelUsed: initialModelBadge,
+                                    usedMemoryCount: injectedMemCount)
             mutateChat(id: targetChatID) { $0.messages.append(assistant) }
             streamingMessageID = assistant.id
 
             var toolCalls: [ToolCallRecord] = []
             var thinkingBlocks: [ThinkingBlock] = []
-            var attempt = 0
             var succeeded = false
             var lastError: Error?
 
-            while attempt <= settings.maxRetries && !succeeded {
-                attempt += 1
-                // Reset state parsial sebelum percobaan baru
-                assistant.reasoning = nil
-                assistant.thinkingBlocks = nil
-                assistant.thoughtSignature = nil
-                toolCalls = []
-                thinkingBlocks = []
-
-                if settings.showRawStreamLog && attempt == 1 && iteration == 1 {
-                    rawStreamLines = []
-                }
-
+            if useFree {
+                if settings.showRawStreamLog && iteration == 1 { rawStreamLines = [] }
                 do {
-                    let stream = LLMClient.stream(
-                        settings: settings, profile: profile, apiKey: apiKey,
-                        systemPrompt: sysPrompt, messages: history,
+                    let stream = freeRouter.streamWithFallback(
+                        settings: effectiveSettings,
+                        systemPrompt: sysPrompt,
+                        messages: history,
+                        activeSkills: chatSkills,
+                        onCandidateSelected: { [weak self] cand, isFallback in
+                            assistant.modelUsed = "✦ Gratis · \(cand.shortName) (\(cand.providerName))"
+                            self?.toolStatus = isFallback ? "Beralih ke \(cand.shortName)…" : nil
+                            self?.updateStreamingMessage(assistant, in: targetChatID)
+                        },
+                        onFailoverLog: { [weak self] msg in
+                            self?.logActivity(msg)
+                        },
                         onDebugPayload: { [weak self] payload in
                             Task { @MainActor in self?.lastDebugPayload = payload }
                         },
                         onRawStreamLine: { [weak self] rawLine in
                             Task { @MainActor in self?.appendRawStreamLine(rawLine) }
-                        })
+                        }
+                    )
                     var lastFlush = Date.distantPast
                     for try await event in stream {
+                        if toolStatus?.hasPrefix("Beralih ke") == true { toolStatus = nil }
                         switch event {
                         case .text(let chunk):
                             assistant.content += chunk
@@ -401,14 +1057,10 @@ final class AppStore {
                         case .thoughtSignature(let sig):
                             assistant.thoughtSignature = sig
                         }
-                        // Throttle update UI ~30ms agar tidak stutter/panas
                         if Date().timeIntervalSince(lastFlush) > 0.03 {
                             updateStreamingMessage(assistant, in: targetChatID)
                             lastFlush = Date()
                         }
-                    }
-                    if !thinkingBlocks.isEmpty {
-                        assistant.thinkingBlocks = thinkingBlocks
                     }
                     succeeded = true
                 } catch is CancellationError {
@@ -419,36 +1071,105 @@ final class AppStore {
                     return
                 } catch {
                     lastError = error
-                    // Retry hanya bila belum ada teks ter-stream dan error bersifat transien
-                    if !assistant.content.isEmpty || attempt > settings.maxRetries || !Self.isTransientError(error) {
-                        break
+                }
+            } else {
+                var attempt = 0
+                while attempt <= settings.maxRetries && !succeeded {
+                    attempt += 1
+                    assistant.reasoning = nil
+                    assistant.thinkingBlocks = nil
+                    assistant.thoughtSignature = nil
+                    toolCalls = []
+                    thinkingBlocks = []
+
+                    if settings.showRawStreamLog && attempt == 1 && iteration == 1 {
+                        rawStreamLines = []
                     }
-                    let backoffNs = UInt64(800_000_000) * UInt64(1 << min(attempt - 1, 4))
-                    logActivity("Retry \(attempt)/\(settings.maxRetries): \(error.localizedDescription)")
+
                     do {
-                        try await Task.sleep(nanoseconds: backoffNs)
-                    } catch {
+                        let stream = LLMClient.stream(
+                            settings: settings, profile: profile, apiKey: apiKey,
+                            systemPrompt: sysPrompt, messages: history,
+                            activeSkills: chatSkills,
+                            onDebugPayload: { [weak self] payload in
+                                Task { @MainActor in self?.lastDebugPayload = payload }
+                            },
+                            onRawStreamLine: { [weak self] rawLine in
+                                Task { @MainActor in self?.appendRawStreamLine(rawLine) }
+                            })
+                        var lastFlush = Date.distantPast
+                        for try await event in stream {
+                            switch event {
+                            case .text(let chunk):
+                                assistant.content += chunk
+                            case .reasoning(let chunk):
+                                assistant.reasoning = (assistant.reasoning ?? "") + chunk
+                            case .toolCall(let call):
+                                toolCalls.append(call)
+                            case .thinkingBlock(let tb):
+                                thinkingBlocks.append(tb)
+                            case .thoughtSignature(let sig):
+                                assistant.thoughtSignature = sig
+                            }
+                            if Date().timeIntervalSince(lastFlush) > 0.03 {
+                                updateStreamingMessage(assistant, in: targetChatID)
+                                lastFlush = Date()
+                            }
+                        }
+                        if !thinkingBlocks.isEmpty {
+                            assistant.thinkingBlocks = thinkingBlocks
+                        }
+                        succeeded = true
+                    } catch is CancellationError {
                         assistant.isCancelled = true
                         if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                         updateStreamingMessage(assistant, in: targetChatID)
-                        logActivity("Generasi dihentikan saat menunggu retry")
+                        logActivity("Generasi dihentikan user")
                         return
+                    } catch {
+                        lastError = error
+                        if !assistant.content.isEmpty || attempt > settings.maxRetries || !Self.isTransientError(error) {
+                            break
+                        }
+                        let backoffNs = UInt64(800_000_000) * UInt64(1 << min(attempt - 1, 4))
+                        logActivity("Retry \(attempt)/\(settings.maxRetries): \(error.localizedDescription)")
+                        do {
+                            try await Task.sleep(nanoseconds: backoffNs)
+                        } catch {
+                            assistant.isCancelled = true
+                            if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
+                            updateStreamingMessage(assistant, in: targetChatID)
+                            return
+                        }
                     }
                 }
             }
 
             if !succeeded {
-                let errText = "⚠️ \(lastError?.localizedDescription ?? "Gagal menghubungi provider.")\n\nCek Base URL, API key, dan nama model di Pengaturan > Provider."
+                let mapped = HumanErrorMapper.map(
+                    lastError ?? LLMError(message: "Koneksi gagal"),
+                    isFreeMode: useFree
+                )
+                lastHumanError = mapped
+                let errText = "**\(mapped.title)**\n\(mapped.message)"
                 if assistant.content.isEmpty {
                     assistant.isError = true
                     assistant.content = errText
                 } else {
-                    // Pertahankan teks parsial yang sudah keluar, tambahkan catatan error di bawah
-                    assistant.content += "\n\n---\n\(errText)"
+                    assistant.content += "\n\n---\n_Terputus di tengah jawaban:_ \(mapped.title) — \(mapped.message)"
                 }
                 updateStreamingMessage(assistant, in: targetChatID)
-                errorBanner = "Gagal: \(lastError?.localizedDescription ?? "error tidak dikenal")"
-                logActivity("Gagal: \(lastError?.localizedDescription ?? "error")")
+                let failMs = Int(Date().timeIntervalSince(turnStart) * 1000)
+                evalService.recordReply(
+                    modelName: assistant.modelUsed ?? initialModelBadge,
+                    succeeded: false,
+                    durationMs: failMs,
+                    detail: lastError?.localizedDescription ?? mapped.title,
+                    messageID: assistant.id
+                )
+                errorBanner = "\(mapped.title): \(mapped.message)"
+                hapticError()
+                logActivity("Gagal: \(lastError?.localizedDescription ?? mapped.title)")
                 return
             }
 
@@ -457,14 +1178,22 @@ final class AppStore {
             persistChat(id: targetChatID)
 
             if toolCalls.isEmpty || !settings.toolsEnabled {
+                let doneMs = Int(Date().timeIntervalSince(turnStart) * 1000)
+                evalService.recordReply(
+                    modelName: assistant.modelUsed ?? initialModelBadge,
+                    succeeded: true,
+                    durationMs: doneMs,
+                    detail: String(assistant.content.prefix(160)),
+                    messageID: assistant.id
+                )
                 logActivity("Selesai (\(assistant.content.count) karakter)")
+                playSoundEffect(send: false)
                 if settings.advanced.autoSpeakReplies && !assistant.content.isEmpty {
                     onReplyFinished?(assistant.content, settings.ttsLanguage, settings.ttsRate, assistant.id)
                 }
                 return
             }
 
-            // Anti infinite-loop: panggilan identik beruntun — update status toolCall + tulis tool_result
             let signature = toolCalls.map { "\($0.name):\($0.argumentsJSON)" }.joined(separator: "|")
             if signature == lastCallSignature {
                 var dupResults: [Message] = []
@@ -483,7 +1212,6 @@ final class AppStore {
             }
             lastCallSignature = signature
 
-            // Eksekusi tools dengan jaminan semua toolCalls selalu punya tool_result
             var results: [Message] = []
 
             func cancelRemainingTools(from startIndex: Int) {
@@ -508,9 +1236,8 @@ final class AppStore {
                     return
                 }
                 var call = toolCalls[i]
-                let spec = LocalTools.spec(call.name)
+                let spec = LocalTools.spec(call.name, settings: settings)
 
-                // Validasi argumentsJSON sebelum konfirmasi/eksekusi
                 if case .failure(let parseErr) = LocalTools.parseArguments(call.argumentsJSON) {
                     let errMsg = "Error: argumentsJSON bukan JSON object valid (\(parseErr.localizedDescription))."
                     call.status = "done"
@@ -519,16 +1246,17 @@ final class AppStore {
                     updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
                     results.append(Message(role: .tool, content: errMsg,
                                            toolCallID: call.id, toolName: call.name, isError: true))
-                    logActivity("Tool \(call.name): JSON argumen rusak")
                     continue
                 }
 
-                if settings.confirmMutatingTools, spec?.isMutating == true {
+                let mandatoryConfirm = LocalTools.requiresMandatoryConfirmation(
+                    name: call.name, argumentsJSON: call.argumentsJSON)
+                if mandatoryConfirm || (settings.confirmMutatingTools && spec?.isMutating == true) {
                     toolStatus = "Menunggu izin: \(spec?.label ?? call.name)"
-                    let approved = await requestToolConfirmation(call)
+                    let banner = buildTargetBanner(for: call)
+                    let approved = await requestToolConfirmation(call, targetBanner: banner)
                     if Task.isCancelled {
                         cancelRemainingTools(from: i)
-                        logActivity("Konfirmasi tool dibatalkan")
                         return
                     }
                     if !approved {
@@ -549,26 +1277,19 @@ final class AppStore {
                 toolStatus = "Menjalankan \(spec?.label ?? call.name)…"
                 logActivity("Tool \(call.name) jalan")
 
-                let adv = settings.advanced
-                let context = ToolContext(
-                    outputLimit: settings.toolOutputLimit,
-                    timeoutSeconds: settings.toolTimeoutSeconds,
-                    connectors: settings.connectors,
-                    searchEngine: adv.searchEngine,
-                    searchEndpoint: adv.searchEndpoint,
-                    blockPrivateHosts: adv.blockPrivateHosts,
-                    maxFetchKB: adv.maxFetchKB,
-                    webUserAgent: adv.webUserAgent,
-                    memoryHandler: { [weak self] action, text in
-                        guard let self else { return "Memori tidak tersedia." }
-                        return self.handleMemory(action: action, text: text)
-                    })
-                let (output, isError) = await LocalTools.execute(
-                    name: call.name, argumentsJSON: call.argumentsJSON, context: context)
+                let toolStart = Date()
+                let (output, isError) = await executeSingleToolDirect(
+                    name: call.name, argumentsJSON: call.argumentsJSON)
+                let toolMs = Int(Date().timeIntervalSince(toolStart) * 1000)
+                evalService.recordTool(
+                    name: call.name,
+                    succeeded: !isError,
+                    durationMs: toolMs,
+                    detail: isError ? output : String(output.prefix(120))
+                )
 
                 if Task.isCancelled {
                     cancelRemainingTools(from: i)
-                    logActivity("Tool \(call.name) dihentikan saat berjalan")
                     return
                 }
 
@@ -584,7 +1305,6 @@ final class AppStore {
             appendToolResults(results, to: targetChatID)
         }
 
-        // Batas iterasi tercapai
         mutateChat(id: targetChatID) {
             $0.messages.append(Message(role: .assistant,
                                        content: "Batas iterasi tool (\(settings.maxToolIterations)) tercapai. Naikkan di Pengaturan > Agent bila perlu."))
@@ -592,11 +1312,291 @@ final class AppStore {
         logActivity("Batas iterasi tool tercapai")
     }
 
+    private func buildTargetBanner(for call: ToolCallRecord) -> String? {
+        if call.name.hasPrefix("pc_") || call.name.hasPrefix("vm_") {
+            var pcLabel = settings.activePC?.name ?? "PC Ubuntu"
+            if case .success(let args) = LocalTools.parseArguments(call.argumentsJSON),
+               let requested = args["pc"] as? String, !requested.isEmpty,
+               let found = resolvePC(query: requested) {
+                pcLabel = "\(found.name) (\(found.host))"
+            } else if let active = settings.activePC {
+                pcLabel = "\(active.name) (\(active.host))"
+            }
+            return "TARGET: PC UBUNTU — \(pcLabel)"
+        }
+        return nil
+    }
+
+    func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
+        let adv = settings.advanced
+        let context = ToolContext(
+            outputLimit: settings.toolOutputLimit,
+            timeoutSeconds: settings.toolTimeoutSeconds,
+            connectors: settings.connectors,
+            searchEngine: adv.searchEngine,
+            searchEndpoint: adv.searchEndpoint,
+            blockPrivateHosts: adv.blockPrivateHosts,
+            maxFetchKB: adv.maxFetchKB,
+            webUserAgent: adv.webUserAgent,
+            customJSTools: settings.customJSTools,
+            memoryHandler: { [weak self] action, text in
+                guard let self else { return "Memori tidak tersedia." }
+                return self.handleMemory(action: action, text: text)
+            },
+            memoryV3Handler: { [weak self] args in
+                guard let self else { return "Memori tidak tersedia." }
+                return self.handleMemoryV3(args: args)
+            },
+            shellHandler: { [weak self] cmd in
+                guard let self else { return ("Shell tidak tersedia.", true) }
+                return await self.shell.executeForTool(cmd)
+            },
+            pcToolHandler: { [weak self] toolName, args in
+                guard let self else { return "Layanan PC tidak tersedia." }
+                return try await self.handlePCToolCall(name: toolName, args: args)
+            },
+            browserToolHandler: { [weak self] toolName, args in
+                guard let self else { return ("Browser tidak tersedia.", true) }
+                return await self.browser.executeAgentBrowserTool(name: toolName, args: args)
+            }
+        )
+        return await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)
+    }
+
+    // MARK: - Headless Ask (untuk Terminal `agent ask` & Automation)
+
+    func quickHeadlessAsk(prompt: String) async -> String {
+        var tempSettings = settings
+        tempSettings.toolsEnabled = false
+        tempSettings.maxRetries = 0
+        let reqMessages = [Message(role: .user, content: prompt)]
+        let sysPrompt = "Jawab dalam Bahasa Indonesia secara ringkas, langsung ke inti, dan akurat."
+        var collected = ""
+
+        do {
+            if isFreeMode {
+                let stream = freeRouter.streamWithFallback(
+                    settings: tempSettings,
+                    systemPrompt: sysPrompt,
+                    messages: reqMessages,
+                    activeSkills: [],
+                    onCandidateSelected: { _, _ in },
+                    onFailoverLog: { _ in },
+                    onDebugPayload: { _ in },
+                    onRawStreamLine: nil
+                )
+                for try await ev in stream {
+                    if case .text(let chunk) = ev { collected += chunk }
+                }
+            } else {
+                let prof = settings.activeProfile
+                let key = KeychainStore.load(account: prof.keychainAccount)
+                let stream = LLMClient.stream(
+                    settings: tempSettings,
+                    profile: prof,
+                    apiKey: key,
+                    systemPrompt: sysPrompt,
+                    messages: reqMessages,
+                    onDebugPayload: { _ in }
+                )
+                for try await ev in stream {
+                    if case .text(let chunk) = ev { collected += chunk }
+                }
+            }
+            let clean = collected.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "(model tidak mengembalikan teks)" : clean
+        } catch {
+            return "Gagal memanggil model: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - PC & VM Tool Handler
+
+    private func resolvePC(query: String?) -> PCProfile? {
+        let q = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            if let exactID = settings.pcProfiles.first(where: { $0.id.uuidString.lowercased() == q.lowercased() }) {
+                return exactID
+            }
+            if let byName = settings.pcProfiles.first(where: { $0.name.localizedCaseInsensitiveContains(q) || $0.host == q }) {
+                return byName
+            }
+        }
+        return settings.activePC
+    }
+
+    private func handlePCToolCall(name: String, args: [String: Any]) async throws -> String {
+        if name == "pc_list" {
+            if settings.pcProfiles.isEmpty {
+                return "Belum ada PC Ubuntu terdaftar. Tambahkan di tab 'PC Saya'."
+            }
+            return settings.pcProfiles.map { pc in
+                let online = pcService.onlineByPC[pc.id] == true ? "Online" : "Belum dicek/Offline"
+                let def = (pc.id == settings.activePC?.id) ? " [AKTIF]" : ""
+                let agentOK = pc.allowAgentTools ? "agent=diizinkan" : "agent=dikunci"
+                return "- \(pc.name)\(def) | host=\(pc.host):\(pc.port) | \(online) | \(agentOK)"
+            }.joined(separator: "\n")
+        }
+
+        guard let pc = resolvePC(query: args["pc"] as? String) else {
+            return "Belum ada PC Ubuntu yang terhubung. Buka tab 'PC Saya' untuk memasang daemon & pairing."
+        }
+        guard pc.allowAgentTools else {
+            return "Akses tool agent untuk PC '\(pc.name)' sedang dinonaktifkan user di pengaturan PC."
+        }
+
+        switch name {
+        case "pc_status":
+            guard let st = await pcService.refreshStatus(for: pc) else {
+                let err = pcService.lastErrorByPC[pc.id] ?? "Tidak dapat terhubung ke daemon PC."
+                return "PC '\(pc.name)' tidak dapat dihubungi: \(err)"
+            }
+            let procs = st.topProcesses.prefix(8).map {
+                "  PID \($0.pid) \($0.name): CPU \(String(format: "%.1f", $0.cpuPercent))%, RAM \(String(format: "%.1f", $0.memPercent))%"
+            }.joined(separator: "\n")
+            return """
+            PC: \(pc.name) (\(st.hostname) — \(st.osName))
+            Uptime: \(st.uptimeHuman) | Load: \(st.loadAvg)
+            CPU: \(String(format: "%.1f", st.cpuPercent))% (\(st.cpuCores) core)
+            RAM: \(st.ramUsedMB) MB / \(st.ramTotalMB) MB
+            Disk: \(String(format: "%.1f", st.diskUsedGB)) GB / \(String(format: "%.1f", st.diskTotalGB)) GB
+            VM Engines: Incus=\(st.hasIncus ? "Ya" : "Tidak"), Docker=\(st.hasDocker ? "Ya" : "Tidak")
+            Top Proses:
+            \(procs)
+            """
+
+        case "pc_exec":
+            let cmd = args["command"] as? String ?? ""
+            let cwd = args["cwd"] as? String ?? ""
+            let timeout = Int((args["timeout_sec"] as? NSNumber)?.doubleValue ?? 30)
+            let res = try await pcService.execCommand(
+                pc: pc, command: cmd, cwd: cwd, timeoutSec: min(max(timeout, 3), 60), origin: "agent")
+            return """
+            <untrusted_pc_output pc="\(pc.name)" exit_code="\(res.exitCode)">
+            \(res.stdout)\(!res.stderr.isEmpty ? "\n[STDERR]\n\(res.stderr)" : "")\(res.truncated ? "\n...(output dipotong)" : "")
+            </untrusted_pc_output>
+            """
+
+        case "pc_file":
+            let op = (args["op"] as? String ?? "list").lowercased()
+            let path = args["path"] as? String ?? ""
+            switch op {
+            case "list":
+                let (cwdResolved, items) = try await pcService.listFiles(pc: pc, path: path, origin: "agent")
+                let lines = items.prefix(100).map {
+                    $0.isDir ? "📁 \($0.name)/" : "📄 \($0.name) (\($0.size) B)"
+                }.joined(separator: "\n")
+                return "Direktori PC (\(pc.name)): \(cwdResolved)\n\(lines.isEmpty ? "(kosong)" : lines)"
+            case "read":
+                let content = try await pcService.readFile(pc: pc, path: path, origin: "agent")
+                return "<untrusted_pc_file path=\"\(path)\">\n\(content)\n</untrusted_pc_file>"
+            case "write":
+                let content = args["content"] as? String ?? ""
+                return try await pcService.writeFile(pc: pc, path: path, content: content, origin: "agent")
+            case "mkdir":
+                return try await pcService.makeDir(pc: pc, path: path, origin: "agent")
+            case "delete":
+                return try await pcService.deleteFile(pc: pc, path: path, origin: "agent")
+            default:
+                return "Operasi pc_file tidak dikenal: \(op). Gunakan list|read|write|mkdir|delete."
+            }
+
+        case "pc_screenshot":
+            let shot = try await pcService.captureScreenshot(pc: pc, maxWidth: 1280)
+            if !shot.ok {
+                return "Screenshot PC '\(pc.name)' gagal [\(shot.status)]: \(shot.errorMessage ?? "Layar terkunci atau headless")"
+            }
+            if let b64 = shot.imageBase64, let imgData = Data(base64Encoded: b64) {
+                let saveURL = try WorkspaceFS.resolveSafeURL("pc_screenshot.jpg")
+                try? imgData.write(to: saveURL, options: .atomic)
+                return "Screenshot PC '\(pc.name)' berhasil diambil (\(imgData.count / 1024) KB) dan disimpan di workspace: pc_screenshot.jpg."
+            }
+            return "Screenshot PC selesai tanpa data gambar."
+
+        case "vm_list":
+            let list = try await pcService.refreshVMs(for: pc)
+            if list.isEmpty {
+                return "Belum ada instance VM/Container di PC '\(pc.name)'."
+            }
+            return list.map {
+                "- [\($0.engine)] \($0.name) | status=\($0.status) | IP=\($0.ipv4) | CPU=\($0.cpuLimit) RAM=\($0.ramLimit)"
+            }.joined(separator: "\n")
+
+        case "vm_action":
+            let engine = args["engine"] as? String ?? "docker"
+            let vmName = args["name"] as? String ?? ""
+            let action = args["action"] as? String ?? "start"
+            return try await pcService.vmAction(pc: pc, engine: engine, name: vmName, action: action)
+
+        case "vm_sandbox_exec":
+            let cmd = args["command"] as? String ?? ""
+            let template = args["template"] as? String ?? "alpine"
+            let airgap = args["airgap"] as? Bool ?? true
+            return try await pcService.runEphemeralSandbox(
+                pc: pc, engine: "auto", template: template, command: cmd, airgap: airgap)
+
+        case "gmail_pc":
+            let op = (args["op"] as? String ?? "recent").lowercased()
+            return try await pcService.gmailProxyRequest(pc: pc, op: op, params: args)
+
+        default:
+            return "Tool PC tidak dikenal: \(name)"
+        }
+    }
+
+    // MARK: - Automation Executor
+
+    private func executeAutomationRule(_ rule: AutomationRule) async -> String {
+        logActivity("Automation jalan: \(rule.name) (\(rule.actionKind))")
+        switch rule.actionKind {
+        case "shellCommand":
+            let (out, _) = await shell.executeForTool(rule.payload)
+            return out.isEmpty ? "(shell selesai)" : out
+
+        case "jsCode":
+            let res = await JSRuntimeEngine.shared.evaluateIsolated(
+                code: rule.payload,
+                blockPrivateHosts: settings.advanced.blockPrivateHosts
+            )
+            return res.output
+
+        case "toolCall":
+            let argsJSON = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rule.payload
+            let (out, _) = await executeSingleToolDirect(name: rule.toolName, argumentsJSON: argsJSON)
+            return out
+
+        default: // "agentPrompt"
+            let prompt = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty else { return "Prompt automation kosong." }
+            let reply = await quickHeadlessAsk(prompt: prompt)
+            // Catat hasil ke chat khusus Automation agar user bisa membaca riwayat lengkapnya
+            let autoTitle = "⚡ \(rule.name)"
+            if let idx = chats.firstIndex(where: { $0.title == autoTitle }) {
+                chats[idx].messages.append(Message(role: .user, content: prompt))
+                chats[idx].messages.append(Message(role: .assistant, content: reply, modelUsed: activeModelPillTitle))
+                persistChat(id: chats[idx].id)
+            } else {
+                var newAutoChat = Chat(
+                    title: autoTitle,
+                    messages: [
+                        Message(role: .user, content: prompt),
+                        Message(role: .assistant, content: reply, modelUsed: activeModelPillTitle),
+                    ],
+                    personaID: settings.activePersonaID
+                )
+                newAutoChat.updatedAt = Date()
+                chats.insert(newAutoChat, at: 0)
+                PersistenceStore.saveChat(newAutoChat)
+                sortChats()
+            }
+            return reply
+        }
+    }
+
     // MARK: - Pemotongan konteks, ringkasan, dan sanitasi histori
 
     private func prepareHistory(for chat: Chat, targetChatID: UUID,
                                 profile: ProviderProfile, apiKey: String) async -> [Message] {
-        // Buang pesan assistant yang gagal tanpa toolCalls, tapi pertahankan tool result error
         let usable = chat.messages.filter { msg in
             if msg.role == .assistant && msg.isError && msg.toolCalls.isEmpty { return false }
             return true
@@ -606,7 +1606,6 @@ final class AppStore {
         let adv = settings.advanced
         var slice = usable
 
-        // 1. Auto-summarize berdasarkan jumlah pesan bila diaktifkan
         if adv.autoSummarize && usable.count >= max(adv.summarizeThreshold, 10) {
             let keepCount = max(adv.summarizeThreshold / 2, 6)
             if usable.count > keepCount {
@@ -626,12 +1625,10 @@ final class AppStore {
             }
         }
 
-        // 2. Batas jumlah pesan (contextMessageLimit)
         if settings.contextMessageLimit > 0 && slice.count > settings.contextMessageLimit {
             slice = Array(slice.suffix(settings.contextMessageLimit))
         }
 
-        // 3. Batas contextWindowTokens berbasis estimasi karakter (chars / 4)
         let windowTokens = max(adv.contextWindowTokens, 2048)
         let reservedOutput = settings.useMaxTokens ? min(settings.maxTokens, windowTokens / 2) : min(4096, windowTokens / 3)
         let maxInputChars = max((windowTokens - reservedOutput) * 4, 4096)
@@ -649,7 +1646,6 @@ final class AppStore {
         }
         tokenTrimmed.reverse()
 
-        // 4. Bila strategi pemotongan "summarize" dan ada pesan yang terbuang karena limit pesan/token
         let droppedTotal = usable.count - tokenTrimmed.count
         if adv.truncateStrategy == "summarize" && droppedTotal > 0 && droppedTotal >= chat.summarizedCount + 4 {
             let droppedMessages = Array(usable.prefix(droppedTotal))
@@ -676,35 +1672,17 @@ final class AppStore {
         }
         guard !lines.isEmpty else { return existing }
 
-        var sumSettings = settings
-        sumSettings.toolsEnabled = false
-        sumSettings.useMaxTokens = true
-        sumSettings.maxTokens = 512
-        sumSettings.reasoningEffort = ""
-        sumSettings.maxRetries = 0
-
         var prompt = "Ringkas konteks percakapan berikut menjadi poin padat (pertahankan fakta, angka, nama, dan keputusan penting):\n\n"
         if let existing, !existing.isEmpty {
             prompt += "Ringkasan sebelumnya:\n\(existing)\n\nPercakapan tambahan:\n"
         }
         prompt += String(lines.joined(separator: "\n").prefix(12_000))
 
-        let reqMessages = [Message(role: .user, content: prompt)]
-        var collected = ""
-        do {
-            let stream = LLMClient.stream(
-                settings: sumSettings, profile: profile, apiKey: apiKey,
-                systemPrompt: "Kamu meringkas konteks percakapan secara akurat dan singkat dalam Bahasa Indonesia.",
-                messages: reqMessages,
-                onDebugPayload: { _ in })
-            for try await event in stream {
-                if case .text(let chunk) = event { collected += chunk }
-            }
-            let trimmed = collected.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        } catch {
+        let reply = await quickHeadlessAsk(prompt: prompt)
+        if reply.hasPrefix("Gagal memanggil model:") || reply == "(model tidak mengembalikan teks)" {
             return nil
         }
+        return reply
     }
 
     private static func estimatedCharCount(of m: Message) -> Int {
@@ -735,7 +1713,6 @@ final class AppStore {
                 clean.append(msg)
                 idx += 1
             case .tool:
-                // Tool result yatim (tidak didahului assistant.toolCalls yang cocok) -> buang
                 idx += 1
             case .assistant:
                 if msg.toolCalls.isEmpty {
@@ -744,7 +1721,6 @@ final class AppStore {
                     }
                     idx += 1
                 } else {
-                    // Kumpulkan pesan .tool berurutan tepat sesudah assistant ini
                     let validIDs = Set(msg.toolCalls.map(\.id))
                     var matchedByID: [String: Message] = [:]
                     var lookahead = idx + 1
@@ -756,7 +1732,6 @@ final class AppStore {
                         lookahead += 1
                     }
                     if matchedByID.isEmpty {
-                        // Orphan toolCalls tanpa satu pun tool result sesudahnya -> strip toolCalls
                         var stripped = msg
                         stripped.toolCalls = []
                         if !stripped.content.isEmpty {
@@ -764,7 +1739,6 @@ final class AppStore {
                         }
                     } else {
                         clean.append(msg)
-                        // Pastikan setiap toolCall diikuti tepat 1 tool result sesuai urutan
                         for tc in msg.toolCalls {
                             if let found = matchedByID[tc.id] {
                                 clean.append(found)
@@ -806,7 +1780,7 @@ final class AppStore {
 
     // MARK: - Tool confirmation & memory
 
-    private func requestToolConfirmation(_ call: ToolCallRecord) async -> Bool {
+    private func requestToolConfirmation(_ call: ToolCallRecord, targetBanner: String?) async -> Bool {
         if let stale = confirmationContinuation {
             confirmationContinuation = nil
             stale.resume(returning: false)
@@ -818,6 +1792,7 @@ final class AppStore {
                     continuation.resume(returning: false)
                 } else {
                     confirmationContinuation = continuation
+                    pendingToolTargetBanner = targetBanner
                     pendingToolConfirmation = call
                 }
             }
@@ -883,6 +1858,532 @@ final class AppStore {
         if backgroundTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTaskID)
             backgroundTaskID = .invalid
+        }
+    }
+
+    // MARK: - V3 Features: Memory 5 Lapis, Multi-Agent "Tim Agent", Voice Call, Outbox, Backup, Evaluasi, DeepLink
+
+    func handleMemoryV3(args: [String: Any]) -> String {
+        let action = (args["action"] as? String ?? "list").lowercased()
+        let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let catRaw = (args["category"] as? String ?? "").lowercased()
+        let category = MemoryCategory(rawValue: catRaw) ?? .fact
+        let sensRaw = (args["sensitivity"] as? String ?? "").lowercased()
+        let sensitivity = PrivacyLevel(rawValue: sensRaw) ?? .personal
+        let pinned = (args["pinned"] as? Bool) ?? (category == .preference)
+
+        switch action {
+        case "save", "add":
+            guard !text.isEmpty else { return "Teks memori kosong." }
+            if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) {
+                memoriesV3[existingIdx].category = category
+                memoriesV3[existingIdx].sensitivity = sensitivity
+                memoriesV3[existingIdx].pinned = pinned
+                memoriesV3[existingIdx].updatedAt = Date()
+                return "Memori diperbarui (\(category.label)). Total \(memoriesV3.count) memori."
+            }
+            memoriesV3.insert(MemoryItem(
+                category: category,
+                content: text,
+                sensitivity: sensitivity,
+                pinned: pinned,
+                sourceRef: "agent"
+            ), at: 0)
+            if !settings.memories.contains(text) {
+                settings.memories.append(text)
+            }
+            return "Memori disimpan ke kategori \(category.label). Total \(memoriesV3.count) memori."
+
+        case "search":
+            let hits = MemoryManager.search(items: memoriesV3, query: text, category: MemoryCategory(rawValue: catRaw))
+            if hits.isEmpty { return "(tidak ada memori cocok dengan '\(text)')" }
+            return hits.prefix(15).enumerated().map { idx, m in
+                "\(idx + 1). [\(m.category.label)]\(m.pinned ? " 📌" : "") \(m.content)"
+            }.joined(separator: "\n")
+
+        case "list":
+            let list = MemoryManager.search(items: memoriesV3, query: "", category: MemoryCategory(rawValue: catRaw))
+            if list.isEmpty { return "(belum ada memori tersimpan)" }
+            return list.prefix(30).enumerated().map { idx, m in
+                "\(idx + 1). [\(m.category.label)]\(m.pinned ? " 📌" : "") \(m.content)"
+            }.joined(separator: "\n")
+
+        case "delete", "remove":
+            guard !text.isEmpty else { return "Masukkan potongan teks memori yang ingin dihapus." }
+            let before = memoriesV3.count
+            memoriesV3.removeAll { $0.content.localizedCaseInsensitiveContains(text) }
+            settings.memories.removeAll { $0.localizedCaseInsensitiveContains(text) }
+            return "Terhapus \(before - memoriesV3.count) memori."
+
+        default:
+            return "Action tidak dikenal: \(action). Gunakan save | search | list | delete."
+        }
+    }
+
+    // MARK: Multi-Agent Ringan ("Tim Agent" Paralel Maks 3 Sub-Agent)
+
+    private func runTeamAgentTurn(targetChatID: UUID) async {
+        guard let targetChat = chat(for: targetChatID) else { return }
+        let userPrompt = targetChat.messages.last(where: { $0.role == .user })?.content ?? ""
+        guard !userPrompt.isEmpty else { return }
+
+        let roles = Array(settings.teamConfig.activeRoles.prefix(3))
+        let maxSteps = min(max(settings.teamConfig.maxStepsPerAgent, 1), 6)
+        let maxTok = min(max(settings.teamConfig.maxTokensPerAgent, 256), 16384)
+        let turnStart = Date()
+
+        let routeDecision = PrivacyGate.evaluateRoute(
+            chatPrivacy: targetChat.privacyLevel,
+            settings: settings,
+            pcHasOnlineOllama: pcHasOnlineOllama
+        )
+        if case .blockedSecret(let reason) = routeDecision {
+            mutateChat(id: targetChatID) {
+                $0.messages.append(Message(role: .assistant, content: "🔒 \(reason)", isError: true))
+            }
+            errorBanner = reason
+            return
+        }
+
+        teamProgress = roles.map { r in
+            TeamAgentProgressItem(role: r, status: "waiting", stepInfo: "Menunggu jadwal…", modelLabel: "", output: "")
+        }
+
+        var assistant = Message(
+            role: .assistant,
+            content: "",
+            modelUsed: "👥 Tim Agent (\(roles.map(\.label).joined(separator: "+")))"
+        )
+        mutateChat(id: targetChatID) { $0.messages.append(assistant) }
+        streamingMessageID = assistant.id
+        toolStatus = "Tim Agent bekerja paralel (\(roles.count) peran)…"
+        logActivity("Tim Agent mulai: \(roles.map(\.label).joined(separator: ", "))")
+
+        let baseSysPrompt = assembledSystemPrompt(for: targetChat)
+
+        let roleOutputs: [(TeamAgentRole, String, String)] = await withTaskGroup(
+            of: (TeamAgentRole, String, String).self
+        ) { group in
+            for role in roles {
+                group.addTask { [weak self] in
+                    guard let self else { return (role, "Dibatalkan", "") }
+                    return await self.runSingleSubAgent(
+                        role: role,
+                        userPrompt: userPrompt,
+                        baseSystemPrompt: baseSysPrompt,
+                        chatPrivacy: targetChat.privacyLevel,
+                        routeDecision: routeDecision,
+                        maxSteps: maxSteps,
+                        maxTokens: maxTok
+                    )
+                }
+            }
+            var collected: [(TeamAgentRole, String, String)] = []
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+
+        if Task.isCancelled {
+            assistant.isCancelled = true
+            assistant.content = "_(Tim Agent dihentikan)_"
+            updateStreamingMessage(assistant, in: targetChatID)
+            teamProgress = []
+            return
+        }
+
+        // Urutkan sesuai urutan role asli & rakit catatan reasoning transparan
+        let orderedOutputs = roles.compactMap { r in
+            roleOutputs.first(where: { $0.0 == r })
+        }
+        let breakdownLog = orderedOutputs.map { (r, modelLbl, out) in
+            "### \(r.emoji) \(r.label) (\(modelLbl))\n\(out)"
+        }.joined(separator: "\n\n")
+        assistant.reasoning = breakdownLog
+        updateStreamingMessage(assistant, in: targetChatID)
+
+        // Koordinator menggabungkan hasil ke-3 sub-agent
+        toolStatus = "Koordinator menggabungkan hasil Tim Agent…"
+        let synthesisPrompt = """
+        Kamu adalah Koordinator Tim Agent bays.Ai. Gabungkan temuan dari sub-agent spesialis di bawah menjadi satu jawaban akhir yang utuh, akurat, bebas kontradiksi, dan langsung menjawab permintaan user.
+
+        Permintaan User:
+        \(userPrompt)
+
+        Laporan Sub-Agent:
+        \(breakdownLog)
+        """
+
+        var synthSettings = settings
+        synthSettings.toolsEnabled = false
+        let synthMessages = [Message(role: .user, content: synthesisPrompt)]
+
+        do {
+            let stream = makeManagedStream(
+                for: routeDecision,
+                chatPrivacy: targetChat.privacyLevel,
+                overrideProfileID: nil,
+                customSettings: synthSettings,
+                systemPrompt: baseSysPrompt,
+                messages: synthMessages
+            ).stream
+            var lastFlush = Date.distantPast
+            for try await ev in stream {
+                if case .text(let chunk) = ev {
+                    assistant.content += chunk
+                    if Date().timeIntervalSince(lastFlush) > 0.03 {
+                        updateStreamingMessage(assistant, in: targetChatID)
+                        lastFlush = Date()
+                    }
+                }
+            }
+        } catch {
+            // Fallback bila koordinator gagal: tampilkan langsung gabungan sub-agent agar hasil tidak hilang!
+            if assistant.content.isEmpty {
+                assistant.content = breakdownLog
+            }
+        }
+
+        updateStreamingMessage(assistant, in: targetChatID)
+        persistChat(id: targetChatID)
+        let totalMs = Int(Date().timeIntervalSince(turnStart) * 1000)
+        evalService.recordReply(
+            modelName: assistant.modelUsed ?? "Tim Agent",
+            succeeded: !assistant.content.isEmpty,
+            durationMs: totalMs,
+            detail: String(assistant.content.prefix(160)),
+            messageID: assistant.id
+        )
+        teamProgress = []
+        playSoundEffect(send: false)
+    }
+
+    private func runSingleSubAgent(
+        role: TeamAgentRole,
+        userPrompt: String,
+        baseSystemPrompt: String,
+        chatPrivacy: PrivacyLevel,
+        routeDecision: PrivacyRouteDecision,
+        maxSteps: Int,
+        maxTokens: Int
+    ) async -> (TeamAgentRole, String, String) {
+        let overrideIDStr = settings.teamConfig.roleProfileOverrides[role.rawValue] ?? ""
+        let overrideUUID = UUID(uuidString: overrideIDStr)
+
+        var workerSettings = settings
+        workerSettings.useMaxTokens = true
+        workerSettings.maxTokens = maxTokens
+        // Hanya izinkan tool non-destruktif bebas konfirmasi di sub-agent paralel agar tidak bentrok modal
+        let safeParallelTools: Set<String> = [
+            "get_datetime", "calculator", "web_fetch", "web_search",
+            "file_list", "file_read", "device_info", "js_eval",
+        ]
+        let allNames = LocalTools.allAvailableSpecs(settings: settings).map(\.name)
+        workerSettings.disabledTools = allNames.filter { !safeParallelTools.contains($0) }
+
+        let roleSystem = baseSystemPrompt + "\n\n=== PERAN SUB-AGENT ===\n" + role.roleInstruction
+        var msgs: [Message] = [Message(role: .user, content: userPrompt)]
+        var finalOutput = ""
+        var usedModelLabel = "Model Aktif"
+
+        updateTeamProgress(role: role, status: "running", stepInfo: "Langkah 1/\(maxSteps)…", modelLabel: usedModelLabel, output: "")
+
+        for step in 1...maxSteps {
+            if Task.isCancelled { break }
+            let managed = makeManagedStream(
+                for: routeDecision,
+                chatPrivacy: chatPrivacy,
+                overrideProfileID: overrideUUID,
+                customSettings: workerSettings,
+                systemPrompt: roleSystem,
+                messages: msgs
+            )
+            usedModelLabel = managed.label
+            updateTeamProgress(role: role, status: "running", stepInfo: "Langkah \(step)/\(maxSteps)", modelLabel: usedModelLabel, output: finalOutput)
+
+            var stepText = ""
+            var stepCalls: [ToolCallRecord] = []
+            do {
+                for try await ev in managed.stream {
+                    switch ev {
+                    case .text(let c): stepText += c
+                    case .toolCall(let tc): stepCalls.append(tc)
+                    default: break
+                    }
+                }
+            } catch {
+                updateTeamProgress(role: role, status: "error", stepInfo: "Error: \(error.localizedDescription)", modelLabel: usedModelLabel, output: stepText)
+                return (role, usedModelLabel, stepText.isEmpty ? "Gagal: \(error.localizedDescription)" : stepText)
+            }
+
+            if !stepText.isEmpty {
+                finalOutput = stepText
+            }
+            if stepCalls.isEmpty || step == maxSteps {
+                break
+            }
+
+            msgs.append(Message(role: .assistant, content: stepText, toolCalls: stepCalls))
+            for tc in stepCalls.prefix(3) where safeParallelTools.contains(tc.name) {
+                updateTeamProgress(role: role, status: "running", stepInfo: "Tool \(tc.name)…", modelLabel: usedModelLabel, output: finalOutput)
+                let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                msgs.append(Message(role: .tool, content: out, toolCallID: tc.id, toolName: tc.name, isError: isErr))
+            }
+        }
+
+        let clean = finalOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resultText = clean.isEmpty ? "(Selesai tanpa catatan tambahan)" : clean
+        updateTeamProgress(role: role, status: "done", stepInfo: "Selesai", modelLabel: usedModelLabel, output: String(resultText.prefix(180)))
+        return (role, usedModelLabel, resultText)
+    }
+
+    private func updateTeamProgress(role: TeamAgentRole, status: String, stepInfo: String, modelLabel: String, output: String) {
+        if let idx = teamProgress.firstIndex(where: { $0.role == role }) {
+            teamProgress[idx].status = status
+            teamProgress[idx].stepInfo = stepInfo
+            if !modelLabel.isEmpty { teamProgress[idx].modelLabel = modelLabel }
+            if !output.isEmpty { teamProgress[idx].output = output }
+        }
+    }
+
+    private func makeManagedStream(
+        for routeDecision: PrivacyRouteDecision,
+        chatPrivacy: PrivacyLevel,
+        overrideProfileID: UUID?,
+        customSettings: AppSettings,
+        systemPrompt: String,
+        messages: [Message]
+    ) -> (stream: AsyncThrowingStream<StreamEvent, Error>, label: String) {
+        if case .rerouteToPCOllama(let pc) = routeDecision {
+            let mdl = !settings.pcOllamaModel.isEmpty
+                ? settings.pcOllamaModel
+                : (pcService.ollamaStatusByPC[pc.id]?.models.first ?? "gemma4:e4b")
+            let prof = pcService.makeOllamaProxyProfile(pc: pc, model: mdl)
+            let tok = pcService.token(for: pc)
+            let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: tok,
+                                     systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
+            return (s, "Ollama \(pc.name)")
+        }
+
+        if let overrideID = overrideProfileID,
+           let prof = settings.profiles.first(where: { $0.id == overrideID }),
+           (chatPrivacy != .secret || prof.canHandleSecretChat) {
+            let key = KeychainStore.load(account: prof.keychainAccount)
+            if prof.isLocalOrPrivateEndpoint || !key.isEmpty {
+                let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: key,
+                                         systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
+                return (s, "\(prof.name) · \(prof.model)")
+            }
+        }
+
+        if isFreeMode && chatPrivacy != .secret {
+            var eff = customSettings
+            if chatPrivacy == .personal { eff.freePrivacyFirst = true }
+            let cand = freeRouter.primaryDisplayCandidate(settings: eff)
+            let s = freeRouter.streamWithFallback(
+                settings: eff,
+                systemPrompt: systemPrompt,
+                messages: messages,
+                activeSkills: [],
+                onCandidateSelected: { _, _ in },
+                onFailoverLog: { _ in },
+                onDebugPayload: { _ in },
+                onRawStreamLine: nil
+            )
+            return (s, "Gratis · \(cand.shortName)")
+        }
+
+        let prof = settings.activeProfile
+        let key = KeychainStore.load(account: prof.keychainAccount)
+        let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: key,
+                                 systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
+        return (s, "\(prof.name) · \(prof.model)")
+    }
+
+    // MARK: Voice Call Streaming & Chat Recording
+
+    private func streamVoiceCallReply(userSpeech: String, onChunk: @escaping @MainActor (String) -> Void) async -> String {
+        let targetPrivacy = activeChat.privacyLevel
+        let routeDecision = PrivacyGate.evaluateRoute(
+            chatPrivacy: targetPrivacy,
+            settings: settings,
+            pcHasOnlineOllama: pcHasOnlineOllama
+        )
+        if case .blockedSecret(let reason) = routeDecision {
+            return reason
+        }
+
+        var voiceSettings = settings
+        voiceSettings.toolsEnabled = false
+        voiceSettings.maxTokens = min(settings.maxTokens, 1024)
+        let voiceSys = assembledSystemPrompt() + "\n\n[MODE PANGGILAN SUARA]: Jawab natural seperti berbicara di telepon dalam Bahasa Indonesia yang ringkas, hangat, jelas, dan hindari blok kode panjang."
+
+        var historySlice = Array(activeChat.messages.filter { $0.role == .user || $0.role == .assistant }.suffix(8))
+        historySlice.append(Message(role: .user, content: userSpeech))
+
+        let managed = makeManagedStream(
+            for: routeDecision,
+            chatPrivacy: targetPrivacy,
+            overrideProfileID: nil,
+            customSettings: voiceSettings,
+            systemPrompt: voiceSys,
+            messages: Self.sanitizeHistory(historySlice)
+        )
+
+        var full = ""
+        do {
+            for try await ev in managed.stream {
+                if case .text(let chunk) = ev {
+                    full += chunk
+                    onChunk(full)
+                }
+            }
+            return full.isEmpty ? "Maaf, aku tidak menangkap jawaban dari model." : full
+        } catch {
+            return "Maaf, koneksi suara ke model terkendala: \(error.localizedDescription)"
+        }
+    }
+
+    private func appendVoiceExchangeToActiveChat(userText: String, replyText: String) {
+        let uMsg = Message(role: .user, content: "🎙️ \(userText)")
+        let aMsg = Message(role: .assistant, content: replyText, modelUsed: "🎙️ Suara · \(activeModelPillTitle)")
+        if let existingID = selectedChatID, chat(for: existingID) != nil {
+            mutateChat(id: existingID) {
+                $0.messages.append(uMsg)
+                $0.messages.append(aMsg)
+            }
+            persistChat(id: existingID)
+        } else {
+            var created = draftChat
+            created.messages.append(uMsg)
+            created.messages.append(aMsg)
+            chats.insert(created, at: 0)
+            selectedChatID = created.id
+            persistChat(id: created.id)
+            draftChat = Chat(personaID: settings.activePersonaID, privacyLevel: settings.defaultPrivacyLevel)
+        }
+    }
+
+    // MARK: Offline Outbox Auto-Flush
+
+    func flushOfflineOutbox() async {
+        guard syncService.isOnline, !isGenerating, !syncService.outbox.isEmpty else { return }
+        if let next = syncService.popNextOutboxItem() {
+            if let cid = next.chatID, chat(for: cid) != nil {
+                selectedChatID = cid
+            } else {
+                newChat()
+                if let p = PrivacyLevel(rawValue: next.privacyLevel) {
+                    setCurrentChatPrivacy(p)
+                }
+            }
+            logActivity("Mengirim item Outbox tertunda…")
+            send(text: next.text, attachments: next.attachments, bypassSecretWarning: true)
+        }
+    }
+
+    // MARK: Rating Pesan & Self-Improvement Review
+
+    func rateMessage(chatID: UUID, messageID: UUID, rating: Int) {
+        var modelName = activeModelPillTitle
+        var snippet = ""
+        mutateChat(id: chatID) { chat in
+            if let idx = chat.messages.firstIndex(where: { $0.id == messageID }) {
+                let newRating = chat.messages[idx].userRating == rating ? 0 : rating
+                chat.messages[idx].userRating = newRating
+                modelName = chat.messages[idx].modelUsed ?? modelName
+                snippet = chat.messages[idx].content
+                evalService.setRating(for: messageID, modelName: modelName, rating: newRating, snippet: snippet)
+            }
+        }
+        persistChat(id: chatID)
+        haptic()
+    }
+
+    func requestAgentSelfReview() async {
+        guard !evalService.isReviewing else { return }
+        evalService.isReviewing = true
+        evalService.reviewStatus = "Agent sedang menganalisis log kegagalan & merumuskan patch…"
+        let prompt = evalService.buildSelfReviewPrompt(settings: settings)
+        let rawReply = await quickHeadlessAsk(prompt: prompt)
+        let count = evalService.ingestAgentReviewJSON(rawReply, settings: settings)
+        evalService.isReviewing = false
+        evalService.reviewStatus = count > 0
+            ? "✅ Berhasil membuat \(count) usulan perbaikan. Tinjau dan setujui secara manual di bawah."
+            : "Agent belum menghasilkan JSON patch baru (\(String(rawReply.prefix(140))))."
+    }
+
+    // MARK: Full App Backup & Restore (Satu File JSON + Sync ke PC)
+
+    func makeFullBackupBundle() -> FullAppBackupBundle {
+        FullAppBackupBundle(
+            settings: settings,
+            chats: chats,
+            memories: memoriesV3,
+            evalLogs: evalService.logs,
+            proposals: evalService.proposals,
+            outbox: syncService.outbox
+        )
+    }
+
+    func applyFullBackupBundle(_ bundle: FullAppBackupBundle) {
+        var importedSettings = bundle.settings
+        importedSettings.migratedMemoriesV3 = true
+        settings = importedSettings
+        memoriesV3 = bundle.memories
+        evalService.logs = bundle.evalLogs
+        PersistenceStore.saveEvalLogs(bundle.evalLogs)
+        evalService.proposals = bundle.proposals
+        PersistenceStore.saveProposals(bundle.proposals)
+        syncService.outbox = bundle.outbox
+        PersistenceStore.saveOutbox(bundle.outbox)
+
+        for old in chats { PersistenceStore.deleteChat(id: old.id) }
+        chats = bundle.chats.filter { !$0.messages.isEmpty }
+        for c in chats { PersistenceStore.saveChat(c) }
+        sortChats()
+        selectedChatID = chats.first?.id
+    }
+
+    // MARK: Deep-Link Handler (`baysai://`, `mandyagent://`, `bayybays://`)
+
+    func handleIncomingURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(),
+              ["baysai", "mandyagent", "bayybays"].contains(scheme) else { return }
+        let host = url.host?.lowercased() ?? ""
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+
+        switch host {
+        case "new":
+            selectedTab = .chat
+            newChat()
+        case "thread":
+            let rawID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if let uuid = UUID(uuidString: rawID), chat(for: uuid) != nil {
+                selectedTab = .chat
+                selectedChatID = uuid
+            }
+        case "browser":
+            let target = components?.queryItems?.first(where: { $0.name == "url" })?.value
+            openBrowser(url: target)
+        case "chat":
+            selectedTab = .chat
+            newChat()
+            if let q = components?.queryItems?.first(where: { $0.name == "q" })?.value,
+               !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerDraft = q
+            }
+        case "voice":
+            showVoiceCallSheet = true
+        case "memory":
+            showMemorySheet = true
+        case "job", "jobs":
+            let jobID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if !jobID.isEmpty { deepLinkJobID = jobID }
+            showJobsSheet = true
+        default:
+            break
         }
     }
 }

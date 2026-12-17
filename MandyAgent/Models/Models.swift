@@ -39,15 +39,30 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     var model: String
     /// Extra path appended after baseURL. Empty = provider default.
     var customPath: String = ""
+    /// Izinkan profil API milik user dipakai pada chat bermode Secret.
+    var allowSecretMode: Bool = false
     var keychainAccount: String { "profile-\(id.uuidString)" }
 
-    init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String, customPath: String = "") {
+    var isLocalOrPrivateEndpoint: Bool {
+        let lower = baseURL.lowercased()
+        return lower.contains("localhost") || lower.contains("127.0.0.1") ||
+            lower.contains("192.168.") || lower.contains("10.") ||
+            lower.contains("100.") || lower.contains(".ts.net") || lower.contains(".local")
+    }
+
+    var canHandleSecretChat: Bool {
+        isLocalOrPrivateEndpoint || allowSecretMode
+    }
+
+    init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String,
+         customPath: String = "", allowSecretMode: Bool = false) {
         self.id = id
         self.name = name
         self.kind = kind
         self.baseURL = baseURL
         self.model = model
         self.customPath = customPath
+        self.allowSecretMode = allowSecretMode
     }
 
     init(from decoder: Decoder) throws {
@@ -59,6 +74,7 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         self.baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? kind.defaultBaseURL
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? kind.defaultModel
         self.customPath = try c.decodeIfPresent(String.self, forKey: .customPath) ?? ""
+        self.allowSecretMode = try c.decodeIfPresent(Bool.self, forKey: .allowSecretMode) ?? false
     }
 
     static func preset(_ kind: ProviderKind, name: String? = nil, base: String? = nil, model: String? = nil) -> ProviderProfile {
@@ -85,12 +101,14 @@ struct Persona: Identifiable, Codable, Equatable {
     var name: String
     var emoji: String
     var systemPrompt: String
+    var defaultSkillIDs: [UUID] = []
 
-    init(id: UUID = UUID(), name: String, emoji: String, systemPrompt: String) {
+    init(id: UUID = UUID(), name: String, emoji: String, systemPrompt: String, defaultSkillIDs: [UUID] = []) {
         self.id = id
         self.name = name
         self.emoji = emoji
         self.systemPrompt = systemPrompt
+        self.defaultSkillIDs = defaultSkillIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +117,7 @@ struct Persona: Identifiable, Codable, Equatable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Persona"
         emoji = try c.decodeIfPresent(String.self, forKey: .emoji) ?? "✨"
         systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? "Kamu adalah asisten AI yang membantu."
+        defaultSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .defaultSkillIDs) ?? []
     }
 
     static var defaults: [Persona] {
@@ -192,11 +211,54 @@ struct AppSettings: Codable, Equatable {
     var ttsLanguage: String = "id-ID"
     var dictationLanguage: String = "id-ID"
 
+    // v2: Mode model gratis & fallback
+    var modelMode: String = "free"            // "free" | "custom"
+    var freePrivacyFirst: Bool = false
+    var pinnedFreeModelID: String = ""
+    var freeModels: [FreeModelCandidate] = FreeModelCandidate.defaults
+    var migratedFreeDefaultV2: Bool = false
+    var hideFreePrivacyBanner: Bool = false
+
+    // v2: Full custom UI, skills, custom JS tools, MCP server, PC & VM, automation
+    var theme: ThemeConfig = ThemeConfig()
+    var savedThemes: [SavedThemePreset] = []
+    var skills: [AgentSkill] = AgentSkill.defaults
+    var activeSkillIDs: [UUID] = []
+    var customJSTools: [CustomJSTool] = CustomJSTool.defaults
+    var mcpServer: MCPServerConfig = MCPServerConfig()
+    var pcProfiles: [PCProfile] = []
+    var activePCID: UUID? = nil
+    var pcTargetMode: String = "auto"         // "auto" | "phoneOnly" | "pcPreferred"
+    var automations: [AutomationRule] = []
+
+    // v3: Smart privacy router, memori 5 lapis, panggilan suara, avatar 60fps, tim agent, sync & marketplace
+    var defaultPrivacyLevel: PrivacyLevel = .publicMode
+    var memoryMaxChars: Int = 2400
+    var migratedMemoriesV3: Bool = false
+    var avatarConfig: AvatarConfig = AvatarConfig()
+    var voiceCallConfig: VoiceCallConfig = VoiceCallConfig()
+    var teamConfig: TeamAgentConfig = TeamAgentConfig()
+    var pcOllamaModel: String = ""
+    var lastPCSyncAt: Date? = nil
+    var customMarketplaceURL: String = ""
+
+    // Poles Final v3: Nav Bar Liquid Glass 4 Tab & Browser Rasa Mises
+    var navBar: NavBarConfig = NavBarConfig()
+    var web3Wallet: Web3WalletConfig = Web3WalletConfig()
+    var browserAdblockEnabled: Bool = true
+    var browserCustomBlockedDomains: [String] = []
+
     var activeProfile: ProviderProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first ?? .preset(.openAI)
     }
     var activePersona: Persona {
         personas.first(where: { $0.id == activePersonaID }) ?? personas.first ?? Persona.defaults[0]
+    }
+    var activePC: PCProfile? {
+        if let id = activePCID, let found = pcProfiles.first(where: { $0.id == id }) {
+            return found
+        }
+        return pcProfiles.first
     }
 
     init() {}
@@ -256,6 +318,35 @@ struct AppSettings: Codable, Equatable {
         ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? d.ttsRate
         ttsLanguage = try c.decodeIfPresent(String.self, forKey: .ttsLanguage) ?? d.ttsLanguage
         dictationLanguage = try c.decodeIfPresent(String.self, forKey: .dictationLanguage) ?? d.dictationLanguage
+        modelMode = try c.decodeIfPresent(String.self, forKey: .modelMode) ?? d.modelMode
+        freePrivacyFirst = try c.decodeIfPresent(Bool.self, forKey: .freePrivacyFirst) ?? d.freePrivacyFirst
+        pinnedFreeModelID = try c.decodeIfPresent(String.self, forKey: .pinnedFreeModelID) ?? d.pinnedFreeModelID
+        freeModels = try c.decodeIfPresent([FreeModelCandidate].self, forKey: .freeModels) ?? d.freeModels
+        migratedFreeDefaultV2 = try c.decodeIfPresent(Bool.self, forKey: .migratedFreeDefaultV2) ?? false
+        hideFreePrivacyBanner = try c.decodeIfPresent(Bool.self, forKey: .hideFreePrivacyBanner) ?? d.hideFreePrivacyBanner
+        theme = try c.decodeIfPresent(ThemeConfig.self, forKey: .theme) ?? d.theme
+        savedThemes = try c.decodeIfPresent([SavedThemePreset].self, forKey: .savedThemes) ?? d.savedThemes
+        skills = try c.decodeIfPresent([AgentSkill].self, forKey: .skills) ?? d.skills
+        activeSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .activeSkillIDs) ?? d.activeSkillIDs
+        customJSTools = try c.decodeIfPresent([CustomJSTool].self, forKey: .customJSTools) ?? d.customJSTools
+        mcpServer = try c.decodeIfPresent(MCPServerConfig.self, forKey: .mcpServer) ?? d.mcpServer
+        pcProfiles = try c.decodeIfPresent([PCProfile].self, forKey: .pcProfiles) ?? d.pcProfiles
+        activePCID = try c.decodeIfPresent(UUID.self, forKey: .activePCID)
+        pcTargetMode = try c.decodeIfPresent(String.self, forKey: .pcTargetMode) ?? d.pcTargetMode
+        automations = try c.decodeIfPresent([AutomationRule].self, forKey: .automations) ?? d.automations
+        defaultPrivacyLevel = try c.decodeIfPresent(PrivacyLevel.self, forKey: .defaultPrivacyLevel) ?? d.defaultPrivacyLevel
+        memoryMaxChars = try c.decodeIfPresent(Int.self, forKey: .memoryMaxChars) ?? d.memoryMaxChars
+        migratedMemoriesV3 = try c.decodeIfPresent(Bool.self, forKey: .migratedMemoriesV3) ?? false
+        avatarConfig = try c.decodeIfPresent(AvatarConfig.self, forKey: .avatarConfig) ?? d.avatarConfig
+        voiceCallConfig = try c.decodeIfPresent(VoiceCallConfig.self, forKey: .voiceCallConfig) ?? d.voiceCallConfig
+        teamConfig = try c.decodeIfPresent(TeamAgentConfig.self, forKey: .teamConfig) ?? d.teamConfig
+        pcOllamaModel = try c.decodeIfPresent(String.self, forKey: .pcOllamaModel) ?? d.pcOllamaModel
+        lastPCSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastPCSyncAt)
+        customMarketplaceURL = try c.decodeIfPresent(String.self, forKey: .customMarketplaceURL) ?? d.customMarketplaceURL
+        navBar = try c.decodeIfPresent(NavBarConfig.self, forKey: .navBar) ?? d.navBar
+        web3Wallet = try c.decodeIfPresent(Web3WalletConfig.self, forKey: .web3Wallet) ?? d.web3Wallet
+        browserAdblockEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserAdblockEnabled) ?? d.browserAdblockEnabled
+        browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
     }
 }
 
@@ -362,12 +453,15 @@ struct Message: Identifiable, Codable, Equatable {
     var modelUsed: String? = nil
     var thinkingBlocks: [ThinkingBlock]? = nil
     var thoughtSignature: String? = nil
+    var userRating: Int = 0
+    var usedMemoryCount: Int = 0
 
     init(id: UUID = UUID(), role: Role, content: String, reasoning: String? = nil,
          createdAt: Date = Date(), attachments: [Attachment] = [], toolCalls: [ToolCallRecord] = [],
          toolCallID: String? = nil, toolName: String? = nil, isError: Bool = false,
          isCancelled: Bool = false, modelUsed: String? = nil,
-         thinkingBlocks: [ThinkingBlock]? = nil, thoughtSignature: String? = nil) {
+         thinkingBlocks: [ThinkingBlock]? = nil, thoughtSignature: String? = nil,
+         userRating: Int = 0, usedMemoryCount: Int = 0) {
         self.id = id
         self.role = role
         self.content = content
@@ -382,6 +476,8 @@ struct Message: Identifiable, Codable, Equatable {
         self.modelUsed = modelUsed
         self.thinkingBlocks = thinkingBlocks
         self.thoughtSignature = thoughtSignature
+        self.userRating = userRating
+        self.usedMemoryCount = usedMemoryCount
     }
 
     init(from decoder: Decoder) throws {
@@ -400,6 +496,8 @@ struct Message: Identifiable, Codable, Equatable {
         modelUsed = try c.decodeIfPresent(String.self, forKey: .modelUsed)
         thinkingBlocks = try c.decodeIfPresent([ThinkingBlock].self, forKey: .thinkingBlocks)
         thoughtSignature = try c.decodeIfPresent(String.self, forKey: .thoughtSignature)
+        userRating = try c.decodeIfPresent(Int.self, forKey: .userRating) ?? 0
+        usedMemoryCount = try c.decodeIfPresent(Int.self, forKey: .usedMemoryCount) ?? 0
     }
 }
 
@@ -413,10 +511,15 @@ struct Chat: Identifiable, Codable, Equatable {
     var pinned: Bool = false
     var contextSummary: String? = nil
     var summarizedCount: Int = 0
+    var skillIDs: [UUID]? = nil
+    var privacyLevel: PrivacyLevel = .publicMode
+    var teamModeEnabled: Bool = false
 
     init(id: UUID = UUID(), title: String = "Chat baru", createdAt: Date = Date(),
          updatedAt: Date = Date(), messages: [Message] = [], personaID: UUID? = nil,
-         pinned: Bool = false, contextSummary: String? = nil, summarizedCount: Int = 0) {
+         pinned: Bool = false, contextSummary: String? = nil, summarizedCount: Int = 0,
+         skillIDs: [UUID]? = nil, privacyLevel: PrivacyLevel = .publicMode,
+         teamModeEnabled: Bool = false) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -426,6 +529,9 @@ struct Chat: Identifiable, Codable, Equatable {
         self.pinned = pinned
         self.contextSummary = contextSummary
         self.summarizedCount = summarizedCount
+        self.skillIDs = skillIDs
+        self.privacyLevel = privacyLevel
+        self.teamModeEnabled = teamModeEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -439,6 +545,9 @@ struct Chat: Identifiable, Codable, Equatable {
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         contextSummary = try c.decodeIfPresent(String.self, forKey: .contextSummary)
         summarizedCount = try c.decodeIfPresent(Int.self, forKey: .summarizedCount) ?? 0
+        skillIDs = try c.decodeIfPresent([UUID].self, forKey: .skillIDs)
+        privacyLevel = try c.decodeIfPresent(PrivacyLevel.self, forKey: .privacyLevel) ?? .publicMode
+        teamModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .teamModeEnabled) ?? false
     }
 }
 
@@ -479,11 +588,17 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
     var headersJSON: String = "{}"
     var enabled: Bool = true
     var notes: String = ""
+    var servicePreset: String = "custom"     // github | telegram | notion | discord | mcp | custom
+    var defaultTarget: String = ""           // mis. Telegram chat_id
+    var discoveredTools: [MCPDiscoveredTool] = []
+    var exposeMCPToolsToAgent: Bool = true
     var keychainAccount: String { "connector-\(id.uuidString)" }
 
     init(id: UUID = UUID(), name: String, kind: ConnectorKind = .http, baseURL: String,
          auth: ConnectorAuth = .bearer, authHeaderName: String = "X-API-Key",
-         headersJSON: String = "{}", enabled: Bool = true, notes: String = "") {
+         headersJSON: String = "{}", enabled: Bool = true, notes: String = "",
+         servicePreset: String = "custom", defaultTarget: String = "",
+         discoveredTools: [MCPDiscoveredTool] = [], exposeMCPToolsToAgent: Bool = true) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -493,6 +608,10 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
         self.headersJSON = headersJSON
         self.enabled = enabled
         self.notes = notes
+        self.servicePreset = servicePreset
+        self.defaultTarget = defaultTarget
+        self.discoveredTools = discoveredTools
+        self.exposeMCPToolsToAgent = exposeMCPToolsToAgent
     }
 
     init(from decoder: Decoder) throws {
@@ -506,22 +625,34 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
         headersJSON = try c.decodeIfPresent(String.self, forKey: .headersJSON) ?? "{}"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        servicePreset = try c.decodeIfPresent(String.self, forKey: .servicePreset) ?? "custom"
+        defaultTarget = try c.decodeIfPresent(String.self, forKey: .defaultTarget) ?? ""
+        discoveredTools = try c.decodeIfPresent([MCPDiscoveredTool].self, forKey: .discoveredTools) ?? []
+        exposeMCPToolsToAgent = try c.decodeIfPresent(Bool.self, forKey: .exposeMCPToolsToAgent) ?? true
     }
 
     static var presets: [ConnectorProfile] {
         [
             ConnectorProfile(name: "GitHub", baseURL: "https://api.github.com",
-                             notes: "Token: GitHub PAT. Contoh path: /user/repos"),
+                             headersJSON: #"{"Accept":"application/vnd.github+json"}"#,
+                             notes: "Token Keychain: GitHub Fine-Grained PAT. Contoh path: /user/repos",
+                             servicePreset: "github"),
             ConnectorProfile(name: "Telegram Bot", baseURL: "https://api.telegram.org",
-                             auth: .none, notes: "Path: /bot<TOKEN>/sendMessage — token di path."),
-            ConnectorProfile(name: "Discord Webhook", kind: .webhook, baseURL: "https://discord.com/api/webhooks",
-                             auth: .none, notes: "Path: /<id>/<token>, body {\"content\":\"...\"}"),
+                             auth: .none,
+                             notes: "Token Bot disimpan di Keychain. Path otomatis: /bot{token}/sendMessage",
+                             servicePreset: "telegram"),
+            ConnectorProfile(name: "Discord", kind: .http, baseURL: "https://discord.com/api/v10",
+                             auth: .apiKeyHeader, authHeaderName: "Authorization",
+                             notes: "Isi Keychain 'Bot <DISCORD_BOT_TOKEN>' atau pakai mode Webhook.",
+                             servicePreset: "discord"),
             ConnectorProfile(name: "Notion", baseURL: "https://api.notion.com/v1",
-                             notes: "Header tambahan: {\"Notion-Version\":\"2022-06-28\"}"),
+                             headersJSON: #"{"Notion-Version":"2022-06-28"}"#,
+                             notes: "Token Keychain: Internal Integration Secret. Path mis. /search",
+                             servicePreset: "notion"),
             ConnectorProfile(name: "MCP Server", kind: .mcp, baseURL: "https://contoh-mcp-server.com/mcp",
-                             notes: "JSON-RPC: tools/list dan tools/call lewat tool mcp_call."),
-            ConnectorProfile(name: "Custom API", baseURL: "https://api.contoh.com",
-                             notes: "API apa pun milikmu."),
+                             enabled: false,
+                             notes: "Streamable HTTP JSON-RPC: tools/list & tools/call otomatis masuk agent.",
+                             servicePreset: "mcp"),
         ]
     }
 }

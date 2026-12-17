@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>id</string>
 	<key>CFBundleDisplayName</key>
-	<string>BAYYBAYS AI Agent</string>
+	<string>bays.Ai</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -53,13 +53,13 @@
 	<true/>
 	<!-- Izin -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Mandy Agent memakai mikrofon untuk dikte suara ke kolom chat.</string>
+	<string>bays.Ai memakai mikrofon untuk panggilan suara dua arah dan dikte pesan.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Mandy Agent mengubah suaramu menjadi teks untuk pesan chat.</string>
+	<string>bays.Ai mengubah suaramu menjadi teks untuk panggilan suara dan chat.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Mandy Agent hanya mengakses foto yang kamu pilih untuk dilampirkan ke chat.</string>
+	<string>bays.Ai hanya mengakses foto yang kamu pilih untuk lampiran chat, wallpaper, atau avatar.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Mandy Agent dapat memakai kamera bila kamu memilih mengambil foto untuk chat.</string>
+	<string>bays.Ai dapat memakai kamera bila kamu memilih mengambil foto untuk chat.</string>
 	<!-- Izinkan endpoint lokal (Ollama/LM Studio di jaringan rumah) + custom API -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
@@ -67,19 +67,23 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Mandy Agent menghubungi server model lokalmu (Ollama/LM Studio) di jaringan rumah.</string>
+	<string>bays.Ai memakai jaringan lokal/Tailscale untuk Ollama lokal, MCP Server, dan koneksi ke PC Daemon Ubuntu milikmu.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_bayybays-mcp._tcp</string>
+	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Mandy Agent memakai lokasi hanya saat kamu/agent memintanya lewat tool lokasi.</string>
+	<string>bays.Ai memakai lokasi hanya saat kamu/agent memintanya lewat tool lokasi.</string>
 	<key>NSContactsUsageDescription</key>
-	<string>Mandy Agent mencari kontak hanya saat diminta lewat tool kontak.</string>
+	<string>bays.Ai mencari kontak hanya saat diminta lewat tool kontak.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Mandy Agent membaca/membuat acara kalender hanya saat diminta.</string>
+	<string>bays.Ai membaca/membuat acara kalender hanya saat diminta.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>Mandy Agent membuat reminder hanya saat diminta.</string>
+	<string>bays.Ai membuat reminder hanya saat diminta.</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>Mandy Agent membaca/membuat acara kalender hanya saat diminta.</string>
+	<string>bays.Ai membaca/membuat acara kalender hanya saat diminta.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>Mandy Agent membuat reminder hanya saat diminta.</string>
+	<string>bays.Ai membuat reminder hanya saat diminta.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -87,7 +91,9 @@
 			<string>com.bayybays.mandyagent</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>baysai</string>
 				<string>mandyagent</string>
+				<string>bayybays</string>
 			</array>
 		</dict>
 	</array>

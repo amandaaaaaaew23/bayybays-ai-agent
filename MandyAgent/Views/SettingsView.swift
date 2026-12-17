@@ -61,84 +61,270 @@ struct NumberInputRow: View {
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    var isEmbeddedInTab: Bool = false
+    @State private var searchQuery: String = ""
+
+    private func matches(_ terms: String...) -> Bool {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        return terms.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    NavigationLink { ProviderSettingsView() } label: {
-                        settingRow("cpu", "Provider & API key",
-                                   "\(store.settings.activeProfile.name) · \(store.settings.activeProfile.model)")
-                    }
-                    NavigationLink { PersonaSettingsView() } label: {
-                        settingRow("person.text.rectangle", "Persona & system prompt",
-                                   "\(store.settings.activePersona.emoji) \(store.settings.activePersona.name)")
-                    }
-                    NavigationLink { ParameterSettingsView() } label: {
-                        settingRow("slider.horizontal.3", "Parameter model",
-                                   "temperature, token, reasoning, JSON bebas")
-                    }
-                } header: { Text("Model") }
+                if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                quickHubTile("Browser", subtitle: "\(store.browser.tabs.count) tab · Mises", icon: "globe") {
+                                    store.openBrowser()
+                                }
+                                quickHubTile("Suara", subtitle: "2-Arah + Avatar", icon: "waveform") {
+                                    store.showVoiceCallSheet = true
+                                }
+                                quickHubTile("Memori", subtitle: "\(store.memoriesV3.count) item", icon: "brain.head.profile") {
+                                    store.showMemorySheet = true
+                                }
+                                quickHubTile("Jobs 24/7", subtitle: "Cron Daemon", icon: "clock.badge.checkmark") {
+                                    store.showJobsSheet = true
+                                }
+                                quickHubTile("Market", subtitle: "SHA-256", icon: "shippingbox") {
+                                    store.showMarketplaceSheet = true
+                                }
+                                quickHubTile("Evaluasi", subtitle: "Self-Review", icon: "chart.bar.doc.horizontal") {
+                                    store.showEvaluationSheet = true
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    } header: { Text("Halaman & Fitur Cepat") }
+                }
+
+                if matches(" Tampilan", "Nav Bar", "Liquid Glass", "Tema", "Warna", "Font", "Suara", "Avatar", "Izin") {
+                    Section {
+                        if matches("Tampilan", "Mode Gelap", "Dark Mode", "Font", "Nav Bar") {
+                            NavigationLink { AppearanceSettingsView() } label: {
+                                settingRow("sparkles.rectangle.stack", "Tampilan",
+                                           "Mode gelap/terang, Nav Bar, ukuran font, haptic")
+                            }
+                        }
+                        if matches("Nav Bar", "Liquid Glass", "Tab Bar", "Kapsul", "Tampilan") {
+                            NavigationLink { NavBarSettingsView() } label: {
+                                settingRow("capsule.portrait.bottomhalf.filled", "Nav Bar (iOS 27 Liquid Glass)",
+                                           "4 tab, ukuran, blur kaca, warna biru Muse, preset, preview")
+                            }
+                        }
+                        if matches("Tema", "Custom UI", "Warna", "Hex", "Wallpaper", "Bubble") {
+                            NavigationLink { ThemeStudioView() } label: {
+                                settingRow("paintpalette", "Studio Tema & Geometri Chat",
+                                           store.settings.theme.useCustomColors ? "Palet Hex Custom Aktif" : "6 preset, warna hex, wallpaper, bubble")
+                            }
+                        }
+                        if matches("Suara", "Avatar", "Voice Call", "STT", "TTS") {
+                            NavigationLink { VoiceAndAvatarSettingsSheet() } label: {
+                                settingRow("waveform.circle.fill", "Panggilan Suara 2-Arah & Avatar 60fps",
+                                           "STT \(store.settings.voiceCallConfig.sttMode) · Barge-in · Lip-sync")
+                            }
+                        }
+                        if matches("Dikte", "TTS", "Suara", "Bahasa") {
+                            NavigationLink { VoiceSettingsView() } label: {
+                                settingRow("speaker.wave.2", "Dikte & TTS Bubble Chat", store.settings.ttsLanguage)
+                            }
+                        }
+                        if matches("Izin", "Permission", "Mikrofon", "Lokasi", "Kamera", "Kalender") {
+                            NavigationLink { FullPermissionSettingsView() } label: {
+                                settingRow("lock.shield", "Izin iOS", "Mikrofon, lokasi, kontak, kalender, foto, kamera")
+                            }
+                        }
+                    } header: { Text("Tampilan, Nav Bar & Suara") }
+                }
+
+                if matches("Model", "Gratis", "Health", "Privacy", "Secret", "Provider", "API Key", "Persona", "Parameter", "Temperature") {
+                    Section {
+                        if matches("Pilih Model", "Gratis", "OpenRouter", "Gemini", "Groq") {
+                            Button {
+                                store.showModelSelectorSheet = true
+                            } label: {
+                                settingRow("sparkles", "Pilih Model & Mode Gratis",
+                                           store.activeModelPillTitle)
+                            }
+                            .foregroundStyle(.primary)
+                        }
+                        if matches("Health", "Privacy", "Secret", "Ollama", "Circuit Breaker") {
+                            NavigationLink { SystemHealthView() } label: {
+                                settingRow("waveform.path.ecg", "Health Dashboard & Privacy Gate",
+                                           "Privasi default: \(store.settings.defaultPrivacyLevel.shortBadge) · Circuit breaker")
+                            }
+                        }
+                        if matches("Provider", "API Key", "OpenAI", "Claude", "Gemini", "Ollama") {
+                            NavigationLink { ProviderSettingsView() } label: {
+                                settingRow("cpu", "Provider & API Key Custom",
+                                           "\(store.settings.activeProfile.name) · \(store.settings.activeProfile.model)")
+                            }
+                        }
+                        if matches("Persona", "System Prompt", "Mandy", "Coder") {
+                            NavigationLink { PersonaSettingsView() } label: {
+                                settingRow("person.text.rectangle", "Persona & System Prompt",
+                                           "\(store.settings.activePersona.emoji) \(store.settings.activePersona.name)")
+                            }
+                        }
+                        if matches("Parameter", "Gaya Jawaban", "Temperature", "Token", "Reasoning") {
+                            NavigationLink { ParameterSettingsView() } label: {
+                                settingRow("slider.horizontal.3", "Gaya Jawaban & Parameter Model",
+                                           "Presisi / Seimbang / Kreatif, token, reasoning")
+                            }
+                        }
+                    } header: { Text("Model, Smart Router & Privasi") }
+                }
+
+                if matches("Browser", "Mises", "Userscript", "Web3", "Wallet", "Adblock", "Memori", "Tim Agent", "Skills", "JavaScript", "Marketplace", "Evaluasi", "Tools") {
+                    Section {
+                        if matches("Browser", "Mises", "Userscript", "Web3", "Wallet", "Adblock") {
+                            Button {
+                                store.openBrowser()
+                            } label: {
+                                settingRow("globe", "Buka Browser Rasa Mises",
+                                           "\(store.browser.tabs.count) tab · Adblock · Userscript GM_* · Web3 EIP-6963")
+                            }
+                            .foregroundStyle(.primary)
+                        }
+                        if matches("Memori", "Markdown", "Fakta", "Preferensi") {
+                            NavigationLink { MemoryView(isEmbeddedInTab: true) } label: {
+                                settingRow("brain.head.profile", "Memori Sejati (5 Lapis + Markdown)",
+                                           "\(store.memoriesV3.count) memori · batas \(store.settings.memoryMaxChars) chars")
+                            }
+                        }
+                        if matches("Tim Agent", "Multi-Agent", "Paralel", "Sub-Agent") {
+                            NavigationLink { TeamAgentSettingsView() } label: {
+                                settingRow("person.3.fill", "Tim Agent (Multi-Agent Paralel)",
+                                           "Riset, Coder, Reviewer · maks \(store.settings.teamConfig.maxStepsPerAgent) langkah")
+                            }
+                        }
+                        if matches("Skills", "Instruksi", "Coding", "Web3") {
+                            NavigationLink { SkillsSettingsView() } label: {
+                                settingRow("puzzlepiece.extension", "Skills Agent (Default + Custom)",
+                                           "\(store.activeSkills().count) aktif dari \(store.settings.skills.count) skill")
+                            }
+                        }
+                        if matches("Tool", "JavaScript", "Custom JS") {
+                            NavigationLink { JSToolsSettingsView() } label: {
+                                settingRow("curlybraces.square", "Tool Custom User (JavaScript)",
+                                           "\(store.settings.customJSTools.filter(\.enabled).count) tool JS aktif")
+                            }
+                        }
+                        if matches("Marketplace", "Paket", "SHA-256") {
+                            NavigationLink { MarketplaceView() } label: {
+                                settingRow("shippingbox.fill", "Marketplace Skill & Tool Lokal",
+                                           "Pasang 1-tap · Verifikasi SHA-256 · Terbitkan JSON")
+                            }
+                        }
+                        if matches("Evaluasi", "Self-Improvement", "Rating") {
+                            NavigationLink { EvaluationView() } label: {
+                                settingRow("chart.bar.doc.horizontal", "Evaluasi & Self-Improvement",
+                                           "Sukses tool \(store.evalService.toolSuccessRatePercent)% · \(store.evalService.proposals.count) usulan")
+                            }
+                        }
+                        if matches("Agent", "Loop", "Tools", "Browser Tool") {
+                            NavigationLink { AgentSettingsView() } label: {
+                                let totalTools = LocalTools.allAvailableSpecs(settings: store.settings).count
+                                settingRow("wrench.and.screwdriver", "Agent Loop & Semua Tools",
+                                           store.settings.toolsEnabled ? "\(totalTools - store.settings.disabledTools.count) dari \(totalTools) tool aktif" : "Tools mati")
+                            }
+                        }
+                    } header: { Text("Browser Mises, Memori, Skills & Tools") }
+                }
+
+                if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP", "Jobs", "Cron", "Browser", "Search") {
+                    Section {
+                        if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP") {
+                            NavigationLink { ConnectorsHubView() } label: {
+                                settingRow("link.badge.plus", "Katalog Konektor 1-Klik & MCP Hub",
+                                           "GitHub, Telegram, Notion, Discord, Gmail PC, EventKit, MCP")
+                            }
+                        }
+                        if matches("MCP Server", "OpenCode", "Claude", "QR") {
+                            NavigationLink { MCPServerSettingsView() } label: {
+                                settingRow("antenna.radiowaves.left.and.right", "Dikontrol AI Lain (MCP Server iPhone)",
+                                           store.mcpServer.isListening ? "Aktif di port \(store.settings.mcpServer.port)" : "Nonaktif · QR, Token, Relay")
+                            }
+                        }
+                        if matches("Jobs", "Automation", "Cron", "24/7", "ntfy", "Telegram") {
+                            NavigationLink { JobsView(isEmbeddedInTab: true) } label: {
+                                settingRow("clock.badge.checkmark", "Jobs & Automation 24/7",
+                                           "Cron Daemon PC · Telegram/ntfy · \(store.settings.automations.count) rule lokal")
+                            }
+                        }
+                        if matches("Browser", "Search", "DuckDuckGo", "Adblock", "User-Agent") {
+                            NavigationLink { BrowserSettingsView() } label: {
+                                settingRow("safari", "Pengaturan Browser & Web Search",
+                                           "\(store.settings.advanced.searchEngine) · Adblock \(store.settings.browserAdblockEnabled ? "Aktif" : "Mati")")
+                            }
+                        }
+                    } header: { Text("Konektor, MCP & Jobs 24/7") }
+                }
+
+                if matches("Sinkronisasi", "Offline", "Outbox", "Backup", "Lanjutan", "System", "Data", "Reset", "Debug") {
+                    Section {
+                        NavigationLink { SyncBackupView() } label: {
+                            settingRow("arrow.triangle.2.circlepath.icloud", "Sinkronisasi, Offline & Backup PC",
+                                       "\(store.syncService.connectionLabel) · \(store.syncService.outbox.count) outbox · AES-GCM")
+                        }
+                        NavigationLink { DeepSettingsView() } label: {
+                            settingRow("slider.horizontal.2.square.on.square", "Lanjutan (Sampling & Konteks)",
+                                       "Sampling lanjutan, auth, konteks, perilaku agent")
+                        }
+                        NavigationLink { SystemSettingsView() } label: {
+                            settingRow("terminal", "System (Full Akses)",
+                                       "Override system prompt, injeksi konteks, sandbox, Keychain")
+                        }
+                        NavigationLink { DataSettingsView() } label: {
+                            settingRow("externaldrive", "Data & Reset", "Ekspor, impor, atau reset")
+                        }
+                        NavigationLink { DebugSettingsView() } label: {
+                            settingRow("ladybug", "Debug & Tentang", "Payload, SSE mentah, log aktivitas")
+                        }
+                    } header: { Text("Sinkronisasi & Sistem") }
+                }
 
                 Section {
-                    NavigationLink { AgentSettingsView() } label: {
-                        settingRow("wrench.and.screwdriver", "Agent & tools",
-                                   store.settings.toolsEnabled ? "\(LocalTools.all.count - store.settings.disabledTools.count) dari \(LocalTools.all.count) tool aktif" : "Tools mati")
-                    }
-                    NavigationLink { MemorySettingsView() } label: {
-                        settingRow("brain", "Memori jangka panjang", "\(store.settings.memories.count) memori")
-                    }
-                    NavigationLink { ConnectorSettingsView() } label: {
-                        settingRow("link", "Konektor",
-                                   "\(store.settings.connectors.filter(\.enabled).count) aktif · HTTP, webhook, MCP")
-                    }
-                    NavigationLink { BrowserSettingsView() } label: {
-                        settingRow("globe", "Browser & web search",
-                                   store.settings.advanced.searchEngine)
-                    }
-                } header: { Text("Agent") }
-
-                Section {
-                    NavigationLink { AppearanceSettingsView() } label: {
-                        settingRow("paintpalette", "Tampilan", store.settings.appearance)
-                    }
-                    NavigationLink { VoiceSettingsView() } label: {
-                        settingRow("speaker.wave.2", "Suara & dikte", store.settings.ttsLanguage)
-                    }
-                    NavigationLink { FullPermissionSettingsView() } label: {
-                        settingRow("lock.shield", "Izin iOS maksimal", "mic, lokasi, kontak, kalender, foto, kamera, dll")
-                    }
-                } header: { Text("Aplikasi") }
-
-                Section {
-                    NavigationLink { DeepSettingsView() } label: {
-                        settingRow("slider.horizontal.2.square.on.square", "Pengaturan mendalam",
-                                   "sampling lanjutan, auth, konteks, perilaku agent")
-                    }
-                    NavigationLink { SystemSettingsView() } label: {
-                        settingRow("terminal", "System (full akses)",
-                                   "override system prompt, injeksi konteks, sandbox, keychain")
-                    }
-                    NavigationLink { DataSettingsView() } label: {
-                        settingRow("externaldrive", "Data", "export / import / hapus")
-                    }
-                    NavigationLink { DebugSettingsView() } label: {
-                        settingRow("ladybug", "Debug & tentang", "payload, SSE mentah, log aktivitas")
-                    }
-                } header: { Text("Sistem") }
-
-                Section {
-                    Text("Mandy Agent adalah aplikasi pribadi. API key hanya tersimpan di Keychain iPhone ini. Semua chat, settings, dan workspace agent ada di Files > MandyAgent dan bisa kamu akses penuh.")
+                    Text("bays.Ai v3.0 — Aplikasi AI Agent pribadi. API key & token tersimpan eksklusif di Keychain iPhone ini. Semua chat, pengaturan, memori, unduhan browser, dan workspace agent berada di Files > MandyAgent.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Pengaturan")
+            .searchable(text: $searchQuery, prompt: "Cari menu, Nav Bar, Browser, API…")
+            .navigationTitle("Atur")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Selesai") { dismiss() }.fontWeight(.semibold)
+                if !isEmbeddedInTab {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Selesai") { dismiss() }.fontWeight(.semibold)
+                    }
                 }
             }
         }
+    }
+
+    private func quickHubTile(_ title: String, subtitle: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ColorHex.color(store.settings.navBar.activeColorHex))
+                Text(title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 98, alignment: .leading)
+            .padding(10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
     }
 
     private func settingRow(_ icon: String, _ title: String, _ subtitle: String) -> some View {
@@ -164,16 +350,23 @@ struct ProviderSettingsView: View {
         List {
             Section {
                 ForEach(store.settings.profiles) { profile in
+                    let hasKey = profile.isLocalOrPrivateEndpoint || !KeychainStore.load(account: profile.keychainAccount).isEmpty
                     NavigationLink { ProviderEditorView(profileID: profile.id) } label: {
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(profile.name).fontWeight(.semibold)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(profile.name).fontWeight(.semibold)
+                                    Label(hasKey ? "Siap" : "Perlu API Key",
+                                          systemImage: hasKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(hasKey ? .green : .orange)
+                                }
                                 Text("\(profile.kind.label) · \(profile.model)")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Text(profile.baseURL).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                             }
                             Spacer()
-                            if profile.id == store.settings.activeProfile.id {
+                            if !store.isFreeMode && profile.id == store.settings.activeProfile.id {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(store.accentColor)
                             }
                         }
@@ -239,11 +432,14 @@ struct ProviderEditorView: View {
                     Picker("Jenis API", selection: profileBinding(\.kind, fallback: .openAI)) {
                         ForEach(ProviderKind.allCases) { kind in Text(kind.label).tag(kind) }
                     }
+                    Toggle("Izinkan profil ini untuk Chat Mode 🔒 Secret",
+                           isOn: profileBinding(\.allowSecretMode, fallback: false))
                     Button {
                         store.settings.activeProfileID = profileID
+                        store.settings.modelMode = "custom"
                         status = "Profil ini sekarang aktif."
                     } label: {
-                        Label(store.settings.activeProfile.id == profileID ? "Profil aktif" : "Jadikan profil aktif",
+                        Label((!store.isFreeMode && store.settings.activeProfile.id == profileID) ? "Profil aktif" : "Jadikan profil aktif",
                               systemImage: "checkmark.circle")
                     }
                 }
@@ -427,6 +623,26 @@ struct PersonaEditorView: View {
                     Text("\(editingPersona.systemPrompt.count) karakter · ~\(editingPersona.systemPrompt.count / 4) token")
                         .font(.caption).foregroundStyle(.secondary)
                 } header: { Text("System prompt (full akses)") }
+
+                Section("Skills otomatis untuk persona ini") {
+                    ForEach(store.settings.skills) { sk in
+                        let active = editingPersona.defaultSkillIDs.contains(sk.id)
+                        Button {
+                            var ids = editingPersona.defaultSkillIDs
+                            if active { ids.removeAll { $0 == sk.id } }
+                            else { ids.append(sk.id) }
+                            store.settings.personas[idx].defaultSkillIDs = ids
+                        } label: {
+                            HStack {
+                                Text("\(sk.emoji) \(sk.name)").foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(active ? store.accentColor : .secondary)
+                            }
+                        }
+                    }
+                }
+
                 Section("Pratinjau untuk persona ini") {
                     Text(store.assembledSystemPrompt(personaOverride: editingPersona))
                         .font(.caption.monospaced()).textSelection(.enabled)
@@ -442,10 +658,45 @@ struct PersonaEditorView: View {
 struct ParameterSettingsView: View {
     @Environment(AppStore.self) private var store
 
+    private var humanStyleTag: String {
+        let t = store.settings.temperature
+        if t <= 0.35 { return "precise" }
+        if t >= 0.95 { return "creative" }
+        return "balanced"
+    }
+
     var body: some View {
         @Bindable var store = store
         Form {
-            Section("Sampling") {
+            Section {
+                Picker("Gaya Jawaban", selection: Binding(
+                    get: { humanStyleTag },
+                    set: { tag in
+                        store.settings.useTemperature = true
+                        switch tag {
+                        case "precise": store.settings.temperature = 0.2
+                        case "creative": store.settings.temperature = 1.1
+                        default: store.settings.temperature = 0.7
+                        }
+                        store.hapticSelection()
+                    }
+                )) {
+                    Text("Presisi").tag("precise")
+                    Text("Seimbang").tag("balanced")
+                    Text("Kreatif").tag("creative")
+                }
+                .pickerStyle(.segmented)
+
+                Text(humanStyleTag == "precise"
+                     ? "Presisi (0.2): konsisten, tajam, cocok untuk koding, hitungan, dan analisis fakta."
+                     : (humanStyleTag == "creative"
+                        ? "Kreatif (1.1): bervariasi dan ekspresif, cocok untuk ide konten dan penulisan."
+                        : "Seimbang (0.7): natural untuk percakapan harian dan tugas umum."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: { Text("Gaya Jawaban") }
+
+            Section("Lanjutan (Sampling Teknis)") {
                 Toggle("Kirim temperature", isOn: $store.settings.useTemperature)
                 if store.settings.useTemperature {
                     sliderRow("Temperature", value: $store.settings.temperature, range: 0...2)
@@ -496,8 +747,30 @@ struct ParameterSettingsView: View {
                            hint: "Contoh: {\"provider\": {\"order\": [\"Groq\"]}} untuk OpenRouter, atau parameter provider mana pun.")
             } header: { Text("Override bebas") }
             footer: { Text("Extra body digabung terakhir, jadi bisa menimpa temperature, tools, bahkan messages. Tanggung jawab penuh di kamu.") }
+
+            Section {
+                Button(role: .destructive) {
+                    let def = AppSettings()
+                    store.settings.temperature = def.temperature
+                    store.settings.useTemperature = def.useTemperature
+                    store.settings.topP = def.topP
+                    store.settings.useTopP = def.useTopP
+                    store.settings.maxTokens = def.maxTokens
+                    store.settings.useMaxTokens = def.useMaxTokens
+                    store.settings.usePenalties = false
+                    store.settings.reasoningEffort = ""
+                    store.settings.stopSequences = ""
+                    store.settings.seed = ""
+                    store.settings.customHeadersJSON = "{}"
+                    store.settings.extraBodyJSON = "{}"
+                    store.hapticSuccess()
+                    store.showToast("Parameter direset ke bawaan", icon: "arrow.counterclockwise")
+                } label: {
+                    Label("Reset Parameter ke Bawaan", systemImage: "arrow.counterclockwise")
+                }
+            }
         }
-        .navigationTitle("Parameter model")
+        .navigationTitle("Gaya & Parameter")
     }
 
     private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
@@ -552,7 +825,7 @@ struct AgentSettingsView: View {
                                value: $store.settings.toolOutputLimit, range: 1000...100_000)
             }
             Section {
-                ForEach(LocalTools.all) { tool in
+                ForEach(LocalTools.allAvailableSpecs(settings: store.settings)) { tool in
                     Toggle(isOn: Binding(
                         get: { !store.settings.disabledTools.contains(tool.name) },
                         set: { on in
@@ -635,7 +908,25 @@ struct AppearanceSettingsView: View {
     var body: some View {
         @Bindable var store = store
         Form {
-            Section("Tema") {
+            Section("Navigasi Bawah") {
+                NavigationLink {
+                    NavBarSettingsView()
+                } label: {
+                    HStack {
+                        Label("Nav Bar", systemImage: "capsule.portrait.bottomhalf.filled")
+                        Spacer()
+                        Text("iOS 27 Liquid Glass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                NavigationLink {
+                    ThemeStudioView()
+                } label: {
+                    Label("Studio Tema, Warna Hex & Wallpaper", systemImage: "paintpalette")
+                }
+            }
+            Section("Mode Tema") {
                 Picker("Mode", selection: $store.settings.appearance) {
                     Text("Ikuti sistem").tag("system")
                     Text("Terang").tag("light")
@@ -781,17 +1072,14 @@ struct DataSettingsView: View {
                 status = "File cadangan tidak valid."
                 return
             }
+            let nonEmptyChats = chats.filter { !$0.messages.isEmpty }
             store.settings = settings
             for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
-            store.chats = chats
-            for chat in chats { PersistenceStore.saveChat(chat) }
-            if store.chats.isEmpty {
-                store.newChat()
-            } else {
-                store.sortChats()
-                store.selectedChatID = store.chats.first?.id
-            }
-            status = "Import selesai: \(chats.count) chat."
+            store.chats = nonEmptyChats
+            for chat in nonEmptyChats { PersistenceStore.saveChat(chat) }
+            store.sortChats()
+            store.selectedChatID = store.chats.first?.id
+            status = "Import selesai: \(nonEmptyChats.count) chat berisi pesan."
         }
         .confirmationDialog("Hapus semua chat?", isPresented: $confirmWipe, titleVisibility: .visible) {
             Button("Hapus semua", role: .destructive) {
@@ -886,10 +1174,10 @@ struct DebugSettingsView: View {
                 }
             }
             Section("Tentang") {
-                LabeledContent("Aplikasi", value: "Mandy Agent 1.0")
+                LabeledContent("Aplikasi", value: "bays.Ai 3.0")
                 LabeledContent("Bundle ID", value: Bundle.main.bundleIdentifier ?? "—")
                 LabeledContent("iOS", value: UIDevice.current.systemVersion)
-                Text("Dibangun khusus untuk Bayu. UI terinspirasi Muse; semua model, API, system prompt, dan parameter sepenuhnya milikmu.")
+                Text("bays.Ai v3.0 — Dibangun khusus untuk Bayu. UI full custom, smart router + privacy gate, memori 5 lapis, panggilan suara + avatar 60fps, multi-agent, dan remote PC Ubuntu 24/7.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

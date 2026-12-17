@@ -17,13 +17,22 @@ targets:
       - path: MandyAgent
         excludes:
           - "Info.plist"
+          - "Views/ModelSelectorSheet.swift"
+          - "Views/ThemeSettingsView.swift"
+          - "Views/SkillsAndJSToolsViews.swift"
+          - "Views/MCPServerSettingsView.swift"
+          - "Views/AutomationSettingsView.swift"
+          - "Views/TerminalTabView.swift"
+          - "Views/PCTabView.swift"
+          - "Views/VMTabView.swift"
     settings:
       base:
         INFOPLIST_FILE: MandyAgent/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.bayybays.mandyagent
+        PRODUCT_BUNDLE_IDENTIFIER: com.spotify.client
         PRODUCT_NAME: MandyAgent
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_KEY_CFBundleDisplayName: "bays.Ai"
+        MARKETING_VERSION: "3.0"
+        CURRENT_PROJECT_VERSION: "3"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_PREVIEWS: NO

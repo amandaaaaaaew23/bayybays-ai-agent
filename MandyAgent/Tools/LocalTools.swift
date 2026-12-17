@@ -23,8 +23,13 @@ struct ToolContext {
     var blockPrivateHosts: Bool = true
     var maxFetchKB: Int = 512
     var webUserAgent: String = ""
+    var customJSTools: [CustomJSTool] = []
     /// (action: "save"|"list"|"delete", text) -> hasil
     var memoryHandler: @MainActor (String, String) -> String = { _, _ in "Memori tidak tersedia." }
+    var memoryV3Handler: (@MainActor ([String: Any]) -> String)? = nil
+    var shellHandler: (@MainActor (String) async -> (String, Bool))? = nil
+    var pcToolHandler: (@MainActor (String, [String: Any]) async throws -> String)? = nil
+    var browserToolHandler: (@MainActor (String, [String: Any]) async -> (String, Bool))? = nil
 }
 
 enum LocalTools {
@@ -42,8 +47,8 @@ enum LocalTools {
                  description: "Request HTTP/HTTPS bebas: method, url, headers (objek), body (string). Untuk API apa pun.",
                  parametersJSON: #"{"type":"object","properties":{"method":{"type":"string"},"url":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"}},"required":["url"]}"#, isMutating: true),
         ToolSpec(name: "memory", label: "Memori jangka panjang",
-                 description: "Simpan/lihat/hapus fakta jangka panjang tentang user. action: save|list|delete. Untuk delete, text adalah potongan teks memori yang dihapus.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"text":{"type":"string"}},"required":["action"]}"#, isMutating: true),
+                 description: "Kelola memori 5 lapis tentang user. action: save|list|search|delete. category opsional: fact|person|project|preference|episode. sensitivity opsional: public|personal|secret. pinned opsional: boolean.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"text":{"type":"string"},"category":{"type":"string"},"sensitivity":{"type":"string"},"pinned":{"type":"boolean"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "file_list", label: "Lihat file workspace",
                  description: "Daftar file di workspace agent (Documents/MandyAgent/AgentWorkspace).",
                  parametersJSON: #"{"type":"object","properties":{"path":{"type":"string"}}}"#, isMutating: false),
@@ -78,8 +83,29 @@ enum LocalTools {
                  description: "Cari di web lewat endpoint search atau mesin pencari yang diatur user.",
                  parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#, isMutating: false),
         ToolSpec(name: "browser_open", label: "Buka browser dalam aplikasi",
-                 description: "Buka URL di browser bawaan aplikasi agar user bisa melihatnya.",
-                 parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#, isMutating: true),
+                 description: "Buka URL di browser bawaan aplikasi agar user bisa melihatnya langsung.",
+                 parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#, isMutating: false),
+        ToolSpec(name: "browser_navigate", label: "Browser: Buka URL / Cari",
+                 description: "Navigasi tab browser in-app ke URL atau kata pencarian dan kembalikan ringkasan teks beserta daftar elemen interaktif [index]. Mendukung new_tab (boolean) dan show_browser (boolean).",
+                 parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"show_browser":{"type":"boolean"},"wait_ms":{"type":"number"}},"required":["url"]}"#, isMutating: false),
+        ToolSpec(name: "browser_read_dom", label: "Browser: Baca DOM & Elemen",
+                 description: "Baca isi halaman tab browser aktif. mode: interactive (teks + daftar tombol/input berindeks) | text | links | html. selector opsional CSS.",
+                 parametersJSON: #"{"type":"object","properties":{"mode":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_click", label: "Browser: Klik Elemen",
+                 description: "Klik tombol/link di tab browser berdasarkan index (dari browser_read_dom), selector CSS, text tombol/tautan, atau koordinat x,y.",
+                 parametersJSON: #"{"type":"object","properties":{"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_type", label: "Browser: Ketik ke Input",
+                 description: "Ketik teks ke kolom input/pencarian di tab browser (berdasarkan index atau selector/placeholder). submit=true menekan Enter/submit form.",
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+        ToolSpec(name: "browser_scroll", label: "Browser: Gulir Halaman",
+                 description: "Gulir tab browser aktif. direction: down | up | top | bottom. amount dalam piksel (default 520).",
+                 parametersJSON: #"{"type":"object","properties":{"direction":{"type":"string"},"amount":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_screenshot", label: "Browser: Tangkapan Layar",
+                 description: "Ambil screenshot visual dari tab browser aktif dan simpan ke workspace sebagai browser_snapshot.jpg.",
+                 parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_tabs", label: "Browser: Kelola Tab",
+                 description: "Kelola multi-tab browser. action: list | new | switch | close. tab_id untuk switch/close, url untuk new.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: false),
         ToolSpec(name: "location_current", label: "Lokasi saat ini",
                  description: "Koordinat GPS iPhone saat ini (butuh izin lokasi).",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
@@ -95,9 +121,100 @@ enum LocalTools {
         ToolSpec(name: "reminder_create", label: "Buat pengingat",
                  description: "Buat reminder iOS. due_iso opsional format ISO8601.",
                  parametersJSON: #"{"type":"object","properties":{"title":{"type":"string"},"due_iso":{"type":"string"}},"required":["title"]}"#, isMutating: true),
+        // v2: Terminal & JS Lokal
+        ToolSpec(name: "shell_exec", label: "Terminal mini-shell lokal",
+                 description: "Jalankan perintah mini-shell di workspace sandbox iPhone (ls, tree, cat, grep, find, jq, sha256, base64, curl, pipe |, redirect >).",
+                 parametersJSON: #"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#, isMutating: true),
+        ToolSpec(name: "js_eval", label: "Evaluasi JavaScript lokal",
+                 description: "Jalankan kode JavaScript (JavaScriptCore) di iPhone dengan objek fs (list/read/write/exists), http (get/post), crypto (sha256/base64Encode), dan console.log.",
+                 parametersJSON: #"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#, isMutating: true),
+        // v2: Remote PC Ubuntu & VM
+        ToolSpec(name: "pc_list", label: "Daftar PC Ubuntu",
+                 description: "Lihat daftar PC Ubuntu jarak jauh milik user beserta ID, nama, dan status koneksi.",
+                 parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
+        ToolSpec(name: "pc_status", label: "Status PC Ubuntu",
+                 description: "Ambil metrik CPU, RAM, Disk, Load, Uptime, dan proses teratas dari PC Ubuntu jarak jauh. pc opsional (nama atau ID PC).",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "pc_exec", label: "Eksekusi perintah di PC Ubuntu",
+                 description: "Jalankan perintah bash non-interaktif di PC Ubuntu jarak jauh (wajib disetujui user di HP). Hanya untuk tugas di PC Ubuntu, bukan lokal iPhone.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"command":{"type":"string"},"cwd":{"type":"string"},"timeout_sec":{"type":"number"}},"required":["command"]}"#, isMutating: true),
+        ToolSpec(name: "pc_file", label: "Kelola file PC Ubuntu",
+                 description: "Operasi file di PC Ubuntu jarak jauh: op = list | read | write | mkdir | delete.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["op","path"]}"#, isMutating: true),
+        ToolSpec(name: "pc_screenshot", label: "Screenshot layar PC Ubuntu",
+                 description: "Ambil tangkapan layar desktop PC Ubuntu jarak jauh dan simpan file JPEG ke workspace.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"}}}"#, isMutating: true),
+        ToolSpec(name: "vm_list", label: "Daftar VM & Container PC",
+                 description: "Lihat daftar instance VM/Container (Incus KVM, Incus LXC, Docker) di PC Ubuntu.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "vm_action", label: "Kontrol VM / Container",
+                 description: "Start, stop, restart, atau delete instance VM/Container di PC Ubuntu.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"engine":{"type":"string"},"name":{"type":"string"},"action":{"type":"string"}},"required":["engine","name","action"]}"#, isMutating: true),
+        ToolSpec(name: "vm_sandbox_exec", label: "Sandbox VM sekali pakai",
+                 description: "Jalankan perintah dalam sandbox VM/Container sekali pakai (buat -> jalankan -> hapus otomatis) di PC Ubuntu.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"command":{"type":"string"},"template":{"type":"string"},"airgap":{"type":"boolean"}},"required":["command"]}"#, isMutating: true),
+        ToolSpec(name: "gmail_pc", label: "Gmail (via PC Daemon)",
+                 description: "Akses Gmail lewat IMAP/SMTP di PC Ubuntu Daemon (App Password). op: recent | search | send.",
+                 parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
     ]
 
-    static func spec(_ name: String) -> ToolSpec? { all.first { $0.name == name } }
+    static func allAvailableSpecs(settings: AppSettings) -> [ToolSpec] {
+        var list = all
+        var seen = Set(list.map(\.name))
+        for custom in settings.customJSTools where custom.enabled {
+            let spec = custom.toToolSpec()
+            if !seen.contains(spec.name) {
+                list.append(spec)
+                seen.insert(spec.name)
+            }
+        }
+        for conn in settings.connectors where conn.enabled && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+            for mcpTool in conn.discoveredTools where mcpTool.enabled {
+                let spec = mcpTool.toToolSpec()
+                if !seen.contains(spec.name) {
+                    list.append(spec)
+                    seen.insert(spec.name)
+                }
+            }
+        }
+        return list
+    }
+
+    static func spec(_ name: String, settings: AppSettings? = nil) -> ToolSpec? {
+        if let builtIn = all.first(where: { $0.name == name }) { return builtIn }
+        if let custom = settings?.customJSTools.first(where: { $0.sanitizedName == name }) {
+            return custom.toToolSpec()
+        }
+        if let connectors = settings?.connectors {
+            for conn in connectors where conn.kind == .mcp {
+                if let found = conn.discoveredTools.first(where: { $0.exposedFunctionName == name }) {
+                    return found.toToolSpec()
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Tool berisiko tinggi pada PC/VM jarak jauh wajib konfirmasi terlepas dari toggle umum.
+    static func requiresMandatoryConfirmation(name: String, argumentsJSON: String) -> Bool {
+        if name == "pc_exec" || name == "vm_action" || name == "vm_sandbox_exec" {
+            return true
+        }
+        if name == "gmail_pc" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                return (dict["op"] as? String ?? "").lowercased() == "send"
+            }
+            return true
+        }
+        if name == "pc_file" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let op = (dict["op"] as? String ?? "").lowercased()
+                return op == "write" || op == "delete" || op == "mkdir"
+            }
+            return true
+        }
+        return false
+    }
 
     /// Validasi argumentsJSON harus berupa JSON object sah sebelum eksekusi tool.
     static func parseArguments(_ argumentsJSON: String) -> Result<[String: Any], Error> {
@@ -139,7 +256,11 @@ enum LocalTools {
             case "http_request":
                 result = try await httpRequest(args: args, context: context)
             case "memory":
-                result = await context.memoryHandler(str("action"), str("text"))
+                if let v3 = context.memoryV3Handler {
+                    result = await v3(args)
+                } else {
+                    result = await context.memoryHandler(str("action"), str("text"))
+                }
             case "file_list":
                 result = try fileList(path: str("path"))
             case "file_read":
@@ -170,11 +291,23 @@ enum LocalTools {
                 result = try await webSearch(query: str("query"), context: context)
             case "browser_open":
                 let urlString = str("url")
+                guard !urlString.isEmpty else { return ("URL tidak valid.", true) }
+                if let bHandler = context.browserToolHandler {
+                    let (out, isErr) = await bHandler("browser_navigate", ["url": urlString, "show_browser": true])
+                    return (String(out.prefix(context.outputLimit)), isErr)
+                }
                 guard URL(string: urlString) != nil else { return ("URL tidak valid.", true) }
                 await MainActor.run {
                     NotificationCenter.default.post(name: .mandyOpenBrowser, object: urlString)
                 }
                 result = "Membuka \(urlString) di browser dalam aplikasi."
+            case "browser_navigate", "browser_read_dom", "browser_click",
+                 "browser_type", "browser_scroll", "browser_screenshot", "browser_tabs":
+                guard let bHandler = context.browserToolHandler else {
+                    return ("Sesi browser tidak tersedia.", true)
+                }
+                let (out, isErr) = await bHandler(name, args)
+                return (String(out.prefix(context.outputLimit)), isErr)
             case "location_current":
                 result = try await currentLocation()
             case "contacts_search":
@@ -185,7 +318,59 @@ enum LocalTools {
                 result = try await createCalendarEvent(args: args)
             case "reminder_create":
                 result = try await createReminder(args: args)
+            case "shell_exec":
+                let cmd = str("command")
+                if let sh = context.shellHandler {
+                    let (out, isErr) = await sh(cmd)
+                    return (String(out.prefix(context.outputLimit)), isErr)
+                } else {
+                    let engine = await MainActor.run { MiniShellEngine() }
+                    let (out, isErr) = await engine.executeForTool(cmd)
+                    return (String(out.prefix(context.outputLimit)), isErr)
+                }
+            case "js_eval":
+                let evalRes = await JSRuntimeEngine.shared.evaluateIsolated(
+                    code: str("code"),
+                    timeoutSeconds: min(context.timeoutSeconds, 15),
+                    outputLimit: context.outputLimit,
+                    blockPrivateHosts: context.blockPrivateHosts,
+                    maxFetchKB: context.maxFetchKB
+                )
+                return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
+            case "pc_list", "pc_status", "pc_exec", "pc_file", "pc_screenshot",
+                 "vm_list", "vm_action", "vm_sandbox_exec", "gmail_pc":
+                guard let pcHandler = context.pcToolHandler else {
+                    return ("Layanan PC belum terhubung.", true)
+                }
+                result = try await pcHandler(name, args)
             default:
+                if let customTool = context.customJSTools.first(where: { $0.enabled && $0.sanitizedName == name }) {
+                    let evalRes = await JSRuntimeEngine.shared.evaluateIsolated(
+                        code: customTool.code,
+                        argumentsJSON: argumentsJSON,
+                        timeoutSeconds: customTool.timeoutSeconds,
+                        outputLimit: context.outputLimit,
+                        blockPrivateHosts: context.blockPrivateHosts,
+                        maxFetchKB: context.maxFetchKB
+                    )
+                    return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
+                }
+                for conn in context.connectors where conn.enabled && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+                    if let mcpTool = conn.discoveredTools.first(where: { $0.enabled && $0.exposedFunctionName == name }) {
+                        let mcpOut = try await mcpCall(
+                            args: [
+                                "connector": conn.name,
+                                "method": "tools/call",
+                                "params": [
+                                    "name": mcpTool.remoteName,
+                                    "arguments": args,
+                                ],
+                            ],
+                            context: context
+                        )
+                        return (String(mcpOut.prefix(context.outputLimit)), false)
+                    }
+                }
                 return ("Tool tidak dikenal: \(name)", true)
             }
             return (String(result.prefix(context.outputLimit)), false)

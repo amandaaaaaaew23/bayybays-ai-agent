@@ -11,7 +11,76 @@ enum StreamEvent {
 struct LLMError: LocalizedError {
     let message: String
     var statusCode: Int? = nil
+    var retryAfterSeconds: Int? = nil
     var errorDescription: String? { message }
+}
+
+/// Pemisah tag inline <think>...</think> menjadi event .reasoning dan .text bersih.
+struct ThinkTagStreamFilter {
+    private var inThink = false
+    private var buffer = ""
+
+    mutating func feed(_ chunk: String) -> [StreamEvent] {
+        guard !chunk.isEmpty else { return [] }
+        buffer += chunk
+        var out: [StreamEvent] = []
+
+        while !buffer.isEmpty {
+            if inThink {
+                if let closeRange = buffer.range(of: "</think>", options: .caseInsensitive) {
+                    let thought = String(buffer[..<closeRange.lowerBound])
+                    if !thought.isEmpty { out.append(.reasoning(thought)) }
+                    buffer = String(buffer[closeRange.upperBound...])
+                    inThink = false
+                } else if let partialIdx = Self.trailingTagPrefixIndex(in: buffer, tag: "</think>") {
+                    let safePart = String(buffer[..<partialIdx])
+                    if !safePart.isEmpty { out.append(.reasoning(safePart)) }
+                    buffer = String(buffer[partialIdx...])
+                    break
+                } else {
+                    out.append(.reasoning(buffer))
+                    buffer = ""
+                }
+            } else {
+                if let openRange = buffer.range(of: "<think>", options: .caseInsensitive) {
+                    let before = String(buffer[..<openRange.lowerBound])
+                    if !before.isEmpty { out.append(.text(before)) }
+                    buffer = String(buffer[openRange.upperBound...])
+                    inThink = true
+                } else if let partialIdx = Self.trailingTagPrefixIndex(in: buffer, tag: "<think>") {
+                    let safePart = String(buffer[..<partialIdx])
+                    if !safePart.isEmpty { out.append(.text(safePart)) }
+                    buffer = String(buffer[partialIdx...])
+                    break
+                } else {
+                    out.append(.text(buffer))
+                    buffer = ""
+                }
+            }
+        }
+        return out
+    }
+
+    mutating func flush() -> [StreamEvent] {
+        guard !buffer.isEmpty else { return [] }
+        let rem = buffer
+        buffer = ""
+        return [inThink ? .reasoning(rem) : .text(rem)]
+    }
+
+    private static func trailingTagPrefixIndex(in text: String, tag: String) -> String.Index? {
+        let lowerText = text.lowercased()
+        let lowerTag = tag.lowercased()
+        let maxCheck = min(lowerTag.count - 1, lowerText.count)
+        guard maxCheck >= 1 else { return nil }
+        for len in stride(from: maxCheck, through: 1, by: -1) {
+            let suffix = lowerText.suffix(len)
+            if lowerTag.hasPrefix(suffix) {
+                return text.index(text.endIndex, offsetBy: -len)
+            }
+        }
+        return nil
+    }
 }
 
 enum PayloadBuilder {
@@ -28,9 +97,27 @@ enum PayloadBuilder {
         }
     }
 
-    static func enabledTools(settings: AppSettings) -> [ToolSpec] {
+    static func enabledTools(settings: AppSettings, activeSkills: [AgentSkill] = []) -> [ToolSpec] {
         guard settings.toolsEnabled else { return [] }
-        return LocalTools.all.filter { !settings.disabledTools.contains($0.name) }
+        let allSpecs = LocalTools.allAvailableSpecs(settings: settings)
+        var filtered = allSpecs.filter { !settings.disabledTools.contains($0.name) }
+
+        // Gate target perangkat deterministik
+        if settings.pcTargetMode == "phoneOnly" {
+            filtered.removeAll { $0.name.hasPrefix("pc_") || $0.name.hasPrefix("vm_") }
+        } else if settings.pcProfiles.isEmpty {
+            filtered.removeAll {
+                ($0.name.hasPrefix("pc_") && $0.name != "pc_list") || $0.name.hasPrefix("vm_")
+            }
+        }
+
+        // Pembatasan tool dari skill aktif (bila ada skill dengan restrictTools = true)
+        let restrictingSkills = activeSkills.filter { $0.restrictTools && !$0.allowedTools.isEmpty }
+        if !restrictingSkills.isEmpty {
+            let allowedUnion = Set(restrictingSkills.flatMap(\.allowedTools))
+            filtered = filtered.filter { allowedUnion.contains($0.name) }
+        }
+        return filtered
     }
 
     static func jsonObject(_ string: String) -> [String: Any] {
@@ -46,27 +133,48 @@ enum PayloadBuilder {
     }
 
     static func buildRequest(settings: AppSettings, profile: ProviderProfile, apiKey: String,
-                             systemPrompt: String, messages: [Message]) throws -> (URLRequest, String) {
+                             systemPrompt: String, messages: [Message],
+                             activeSkills: [AgentSkill] = [],
+                             isFreeGateway: Bool = false,
+                             dummyBearerToken: Bool = false,
+                             supportsVision: Bool = true,
+                             forceDisableTools: Bool = false) throws -> (URLRequest, String) {
         guard let url = URL(string: endpoint(profile: profile, stream: settings.streamEnabled)) else {
             throw LLMError(message: "Base URL / endpoint tidak valid.")
         }
         var body: [String: Any]
         switch profile.kind {
-        case .openAI: body = openAIBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
-        case .anthropic: body = anthropicBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
-        case .gemini: body = geminiBody(settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages)
+        case .openAI:
+            body = openAIBody(
+                settings: settings, profile: profile, systemPrompt: systemPrompt, messages: messages,
+                activeSkills: activeSkills, isFreeGateway: isFreeGateway,
+                supportsVision: supportsVision, forceDisableTools: forceDisableTools)
+        case .anthropic:
+            body = anthropicBody(settings: settings, profile: profile, systemPrompt: systemPrompt,
+                                 messages: messages, activeSkills: activeSkills)
+        case .gemini:
+            body = geminiBody(settings: settings, profile: profile, systemPrompt: systemPrompt,
+                              messages: messages, activeSkills: activeSkills)
         }
-        // Extra body JSON user menimpa field apa pun (override terakhir).
-        for (k, v) in jsonObject(settings.extraBodyJSON) { body[k] = v }
+        if !isFreeGateway {
+            for (k, v) in jsonObject(settings.extraBodyJSON) { body[k] = v }
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = settings.timeoutSeconds
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        if isFreeGateway {
+            if dummyBearerToken {
+                req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
+            } else if !apiKey.isEmpty {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+        } else {
+            applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        // Hanya serialize debug payload bila mode debug aktif
         let debug: String
         if settings.debugShowRawPayload {
             let debugData = (try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
@@ -108,7 +216,12 @@ enum PayloadBuilder {
 
     // MARK: OpenAI-compatible
 
-    private static func openAIBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
+    private static func openAIBody(settings: AppSettings, profile: ProviderProfile,
+                                   systemPrompt: String, messages: [Message],
+                                   activeSkills: [AgentSkill],
+                                   isFreeGateway: Bool,
+                                   supportsVision: Bool,
+                                   forceDisableTools: Bool) -> [String: Any] {
         var msgs: [[String: Any]] = [["role": "system", "content": systemPrompt]]
         for m in messages {
             switch m.role {
@@ -121,6 +234,10 @@ enum PayloadBuilder {
                 }
                 if images.isEmpty {
                     msgs.append(["role": "user", "content": text])
+                } else if !supportsVision {
+                    let note = text.isEmpty ? "[User melampirkan gambar, tetapi model teks ini tidak mendukung vision]" :
+                        text + "\n\n[Catatan: gambar terlampir dilewati karena model ini teks-saja]"
+                    msgs.append(["role": "user", "content": note])
                 } else {
                     var parts: [[String: Any]] = []
                     if !text.isEmpty {
@@ -134,7 +251,7 @@ enum PayloadBuilder {
                 }
             case .assistant:
                 var msg: [String: Any] = ["role": "assistant", "content": m.content]
-                if !m.toolCalls.isEmpty {
+                if !m.toolCalls.isEmpty && !forceDisableTools {
                     msg["tool_calls"] = m.toolCalls.map { tc in
                         let cleanArgs = tc.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
                         return [
@@ -150,7 +267,9 @@ enum PayloadBuilder {
                 }
                 msgs.append(msg)
             case .tool:
-                msgs.append(["role": "tool", "tool_call_id": m.toolCallID ?? "", "content": m.content])
+                if !forceDisableTools {
+                    msgs.append(["role": "tool", "tool_call_id": m.toolCallID ?? "", "content": m.content])
+                }
             }
         }
         let isReasoning = isOpenAIReasoningModel(profile.model)
@@ -159,47 +278,60 @@ enum PayloadBuilder {
             "messages": msgs,
             "stream": settings.streamEnabled,
         ]
-        if isReasoning {
+        if isReasoning && !isFreeGateway {
             if settings.useMaxTokens { body["max_completion_tokens"] = settings.maxTokens }
         } else {
             if settings.useTemperature { body["temperature"] = settings.temperature }
             if settings.useTopP { body["top_p"] = settings.topP }
-            if settings.useMaxTokens { body["max_tokens"] = settings.maxTokens }
-        }
-        if settings.usePenalties {
-            body["frequency_penalty"] = settings.frequencyPenalty
-            body["presence_penalty"] = settings.presencePenalty
-        }
-        if !settings.reasoningEffort.isEmpty { body["reasoning_effort"] = settings.reasoningEffort }
-        let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
-        if !stops.isEmpty { body["stop"] = stops }
-        if let seed = Int(settings.seed) { body["seed"] = seed }
-        let adv = settings.advanced
-        if adv.useTopK { body["top_k"] = adv.topK }
-        if adv.useMinP { body["min_p"] = adv.minP }
-        if adv.useRepetitionPenalty { body["repetition_penalty"] = adv.repetitionPenalty }
-        let logitBias = jsonObject(adv.logitBiasJSON)
-        if !logitBias.isEmpty { body["logit_bias"] = logitBias }
-        if !adv.responseFormatJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let rf = jsonObject(adv.responseFormatJSON)
-            if !rf.isEmpty { body["response_format"] = rf }
-        }
-        let tools = enabledTools(settings: settings)
-        if !tools.isEmpty {
-            body["tools"] = tools.map { t in
-                ["type": "function",
-                 "function": ["name": t.name, "description": t.description,
-                              "parameters": jsonObject(t.parametersJSON)]] as [String: Any]
+            if settings.useMaxTokens {
+                body["max_tokens"] = isFreeGateway ? min(settings.maxTokens, 4096) : settings.maxTokens
             }
-            body["tool_choice"] = adv.toolChoice
-            body["parallel_tool_calls"] = adv.parallelToolCalls
+        }
+        if !isFreeGateway {
+            if settings.usePenalties {
+                body["frequency_penalty"] = settings.frequencyPenalty
+                body["presence_penalty"] = settings.presencePenalty
+            }
+            if !settings.reasoningEffort.isEmpty { body["reasoning_effort"] = settings.reasoningEffort }
+            let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+            if !stops.isEmpty { body["stop"] = stops }
+            if let seed = Int(settings.seed) { body["seed"] = seed }
+            let adv = settings.advanced
+            if adv.useTopK { body["top_k"] = adv.topK }
+            if adv.useMinP { body["min_p"] = adv.minP }
+            if adv.useRepetitionPenalty { body["repetition_penalty"] = adv.repetitionPenalty }
+            let logitBias = jsonObject(adv.logitBiasJSON)
+            if !logitBias.isEmpty { body["logit_bias"] = logitBias }
+            if !adv.responseFormatJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rf = jsonObject(adv.responseFormatJSON)
+                if !rf.isEmpty { body["response_format"] = rf }
+            }
+        }
+        if !forceDisableTools {
+            let tools = enabledTools(settings: settings, activeSkills: activeSkills)
+            if !tools.isEmpty {
+                body["tools"] = tools.map { t in
+                    ["type": "function",
+                     "function": ["name": t.name, "description": t.description,
+                                  "parameters": jsonObject(t.parametersJSON)]] as [String: Any]
+                }
+                let adv = settings.advanced
+                if !isFreeGateway || adv.toolChoice != "auto" {
+                    body["tool_choice"] = adv.toolChoice
+                }
+                if !isFreeGateway {
+                    body["parallel_tool_calls"] = adv.parallelToolCalls
+                }
+            }
         }
         return body
     }
 
     // MARK: Anthropic
 
-    private static func anthropicBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
+    private static func anthropicBody(settings: AppSettings, profile: ProviderProfile,
+                                      systemPrompt: String, messages: [Message],
+                                      activeSkills: [AgentSkill]) -> [String: Any] {
         var rawMsgs: [[String: Any]] = []
         var pendingToolResults: [[String: Any]] = []
         func flushToolResults() {
@@ -236,7 +368,6 @@ enum PayloadBuilder {
             case .assistant:
                 flushToolResults()
                 var blocks: [[String: Any]] = []
-                // Kirim balik blok thinking bertanda tangan asli sebelum text / tool_use
                 if let tBlocks = m.thinkingBlocks {
                     for tb in tBlocks {
                         if tb.type == "redacted_thinking", let d = tb.data, !d.isEmpty {
@@ -261,7 +392,6 @@ enum PayloadBuilder {
         }
         flushToolResults()
 
-        // Gabung pesan same-role berurutan agar valid menurut protokol Anthropic
         var msgs: [[String: Any]] = []
         for item in rawMsgs {
             let role = item["role"] as? String ?? ""
@@ -288,7 +418,6 @@ enum PayloadBuilder {
             body["thinking"] = ["type": "enabled", "budget_tokens": budget]
             if settings.maxTokens <= budget { body["max_tokens"] = budget + 4096 }
         } else {
-            // Jangan kirim temperature dan top_p bersamaan (prioritaskan temperature)
             if settings.useTemperature {
                 body["temperature"] = settings.temperature
             } else if settings.useTopP {
@@ -300,7 +429,7 @@ enum PayloadBuilder {
         }
         let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
         if !stops.isEmpty { body["stop_sequences"] = stops }
-        let tools = enabledTools(settings: settings)
+        let tools = enabledTools(settings: settings, activeSkills: activeSkills)
         if !tools.isEmpty {
             body["tools"] = tools.map { t in
                 ["name": t.name, "description": t.description,
@@ -310,7 +439,6 @@ enum PayloadBuilder {
             case "none":
                 body["tool_choice"] = ["type": "none"]
             case "required":
-                // Anthropic melarang forced tool_choice "any" saat thinking aktif
                 let choiceType = (thinkingBudget != nil) ? "auto" : "any"
                 body["tool_choice"] = [
                     "type": choiceType,
@@ -328,8 +456,9 @@ enum PayloadBuilder {
 
     // MARK: Gemini
 
-    private static func geminiBody(settings: AppSettings, profile: ProviderProfile, systemPrompt: String, messages: [Message]) -> [String: Any] {
-        // Peta callID lokal -> providerCallID asli dari Gemini bila ada
+    private static func geminiBody(settings: AppSettings, profile: ProviderProfile,
+                                   systemPrompt: String, messages: [Message],
+                                   activeSkills: [AgentSkill]) -> [String: Any] {
         var providerIDByCallID: [String: String] = [:]
         for m in messages where m.role == .assistant {
             for tc in m.toolCalls {
@@ -404,7 +533,6 @@ enum PayloadBuilder {
         }
         flushFunctionResponses()
 
-        // Gabung pesan same-role berurutan agar giliran user/model selalu selang-seling
         var contents: [[String: Any]] = []
         for item in rawContents {
             let role = item["role"] as? String ?? ""
@@ -471,7 +599,7 @@ enum PayloadBuilder {
             "systemInstruction": ["parts": [["text": systemPrompt]]],
             "generationConfig": gen,
         ]
-        let tools = enabledTools(settings: settings)
+        let tools = enabledTools(settings: settings, activeSkills: activeSkills)
         if !tools.isEmpty {
             body["tools"] = [[
                 "functionDeclarations": tools.map { t in
@@ -496,6 +624,11 @@ enum PayloadBuilder {
 enum LLMClient {
     static func stream(settings: AppSettings, profile: ProviderProfile, apiKey: String,
                        systemPrompt: String, messages: [Message],
+                       activeSkills: [AgentSkill] = [],
+                       isFreeGateway: Bool = false,
+                       dummyBearerToken: Bool = false,
+                       supportsVision: Bool = true,
+                       forceDisableTools: Bool = false,
                        onDebugPayload: @escaping (String) -> Void,
                        onRawStreamLine: ((String) -> Void)? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -503,7 +636,12 @@ enum LLMClient {
                 do {
                     let (req, debug) = try PayloadBuilder.buildRequest(
                         settings: settings, profile: profile, apiKey: apiKey,
-                        systemPrompt: systemPrompt, messages: messages)
+                        systemPrompt: systemPrompt, messages: messages,
+                        activeSkills: activeSkills,
+                        isFreeGateway: isFreeGateway,
+                        dummyBearerToken: dummyBearerToken,
+                        supportsVision: supportsVision,
+                        forceDisableTools: forceDisableTools)
                     if settings.debugShowRawPayload {
                         onDebugPayload(debug)
                     }
@@ -530,20 +668,24 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
         if !(200...299).contains(status) {
+            let retryHeader = httpResp?.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
             var body = ""
             for try await line in bytes.lines {
                 body += line + "\n"
                 if body.count > 4000 { break }
             }
-            throw LLMError(message: "HTTP \(status)\n\(String(body.prefix(2000)))", statusCode: status)
+            throw LLMError(message: "HTTP \(status)\n\(String(body.prefix(2000)))",
+                           statusCode: status, retryAfterSeconds: retryHeader)
         }
         var openAIToolCalls: [Int: ToolCallRecord] = [:]
         var anthropicBlocks: [Int: ToolCallRecord] = [:]
         var anthropicThinking: [Int: ThinkingBlock] = [:]
         var pendingGeminiSig: String?
         var currentEvent = ""
+        var thinkFilter = ThinkTagStreamFilter()
 
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -566,13 +708,15 @@ enum LLMClient {
             case .openAI:
                 guard let choices = obj["choices"] as? [[String: Any]],
                       let delta = choices.first?["delta"] as? [String: Any] else { continue }
-                if let text = delta["content"] as? String, !text.isEmpty {
-                    continuation.yield(.text(text))
-                }
                 for key in ["reasoning_content", "reasoning"] {
                     if let r = delta[key] as? String, !r.isEmpty {
                         continuation.yield(.reasoning(r))
                         break
+                    }
+                }
+                if let text = delta["content"] as? String, !text.isEmpty {
+                    for ev in thinkFilter.feed(text) {
+                        continuation.yield(ev)
                     }
                 }
                 if let calls = delta["tool_calls"] as? [[String: Any]] {
@@ -690,6 +834,9 @@ enum LLMClient {
                 }
             }
         }
+        for ev in thinkFilter.flush() {
+            continuation.yield(ev)
+        }
         for (_, tb) in anthropicThinking.sorted(by: { $0.key < $1.key }) {
             if tb.type == "redacted_thinking", !(tb.data ?? "").isEmpty {
                 continuation.yield(.thinkingBlock(tb))
@@ -717,11 +864,14 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
         let rawText = String(decoding: data, as: UTF8.self)
         if !rawText.isEmpty { onRawLine?(String(rawText.prefix(1000))) }
         guard (200...299).contains(status) else {
-            throw LLMError(message: "HTTP \(status)\n\(String(rawText.prefix(2000)))", statusCode: status)
+            let retryHeader = httpResp?.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+            throw LLMError(message: "HTTP \(status)\n\(String(rawText.prefix(2000)))",
+                           statusCode: status, retryAfterSeconds: retryHeader)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons bukan JSON valid.")
@@ -736,7 +886,10 @@ enum LLMClient {
                 }
             }
             if let text = msg?["content"] as? String, !text.isEmpty {
-                continuation.yield(.text(text))
+                var filter = ThinkTagStreamFilter()
+                for ev in filter.feed(text) + filter.flush() {
+                    continuation.yield(ev)
+                }
             }
             for call in (msg?["tool_calls"] as? [[String: Any]]) ?? [] {
                 let fn = call["function"] as? [String: Any]

@@ -1,15 +1,25 @@
 import SwiftUI
+import UIKit
 
-/// Renderer markdown ringan: blok kode + copy, tabel horizontal, heading, list, quote, inline markdown.
+/// Renderer markdown ringan & cepat untuk streaming: blok kode + wrap/salin, tabel horizontal, heading, list, quote, Dynamic Type.
 struct MarkdownView: View {
     let text: String
     var fontScale: Double = 1.0
+    var overrideTextColor: Color? = nil
     @Environment(AppStore.self) private var store
+    @ScaledMetric(relativeTo: .body) private var dynamicTypeRatio: CGFloat = 1.0
 
-    private enum Block {
+    fileprivate enum Block: Equatable {
         case code(String, String)           // bahasa, isi
         case table([String], [[String]])    // header, baris
         case line(String)
+    }
+
+    private var theme: ThemeConfig { store.settings.theme }
+
+    private var effectiveFontSize: Double {
+        let clampedDynamic = Double(min(max(dynamicTypeRatio, 0.85), 1.45))
+        return min(max(theme.fontSize * fontScale * clampedDynamic, 12), 28)
     }
 
     private var blocks: [Block] {
@@ -99,32 +109,44 @@ struct MarkdownView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let baseSize = effectiveFontSize
+        VStack(alignment: .leading, spacing: 3 + theme.lineSpacing * 0.4) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .code(let lang, let body):
-                    CodeBlockView(language: lang, code: body, fontScale: fontScale)
+                    CodeBlockView(language: lang, code: body, baseFontSize: baseSize)
                 case .table(let headers, let rows):
-                    tableView(headers: headers, rows: rows)
+                    tableView(headers: headers, rows: rows, baseFontSize: baseSize)
                 case .line(let line):
-                    lineView(line)
+                    MarkdownLineSubView(
+                        line: line,
+                        baseFontSize: baseSize,
+                        fontDesign: theme.fontDesign,
+                        accentColor: store.accentColor
+                    )
+                    .equatable()
                 }
             }
         }
-        .font(.system(size: 16 * fontScale))
+        .font(.system(size: baseSize, weight: theme.swiftUIFontWeight, design: theme.fontDesign))
+        .lineSpacing(theme.lineSpacing)
+        .foregroundStyle(overrideTextColor ?? .primary)
         .textSelection(.enabled)
     }
 
     @ViewBuilder
-    private func tableView(headers: [String], rows: [[String]]) -> some View {
+    private func tableView(headers: [String], rows: [[String]], baseFontSize: Double) -> some View {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        let surfaceBg = theme.useCustomColors
+            ? ColorHex.color(theme.surfaceHex)
+            : Color(uiColor: .secondarySystemGroupedBackground)
         if colCount > 0 {
             ScrollView(.horizontal, showsIndicators: false) {
                 Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(0..<colCount, id: \.self) { c in
-                            inline(c < headers.count ? headers[c] : "")
-                                .font(.system(size: 14 * fontScale, weight: .semibold))
+                            Self.inlineText(c < headers.count ? headers[c] : "")
+                                .font(.system(size: max(baseFontSize - 2, 11), weight: .semibold, design: theme.fontDesign))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                         }
@@ -136,68 +158,28 @@ struct MarkdownView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
                         GridRow {
                             ForEach(0..<colCount, id: \.self) { c in
-                                inline(c < row.count ? row[c] : "")
-                                    .font(.system(size: 14 * fontScale))
+                                Self.inlineText(c < row.count ? row[c] : "")
+                                    .font(.system(size: max(baseFontSize - 2, 11), design: theme.fontDesign))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
                             }
                         }
-                        .background(rIdx % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear)
+                        .background(rIdx % 2 == 1 ? Color.primary.opacity(0.03) : Color.clear)
 
                         if rIdx < rows.count - 1 {
                             Divider()
                         }
                     }
                 }
-                .background(Color.primary.opacity(0.03))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1)))
+                .background(surfaceBg)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.09)))
             }
             .padding(.vertical, 4)
         }
     }
 
-    @ViewBuilder
-    private func lineView(_ line: String) -> some View {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
-            Spacer().frame(height: 6)
-        } else if trimmed.hasPrefix("#### ") {
-            inline(String(trimmed.dropFirst(5))).font(.system(size: 16 * fontScale, weight: .semibold))
-        } else if trimmed.hasPrefix("### ") {
-            inline(String(trimmed.dropFirst(4))).font(.system(size: 17 * fontScale, weight: .semibold))
-        } else if trimmed.hasPrefix("## ") {
-            inline(String(trimmed.dropFirst(3))).font(.system(size: 19 * fontScale, weight: .bold))
-                .padding(.top, 6)
-        } else if trimmed.hasPrefix("# ") {
-            inline(String(trimmed.dropFirst(2))).font(.system(size: 21 * fontScale, weight: .bold))
-                .padding(.top, 8)
-        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-            HStack(alignment: .top, spacing: 8) {
-                Text("•").foregroundStyle(store.accentColor)
-                inline(String(trimmed.dropFirst(2)))
-            }
-            .padding(.leading, 6)
-        } else if trimmed.hasPrefix("> ") {
-            HStack(alignment: .top, spacing: 8) {
-                RoundedRectangle(cornerRadius: 2).fill(store.accentColor).frame(width: 3)
-                inline(String(trimmed.dropFirst(2))).foregroundStyle(.secondary)
-            }
-        } else if trimmed == "---" || trimmed == "***" {
-            Divider().padding(.vertical, 4)
-        } else if let match = trimmed.range(of: #"^\d+\.\s"#, options: .regularExpression) {
-            HStack(alignment: .top, spacing: 8) {
-                Text(String(trimmed[match]).trimmingCharacters(in: .whitespaces))
-                    .foregroundStyle(store.accentColor).fontWeight(.semibold)
-                inline(String(trimmed[match.upperBound...]))
-            }
-            .padding(.leading, 6)
-        } else {
-            inline(line)
-        }
-    }
-
-    private func inline(_ s: String) -> Text {
+    fileprivate static func inlineText(_ s: String) -> Text {
         if let attr = try? AttributedString(
             markdown: s,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
@@ -207,41 +189,139 @@ struct MarkdownView: View {
     }
 }
 
+private struct MarkdownLineSubView: View, Equatable {
+    let line: String
+    let baseFontSize: Double
+    let fontDesign: Font.Design
+    let accentColor: Color
+
+    static func == (lhs: MarkdownLineSubView, rhs: MarkdownLineSubView) -> Bool {
+        lhs.line == rhs.line && lhs.baseFontSize == rhs.baseFontSize && lhs.fontDesign == rhs.fontDesign
+    }
+
+    var body: some View {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            Spacer().frame(height: 6)
+        } else if trimmed.hasPrefix("#### ") {
+            MarkdownView.inlineText(String(trimmed.dropFirst(5)))
+                .font(.system(size: baseFontSize, weight: .semibold, design: fontDesign))
+        } else if trimmed.hasPrefix("### ") {
+            MarkdownView.inlineText(String(trimmed.dropFirst(4)))
+                .font(.system(size: baseFontSize + 1, weight: .semibold, design: fontDesign))
+        } else if trimmed.hasPrefix("## ") {
+            MarkdownView.inlineText(String(trimmed.dropFirst(3)))
+                .font(.system(size: baseFontSize + 3, weight: .bold, design: fontDesign))
+                .padding(.top, 6)
+        } else if trimmed.hasPrefix("# ") {
+            MarkdownView.inlineText(String(trimmed.dropFirst(2)))
+                .font(.system(size: baseFontSize + 5, weight: .bold, design: fontDesign))
+                .padding(.top, 8)
+        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+            HStack(alignment: .top, spacing: 8) {
+                Text("•").foregroundStyle(accentColor)
+                MarkdownView.inlineText(String(trimmed.dropFirst(2)))
+            }
+            .padding(.leading, 6)
+        } else if trimmed.hasPrefix("> ") {
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 2).fill(accentColor).frame(width: 3)
+                MarkdownView.inlineText(String(trimmed.dropFirst(2))).opacity(0.84)
+            }
+        } else if trimmed == "---" || trimmed == "***" {
+            Divider().padding(.vertical, 4)
+        } else if let match = trimmed.range(of: #"^\d+\.\s"#, options: .regularExpression) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(String(trimmed[match]).trimmingCharacters(in: .whitespaces))
+                    .foregroundStyle(accentColor).fontWeight(.semibold).monospacedDigit()
+                MarkdownView.inlineText(String(trimmed[match.upperBound...]))
+            }
+            .padding(.leading, 6)
+        } else {
+            MarkdownView.inlineText(line)
+        }
+    }
+}
+
 struct CodeBlockView: View {
     let language: String
     let code: String
-    var fontScale: Double = 1.0
+    var baseFontSize: Double = 16
     @State private var copied = false
+    @State private var wrapLines = false
     @Environment(AppStore.self) private var store
 
     var body: some View {
+        let theme = store.settings.theme
+        let surfaceBg = theme.useCustomColors
+            ? ColorHex.color(theme.surfaceHex)
+            : Color(uiColor: .secondarySystemGroupedBackground)
+        let codeFg = theme.useCustomColors
+            ? ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
+            : .primary
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 12) {
                 Text(language.isEmpty ? "kode" : language)
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(.secondary)
+
                 Spacer()
+
+                Button {
+                    wrapLines.toggle()
+                    store.hapticSelection()
+                } label: {
+                    Label(wrapLines ? "Scroll" : "Wrap",
+                          systemImage: wrapLines ? "arrow.left.and.right.text.vertical" : "text.word.spacing")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(wrapLines ? "Gunakan gulir horizontal kode" : "Bungkus baris kode panjang")
+
                 Button {
                     UIPasteboard.general.string = code
                     copied = true
-                    store.haptic()
-                    Task { try? await Task.sleep(nanoseconds: 1_500_000_000); copied = false }
+                    store.hapticSuccess()
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        copied = false
+                    }
                 } label: {
-                    Label(copied ? "Tersalin" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
+                    Label(copied ? "Tersalin" : "Salin", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(copied ? .green : .primary)
+                        .frame(minHeight: 34)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Salin blok kode")
             }
-            .padding(.horizontal, 10).padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .background(Color.primary.opacity(0.06))
-            ScrollView(.horizontal, showsIndicators: false) {
+
+            if wrapLines {
                 Text(code)
-                    .font(.system(size: 13 * fontScale, design: .monospaced))
+                    .font(.system(size: max(baseFontSize - 3, 11.5), design: .monospaced))
+                    .foregroundStyle(codeFg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .textSelection(.enabled)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(code)
+                        .font(.system(size: max(baseFontSize - 3, 11.5), design: .monospaced))
+                        .foregroundStyle(codeFg)
+                        .padding(10)
+                        .textSelection(.enabled)
+                }
             }
         }
-        .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08)))
+        .background(surfaceBg)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
         .padding(.vertical, 4)
     }
 }

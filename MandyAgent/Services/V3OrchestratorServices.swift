@@ -1,0 +1,671 @@
+import Foundation
+import Network
+import Observation
+import CryptoKit
+
+// MARK: - 1. Network Monitor, Offline Outbox Queue, & E2E Backup Service
+
+@Observable
+@MainActor
+final class NetworkSyncService {
+    var isOnline = true
+    var connectionLabel = "Online"
+    var outbox: [OutboxItem] = []
+    var isSyncingPC = false
+    var syncStatusMessage: String?
+
+    /// Dipanggil saat koneksi kembali online dan ada item di outbox
+    var onAutoFlushOutbox: (() -> Void)?
+
+    private let monitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "com.bayybays.mandyagent.netmonitor")
+
+    init() {
+        outbox = PersistenceStore.loadOutbox()
+        startMonitor()
+    }
+
+    private func startMonitor() {
+        let mon = monitor
+        mon.pathUpdateHandler = { [weak self] path in
+            let online = (path.status == .satisfied)
+            let label: String
+            if !online {
+                label = "Offline"
+            } else if path.usesInterfaceType(.wifi) {
+                label = "Wi-Fi"
+            } else if path.usesInterfaceType(.cellular) {
+                label = "Seluler"
+            } else {
+                label = "Online"
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasOffline = !self.isOnline
+                self.isOnline = online
+                self.connectionLabel = label
+                if wasOffline && online && !self.outbox.isEmpty {
+                    self.onAutoFlushOutbox?()
+                }
+            }
+        }
+        mon.start(queue: monitorQueue)
+    }
+
+    func enqueue(chatID: UUID?, text: String, attachments: [Attachment], privacy: PrivacyLevel) {
+        let item = OutboxItem(
+            chatID: chatID,
+            text: text,
+            attachments: attachments,
+            privacyLevel: privacy.rawValue,
+            statusNote: "Menunggu jaringan online"
+        )
+        outbox.append(item)
+        PersistenceStore.saveOutbox(outbox)
+    }
+
+    func removeOutboxItem(id: UUID) {
+        outbox.removeAll { $0.id == id }
+        PersistenceStore.saveOutbox(outbox)
+    }
+
+    func popNextOutboxItem() -> OutboxItem? {
+        guard !outbox.isEmpty else { return nil }
+        let first = outbox.removeFirst()
+        PersistenceStore.saveOutbox(outbox)
+        return first
+    }
+
+    // MARK: - Enkripsi AES-256-GCM (CryptoKit) Opsional untuk Backup Aman
+
+    static func encryptAESGCM(plainData: Data, passphrase: String) throws -> Data {
+        let keyHash = SHA256.hash(data: Data(("baysAi-v3-salt::" + passphrase).utf8))
+        let symKey = SymmetricKey(data: keyHash)
+        let sealed = try AES.GCM.seal(plainData, using: symKey)
+        guard let combined = sealed.combined else {
+            throw NSError(domain: "crypto", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat paket AES-GCM."])
+        }
+        let wrapper: [String: Any] = [
+            "encrypted": true,
+            "alg": "AES-256-GCM",
+            "ciphertextBase64": combined.base64EncodedString(),
+        ]
+        return try JSONSerialization.data(withJSONObject: wrapper, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    static func decryptAESGCMIfNeeded(rawData: Data, passphrase: String) throws -> Data {
+        if let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+           (obj["encrypted"] as? Bool) == true,
+           let b64 = obj["ciphertextBase64"] as? String,
+           let combined = Data(base64Encoded: b64) {
+            guard !passphrase.isEmpty else {
+                throw NSError(domain: "crypto", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Cadangan ini terenkripsi AES-256-GCM. Masukkan passphrase terlebih dahulu."])
+            }
+            let keyHash = SHA256.hash(data: Data(("baysAi-v3-salt::" + passphrase).utf8))
+            let symKey = SymmetricKey(data: keyHash)
+            let box = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(box, using: symKey)
+        }
+        return rawData
+    }
+}
+
+// MARK: - 2. Self-Improvement & Evaluation Service
+
+@Observable
+@MainActor
+final class EvaluationService {
+    var logs: [EvalLogEntry] = []
+    var proposals: [ImprovementProposal] = []
+    var isReviewing = false
+    var reviewStatus: String?
+
+    init() {
+        logs = PersistenceStore.loadEvalLogs()
+        proposals = PersistenceStore.loadProposals()
+    }
+
+    func recordTool(name: String, succeeded: Bool, durationMs: Int, detail: String) {
+        let cleanDetail = String(detail.replacingOccurrences(of: "\n", with: " ").prefix(220))
+        appendLog(EvalLogEntry(
+            kind: "tool",
+            name: name,
+            succeeded: succeeded,
+            durationMs: durationMs,
+            detail: cleanDetail
+        ))
+    }
+
+    func recordReply(modelName: String, succeeded: Bool, durationMs: Int, detail: String, messageID: UUID?) {
+        let cleanDetail = String(detail.replacingOccurrences(of: "\n", with: " ").prefix(220))
+        appendLog(EvalLogEntry(
+            kind: "reply",
+            name: modelName,
+            succeeded: succeeded,
+            durationMs: durationMs,
+            detail: cleanDetail,
+            messageID: messageID
+        ))
+    }
+
+    func setRating(for messageID: UUID, modelName: String, rating: Int, snippet: String) {
+        if let idx = logs.firstIndex(where: { $0.messageID == messageID }) {
+            logs[idx].rating = rating
+            PersistenceStore.saveEvalLogs(logs)
+        } else {
+            appendLog(EvalLogEntry(
+                kind: "reply",
+                name: modelName,
+                succeeded: rating >= 0,
+                durationMs: 0,
+                rating: rating,
+                detail: String(snippet.replacingOccurrences(of: "\n", with: " ").prefix(180)),
+                messageID: messageID
+            ))
+        }
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+        PersistenceStore.saveEvalLogs([])
+    }
+
+    private func appendLog(_ entry: EvalLogEntry) {
+        logs.insert(entry, at: 0)
+        if logs.count > 250 {
+            logs.removeLast(logs.count - 250)
+        }
+        PersistenceStore.saveEvalLogs(logs)
+    }
+
+    var toolSuccessRatePercent: Int {
+        let tools = logs.filter { $0.kind == "tool" }
+        guard !tools.isEmpty else { return 100 }
+        let ok = tools.filter(\.succeeded).count
+        return Int(round(Double(ok) / Double(tools.count) * 100.0))
+    }
+
+    var replySuccessRatePercent: Int {
+        let replies = logs.filter { $0.kind == "reply" }
+        guard !replies.isEmpty else { return 100 }
+        let ok = replies.filter { $0.succeeded && ($0.rating ?? 0) >= 0 }.count
+        return Int(round(Double(ok) / Double(replies.count) * 100.0))
+    }
+
+    func buildSelfReviewPrompt(settings: AppSettings) -> String {
+        let failures = logs.filter { !$0.succeeded || ($0.rating ?? 0) < 0 }.prefix(20)
+        let failureText: String
+        if failures.isEmpty {
+            failureText = "(Belum ada error kritis tercatat; tinjau peningkatan kejelasan & ketahanan tool-calling secara proaktif.)"
+        } else {
+            failureText = failures.map { e in
+                "- [\(e.kind.uppercased())] \(e.name) | sukses=\(e.succeeded) | rating=\(e.rating ?? 0) | detail: \(e.detail)"
+            }.joined(separator: "\n")
+        }
+
+        let activePersona = settings.activePersona
+        let skillSummary = settings.skills.prefix(10).map { "- Skill '\($0.name)': \(String($0.instruction.prefix(240)))" }.joined(separator: "\n")
+
+        return """
+        Kamu adalah Auditor Self-Improvement bays.Ai. Tinjau log kegagalan tool & rating jawaban berikut, lalu usulkan 1 atau 2 perbaikan instruksi yang KONKRET, RINGKAS, dan AMAN (tanpa menghapus aturan penting yang sudah ada).
+
+        Persona Aktif (\(activePersona.name)):
+        \(activePersona.systemPrompt)
+
+        Daftar Skill Tersedia:
+        \(skillSummary)
+
+        Log Evaluasi Bermasalah:
+        \(failureText)
+
+        BALAS HANYA DENGAN JSON VALID berformat objek berikut (tanpa teks pengantar di luar JSON):
+        {
+          "proposals": [
+            {
+              "targetKind": "persona",
+              "targetName": "\(activePersona.name)",
+              "reason": "Alasan singkat mengapa perbaikan ini mencegah error serupa",
+              "proposedText": "Teks system prompt atau instruksi skill LENGKAP yang sudah diperbaiki"
+            }
+          ]
+        }
+        """
+    }
+
+    func ingestAgentReviewJSON(_ rawReply: String, settings: AppSettings) -> Int {
+        let cleaned = Self.extractJSONString(from: rawReply)
+        guard let data = cleaned.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = obj["proposals"] as? [[String: Any]] else {
+            return 0
+        }
+
+        var added = 0
+        for item in arr.prefix(3) {
+            let kind = (item["targetKind"] as? String ?? "persona").lowercased()
+            let tName = (item["targetName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = (item["reason"] as? String ?? "Usulan optimasi instruksi berdasarkan evaluasi log.").trimmingCharacters(in: .whitespacesAndNewlines)
+            let proposed = (item["proposedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard proposed.count >= 20 else { continue }
+
+            if kind == "skill" {
+                let matchedSkill = settings.skills.first {
+                    $0.name.localizedCaseInsensitiveCompare(tName) == .orderedSame
+                } ?? settings.skills.first
+                if let sk = matchedSkill {
+                    proposals.insert(ImprovementProposal(
+                        targetKind: "skill",
+                        targetID: sk.id,
+                        targetName: sk.name,
+                        reason: reason,
+                        proposedText: proposed,
+                        previousSnapshot: sk.instruction
+                    ), at: 0)
+                    added += 1
+                }
+            } else {
+                let matchedPersona = settings.personas.first {
+                    $0.name.localizedCaseInsensitiveCompare(tName) == .orderedSame
+                } ?? settings.activePersona
+                proposals.insert(ImprovementProposal(
+                    targetKind: "persona",
+                    targetID: matchedPersona.id,
+                    targetName: matchedPersona.name,
+                    reason: reason,
+                    proposedText: proposed,
+                    previousSnapshot: matchedPersona.systemPrompt
+                ), at: 0)
+                added += 1
+            }
+        }
+        PersistenceStore.saveProposals(proposals)
+        return added
+    }
+
+    func applyProposal(id: UUID, settings: inout AppSettings) -> Bool {
+        guard let idx = proposals.firstIndex(where: { $0.id == id }) else { return false }
+        let p = proposals[idx]
+        if p.targetKind == "skill" {
+            if let sIdx = settings.skills.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                proposals[idx].previousSnapshot = settings.skills[sIdx].instruction
+                settings.skills[sIdx].instruction = p.proposedText
+                proposals[idx].status = "applied"
+                PersistenceStore.saveProposals(proposals)
+                return true
+            }
+        } else {
+            if let pIdx = settings.personas.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                proposals[idx].previousSnapshot = settings.personas[pIdx].systemPrompt
+                settings.personas[pIdx].systemPrompt = p.proposedText
+                proposals[idx].status = "applied"
+                PersistenceStore.saveProposals(proposals)
+                return true
+            }
+        }
+        return false
+    }
+
+    func rollbackProposal(id: UUID, settings: inout AppSettings) -> Bool {
+        guard let idx = proposals.firstIndex(where: { $0.id == id }) else { return false }
+        let p = proposals[idx]
+        guard !p.previousSnapshot.isEmpty else { return false }
+        if p.targetKind == "skill" {
+            if let sIdx = settings.skills.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                settings.skills[sIdx].instruction = p.previousSnapshot
+                proposals[idx].status = "rolledBack"
+                PersistenceStore.saveProposals(proposals)
+                return true
+            }
+        } else {
+            if let pIdx = settings.personas.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                settings.personas[pIdx].systemPrompt = p.previousSnapshot
+                proposals[idx].status = "rolledBack"
+                PersistenceStore.saveProposals(proposals)
+                return true
+            }
+        }
+        return false
+    }
+
+    func rejectProposal(id: UUID) {
+        guard let idx = proposals.firstIndex(where: { $0.id == id }) else { return }
+        proposals[idx].status = "rejected"
+        PersistenceStore.saveProposals(proposals)
+    }
+
+    static func extractJSONString(from text: String) -> String {
+        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start <= end {
+            return String(text[start...end])
+        }
+        return text
+    }
+}
+
+// MARK: - 3. MCP Client Hub Helper (Streamable HTTP + SSE JSON-RPC Discovery)
+
+enum MCPClientHub {
+    static func discoverTools(connector: ConnectorProfile, timeout: Double = 20) async throws -> [MCPDiscoveredTool] {
+        var tempConnector = connector
+        tempConnector.enabled = true
+        let ctx = ToolContext(
+            outputLimit: 64_000,
+            timeoutSeconds: timeout,
+            connectors: [tempConnector],
+            blockPrivateHosts: false,
+            maxFetchKB: 1024
+        )
+        // Opsional initialize handshake (abaikan bila server stateless)
+        _ = try? await LocalTools.mcpCall(
+            args: [
+                "connector": tempConnector.name,
+                "method": "initialize",
+                "params": [
+                    "protocolVersion": "2026-07-28",
+                    "capabilities": [String: Any](),
+                    "clientInfo": ["name": "bays.Ai-iOS", "version": "3.0.0"],
+                ],
+            ],
+            context: ctx
+        )
+
+        let rawResponse = try await LocalTools.mcpCall(
+            args: [
+                "connector": tempConnector.name,
+                "method": "tools/list",
+                "params": [String: Any](),
+            ],
+            context: ctx
+        )
+
+        guard let rpcObj = parseJSONRPCFromHTTPResponse(rawResponse) else {
+            throw NSError(domain: "mcp", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Respons MCP bukan JSON-RPC valid: \(String(rawResponse.prefix(240)))"])
+        }
+        if let err = rpcObj["error"] as? [String: Any] {
+            let msg = err["message"] as? String ?? "\(err)"
+            throw NSError(domain: "mcp", code: 3, userInfo: [NSLocalizedDescriptionKey: "MCP Error: \(msg)"])
+        }
+        let result = rpcObj["result"] as? [String: Any] ?? rpcObj
+        let rawTools = result["tools"] as? [[String: Any]] ?? []
+
+        return rawTools.compactMap { item -> MCPDiscoveredTool? in
+            guard let tName = item["name"] as? String, !tName.isEmpty else { return nil }
+            let desc = item["description"] as? String ?? ""
+            let schemaObj = (item["inputSchema"] as? [String: Any])
+                ?? (item["parameters"] as? [String: Any])
+                ?? ["type": "object", "properties": [String: Any]()]
+            let schemaData = (try? JSONSerialization.data(withJSONObject: schemaObj)) ?? Data(#"{"type":"object","properties":{}}"#.utf8)
+            return MCPDiscoveredTool(
+                connectorID: connector.id,
+                connectorName: connector.name,
+                remoteName: tName,
+                description: desc,
+                parametersJSON: String(decoding: schemaData, as: UTF8.self),
+                enabled: true
+            )
+        }
+    }
+
+    static func parseJSONRPCFromHTTPResponse(_ raw: String) -> [String: Any]? {
+        // Output connectorRequest berformat "[Nama] HTTP 200\n\n<body atau SSE>"
+        let bodyPart: String
+        if let splitRange = raw.range(of: "\n\n") {
+            bodyPart = String(raw[splitRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            bodyPart = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let d = bodyPart.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            return obj
+        }
+        // Fallback Streamable HTTP SSE: cari baris "data: {...}"
+        for line in bodyPart.components(separatedBy: .newlines).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("data:") {
+                let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if let d = payload.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    return obj
+                }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - 4. Ekstensi PCRemoteService untuk Fitur V3 (Jobs 24/7, Notifier, Ollama, Memory, Gmail, Backup)
+
+extension PCRemoteService {
+    // MARK: Jobs 24/7 & Riwayat
+
+    @discardableResult
+    func refreshV3Jobs(for pc: PCProfile) async throws -> [PCJobItem] {
+        let obj = try await sendJSON(pc: pc, path: "/jobs", timeout: 15)
+        let list = Self.parseV3Jobs(obj["jobs"])
+        v3JobsByPC[pc.id] = list
+        return list
+    }
+
+    func mutateV3Job(
+        pc: PCProfile,
+        op: String,
+        id: String = "",
+        name: String = "",
+        schedule: String = "every:60m",
+        kind: String = "shell",
+        command: String = "",
+        tier: String = "auto",
+        enabled: Bool = true,
+        notifyOnFinish: Bool = true
+    ) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/jobs",
+            method: "POST",
+            body: [
+                "op": op,
+                "id": id,
+                "name": name,
+                "schedule": schedule,
+                "kind": kind,
+                "command": command,
+                "tier": tier,
+                "enabled": enabled,
+                "notifyOnFinish": notifyOnFinish,
+            ],
+            timeout: 45
+        )
+        if let rawJobs = obj["jobs"] {
+            v3JobsByPC[pc.id] = Self.parseV3Jobs(rawJobs)
+        }
+        return obj["message"] as? String ?? (obj["output"] as? String ?? "OK")
+    }
+
+    func fetchV3JobRuns(pc: PCProfile, jobId: String = "") async throws -> [PCJobRunItem] {
+        let q = jobId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let path = q.isEmpty ? "/jobs/runs" : "/jobs/runs?jobId=\(q)"
+        let obj = try await sendJSON(pc: pc, path: path, timeout: 15)
+        let raw = obj["runs"] as? [[String: Any]] ?? []
+        return raw.map { d in
+            PCJobRunItem(
+                id: d["id"] as? String ?? UUID().uuidString,
+                jobId: d["jobId"] as? String ?? "",
+                startedAt: d["startedAt"] as? String ?? "",
+                finishedAt: d["finishedAt"] as? String,
+                status: d["status"] as? String ?? "done",
+                exitCode: (d["exitCode"] as? NSNumber)?.intValue ?? 0,
+                output: d["output"] as? String ?? ""
+            )
+        }
+    }
+
+    private static func parseV3Jobs(_ any: Any?) -> [PCJobItem] {
+        guard let arr = any as? [[String: Any]] else { return [] }
+        return arr.map { d in
+            PCJobItem(
+                id: d["id"] as? String ?? UUID().uuidString,
+                name: d["name"] as? String ?? "Job",
+                schedule: d["schedule"] as? String ?? "every:60m",
+                kind: d["kind"] as? String ?? "shell",
+                command: d["command"] as? String ?? "",
+                tier: d["tier"] as? String ?? "auto",
+                enabled: d["enabled"] as? Bool ?? true,
+                status: d["status"] as? String ?? "idle",
+                notifyOnFinish: d["notifyOnFinish"] as? Bool ?? true,
+                lastRunAt: d["lastRunAt"] as? String,
+                lastExitCode: (d["lastExitCode"] as? NSNumber)?.intValue,
+                lastOutputPreview: d["lastOutputPreview"] as? String
+            )
+        }
+    }
+
+    // MARK: Notifier Telegram Bot & ntfy di Daemon PC
+
+    @discardableResult
+    func fetchNotifierConfig(for pc: PCProfile) async throws -> PCNotifierConfig {
+        let obj = try await sendJSON(pc: pc, path: "/notifier/config", timeout: 12)
+        let cfg = PCNotifierConfig(
+            telegramEnabled: obj["telegramEnabled"] as? Bool ?? false,
+            telegramBotToken: obj["telegramBotToken"] as? String ?? "",
+            telegramChatId: obj["telegramChatId"] as? String ?? "",
+            ntfyEnabled: obj["ntfyEnabled"] as? Bool ?? false,
+            ntfyServerUrl: obj["ntfyServerUrl"] as? String ?? "https://ntfy.sh",
+            ntfyTopic: obj["ntfyTopic"] as? String ?? "",
+            ntfyToken: obj["ntfyToken"] as? String ?? ""
+        )
+        notifierByPC[pc.id] = cfg
+        return cfg
+    }
+
+    func saveNotifierConfig(pc: PCProfile, config: PCNotifierConfig) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/notifier/config",
+            method: "POST",
+            body: [
+                "telegramEnabled": config.telegramEnabled,
+                "telegramBotToken": config.telegramBotToken,
+                "telegramChatId": config.telegramChatId,
+                "ntfyEnabled": config.ntfyEnabled,
+                "ntfyServerUrl": config.ntfyServerUrl,
+                "ntfyTopic": config.ntfyTopic,
+                "ntfyToken": config.ntfyToken,
+            ],
+            timeout: 15
+        )
+        notifierByPC[pc.id] = config
+        return obj["message"] as? String ?? "Konfigurasi notifikasi tersimpan di PC."
+    }
+
+    func testNotifier(pc: PCProfile) async throws -> String {
+        let obj = try await sendJSON(pc: pc, path: "/notifier/test", method: "POST", body: [:], timeout: 20)
+        return obj["message"] as? String ?? "Notifikasi uji dikirim."
+    }
+
+    // MARK: Ollama Lokal Manager & Proxy
+
+    @discardableResult
+    func refreshOllamaStatus(for pc: PCProfile) async -> PCOllamaStatus? {
+        do {
+            let obj = try await sendJSON(pc: pc, path: "/ollama/status", timeout: 10)
+            let st = PCOllamaStatus(
+                installed: obj["installed"] as? Bool ?? false,
+                running: obj["running"] as? Bool ?? false,
+                endpoint: obj["endpoint"] as? String ?? "http://127.0.0.1:11434",
+                models: obj["models"] as? [String] ?? [],
+                ramTotalMB: (obj["ramTotalMB"] as? NSNumber)?.intValue ?? 0,
+                recommendedModel: obj["recommendedModel"] as? String ?? "gemma4:e4b",
+                pullStatus: obj["pullStatus"] as? String ?? ""
+            )
+            ollamaStatusByPC[pc.id] = st
+            return st
+        } catch {
+            return nil
+        }
+    }
+
+    func pullOllamaModel(pc: PCProfile, model: String) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/ollama/pull",
+            method: "POST",
+            body: ["model": model],
+            timeout: 25
+        )
+        _ = await refreshOllamaStatus(for: pc)
+        return obj["message"] as? String ?? "Proses unduh model dimulai di PC."
+    }
+
+    func makeOllamaProxyProfile(pc: PCProfile, model: String) -> ProviderProfile {
+        ProviderProfile(
+            name: "Ollama (\(pc.name))",
+            kind: .openAI,
+            baseURL: "\(pc.baseHTTPURL)/ollama/v1",
+            model: model.isEmpty ? "gemma4:e4b" : model,
+            allowSecretMode: true
+        )
+    }
+
+    // MARK: Memory Sync & Gmail IMAP/SMTP Proxy via PC Daemon
+
+    func syncMemories(pc: PCProfile, localItems: [MemoryItem]) async throws -> [MemoryItem] {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(localItems)
+        let rawArray = (try JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/memory/sync",
+            method: "POST",
+            body: ["items": rawArray],
+            timeout: 25
+        )
+        if let mergedArr = obj["items"],
+           let mergedData = try? JSONSerialization.data(withJSONObject: mergedArr) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let decoded = try? decoder.decode([MemoryItem].self, from: mergedData) {
+                return decoded
+            }
+        }
+        return localItems
+    }
+
+    func gmailProxyRequest(pc: PCProfile, op: String, params: [String: Any] = [:]) async throws -> String {
+        var body = params
+        body["op"] = op
+        let obj = try await sendJSON(pc: pc, path: "/connectors/gmail", method: "POST", body: body, timeout: 30)
+        if let msg = obj["result"] as? String { return msg }
+        if let msg = obj["message"] as? String { return msg }
+        let d = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted])) ?? Data()
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    // MARK: Backup & Restore ke PC Daemon
+
+    func pushAppBackup(pc: PCProfile, payloadData: Data, encrypted: Bool) async throws -> String {
+        let obj = try await sendJSON(
+            pc: pc,
+            path: "/sync/backup",
+            method: "POST",
+            body: [
+                "encrypted": encrypted,
+                "payloadBase64": payloadData.base64EncodedString(),
+                "appVersion": "3.0",
+            ],
+            timeout: 45
+        )
+        return obj["message"] as? String ?? "Cadangan berhasil disimpan di PC."
+    }
+
+    func pullLatestAppBackup(pc: PCProfile) async throws -> Data {
+        let obj = try await sendJSON(pc: pc, path: "/sync/latest", timeout: 35)
+        guard let b64 = obj["payloadBase64"] as? String,
+              let data = Data(base64Encoded: b64) else {
+            throw NSError(domain: "sync", code: 404,
+                          userInfo: [NSLocalizedDescriptionKey: "Belum ada cadangan bays.Ai yang tersimpan di PC ini."])
+        }
+        return data
+    }
+}

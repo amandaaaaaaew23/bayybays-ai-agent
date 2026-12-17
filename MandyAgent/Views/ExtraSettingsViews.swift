@@ -234,12 +234,16 @@ struct BrowserSettingsView: View {
                     Text("Brave").tag("brave")
                 }
                 Toggle("JavaScript aktif", isOn: $store.settings.advanced.javaScriptEnabled)
+                Toggle("Adblock Native (WKContentRuleList)", isOn: $store.settings.browserAdblockEnabled)
+                Toggle("Web3 Wallet Injector (EIP-1193 & EIP-6963)", isOn: $store.settings.web3Wallet.enabled)
                 Toggle("Mode baca (reader) bawaan", isOn: $store.settings.advanced.readerMode)
                 TextField("User-Agent custom (kosong = bawaan)", text: $store.settings.advanced.webUserAgent)
                     .autocapitalization(.none).autocorrectionDisabled()
                     .font(.caption.monospaced())
-                Button { showBrowser = true } label: {
-                    Label("Buka browser sekarang", systemImage: "globe")
+                Button {
+                    store.openBrowser()
+                } label: {
+                    Label("Buka Browser Rasa Mises Sekarang", systemImage: "globe")
                 }
                 Button(role: .destructive) {
                     clearBrowserData()

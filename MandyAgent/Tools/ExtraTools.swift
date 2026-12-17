@@ -40,13 +40,24 @@ extension LocalTools {
                           userInfo: [NSLocalizedDescriptionKey: "Base URL konektor tidak valid: \(connector.baseURL)"])
         }
 
+        let key = KeychainStore.load(account: connector.keychainAccount)
+        var effectiveRawPath = rawPath
+        if !key.isEmpty {
+            if effectiveRawPath.contains("{token}") {
+                effectiveRawPath = effectiveRawPath.replacingOccurrences(of: "{token}", with: key)
+            } else if connector.servicePreset == "telegram" && !effectiveRawPath.lowercased().hasPrefix("/bot") {
+                let cleanSub = effectiveRawPath.hasPrefix("/") ? String(effectiveRawPath.dropFirst()) : effectiveRawPath
+                effectiveRawPath = "/bot\(key)/\(cleanSub)"
+            }
+        }
+
         let relativePath: String
-        if rawPath.isEmpty {
+        if effectiveRawPath.isEmpty {
             relativePath = ""
-        } else if rawPath == "/" {
+        } else if effectiveRawPath == "/" {
             relativePath = "/"
         } else {
-            relativePath = rawPath.hasPrefix("/") ? rawPath : "/" + rawPath
+            relativePath = effectiveRawPath.hasPrefix("/") ? effectiveRawPath : "/" + effectiveRawPath
         }
         let full = base + relativePath
         guard let resolvedURL = URL(string: full)?.standardized,
@@ -63,7 +74,6 @@ extension LocalTools {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
 
-        let key = KeychainStore.load(account: connector.keychainAccount)
         if !key.isEmpty {
             switch connector.auth {
             case .bearer:
