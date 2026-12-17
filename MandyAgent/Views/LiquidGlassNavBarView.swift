@@ -212,7 +212,7 @@ struct LiquidGlassNavBar: View {
         )
         .padding(.horizontal, CGFloat(config.horizontalMargin))
         .padding(.top, 4)
-        .padding(.bottom, CGFloat(config.bottomPadding))
+        .padding(.bottom, min(CGFloat(config.bottomPadding), 2))
     }
 
     @ViewBuilder

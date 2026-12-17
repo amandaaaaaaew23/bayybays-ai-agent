@@ -43,7 +43,7 @@ struct NavBarConfig: Codable, Equatable {
     var blurStyle: String = "ultraThin"       // none | ultraThin | thin | regular | thick
     var showEdgeHighlight: Bool = true        // Bias tepi kaca specular
     var cornerRadius: Double = 26             // 10 ... 36 pt
-    var bottomPadding: Double = 8             // 0 ... 28 pt
+    var bottomPadding: Double = 2             // 0 ... 28 pt
     var horizontalMargin: Double = 36         // 12 ... 76 pt
     var indicatorAnimation: String = "spring" // spring | snappy | fade | none
     var hapticsEnabled: Bool = true
@@ -120,7 +120,7 @@ struct NavBarConfig: Codable, Equatable {
             blurStyle = "ultraThin"
             showEdgeHighlight = true
             cornerRadius = 26
-            bottomPadding = 8
+            bottomPadding = 2
             horizontalMargin = 36
             indicatorAnimation = "spring"
             hapticsEnabled = true
@@ -136,7 +136,7 @@ struct NavBarConfig: Codable, Equatable {
             blurStyle = "none"
             showEdgeHighlight = false
             cornerRadius = 24
-            bottomPadding = 8
+            bottomPadding = 2
             horizontalMargin = 22
             indicatorAnimation = "snappy"
             hapticsEnabled = true
@@ -152,7 +152,7 @@ struct NavBarConfig: Codable, Equatable {
             blurStyle = "ultraThin"
             showEdgeHighlight = true
             cornerRadius = 23
-            bottomPadding = 6
+            bottomPadding = 2
             horizontalMargin = 52
             indicatorAnimation = "spring"
             hapticsEnabled = true
@@ -168,7 +168,7 @@ struct NavBarConfig: Codable, Equatable {
             blurStyle = "thin"
             showEdgeHighlight = true
             cornerRadius = 22
-            bottomPadding = 10
+            bottomPadding = 2
             horizontalMargin = 48
             indicatorAnimation = "spring"
             hapticsEnabled = true

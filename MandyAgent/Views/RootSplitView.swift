@@ -19,7 +19,7 @@ struct RootSplitView: View {
 
     private var reservedBottomBarInset: CGFloat {
         guard !shouldHideNavBarForKeyboard else { return 0 }
-        return CGFloat(store.settings.navBar.height + store.settings.navBar.bottomPadding) + 12
+        return CGFloat(store.settings.navBar.height + min(store.settings.navBar.bottomPadding, 2)) + 12
     }
 
     private var isAnyPCOnline: Bool {
