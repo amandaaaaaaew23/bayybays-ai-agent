@@ -1331,7 +1331,7 @@ enum BrowserDOMEngine {
     """#
 
     /// Bungkus output halaman web eksternal dengan pagar anti-prompt-injection yang konsisten.
-    static func wrapUntrustedPageOutput(tab: BrowserTabController, tabPositionLabel: String, body: String, maxChars: Int = 9000) -> String {
+    @MainActor static func wrapUntrustedPageOutput(tab: BrowserTabController, tabPositionLabel: String, body: String, maxChars: Int = 9000) -> String {
         let clipped = String(body.prefix(maxChars))
         return """
         <untrusted_page_content tab="\(tabPositionLabel)" url="\(tab.urlString)" title="\(tab.title)">

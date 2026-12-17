@@ -83,9 +83,9 @@ extension AppStore {
                 s.activeProfileID = prof.id; s.modelMode = "custom"
                 return commit("Model aktif: \(prof.name)/\(prof.model).")
             }
-            if let cand = s.freeModels.first(where: { $0.displayName.lowercased().contains(v) || $0.modelID.lowercased().contains(v) }) {
+            if let cand = s.freeModels.first(where: { $0.providerName.lowercased().contains(v) || $0.model.lowercased().contains(v) }) {
                 s.modelMode = "free"; s.pinnedFreeModelID = cand.id
-                return commit("Model gratis dipin: \(cand.displayName).")
+                return commit("Model gratis dipin: \(cand.providerName).")
             }
             return ("Model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
         case "set_persona":
