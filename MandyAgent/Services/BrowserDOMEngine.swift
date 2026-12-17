@@ -406,6 +406,84 @@ enum BrowserDOMEngine {
           return line;
         }
 
+
+        function cleanBlockText(el, maxLen) {
+          let t = String((el && (el.innerText || el.textContent)) || '');
+          t = t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+          // Buang label UI tombol umum di ekor blok pesan
+          t = t.replace(/\n(Salin|Copy|Bagikan|Share|Suka|Tidak suka|Like|Dislike|Coba lagi|Retry|Dengarkan|Listen)\s*$/gi, '').trim();
+          if (maxLen && t.length > maxLen) t = t.slice(0, maxLen - 1) + '…';
+          return t;
+        }
+
+        function inferChatRole(el) {
+          const attr = String(el.getAttribute('data-message-author-role') || el.getAttribute('data-author') || '').toLowerCase();
+          if (attr) return attr;
+          const tag = el.tagName.toLowerCase();
+          const cls = String(el.className || '').toLowerCase();
+          if (tag === 'user-query' || cls.includes('user-query') || cls.includes('user-message') || cls.includes('human')) return 'user';
+          if (tag === 'model-response' || cls.includes('model-response') || cls.includes('assistant') || cls.includes('markdown')) return 'assistant';
+          return 'message';
+        }
+
+        function extractChatMessages(root) {
+          const selectors = [
+            '[data-message-author-role]', 'message-content', 'model-response', 'user-query',
+            '.model-response-text', '[class*="message-content" i]', '[class*="chat-message" i]',
+            '[class*="response-content" i]', '[data-testid*="conversation-turn" i]',
+            '[class*="markdown" i]'
+          ].join(',');
+          let els = [];
+          try { els = Array.from(root.querySelectorAll(selectors)).filter(isElementVisible); } catch (_) { els = []; }
+          // Buang elemen yang termuat di elemen pesan lain (hindari duplikat induk-anak)
+          els = els.filter(el => !els.some(other => other !== el && other.contains(el)));
+          const items = [];
+          const seen = new Set();
+          for (const el of els) {
+            const text = cleanBlockText(el, 2200);
+            if (!text || text.length < 2) continue;
+            const key = text.slice(0, 120).toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({ role: inferChatRole(el), text: text });
+          }
+          if (!items.length) return '';
+          const last = items.slice(-8);
+          // Anggaran total ~6500 char, prioritaskan pesan terakhir
+          let budget = 6500;
+          const kept = [];
+          for (let i = last.length - 1; i >= 0; i--) {
+            const item = last[i];
+            const take = Math.min(item.text.length, Math.max(400, budget));
+            kept.unshift({ role: item.role, text: item.text.slice(0, take) });
+            budget -= take;
+            if (budget <= 0) break;
+          }
+          return kept.map((m, i) => '[PESAN ' + (i + 1) + ' | ' + m.role + ']\n' + m.text).join('\n\n');
+        }
+
+        function extractMainContentText(root) {
+          const chat = extractChatMessages(root);
+          if (chat) return 'CHAT_MESSAGES (urutan percakapan, terakhir paling bawah):\n' + chat;
+          const source = root.querySelector('article') || root.querySelector('main') ||
+                         root.querySelector('[role="main"]') || root;
+          const clone = source.cloneNode(true);
+          clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, header, form, button, [aria-hidden="true"]').forEach(n => n.remove());
+          let text = String(clone.innerText || clone.textContent || '');
+          const lines = [];
+          const seen = new Set();
+          for (const raw of text.split('\n')) {
+            const line = raw.replace(/\s+/g, ' ').trim();
+            if (line.length < 3) continue;
+            const key = line.slice(0, 100).toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            lines.push(line);
+          }
+          text = lines.join('\n').slice(0, 5500);
+          return text ? ('MAIN_CONTENT:\n' + text) : '';
+        }
+
         function extractStructuredContentSummary(root) {
           const lines = [];
 
@@ -506,10 +584,7 @@ enum BrowserDOMEngine {
           }
 
           if (mode === 'read' || mode === 'text') {
-            const cloneSource = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]') || root;
-            const clone = cloneSource.cloneNode(true);
-            clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"]').forEach(n => n.remove());
-            const cleanBody = String(clone.innerText || '').replace(/\n{3,}/g, '\n\n').trim().slice(0, Number(options.maxChars || 6500));
+            const cleanBody = extractMainContentText(root).slice(0, Number(options.maxChars || 9000));
             state.rev += 1;
             const blocker = detectBlockers();
             const header = [
@@ -630,6 +705,7 @@ enum BrowserDOMEngine {
 
           const truncatedCount = Math.max(0, totalInteractive - selected.length);
           const summaryBlock = extractStructuredContentSummary(root);
+          const mainContentBlock = extractMainContentText(root);
 
           const out = [
             'PAGE:',
@@ -639,6 +715,8 @@ enum BrowserDOMEngine {
             '  scroll: ' + pct + '% (y=' + sy + ', viewport=' + vw + 'x' + vh + ', doc=' + docH + ', at_bottom: ' + atBottom + ')',
             '  blockers: ' + blocker,
             '  cookie_banner: ' + cookieInfo.summary,
+            '',
+            mainContentBlock,
             '',
             'INTERACTIVE (showing ' + selected.length + ' of ' + totalInteractive + ', viewport first):',
             interactiveLines.length ? interactiveLines.join('\n') : '  (tidak ada elemen interaktif terlihat)',
@@ -1461,7 +1539,7 @@ extension BrowserSessionStore {
         case "browser_read_dom", "browser_snapshot":
             let mode = (args["mode"] as? String ?? "interactive").lowercased()
             let scopeRef = (args["scope_ref"] as? String) ?? (args["selector"] as? String) ?? ""
-            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 8000), 600), 14_000)
+            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 12000), 600), 16_000)
             currentAgentActionLabel = "Membaca snapshot halaman (\(mode))…"
             await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 4000, settleQuietMs: 220)
             let (out, isErr) = await captureStructuredDOMSnapshot(on: tab, mode: mode, scopeRef: scopeRef, maxChars: maxChars)
@@ -1534,7 +1612,7 @@ extension BrowserSessionStore {
             let waited = Int(Date().timeIntervalSince(waitStart))
             await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 3000, settleQuietMs: 250)
             _ = await tab.captureSnapshot(width: 320)
-            let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 8000)
+            let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 12000)
             recordAgentLog(tool: name, summary: "Wait \(waited)s: \(reason)", succeeded: matched && !snapErr)
             let header = "ACTION_RESULT:\n  tool: browser_wait\n  ok: \(matched)\n  waited_seconds: \(waited)\n  reason: \(reason)\n\n"
             return (header + snapText, snapErr)
