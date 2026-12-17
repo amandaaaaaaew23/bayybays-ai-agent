@@ -126,6 +126,15 @@ struct MandyAgentApp: App {
                     .environment(store)
                     .environment(speech)
             }
+            .sheet(isPresented: Binding(
+                get: { store.showChatModeSheet },
+                set: { store.showChatModeSheet = $0 }
+            )) {
+                ChatModeOptionsSheet()
+                    .environment(store)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .sheet(item: Binding(
                 get: { store.mcpServer.pendingApproval },
                 set: { if $0 == nil { store.mcpServer.resolvePendingApproval(false) } }

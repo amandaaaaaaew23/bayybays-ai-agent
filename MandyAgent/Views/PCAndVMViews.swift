@@ -6,6 +6,7 @@ import UIKit
 
 struct PCDaemonSetupGuideCard: View {
     let accentColor: Color
+    var buttonTint: Color? = nil
     var onAddPC: () -> Void
     @State private var copied = false
 
@@ -61,7 +62,7 @@ struct PCDaemonSetupGuideCard: View {
                     .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .tint(accentColor)
+            .tint(buttonTint ?? accentColor)
         }
         .padding(14)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
@@ -93,7 +94,7 @@ struct PCDashboardView: View {
             List {
                 if store.settings.pcProfiles.isEmpty {
                     Section {
-                        PCDaemonSetupGuideCard(accentColor: store.accentColor) {
+                        PCDaemonSetupGuideCard(accentColor: store.accentColor, buttonTint: store.prominentTint) {
                             showAddPC = true
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
@@ -251,6 +252,7 @@ struct PCDashboardView: View {
                 }
             }
             .navigationTitle("PC Saya")
+            .baysScrollBottomInset()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showAddPC = true } label: {
@@ -303,6 +305,7 @@ struct PCDashboardView: View {
                 Text(quickExecCmd)
             }
         }
+        .tint(store.prominentTint)
     }
 
     private func metricBar(_ title: String, percent: Double, detail: String) -> some View {
@@ -937,7 +940,7 @@ struct VMOrchestratorView: View {
                     } header: { Text("Sandbox Sekali Pakai (Buat -> Exec -> Hapus Otomatis)") }
                 } else {
                     Section {
-                        PCDaemonSetupGuideCard(accentColor: store.accentColor) {
+                        PCDaemonSetupGuideCard(accentColor: store.accentColor, buttonTint: store.prominentTint) {
                             showAddPC = true
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
@@ -946,6 +949,7 @@ struct VMOrchestratorView: View {
                 }
             }
             .navigationTitle("VM & Container")
+            .baysScrollBottomInset()
             .toolbar {
                 if let pc = activePC {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -986,6 +990,7 @@ struct VMOrchestratorView: View {
                 }
             }
         }
+        .tint(store.prominentTint)
     }
 
     private func vmAct(_ vm: VMInstanceInfo, _ action: String) {

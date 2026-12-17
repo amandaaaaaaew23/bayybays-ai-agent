@@ -295,6 +295,7 @@ struct SettingsView: View {
             }
             .searchable(text: $searchQuery, prompt: "Cari menu, Nav Bar, Browser, API…")
             .navigationTitle("Atur")
+            .baysScrollBottomInset()
             .toolbar {
                 if !isEmbeddedInTab {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -303,6 +304,7 @@ struct SettingsView: View {
                 }
             }
         }
+        .tint(store.prominentTint)
     }
 
     private func quickHubTile(_ title: String, subtitle: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -331,7 +333,7 @@ struct SettingsView: View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .frame(width: 30, height: 30)
-                .background(store.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 .foregroundStyle(store.accentColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -373,7 +375,7 @@ struct ProviderSettingsView: View {
                     }
                     .swipeActions {
                         Button("Pakai") { store.settings.activeProfileID = profile.id }
-                            .tint(store.accentColor)
+                            .tint(store.prominentTint)
                         if store.settings.profiles.count > 1 {
                             Button(role: .destructive) { delete(profile) } label: { Text("Hapus") }
                         }
@@ -563,7 +565,7 @@ struct PersonaSettingsView: View {
                     }
                     .swipeActions {
                         Button("Pakai") { store.selectPersona(persona.id) }
-                            .tint(store.accentColor)
+                            .tint(store.prominentTint)
                         if store.settings.personas.count > 1 {
                             Button(role: .destructive) {
                                 store.settings.personas.removeAll { $0.id == persona.id }
@@ -903,7 +905,7 @@ struct MemorySettingsView: View {
 
 struct AppearanceSettingsView: View {
     @Environment(AppStore.self) private var store
-    private let accents = ["violet", "blue", "green", "orange", "pink", "teal", "red"]
+    private let accents = ["white", "blue", "green", "orange", "teal", "pink", "red", "violet"]
 
     var body: some View {
         @Bindable var store = store
@@ -926,29 +928,48 @@ struct AppearanceSettingsView: View {
                     Label("Studio Tema, Warna Hex & Wallpaper", systemImage: "paintpalette")
                 }
             }
-            Section("Mode Tema") {
+            Section("Mode Tema & Warna Aksen") {
                 Picker("Mode", selection: $store.settings.appearance) {
                     Text("Ikuti sistem").tag("system")
                     Text("Terang").tag("light")
                     Text("Gelap").tag("dark")
                 }
                 .pickerStyle(.segmented)
-                HStack(spacing: 14) {
-                    ForEach(accents, id: \.self) { name in
-                        Button { store.settings.accentName = name; store.haptic() } label: {
-                            Circle()
-                                .fill(color(for: name))
-                                .frame(width: 34, height: 34)
-                                .overlay {
-                                    if store.settings.accentName == name {
-                                        Image(systemName: "checkmark").foregroundStyle(.white).font(.caption.bold())
-                                    }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(accents, id: \.self) { name in
+                            let isSelected = (store.settings.accentName == name)
+                            Button {
+                                store.settings.accentName = name
+                                if name != "custom" {
+                                    store.settings.theme.useCustomColors = false
                                 }
+                                store.haptic()
+                            } label: {
+                                Circle()
+                                    .fill(color(for: name))
+                                    .frame(width: 34, height: 34)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(Color.primary.opacity(name == "white" ? 0.30 : 0.12),
+                                                    lineWidth: isSelected ? 1.8 : 0.9)
+                                    )
+                                    .overlay {
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(name == "white" ? Color.black : Color.white)
+                                                .font(.caption.bold())
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Aksen \(name)")
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 2)
                 }
-                .padding(.vertical, 4)
             }
             Section("Chat") {
                 VStack(alignment: .leading) {
@@ -967,11 +988,13 @@ struct AppearanceSettingsView: View {
             }
         }
         .navigationTitle("Tampilan")
+        .baysScrollBottomInset()
     }
 
     private func color(for name: String) -> Color {
         switch name {
-        case "blue": return .blue
+        case "white": return .white
+        case "blue": return ColorHex.color("#0A84FF")
         case "green": return .green
         case "orange": return .orange
         case "pink": return .pink

@@ -39,6 +39,41 @@ final class KeyboardStateObserver {
     }
 }
 
+// MARK: - Safe Area Inset Nav Bar Global (Menembus NavigationSplitView & NavigationStack)
+
+private struct BaysBottomBarInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var baysBottomBarInset: CGFloat {
+        get { self[BaysBottomBarInsetKey.self] }
+        set { self[BaysBottomBarInsetKey.self] = newValue }
+    }
+}
+
+private struct BaysScrollBottomInsetModifier: ViewModifier {
+    @Environment(\.baysBottomBarInset) private var bottomBarInset
+    let extra: CGFloat
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if bottomBarInset + extra > 0 {
+                Color.clear
+                    .frame(height: bottomBarInset + extra)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+extension View {
+    /// Beri ruang bawah pada List/Form/ScrollView agar item terakhir tidak tertutup kapsul Nav Bar.
+    func baysScrollBottomInset(_ extra: CGFloat = 0) -> some View {
+        modifier(BaysScrollBottomInsetModifier(extra: extra))
+    }
+}
+
 // MARK: - 2. Kapsul Nav Bar Bawah iOS 27++ Liquid Glass (4 Tab Custom Penuh)
 
 struct LiquidGlassNavBar: View {
@@ -121,7 +156,7 @@ struct LiquidGlassNavBar: View {
 
                                 if tab == .chat && isGeneratingChat {
                                     Circle()
-                                        .fill(isSelected ? Color.white : activeColor)
+                                        .fill(isSelected ? activeForeground : activeColor)
                                         .frame(width: 5.5, height: 5.5)
                                         .offset(x: 4, y: -2)
                                 } else if tab == .pc && isPCOnline {
@@ -246,12 +281,13 @@ struct NavBarSettingsView: View {
     @State private var previewTab: AppTabKind = .chat
 
     private let quickActiveColors: [(String, String)] = [
+        ("Putih", "#FFFFFF"),
         ("Muse Blue", "#0A84FF"),
         ("Royal", "#2563EB"),
-        ("Violet", "#8B5CF6"),
         ("Cyan", "#06B6D4"),
         ("Emerald", "#10B981"),
         ("Orange", "#F97316"),
+        ("Violet", "#8B5CF6"),
     ]
 
     var body: some View {
@@ -276,8 +312,8 @@ struct NavBarSettingsView: View {
                     ZStack(alignment: .bottom) {
                         LinearGradient(
                             colors: [
-                                ColorHex.color(cfg.activeColorHex).opacity(0.22),
-                                Color.purple.opacity(0.14),
+                                ColorHex.color(cfg.activeColorHex).opacity(0.20),
+                                Color.white.opacity(0.06),
                                 Color(uiColor: .secondarySystemGroupedBackground),
                             ],
                             startPoint: .topLeading,
@@ -501,6 +537,7 @@ struct NavBarSettingsView: View {
         }
         .navigationTitle("Nav Bar Liquid Glass")
         .navigationBarTitleDisplayMode(.inline)
+        .baysScrollBottomInset()
     }
 }
 
@@ -647,6 +684,7 @@ private struct NativeSelectableTextView: UIViewRepresentable {
 struct ToastOverlayView: View {
     let notice: ToastNotice
     let accentColor: Color
+    var accentForeground: Color = .white
     var onUndo: () -> Void
     var onDismiss: () -> Void
 
@@ -665,7 +703,7 @@ struct ToastOverlayView: View {
                 Button(action: onUndo) {
                     Text("Urungkan")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(accentForeground)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(accentColor, in: Capsule())

@@ -1758,6 +1758,9 @@ final class BrowserSessionStore {
             }
             await tab.waitForFinishLoading(timeoutMs: waitMs)
             try? await Task.sleep(nanoseconds: 250_000_000)
+            if tab.snapshotImage == nil {
+                _ = await tab.captureSnapshot(width: 320)
+            }
             let summary = await readInteractiveDOMSummary(on: tab, mode: "interactive", selector: "", maxChars: 4500)
             recordAgentLog(tool: name, summary: "Buka \(tab.urlString)", succeeded: tab.errorMessage == nil)
             return ("Tab: \(tab.id.uuidString)\nJudul: \(tab.title)\nURL: \(tab.urlString)\n\n\(summary)", tab.errorMessage != nil)

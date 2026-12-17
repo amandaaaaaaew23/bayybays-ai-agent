@@ -120,6 +120,7 @@ struct SystemHealthView: View {
             }
         }
         .navigationTitle("Health Dashboard")
+        .baysScrollBottomInset()
     }
 
     private func probeAllFreeModels() async {
@@ -282,6 +283,7 @@ struct MemoryView: View {
             }
             .searchable(text: $searchText, prompt: "Cari fakta, orang, proyek, preferensi…")
             .navigationTitle("Memori Sejati")
+            .baysScrollBottomInset()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !isEmbeddedInTab {
@@ -311,7 +313,7 @@ struct MemoryView: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(active ? .white : .primary)
+                .foregroundStyle(active ? store.accentForegroundColor : .primary)
                 .padding(.horizontal, 11).padding(.vertical, 7)
                 .background(active ? store.accentColor : Color.primary.opacity(0.07), in: Capsule())
         }

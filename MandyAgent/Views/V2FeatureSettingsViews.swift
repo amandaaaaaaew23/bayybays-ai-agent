@@ -38,17 +38,45 @@ struct ModelSelectorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    NavigationLink {
-                        SystemHealthView()
-                    } label: {
-                        Label("Health", systemImage: "waveform.path.ecg")
-                            .font(.caption.weight(.semibold))
+                    HStack(spacing: 10) {
+                        Button {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 280_000_000)
+                                store.showVoiceCallSheet = true
+                            }
+                        } label: {
+                            Image(systemName: "phone.fill")
+                                .font(.subheadline)
+                        }
+                        .accessibilityLabel("Panggilan Suara 2-Arah")
+
+                        Button {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 280_000_000)
+                                store.showChatModeSheet = true
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.subheadline)
+                        }
+                        .accessibilityLabel("Mode, Persona & Skills Chat")
+
+                        NavigationLink {
+                            SystemHealthView()
+                        } label: {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.subheadline)
+                        }
+                        .accessibilityLabel("Health Dashboard")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Selesai") { dismiss() }.fontWeight(.semibold)
                 }
             }
+            .tint(store.prominentTint)
             .sheet(isPresented: Binding(
                 get: { editingProfileID != nil },
                 set: { if !$0 { editingProfileID = nil } }
@@ -409,6 +437,8 @@ struct ThemeStudioView: View {
                                 store.settings.theme = preset.theme
                                 if preset.theme.useCustomColors {
                                     store.settings.accentName = "custom"
+                                } else {
+                                    store.settings.accentName = "white"
                                 }
                                 store.haptic()
                             } label: {
@@ -416,6 +446,9 @@ struct ThemeStudioView: View {
                                     Circle()
                                         .fill(ColorHex.color(preset.theme.accentHex))
                                         .frame(width: 28, height: 28)
+                                        .overlay(
+                                            Circle().stroke(Color.primary.opacity(0.22), lineWidth: 1)
+                                        )
                                     Text(preset.name)
                                         .font(.caption2.weight(.semibold))
                                         .lineLimit(1)
@@ -618,10 +651,6 @@ struct ThemeStudioView: View {
                     }
                     Slider(value: $store.settings.theme.composerCornerRadius, in: 6...30, step: 2)
                 }
-                Picker("Posisi Bar Kontrol Cepat Chat", selection: $store.settings.theme.toolbarPosition) {
-                    Text("Di Atas Thread").tag("top")
-                    Text("Di Atas Composer").tag("bottom")
-                }
                 TextField("Nama Tampil Persona Custom (opsional)", text: $store.settings.theme.customPersonaName)
                 TextField("Emoji Avatar Custom (opsional)", text: $store.settings.theme.customAvatarEmoji)
                 PhotosPicker(selection: $avatarPickerItem, matching: .images) {
@@ -672,6 +701,7 @@ struct ThemeStudioView: View {
             }
         }
         .navigationTitle("Studio Tema & UI")
+        .baysScrollBottomInset()
         .onChange(of: wallpaperPickerItem) { _, item in
             Task { await savePickedMedia(item: item, targetName: "theme_wallpaper.jpg", isWallpaper: true) }
         }
@@ -733,7 +763,9 @@ struct ThemeStudioView: View {
                         .foregroundStyle(userTextCol)
                         .padding(.horizontal, 14).padding(.vertical, 9)
                         .background(
-                            theme.useCustomColors ? ColorHex.color(theme.userBubbleHex) : store.accentColor.opacity(0.18),
+                            theme.useCustomColors
+                                ? ColorHex.color(theme.userBubbleHex)
+                                : Color(uiColor: .secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: theme.bubbleCornerRadius, style: .continuous)
                         )
                 }
@@ -864,6 +896,7 @@ struct SkillsSettingsView: View {
             }
         }
         .navigationTitle("Skills Agent")
+        .baysScrollBottomInset()
         .sheet(item: $exportFile) { f in ShareSheet(items: [f.url]) }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { res in
             guard case .success(let url) = res else { return }
@@ -1019,6 +1052,7 @@ struct JSToolsSettingsView: View {
             }
         }
         .navigationTitle("Custom JS Tools")
+        .baysScrollBottomInset()
         .sheet(item: $exportFile) { f in ShareSheet(items: [f.url]) }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { res in
             guard case .success(let url) = res else { return }
@@ -1365,6 +1399,7 @@ struct MCPServerSettingsView: View {
             }
         }
         .navigationTitle("MCP Server iPhone")
+        .baysScrollBottomInset()
     }
 }
 
@@ -1504,6 +1539,7 @@ struct AutomationSettingsView: View {
             }
         }
         .navigationTitle("Automation")
+        .baysScrollBottomInset()
     }
 }
 

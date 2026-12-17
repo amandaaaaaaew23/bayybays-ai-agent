@@ -195,10 +195,10 @@ enum AvatarExpression: String, Codable, CaseIterable, Identifiable {
 }
 
 struct AvatarConfig: Codable, Equatable {
-    var primaryColorHex: String = "#8B5CF6"
-    var secondaryColorHex: String = "#06B6D4"
+    var primaryColorHex: String = "#0A84FF"
+    var secondaryColorHex: String = "#38BDF8"
     var size: Double = 210
-    var showInChatHeader: Bool = true
+    var showInChatHeader: Bool = false
     var faceStyle: String = "orb" // orb | visor | minimal
 
     init() {}

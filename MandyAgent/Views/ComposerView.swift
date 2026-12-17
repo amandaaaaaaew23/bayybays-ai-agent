@@ -7,6 +7,7 @@ struct ComposerView: View {
     @Environment(AppStore.self) private var store
     @Environment(SpeechService.self) private var speech
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.baysBottomBarInset) private var bottomBarInset
     @ScaledMetric(relativeTo: .body) private var dynamicScale: CGFloat = 1.0
 
     @State private var text = ""
@@ -35,9 +36,12 @@ struct ComposerView: View {
     }
 
     var body: some View {
-        let isDocked = (theme.composerStyle == "docked")
+        let isDocked = (theme.composerStyle == "docked") && (bottomBarInset == 0)
         let radius = CGFloat(theme.composerCornerRadius)
         let scaledFontSize = min(max(theme.fontSize * Double(min(max(dynamicScale, 0.85), 1.35)), 13), 26)
+        let currentChat = store.activeChat
+        let activeSkillsList = store.activeSkills(for: currentChat)
+        let hasActiveModeBadges = (currentChat.privacyLevel != .publicMode) || currentChat.teamModeEnabled || !activeSkillsList.isEmpty
 
         VStack(alignment: .leading, spacing: 6) {
             if !attachments.isEmpty {
@@ -52,14 +56,29 @@ struct ComposerView: View {
                 }
             }
 
+            if hasActiveModeBadges {
+                HStack(spacing: 6) {
+                    if currentChat.privacyLevel != .publicMode {
+                        compactModeBadge(
+                            title: currentChat.privacyLevel.shortBadge,
+                            icon: currentChat.privacyLevel.icon,
+                            tint: currentChat.privacyLevel == .secret ? .red : .primary
+                        )
+                    }
+                    if currentChat.teamModeEnabled {
+                        compactModeBadge(title: "Tim Agent", icon: "person.3.fill", tint: .primary)
+                    }
+                    if !activeSkillsList.isEmpty {
+                        compactModeBadge(title: "\(activeSkillsList.count) Skill", icon: "sparkles", tint: .primary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+            }
+
             HStack(alignment: .bottom, spacing: 4) {
                 Menu {
-                    Button {
-                        store.openBrowser()
-                    } label: {
-                        Label("Buka Browser Mises", systemImage: "globe")
-                    }
-                    Divider()
                     Button {
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
                             showCameraPicker = true
@@ -78,21 +97,46 @@ struct ComposerView: View {
                     Button {
                         Task { await pasteFromClipboard() }
                     } label: {
-                        Label("Tempel Clipboard (Teks/Gambar)", systemImage: "doc.on.clipboard")
+                        Label("Tempel Clipboard", systemImage: "doc.on.clipboard")
                     }
+
                     Divider()
+
+                    Button {
+                        store.showChatModeSheet = true
+                    } label: {
+                        Label("Mode, Persona & Skills…", systemImage: "slider.horizontal.3")
+                    }
                     Button {
                         store.showVoiceCallSheet = true
                     } label: {
                         Label("Panggilan Suara 2-Arah", systemImage: "phone.fill")
                     }
                     Button {
-                        store.toggleCurrentChatTeamMode()
+                        store.openBrowser()
                     } label: {
-                        Label(store.currentChatTeamMode ? "Matikan Mode Tim Agent" : "Aktifkan Mode Tim Agent",
-                              systemImage: "person.3.fill")
+                        Label("Buka Browser", systemImage: "globe")
                     }
-                    Menu("Privasi Chat: \(store.currentChatPrivacy.shortBadge)") {
+                    Button {
+                        store.showMemorySheet = true
+                    } label: {
+                        Label("Memori (\(store.memoriesV3.count))", systemImage: "brain.head.profile")
+                    }
+
+                    Divider()
+
+                    Menu("Persona: \(store.displayPersonaName(for: currentChat))") {
+                        ForEach(store.settings.personas) { p in
+                            Button {
+                                store.selectPersona(p.id)
+                            } label: {
+                                Label("\(p.emoji) \(p.name)",
+                                      systemImage: p.id == store.persona(for: currentChat).id ? "checkmark" : "person")
+                            }
+                        }
+                    }
+
+                    Menu("Privasi: \(store.currentChatPrivacy.shortBadge)") {
                         ForEach(PrivacyLevel.allCases) { lvl in
                             Button {
                                 store.setCurrentChatPrivacy(lvl)
@@ -101,15 +145,33 @@ struct ComposerView: View {
                             }
                         }
                     }
+
+                    Button {
+                        store.toggleCurrentChatTeamMode()
+                    } label: {
+                        Label(store.currentChatTeamMode ? "Matikan Tim Agent" : "Aktifkan Tim Agent",
+                              systemImage: store.currentChatTeamMode ? "checkmark.circle.fill" : "person.3")
+                    }
+
+                    Menu(activeSkillsList.isEmpty ? "Skills" : "Skills (\(activeSkillsList.count) aktif)") {
+                        ForEach(store.settings.skills) { sk in
+                            let on = activeSkillsList.contains(where: { $0.id == sk.id })
+                            Button {
+                                store.toggleSkillForCurrentChat(sk.id)
+                            } label: {
+                                Label("\(sk.emoji) \(sk.name)", systemImage: on ? "checkmark" : "circle")
+                            }
+                        }
+                    }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 26))
                         .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.75))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Tambah lampiran atau buka menu cepat")
+                .accessibilityLabel("Tambah lampiran atau atur mode chat")
 
                 TextField(speech.isRecording ? "Mendengarkan…" : "Tanya \(store.displayPersonaName())…",
                           text: $text, axis: .vertical)
@@ -162,11 +224,11 @@ struct ComposerView: View {
                                 .foregroundStyle(.white)
                         case .send:
                             Circle()
-                                .fill(ColorHex.color(store.settings.navBar.activeColorHex))
+                                .fill(store.accentColor)
                                 .frame(width: 34, height: 34)
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(store.accentForegroundColor)
                         case .mic(let recording):
                             Circle()
                                 .fill(recording ? Color.red : Color.primary.opacity(0.08))
@@ -215,7 +277,7 @@ struct ComposerView: View {
         .frame(maxWidth: 760)
         .padding(.horizontal, isDocked ? 0 : 12)
         .padding(.top, 4)
-        .padding(.bottom, isDocked ? 0 : 6)
+        .padding(.bottom, isDocked ? 0 : 4)
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, matching: .images)
         .onChange(of: photoItems) { _, items in
             Task { await loadPhotos(items) }
@@ -272,6 +334,21 @@ struct ComposerView: View {
         case .send: return "Kirim pesan"
         case .mic(let rec): return rec ? "Hentikan dikte suara" : "Mulai dikte suara"
         }
+    }
+
+    private func compactModeBadge(title: String, icon: String, tint: Color) -> some View {
+        Button {
+            store.showChatModeSheet = true
+            store.hapticSelection()
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func toggleDictation() {

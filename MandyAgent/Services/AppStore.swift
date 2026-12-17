@@ -42,6 +42,7 @@ final class AppStore {
     var showMarketplaceSheet = false
     var showEvaluationSheet = false
     var showBrowserSheet = false
+    var showChatModeSheet = false
     var pendingSecretWarningText: String?
     var pendingSecretWarningAttachments: [Attachment] = []
     var detectedSecretsInDraft: [String] = []
@@ -142,6 +143,28 @@ final class AppStore {
             }
             loadedSettings.migratedMemoriesV3 = true
             PersistenceStore.saveMemoriesV3(loadedMems)
+            PersistenceStore.saveSettings(loadedSettings)
+        }
+
+        // Migrasi aksen ungu lama -> aksen putih bersih ala Muse
+        if !loadedSettings.migratedWhiteAccentV3 {
+            let oldPurpleAccents: Set<String> = ["violet", "purple"]
+            if oldPurpleAccents.contains(loadedSettings.accentName.lowercased()) {
+                loadedSettings.accentName = "white"
+            }
+            let oldPurpleHexes: Set<String> = ["#8B5CF6", "#A855F7", "#6D28D9", "#7C3AED"]
+            if oldPurpleHexes.contains(loadedSettings.theme.accentHex.uppercased()) {
+                loadedSettings.theme.accentHex = "#FFFFFF"
+            }
+            if loadedSettings.theme.userBubbleHex.uppercased() == "#6D28D9" ||
+               loadedSettings.theme.userBubbleHex.uppercased() == "#581C87" {
+                loadedSettings.theme.userBubbleHex = "#262932"
+            }
+            if oldPurpleHexes.contains(loadedSettings.avatarConfig.primaryColorHex.uppercased()) {
+                loadedSettings.avatarConfig.primaryColorHex = "#0A84FF"
+            }
+            loadedSettings.avatarConfig.showInChatHeader = false
+            loadedSettings.migratedWhiteAccentV3 = true
             PersistenceStore.saveSettings(loadedSettings)
         }
 
@@ -331,8 +354,21 @@ final class AppStore {
     }
 
     func deleteMessage(chatID: UUID, messageID: UUID) {
+        deleteMessages(chatID: chatID, messageIDs: [messageID])
+    }
+
+    func deleteMessages(chatID: UUID, messageIDs: Set<UUID>) {
+        guard !messageIDs.isEmpty else { return }
         mutateChat(id: chatID) { chat in
-            chat.messages.removeAll { $0.id == messageID }
+            let removedCallIDs = Set(
+                chat.messages
+                    .filter { messageIDs.contains($0.id) }
+                    .flatMap { $0.toolCalls.map(\.id) }
+            )
+            chat.messages.removeAll { msg in
+                messageIDs.contains(msg.id) ||
+                (msg.role == .tool && msg.toolCallID.map { removedCallIDs.contains($0) } == true)
+            }
         }
         persistChat(id: chatID)
         haptic()
@@ -442,20 +478,68 @@ final class AppStore {
 
     // MARK: - Theme, Persona, Skills & Feel
 
+    var brandBlueColor: Color {
+        ColorHex.color("#0A84FF")
+    }
+
     var accentColor: Color {
         if settings.theme.useCustomColors {
             return ColorHex.color(settings.theme.accentHex)
         }
         switch settings.accentName {
-        case "blue": return .blue
+        case "white": return .primary
+        case "blue": return ColorHex.color("#0A84FF")
         case "green": return .green
         case "orange": return .orange
         case "pink": return .pink
         case "teal": return .teal
         case "red": return .red
+        case "violet": return .purple
         case "custom": return ColorHex.color(settings.theme.accentHex)
-        default: return .purple
+        default: return .primary
         }
+    }
+
+    /// Warna teks/ikon kontras tinggi saat berada di atas latar `accentColor`.
+    var accentForegroundColor: Color {
+        if settings.theme.useCustomColors || settings.accentName == "custom" {
+            return ColorHex.relativeLuminance(settings.theme.accentHex) > 0.62
+                ? Color(white: 0.08)
+                : .white
+        }
+        if settings.accentName == "white" || settings.accentName.isEmpty {
+            return Color(uiColor: .systemBackground)
+        }
+        return .white
+    }
+
+    /// Tint aman untuk kontrol sistem (Toggle/borderedProminent) agar tidak putih-di-atas-putih.
+    var prominentTint: Color {
+        if settings.theme.useCustomColors || settings.accentName == "custom" {
+            return ColorHex.relativeLuminance(settings.theme.accentHex) > 0.62
+                ? brandBlueColor
+                : ColorHex.color(settings.theme.accentHex)
+        }
+        if settings.accentName == "white" || settings.accentName.isEmpty {
+            return brandBlueColor
+        }
+        return accentColor
+    }
+
+    var shouldShowFreePrivacyBanner: Bool {
+        guard isFreeMode,
+              !settings.hideFreePrivacyBanner,
+              !UserDefaults.standard.bool(forKey: "bays_hide_free_privacy_banner_v3"),
+              activeChat.privacyLevel != .secret else {
+            return false
+        }
+        return true
+    }
+
+    func dismissFreePrivacyBannerPermanently() {
+        settings.hideFreePrivacyBanner = true
+        settings.freePrivacyBannerSeenOnce = true
+        UserDefaults.standard.set(true, forKey: "bays_hide_free_privacy_banner_v3")
     }
 
     var colorScheme: ColorScheme? {
@@ -473,9 +557,24 @@ final class AppStore {
     var activeModelPillTitle: String {
         if isFreeMode {
             let cand = freeRouter.primaryDisplayCandidate(settings: settings)
-            return "✦ Gratis • \(cand.shortName)"
+            return "Gratis · \(cand.shortName)"
         }
-        return "\(settings.activeProfile.name) • \(settings.activeProfile.model)"
+        return "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
+    }
+
+    var compactHeaderModelTitle: String {
+        if isFreeMode {
+            let cand = freeRouter.primaryDisplayCandidate(settings: settings)
+            return "Gratis · \(cand.shortName)"
+        }
+        let rawModel = settings.activeProfile.model
+        let cleanModel = rawModel
+            .components(separatedBy: "/").last?
+            .replacingOccurrences(of: ":free", with: "") ?? rawModel
+        if cleanModel.count <= 22 {
+            return cleanModel
+        }
+        return "\(settings.activeProfile.name) · \(String(cleanModel.prefix(15)))"
     }
 
     var activeProfileNeedsKey: Bool {
@@ -794,6 +893,10 @@ final class AppStore {
             selectedChatID = created.id
             targetID = created.id
             draftChat = Chat(personaID: settings.activePersonaID, privacyLevel: settings.defaultPrivacyLevel)
+        }
+
+        if goingToFree && settings.freePrivacyBannerSeenOnce && !settings.hideFreePrivacyBanner {
+            dismissFreePrivacyBannerPermanently()
         }
 
         persistChat(id: targetID)

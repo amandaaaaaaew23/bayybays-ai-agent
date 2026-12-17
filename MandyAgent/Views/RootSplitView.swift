@@ -13,9 +13,12 @@ struct RootSplitView: View {
     }
 
     private var shouldHideNavBarForKeyboard: Bool {
-        keyboardObserver.isVisible
-            && store.settings.navBar.autoHideOnKeyboard
-            && (activeFourTab == .chat || activeFourTab == .terminal)
+        keyboardObserver.isVisible && store.settings.navBar.autoHideOnKeyboard
+    }
+
+    private var reservedBottomBarInset: CGFloat {
+        guard !shouldHideNavBarForKeyboard else { return 0 }
+        return CGFloat(store.settings.navBar.height + store.settings.navBar.bottomPadding) + 12
     }
 
     private var isAnyPCOnline: Bool {
@@ -26,19 +29,21 @@ struct RootSplitView: View {
     var body: some View {
         @Bindable var store = store
 
-        ZStack {
+        ZStack(alignment: .bottom) {
             currentTabBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+                .environment(\.baysBottomBarInset, reservedBottomBarInset)
+
             VStack(spacing: 6) {
                 if let notice = store.toast {
                     ToastOverlayView(
                         notice: notice,
                         accentColor: store.accentColor,
+                        accentForeground: store.accentForegroundColor,
                         onUndo: { store.undoDeleteChat() },
                         onDismiss: { store.toast = nil }
                     )
+                    .padding(.bottom, (!shouldHideNavBarForKeyboard && activeFourTab == .chat) ? 62 : 0)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -106,7 +111,7 @@ struct ChatSplitNavigationView: View {
     var body: some View {
         @Bindable var store = store
         NavigationSplitView(preferredCompactColumn: $preferredColumn) {
-            List(selection: $store.selectedChatID) {
+            List {
                 Section {
                     HStack(spacing: 12) {
                         sidebarAvatarView
@@ -118,7 +123,7 @@ struct ChatSplitNavigationView: View {
                                 store.hapticSelection()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(store.activeModelPillTitle)
+                                    Text(store.compactHeaderModelTitle)
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -137,8 +142,8 @@ struct ChatSplitNavigationView: View {
                         } label: {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44)
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -150,33 +155,36 @@ struct ChatSplitNavigationView: View {
                         store.newChat()
                         preferredColumn = .detail
                     } label: {
-                        Label(store.isInEmptyDraft ? "Buka Draft Aktif" : "Chat Baru", systemImage: "plus.circle.fill")
-                            .fontWeight(.semibold)
+                        Label(store.isInEmptyDraft ? "Buka Draft Aktif" : "Chat Baru", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(store.accentForegroundColor)
                             .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(store.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ColorHex.color(store.settings.navBar.activeColorHex))
+                    .buttonStyle(.plain)
                     .listRowSeparator(.hidden)
 
-                    // Pintasan cepat Browser Mises + Fitur v3
+                    // Pintasan cepat Browser + Fitur v3 (bebas kepotong tepi layar)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             quickActionPill(
                                 store.browser.controlMode == .agentWorking
-                                    ? "Browser (Agent Aktif)"
+                                    ? "Browser (Aktif)"
                                     : "Browser (\(store.browser.tabs.count))",
                                 icon: "globe"
                             ) {
                                 store.openBrowser()
                             }
-                            quickActionPill("Suara", icon: "waveform") { store.showVoiceCallSheet = true }
+                            quickActionPill("Suara", icon: "phone") { store.showVoiceCallSheet = true }
                             quickActionPill("Memori (\(store.memoriesV3.count))", icon: "brain.head.profile") { store.showMemorySheet = true }
                             quickActionPill("Jobs 24/7", icon: "clock.badge.checkmark") { store.showJobsSheet = true }
                             quickActionPill("Market", icon: "shippingbox") { store.showMarketplaceSheet = true }
                             quickActionPill("Evaluasi", icon: "chart.bar.doc.horizontal") { store.showEvaluationSheet = true }
                         }
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 2)
                     }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     .listRowSeparator(.hidden)
                 }
 
@@ -198,28 +206,39 @@ struct ChatSplitNavigationView: View {
             }
             .searchable(text: $search, prompt: "Cari percakapan")
             .navigationTitle("bays.Ai")
+            .baysScrollBottomInset()
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        store.openBrowser()
-                    } label: {
-                        Image(systemName: "globe")
-                            .frame(minWidth: 40, minHeight: 44)
-                    }
-                    .accessibilityLabel("Buka Browser")
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 4) {
+                        Button {
+                            store.openBrowser()
+                        } label: {
+                            Image(systemName: "globe")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Buka Browser")
 
-                    Button {
-                        store.newChat()
-                        preferredColumn = .detail
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .frame(minWidth: 40, minHeight: 44)
+                        Button {
+                            store.newChat()
+                            preferredColumn = .detail
+                        } label: {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Chat baru")
                     }
-                    .accessibilityLabel("Chat baru")
                 }
             }
         } detail: {
-            ChatThreadView()
+            ChatThreadView(onOpenSidebar: {
+                preferredColumn = .sidebar
+            })
         }
         .onChange(of: store.selectedChatID) { _, newValue in
             if newValue != nil {
@@ -263,7 +282,7 @@ struct ChatSplitNavigationView: View {
             Text(store.displayEmoji())
                 .font(.system(size: 24))
                 .frame(width: 46, height: 46)
-                .background(store.accentColor.opacity(0.16), in: Circle())
+                .background(Color.primary.opacity(0.08), in: Circle())
         }
     }
 
@@ -322,40 +341,56 @@ struct ChatSplitNavigationView: View {
     @ViewBuilder
     private func rows(_ chats: [Chat]) -> some View {
         ForEach(chats) { chat in
-            NavigationLink(value: chat.id) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        if chat.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.caption2)
-                                .foregroundStyle(store.accentColor)
+            let isSelected = (store.selectedChatID == chat.id)
+            Button {
+                store.selectedChatID = chat.id
+                preferredColumn = .detail
+                store.hapticSelection()
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            if chat.pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                            }
+                            if chat.privacyLevel == .secret {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                            if chat.teamModeEnabled {
+                                Image(systemName: "person.3.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(chat.title)
+                                .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if store.isGenerating && store.generatingChatID == chat.id {
+                                ProgressView().controlSize(.mini)
+                            }
                         }
-                        if chat.privacyLevel == .secret {
-                            Image(systemName: "lock.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                        }
-                        if chat.teamModeEnabled {
-                            Image(systemName: "person.3.fill")
-                                .font(.caption2)
-                                .foregroundStyle(store.accentColor)
-                        }
-                        Text(chat.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        if store.isGenerating && store.generatingChatID == chat.id {
-                            ProgressView().controlSize(.mini)
-                        }
+                        Text(lastPreviewText(for: chat))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Text(chat.updatedAt.formatted(.relative(presentation: .named)))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
-                    Text(lastPreviewText(for: chat))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Text(chat.updatedAt.formatted(.relative(presentation: .named)))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Circle()
+                            .fill(store.accentColor)
+                            .frame(width: 6, height: 6)
+                    }
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 Button {
                     store.togglePin(chat)

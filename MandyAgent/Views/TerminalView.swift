@@ -7,6 +7,7 @@ typealias LocalTerminalView = TerminalView
 
 struct TerminalView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.baysBottomBarInset) private var bottomBarInset
     @State private var commandInput = ""
     @State private var historyCursor: Int = -1
     @FocusState private var inputFocused: Bool
@@ -209,6 +210,12 @@ struct TerminalView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(Color(red: 0.09, green: 0.11, blue: 0.16))
+
+                if bottomBarInset > 0 {
+                    Color(red: 0.04, green: 0.05, blue: 0.08)
+                        .frame(height: bottomBarInset)
+                        .allowsHitTesting(false)
+                }
             }
             .navigationTitle("Terminal Lokal")
             .navigationBarTitleDisplayMode(.inline)

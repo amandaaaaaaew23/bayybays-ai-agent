@@ -192,9 +192,9 @@ struct BrowserView: View {
             if activeTab.isPrivate {
                 Image(systemName: "eyeglasses")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(.primary)
                     .padding(6)
-                    .background(Color.purple.opacity(0.15), in: Circle())
+                    .background(Color.primary.opacity(0.10), in: Circle())
                     .accessibilityLabel("Mode Tab Privat Aktif")
             }
 
@@ -872,7 +872,7 @@ struct BrowserTabsGridSheet: View {
                             HStack(spacing: 6) {
                                 Image(systemName: tab.isPrivate ? "eyeglasses" : "globe")
                                     .font(.caption2)
-                                    .foregroundStyle(tab.isPrivate ? .purple : .secondary)
+                                    .foregroundStyle(tab.isPrivate ? .primary : .secondary)
                                 Text(tab.title.isEmpty ? "Tab" : tab.title)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
@@ -923,7 +923,7 @@ struct BrowserTabsGridSheet: View {
                                                 .font(.system(size: 9, weight: .bold))
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                                .background(Color.purple, in: Capsule())
+                                                .background(Color(white: 0.25), in: Capsule())
                                         }
                                         if tab.isDesktopMode {
                                             Text("Desktop")

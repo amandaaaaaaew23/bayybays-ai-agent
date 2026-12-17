@@ -187,7 +187,9 @@ struct AppSettings: Codable, Equatable {
 
     // UI
     var appearance: String = "system"         // system | light | dark
-    var accentName: String = "violet"
+    var accentName: String = "white"
+    var migratedWhiteAccentV3: Bool = false
+    var freePrivacyBannerSeenOnce: Bool = false
     var hapticsEnabled: Bool = true
     var autoScroll: Bool = true
     var fontScale: Double = 1.0
@@ -302,6 +304,8 @@ struct AppSettings: Codable, Equatable {
         memories = try c.decodeIfPresent([String].self, forKey: .memories) ?? d.memories
         appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
         accentName = try c.decodeIfPresent(String.self, forKey: .accentName) ?? d.accentName
+        migratedWhiteAccentV3 = try c.decodeIfPresent(Bool.self, forKey: .migratedWhiteAccentV3) ?? false
+        freePrivacyBannerSeenOnce = try c.decodeIfPresent(Bool.self, forKey: .freePrivacyBannerSeenOnce) ?? false
         hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? d.hapticsEnabled
         autoScroll = try c.decodeIfPresent(Bool.self, forKey: .autoScroll) ?? d.autoScroll
         fontScale = try c.decodeIfPresent(Double.self, forKey: .fontScale) ?? d.fontScale

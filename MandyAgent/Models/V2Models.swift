@@ -252,10 +252,10 @@ enum AppTabKind: String, Codable, CaseIterable, Identifiable {
 struct ThemeConfig: Codable, Equatable {
     // Palet warna hex
     var useCustomColors: Bool = false
-    var accentHex: String = "#8B5CF6"
+    var accentHex: String = "#FFFFFF"
     var backgroundHex: String = "#0F1117"
     var surfaceHex: String = "#1B1E28"
-    var userBubbleHex: String = "#6D28D9"
+    var userBubbleHex: String = "#262932"
     var assistantBubbleHex: String = "#1E2230"
     var textHex: String = "#F3F4F6"
     var mutedTextHex: String = "#9CA3AF"
@@ -264,7 +264,7 @@ struct ThemeConfig: Codable, Equatable {
     // Background mode: solid | gradient | wallpaper
     var backgroundMode: String = "solid"
     var gradientStartHex: String = "#0F172A"
-    var gradientEndHex: String = "#1E1B4B"
+    var gradientEndHex: String = "#162032"
     var gradientAngle: Double = 135
     var wallpaperFileName: String = ""
     var wallpaperBlur: Double = 4
@@ -392,14 +392,14 @@ struct ThemeConfig: Codable, Equatable {
     static var builtInPresets: [SavedThemePreset] {
         var adaptive = ThemeConfig()
         adaptive.useCustomColors = false
-        adaptive.accentHex = "#8B5CF6"
+        adaptive.accentHex = "#FFFFFF"
 
         var amoled = ThemeConfig()
         amoled.useCustomColors = true
-        amoled.accentHex = "#A855F7"
+        amoled.accentHex = "#FFFFFF"
         amoled.backgroundHex = "#000000"
-        amoled.surfaceHex = "#111115"
-        amoled.userBubbleHex = "#581C87"
+        amoled.surfaceHex = "#121318"
+        amoled.userBubbleHex = "#1F222A"
         amoled.assistantBubbleHex = "#121218"
         amoled.textHex = "#FAFAFA"
         amoled.mutedTextHex = "#A1A1AA"
@@ -501,7 +501,7 @@ enum ColorHex {
         }
         var value: UInt64 = 0
         guard Scanner(string: clean).scanHexInt64(&value) else {
-            return (0.55, 0.36, 0.96, 1.0)
+            return (1.0, 1.0, 1.0, 1.0)
         }
         if clean.count == 8 {
             let r = Double((value >> 24) & 0xFF) / 255.0
@@ -527,7 +527,7 @@ enum ColorHex {
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
-        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else { return "#8B5CF6" }
+        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else { return "#FFFFFF" }
         let ri = Int(round(min(max(r, 0), 1) * 255))
         let gi = Int(round(min(max(g, 0), 1) * 255))
         let bi = Int(round(min(max(b, 0), 1) * 255))
