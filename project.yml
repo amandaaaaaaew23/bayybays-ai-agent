@@ -17,6 +17,7 @@ targets:
       - path: MandyAgent
         excludes:
           - "Info.plist"
+          - "BrowserAgent/**"
           - "Views/ModelSelectorSheet.swift"
           - "Views/ThemeSettingsView.swift"
           - "Views/SkillsAndJSToolsViews.swift"
