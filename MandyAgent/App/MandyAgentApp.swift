@@ -4,6 +4,11 @@ import SwiftUI
 struct MandyAgentApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store = AppStore()
+
+    init() {
+        BackgroundKeepAliveService.registerBackgroundTasks { }
+        BackgroundKeepAliveService.scheduleBackgroundTasks()
+    }
     @State private var speech = SpeechService()
 
     var body: some Scene {
@@ -59,7 +64,8 @@ struct MandyAgentApp: App {
                     store.flushStateToDisk()
                 } else if newPhase == .background {
                     store.mcpServer.handleSceneDidEnterBackground()
-                    store.browser.pauseBackgroundMedia(includeActiveTab: true)
+                    if !store.isGenerating { store.browser.pauseBackgroundMedia(includeActiveTab: true) }
+                    store.background.handleSceneDidEnterBackground()
                     store.flushStateToDisk()
                 }
             }

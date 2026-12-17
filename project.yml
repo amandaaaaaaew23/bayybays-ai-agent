@@ -26,10 +26,13 @@ targets:
           - "Views/TerminalTabView.swift"
           - "Views/PCTabView.swift"
           - "Views/VMTabView.swift"
+    dependencies:
+      - target: BaysLiveActivity
+        embed: true
     settings:
       base:
         INFOPLIST_FILE: MandyAgent/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.bayybays.mandyagent
+        PRODUCT_BUNDLE_IDENTIFIER: com.spotify.client
         PRODUCT_NAME: MandyAgent
         INFOPLIST_KEY_CFBundleDisplayName: "bays.Ai"
         MARKETING_VERSION: "3.0"
@@ -40,3 +43,25 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
+
+  BaysLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BaysLiveActivity
+        excludes:
+          - "Info.plist"
+      - path: MandyAgent/Shared/BaysActivityAttributes.swift
+    settings:
+      base:
+        INFOPLIST_FILE: BaysLiveActivity/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.spotify.client.liveactivity
+        PRODUCT_NAME: BaysLiveActivity
+        MARKETING_VERSION: "3.0"
+        CURRENT_PROJECT_VERSION: "3"
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_PREVIEWS: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        SKIP_INSTALL: YES

@@ -35,13 +35,14 @@ final class RemoteTestService {
             pairingCode = Self.makeCode()
             UserDefaults.standard.set(pairingCode, forKey: "remote_test_code")
         }
-        if isEnabled { connect() }
+        if isEnabled { connect(); store.background.acquire(reason: "Remote Test") }
     }
 
     func setEnabled(_ on: Bool) {
         isEnabled = on
         UserDefaults.standard.set(on, forKey: "remote_test_enabled")
-        if on { reconnectAttempt = 0; connect() } else { disconnect(reason: "Mati") }
+        if on { reconnectAttempt = 0; connect(); store?.background.acquire(reason: "Remote Test") }
+        else { disconnect(reason: "Mati"); store?.background.release(reason: "Remote Test") }
     }
 
     func regenerateCode() {

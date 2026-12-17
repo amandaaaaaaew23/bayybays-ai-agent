@@ -247,7 +247,7 @@ struct SettingsView: View {
                     } header: { Text("Browser Mises, Memori, Skills & Tools") }
                 }
 
-                if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP", "Jobs", "Cron", "Browser", "Search", "Remote", "Test", "Mandy", "MQTT") {
+                if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP", "Jobs", "Cron", "Browser", "Search", "Remote", "Test", "Mandy", "MQTT", "Latar", "Background", "Dynamic", "Island") {
                     Section {
                         if matches("Konektor", "GitHub", "Telegram", "Notion", "Discord", "Gmail", "MCP") {
                             NavigationLink { ConnectorsHubView() } label: {
@@ -265,6 +265,12 @@ struct SettingsView: View {
                             NavigationLink { RemoteTestSettingsView() } label: {
                                 settingRow("antenna.radiowaves.left.and.right.circle", "Remote Test Mandy",
                                            store.remoteTest.isEnabled ? store.remoteTest.statusLabel : "Mati · kode pairing untuk uji jarak jauh")
+                            }
+                        }
+                        if matches("Latar", "Belakang", "Background", "Dynamic", "Island", "Live", "Activity") {
+                            NavigationLink { BackgroundSettingsView() } label: {
+                                settingRow("moon.zzz.fill", "Latar Belakang & Dynamic Island",
+                                           store.background.statusLabel)
                             }
                         }
                         if matches("Jobs", "Automation", "Cron", "24/7", "ntfy", "Telegram") {

@@ -68,6 +68,8 @@ final class AppStore {
     let voiceCall = VoiceCallEngine()
     let browser = BrowserSessionStore()
     let remoteTest = RemoteTestService()
+    let background = BackgroundKeepAliveService()
+    let liveActivity = LiveActivityManager()
 
     var memoriesV3: [MemoryItem] = [] {
         didSet {
@@ -1139,6 +1141,12 @@ final class AppStore {
         errorBanner = nil
         lastHumanError = nil
         beginBackgroundTask()
+        background.acquire(reason: "tugas agent")
+        let taskTitle = chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content ?? "Tugas bays.Ai"
+        let modelLabel = isFreeMode ? "Gratis · \(freeRouter.primaryDisplayCandidate(settings: settings).shortName)"
+                                    : "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
+        liveActivity.start(taskTitle: taskTitle, modelLabel: modelLabel,
+                           enabled: background.liveActivityEnabled)
         generationTask = Task { [weak self] in
             await self?.agentLoop(targetChatID: targetChatID)
             self?.isGenerating = false
@@ -1147,6 +1155,14 @@ final class AppStore {
             self?.toolStatus = nil
             self?.browser.finishAgentTurnIfIdle()
             self?.endBackgroundTask()
+            if let self {
+                let failed = self.errorBanner != nil
+                self.liveActivity.end(finishedStatus: failed ? "Gagal" : "Selesai", isError: failed)
+                self.background.notifyTaskFinished(
+                    title: String(taskTitle.prefix(60)), success: !failed,
+                    detail: failed ? (self.errorBanner ?? "") : "Jawaban sudah siap di chat.")
+                self.background.release(reason: "tugas agent")
+            }
             self?.persistChat(id: targetChatID)
         }
     }
@@ -1267,6 +1283,9 @@ final class AppStore {
                 correctionDirective = ""
             }
             activeAgentRun = runState
+            liveActivity.update(status: toolStatus ?? "Menalar… langkah \(iteration)",
+                                step: iteration,
+                                totalSteps: max(settings.maxToolIterations, 1))
             let chatSkills = activeSkills(for: refreshedChat)
 
             let initialModelBadge = useFree
