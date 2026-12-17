@@ -357,7 +357,7 @@ struct HermesProfileView: View {
                 if matches("Approvals") {
                     NavigationLink { HermesApprovalsView() } label: {
                         HermesRow(icon: "checkmark.shield", title: "Approvals",
-                                  value: store.pendingToolConfirmation == nil ? nil : "1 menunggu")
+                                  value: store.pendingToolConfirmation == nil ? "" : "1 menunggu")
                     }
                     .buttonStyle(.plain)
                     HermesDivider()

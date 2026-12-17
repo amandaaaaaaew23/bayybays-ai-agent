@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - State plugin (toggle nyata ke tool/setting terkait)
 
-enum HermesPluginState {
+@MainActor enum HermesPluginState {
     @MainActor static func isEnabled(_ def: HermesPluginDefinition, store: AppStore) -> Bool {
         switch def.id {
         case "browser-userscript": return store.settings.browserUserscriptsEnabled
@@ -46,7 +46,7 @@ enum HermesPluginState {
         store.hapticSelection()
     }
 
-    private @MainActor static func setTools(_ names: [String], on: Bool, store: AppStore) {
+    @MainActor private static func setTools(_ names: [String], on: Bool, store: AppStore) {
         if on {
             store.settings.disabledTools.removeAll { names.contains($0) }
         } else {
