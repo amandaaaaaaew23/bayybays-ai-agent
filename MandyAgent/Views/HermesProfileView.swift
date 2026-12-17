@@ -201,6 +201,14 @@ struct HermesProfileView: View {
                 .buttonStyle(.plain)
                 HermesDivider()
             }
+            if matches("Profil Google Backup") {
+                NavigationLink { GoogleProfileSettingsView() } label {
+                    HermesRow(icon: "person.crop.circle", title: "Profil Google",
+                              value: store.googleBackup.isLoggedIn ? store.googleBackup.profileEmail : "Backup Drive")
+                }
+                .buttonStyle(.plain)
+                HermesDivider()
+            }
             if matches("Skills") {
                 NavigationLink { HermesSkillsView() } label: {
                     HermesRow(icon: "cube", title: "Skills", value: "\(store.settings.skills.count)")

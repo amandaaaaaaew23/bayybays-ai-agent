@@ -1,0 +1,117 @@
+import SwiftUI
+
+/// Profil Google: hanya untuk auto backup/restore ke Drive folder "data bays.Ai".
+/// Data utama tetap native di iPhone.
+struct GoogleProfileSettingsView: View {
+    @Environment(AppStore.self) private var store
+    @State private var clientIDText: String = ""
+    @State private var autoOn: Bool = true
+    @State private var mode: String = "daily"
+    @State private var every: Int = 1
+    @State private var startTime: Date = Calendar.current.date(bySettingHour: 7, minute: 0, second: 0, of: Date()) ?? Date()
+
+    private var google: GoogleBackupService { store.googleBackup }
+
+    var body: some View {
+        List {
+            Section("Profil Google") {
+                HStack(spacing: 14) {
+                    if !google.profilePictureURL.isEmpty, let url = URL(string: google.profilePictureURL) {
+                        AsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: { Color.gray.opacity(0.3) }
+                        .frame(width: 52, height: 52).clipShape(Circle())
+                    } else {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 52)).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(google.profileName.isEmpty ? "Belum login" : google.profileName).fontWeight(.semibold)
+                        Text(google.profileEmail.isEmpty ? "Login hanya untuk backup/restore" : google.profileEmail)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if google.isLoggedIn {
+                    Button("Logout", role: .destructive) { google.logout() }
+                } else {
+                    Button {
+                        google.clientID = clientIDText
+                        Task {
+                            await google.login()
+                            if google.isLoggedIn { await google.restoreFromDrive(store: store) }
+                        }
+                    } label: {
+                        Label("Login dengan Google", systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                    .disabled(google.isBusy)
+                }
+                Text(google.statusText).font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Google Client ID") {
+                TextField("xxxx.apps.googleusercontent.com", text: $clientIDText)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                Button("Simpan Client ID") { google.clientID = clientIDText }
+                Text("Buat OAuth Client ID tipe iOS di Google Cloud Console, bundle ID com.bays.ai, aktifkan Drive API. Client ID + token disimpan di Keychain.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Backup Google Drive") {
+                LabeledContent("Folder", value: GoogleBackupService.folderName)
+                LabeledContent("Backup terakhir", value: google.lastBackupAt?.formatted(date: .abbreviated, time: .shortened) ?? "Belum pernah")
+                LabeledContent("Restore terakhir", value: google.lastRestoreAt?.formatted(date: .abbreviated, time: .shortened) ?? "Belum pernah")
+                Button {
+                    Task { await google.backupNow(store: store) }
+                } label: { Label("Backup Sekarang", systemImage: "icloud.and.arrow.up") }
+                .disabled(!google.isLoggedIn || google.isBusy)
+                Button {
+                    Task { await google.restoreFromDrive(store: store) }
+                } label: { Label("Restore dari Drive", systemImage: "icloud.and.arrow.down") }
+                .disabled(!google.isLoggedIn || google.isBusy)
+                Text("Backup berisi settings, chat, memori, skills, jobs. API key/token tidak ikut. Data utama tetap di iPhone.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Jadwal Auto Backup") {
+                Toggle("Auto backup", isOn: $autoOn)
+                    .onChange(of: autoOn) { _, v in google.autoBackupEnabled = v }
+                Picker("Mode", selection: $mode) {
+                    Text("Tiap hari").tag("daily")
+                    Text("Tiap jam").tag("hours")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: mode) { _, v in google.scheduleMode = v }
+                Stepper(mode == "daily" ? "Tiap \(every) hari" : "Tiap \(every) jam",
+                        value: $every, in: 1...(mode == "daily" ? 30 : 168))
+                    .onChange(of: every) { _, v in google.scheduleEvery = v }
+                if mode == "daily" {
+                    DatePicker("Jam mulai (WIB)", selection: $startTime, displayedComponents: .hourAndMinute)
+                        .onChange(of: startTime) { _, v in
+                            let c = Calendar.current.dateComponents([.hour, .minute], from: v)
+                            google.scheduleHour = c.hour ?? 7
+                            google.scheduleMinute = c.minute ?? 0
+                        }
+                }
+                Text("Default tiap hari 07.00 WIB. Backup jalan saat aplikasi aktif atau background refresh iOS; iOS tidak menjamin tepat menitnya.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Profil & Backup Google")
+        .onAppear {
+            clientIDText = google.clientID
+            autoOn = google.autoBackupEnabled
+            mode = google.scheduleMode
+            every = google.scheduleEvery
+            startTime = Calendar.current.date(bySettingHour: google.scheduleHour, minute: google.scheduleMinute, second: 0, of: Date()) ?? Date()
+        }
+        .alert("Data lokal lebih baru", isPresented: Binding(
+            get: { google.showRestoreConfirmation },
+            set: { google.showRestoreConfirmation = $0 })) {
+            Button("Tetap Restore", role: .destructive) { google.confirmPendingRestore(store: store) }
+            Button("Batal", role: .cancel) { google.pendingRestoreBundle = nil }
+        } message: {
+            Text("Backup Drive lebih lama dari data di iPhone. Restore akan menimpa data lokal.")
+        }
+    }
+}

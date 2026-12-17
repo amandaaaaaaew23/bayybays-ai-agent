@@ -68,6 +68,7 @@ final class AppStore {
     let voiceCall = VoiceCallEngine()
     let browser = BrowserSessionStore()
     let remoteTest = RemoteTestService()
+    let googleBackup = GoogleBackupService()
     let background = BackgroundKeepAliveService()
     let liveActivity = LiveActivityManager()
 

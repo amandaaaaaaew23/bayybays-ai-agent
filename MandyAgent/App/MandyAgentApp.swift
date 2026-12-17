@@ -59,7 +59,7 @@ struct MandyAgentApp: App {
                 if newPhase == .active {
                     store.mcpServer.handleSceneBecameActive()
                     consumePendingShortcutPrompt()
-                    Task { await store.flushOfflineOutbox() }
+                    Task { await store.flushOfflineOutbox(); await store.googleBackup.checkAutoBackup(store: store) }
                 } else if newPhase == .inactive {
                     store.flushStateToDisk()
                 } else if newPhase == .background {
