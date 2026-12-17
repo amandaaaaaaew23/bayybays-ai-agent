@@ -1520,6 +1520,10 @@ final class AppStore {
             }
 
             if toolCalls.isEmpty || !settings.toolsEnabled {
+                if intent.isActionTask {
+                    assistant.content = AgentVerifierGate.redactElementRefs(assistant.content)
+                    updateStreamingMessage(assistant, in: targetChatID)
+                }
                 AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -3315,8 +3319,9 @@ final class AppStore {
 
         if finalAssistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalAssistant.content = buildFallbackSummaryFromCollectedFacts(collectedFacts, maxIterations: maxIterations)
-            updateStreamingMessage(finalAssistant, in: targetChatID)
         }
+        finalAssistant.content = AgentVerifierGate.redactElementRefs(finalAssistant.content)
+        updateStreamingMessage(finalAssistant, in: targetChatID)
 
         persistChat(id: targetChatID)
         let doneMs = Int(Date().timeIntervalSince(synthStart) * 1000)

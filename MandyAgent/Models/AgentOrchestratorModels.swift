@@ -101,6 +101,8 @@ struct AgentRunState: Identifiable, Codable, Equatable {
     var executedToolCount: Int
     var noToolRejectionCount: Int
     var prematureGiveUpCount: Int
+    var handoffRejectionCount: Int
+    var discussionSendCount: Int
     var fallbackParseCount: Int
     var lastActionHashes: [String]
     var consecutiveNoChangeActions: Int
@@ -133,6 +135,8 @@ struct AgentRunState: Identifiable, Codable, Equatable {
         self.executedToolCount = 0
         self.noToolRejectionCount = 0
         self.prematureGiveUpCount = 0
+        self.handoffRejectionCount = 0
+        self.discussionSendCount = 0
         self.fallbackParseCount = 0
         self.lastActionHashes = []
         self.consecutiveNoChangeActions = 0
@@ -159,6 +163,8 @@ struct AgentRunState: Identifiable, Codable, Equatable {
         executedToolCount = try c.decodeIfPresent(Int.self, forKey: .executedToolCount) ?? 0
         noToolRejectionCount = try c.decodeIfPresent(Int.self, forKey: .noToolRejectionCount) ?? 0
         prematureGiveUpCount = try c.decodeIfPresent(Int.self, forKey: .prematureGiveUpCount) ?? 0
+        handoffRejectionCount = try c.decodeIfPresent(Int.self, forKey: .handoffRejectionCount) ?? 0
+        discussionSendCount = try c.decodeIfPresent(Int.self, forKey: .discussionSendCount) ?? 0
         fallbackParseCount = try c.decodeIfPresent(Int.self, forKey: .fallbackParseCount) ?? 0
         lastActionHashes = try c.decodeIfPresent([String].self, forKey: .lastActionHashes) ?? []
         consecutiveNoChangeActions = try c.decodeIfPresent(Int.self, forKey: .consecutiveNoChangeActions) ?? 0

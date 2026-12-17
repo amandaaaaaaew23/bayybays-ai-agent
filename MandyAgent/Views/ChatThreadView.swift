@@ -256,6 +256,9 @@ struct ChatThreadView: View {
                                         }
                                 }
 
+                                // Ruang napas bawah: konten terakhir tidak tertutup composer/nav
+                                Color.clear
+                                    .frame(height: 28)
                                 Color.clear
                                     .frame(height: 1)
                                     .id("bottom")
@@ -368,6 +371,14 @@ struct ChatThreadView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 ComposerView()
+                    .background(
+                        LinearGradient(
+                            colors: [Color.clear, Color(uiColor: .systemBackground).opacity(0.92)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                        .padding(.top, -18)
+                        .allowsHitTesting(false)
+                    )
                 if bottomBarInset > 0 {
                     Color.clear
                         .frame(height: bottomBarInset)
