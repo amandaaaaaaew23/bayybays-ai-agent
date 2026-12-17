@@ -30,6 +30,8 @@ struct ToolContext {
     var shellHandler: (@MainActor (String) async -> (String, Bool))? = nil
     var pcToolHandler: (@MainActor (String, [String: Any]) async throws -> String)? = nil
     var browserToolHandler: (@MainActor (String, [String: Any]) async -> (String, Bool))? = nil
+    /// Job lokal aplikasi (AutomationService): (namaTool, args) -> (hasil, isError)
+    var jobToolHandler: (@MainActor (String, [String: Any]) -> (String, Bool))? = nil
 }
 
 enum LocalTools {
@@ -38,7 +40,7 @@ enum LocalTools {
                  description: "Tanggal, jam, dan zona waktu perangkat saat ini.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
         ToolSpec(name: "app_knowledge", label: "Panduan & fitur bays.Ai",
-                 description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|terminal|memory|backup|tools|all.",
+                 description: "Baca dokumentasi referensi resmi aplikasi bays.Ai v3 (identitas, model, browser Mises, MCP, Remote Test Mandy, Latar Belakang/Dynamic Island, PC Ubuntu daemon/VM, terminal/JS, memori, backup AltStore, jalur pengaturan). topic opsional: overview|pc|browser|mcp|remote|terminal|memory|backup|tools|all.",
                  parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
                  description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|open_page|self_analyze. Nilai di field value/name/hex/preset sesuai action. API key tidak pernah dibaca.",
@@ -82,8 +84,17 @@ enum LocalTools {
         ToolSpec(name: "device_info", label: "Info perangkat",
                  description: "Model iPhone, versi iOS, baterai, sisa storage.",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
+        ToolSpec(name: "job_create", label: "Buat job lokal aplikasi",
+                 description: "Buat job/automation lokal in-app (jalan saat app aktif/dibuka, bukan cron 24/7 PC). name wajib; trigger_kind: interval|daily|onLaunch|manual; interval_minutes untuk interval; daily_hour+daily_minute untuk daily; action_kind: agentPrompt|shellCommand|jsCode|toolCall; payload = prompt/perintah/kode/JSON argumen tool; tool_name untuk toolCall; enabled & notify_on_finish opsional.",
+                 parametersJSON: #"{"type":"object","properties":{"name":{"type":"string"},"trigger_kind":{"type":"string"},"interval_minutes":{"type":"number"},"daily_hour":{"type":"number"},"daily_minute":{"type":"number"},"action_kind":{"type":"string"},"tool_name":{"type":"string"},"payload":{"type":"string"},"enabled":{"type":"boolean"},"notify_on_finish":{"type":"boolean"}},"required":["name"]}"#, isMutating: true),
+        ToolSpec(name: "job_list", label: "Daftar job lokal aplikasi",
+                 description: "Daftar semua job/automation lokal in-app beserta id, trigger, aksi, status aktif, dan hasil terakhir.",
+                 parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
+        ToolSpec(name: "job_delete", label: "Hapus job lokal aplikasi",
+                 description: "Hapus job lokal in-app berdasarkan id (dari job_list) atau name persis.",
+                 parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "connector_request", label: "Panggil konektor",
-                 description: "Panggil konektor yang sudah diatur user (GitHub, Telegram, Discord, Notion, API custom). connector = nama konektor, path relatif, method, body JSON string.",
+                 description: "Panggil konektor yang SUDAH diatur user dengan token/URL nyata (GitHub, Telegram, Discord, Notion, API custom). Preset berstatus belum diatur tidak boleh dipanggil. connector = nama konektor, path relatif, method, body JSON string.",
                  parametersJSON: #"{"type":"object","properties":{"connector":{"type":"string"},"method":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"}},"required":["connector","path"]}"#, isMutating: true),
         ToolSpec(name: "mcp_call", label: "Panggil MCP server",
                  description: "JSON-RPC ke konektor MCP: method tools/list atau tools/call dengan params objek JSON.",
@@ -192,7 +203,7 @@ enum LocalTools {
                 seen.insert(spec.name)
             }
         }
-        for conn in settings.connectors where conn.enabled && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+        for conn in settings.connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
             for mcpTool in conn.discoveredTools where mcpTool.enabled {
                 let spec = mcpTool.toToolSpec()
                 if !seen.contains(spec.name) {
@@ -210,7 +221,7 @@ enum LocalTools {
             return custom.toToolSpec()
         }
         if let connectors = settings?.connectors {
-            for conn in connectors where conn.kind == .mcp {
+            for conn in connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp {
                 if let found = conn.discoveredTools.first(where: { $0.exposedFunctionName == name }) {
                     return found.toToolSpec()
                 }
@@ -349,10 +360,25 @@ enum LocalTools {
             let result: String
             switch name {
             case "get_datetime":
-                let f = DateFormatter()
-                f.locale = Locale(identifier: "id_ID")
-                f.dateFormat = "EEEE, d MMMM yyyy HH:mm:ss"
-                result = "\(f.string(from: Date())) (\(TimeZone.current.identifier), UTC\(TimeZone.current.secondsFromGMT() / 3600 >= 0 ? "+" : "")\(TimeZone.current.secondsFromGMT() / 3600))"
+                // Hari/tanggal SELALU dari DateFormatter locale id_ID atas Date()
+                // perangkat (kalender Gregorian, zona waktu perangkat) — tidak
+                // pernah dihitung manual, jadi nama hari tidak bisa meleset.
+                let now = Date()
+                func idFormatter(_ format: String) -> DateFormatter {
+                    let f = DateFormatter()
+                    f.locale = Locale(identifier: "id_ID")
+                    f.calendar = Calendar(identifier: .gregorian)
+                    f.timeZone = TimeZone.current
+                    f.dateFormat = format
+                    return f
+                }
+                let offsetHours = TimeZone.current.secondsFromGMT(for: now) / 3600
+                result = """
+                Hari: \(idFormatter("EEEE").string(from: now))
+                Tanggal: \(idFormatter("d MMMM yyyy").string(from: now))
+                Jam: \(idFormatter("HH:mm:ss").string(from: now))
+                Lengkap: \(idFormatter("EEEE, d MMMM yyyy HH:mm:ss").string(from: now)) (\(TimeZone.current.identifier), UTC\(offsetHours >= 0 ? "+" : "")\(offsetHours))
+                """
             case "app_knowledge":
                 result = BaysAppKnowledgeBase.queryTopic(str("topic"))
             case "calculator":
@@ -389,6 +415,12 @@ enum LocalTools {
                                            delay: (args["delay_seconds"] as? NSNumber)?.doubleValue ?? 0)
             case "device_info":
                 result = await MainActor.run { deviceInfo() }
+            case "job_create", "job_list", "job_delete":
+                guard let jobHandler = context.jobToolHandler else {
+                    return ("Layanan job lokal aplikasi belum tersedia.", true)
+                }
+                let (jobOut, jobIsError) = await jobHandler(name, args)
+                return (String(jobOut.prefix(context.outputLimit)), jobIsError)
             case "connector_request":
                 result = try await connectorRequest(args: args, context: context)
             case "mcp_call":
@@ -466,7 +498,7 @@ enum LocalTools {
                     )
                     return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
                 }
-                for conn in context.connectors where conn.enabled && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+                for conn in context.connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
                     if let mcpTool = conn.discoveredTools.first(where: { $0.enabled && $0.exposedFunctionName == name }) {
                         let mcpOut = try await mcpCall(
                             args: [

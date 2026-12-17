@@ -344,10 +344,14 @@ final class RemoteTestService {
         log("Perintah masuk: \(type)")
         switch type {
         case "ping":
-            publishResult(["id": id, "ok": true, "type": "pong",
+            var pong: [String: Any] = ["id": id, "ok": true, "type": "pong",
                            "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
                            "model": store?.activeModelPillTitle ?? "?",
-                           "generating": store?.isGenerating ?? false])
+                           "generating": store?.isGenerating ?? false]
+            if let store {
+                for (k, v) in store.modelIdentityObject() { pong[k] = v }
+            }
+            publishResult(pong)
         case "state":
             publishResult(stateObject(id: id))
         case "stop":
@@ -378,7 +382,7 @@ final class RemoteTestService {
 
     private func stateObject(id: String) -> [String: Any] {
         guard let store else { return ["id": id, "ok": false, "error": "store belum siap"] }
-        return ["id": id, "ok": true, "type": "state",
+        var obj: [String: Any] = ["id": id, "ok": true, "type": "state",
                 "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
                 "model": store.activeModelPillTitle,
                 "generating": store.isGenerating,
@@ -386,6 +390,10 @@ final class RemoteTestService {
                 "chatCount": store.chats.count,
                 "queued": store.queuedSteeringMessages.count,
                 "errorBanner": store.errorBanner ?? ""]
+        // Pemisahan tegas: mode, model gratis terakhir dipakai router,
+        // profil custom tersimpan (bukan aktif bila mode free).
+        for (k, v) in store.modelIdentityObject() { obj[k] = v }
+        return obj
     }
 
     private func runPrompt(id: String, text: String, newChat: Bool) async {

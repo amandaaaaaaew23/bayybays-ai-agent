@@ -1758,6 +1758,16 @@ final class AppStore {
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
         }
+        if name == "job_create" || name == "job_list" || name == "job_delete" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
+                return ("Argumen \(name) bukan JSON valid.", true)
+            }
+            if let spec = LocalTools.spec(name),
+               let schemaErr = LocalTools.validateRequiredFields(args: args, spec: spec) {
+                return (schemaErr, true)
+            }
+            return handleJobTool(name: name, args: args)
+        }
         let adv = settings.advanced
         let context = ToolContext(
             outputLimit: settings.toolOutputLimit,
@@ -1788,6 +1798,10 @@ final class AppStore {
             browserToolHandler: { [weak self] toolName, args in
                 guard let self else { return ("Browser tidak tersedia.", true) }
                 return await self.browser.executeAgentBrowserTool(name: toolName, args: args)
+            },
+            jobToolHandler: { [weak self] toolName, args in
+                guard let self else { return ("Layanan job lokal tidak tersedia.", true) }
+                return self.handleJobTool(name: toolName, args: args)
             }
         )
         return await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)

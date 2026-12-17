@@ -14,11 +14,18 @@ extension LocalTools {
                                  extraHeaders: [String: String] = [:]) async throws -> String {
         let name = args["connector"] as? String ?? ""
         guard let connector = context.connectors.first(where: {
-            $0.enabled && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+            $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
         }) else {
-            let available = context.connectors.filter(\.enabled).map(\.name).joined(separator: ", ")
+            let available = context.connectors
+                .filter(\.isConfiguredWithStoredToken).map(\.name).joined(separator: ", ")
             throw NSError(domain: "connector", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Konektor \"\(name)\" tidak ditemukan/nonaktif. Tersedia: \(available)"])
+                          userInfo: [NSLocalizedDescriptionKey: "Konektor \"\(name)\" tidak ditemukan. Konektor aktif terkonfigurasi: \(available.isEmpty ? "(tidak ada)" : available)"])
+        }
+        // Preset belum dikonfigurasi user (tanpa token/URL nyata) TIDAK dipanggil:
+        // statusnya "belum diatur", bukan rusak — cegah 401/404 token contoh.
+        guard connector.isConfiguredWithStoredToken else {
+            throw NSError(domain: "connector", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "Konektor \"\(connector.name)\" belum diatur (token/URL nyata belum diisi user), jadi tidak dipanggil. Ini bukan kerusakan. Minta user mengisi di Atur > Katalog Konektor 1-Klik & MCP Hub."])
         }
 
         // Tolak path yang mencoba mengganti skema/host agar kredensial Keychain tidak bocor

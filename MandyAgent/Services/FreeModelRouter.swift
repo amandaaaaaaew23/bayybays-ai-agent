@@ -14,6 +14,21 @@ final class FreeModelRouter {
 
     var states: [String: CircuitState] = [:]
     var lastUsedCandidate: FreeModelCandidate?
+    /// Model gratis terakhir yang BENAR-BENAR dipakai router (token pertama keluar),
+    /// dipersist agar identitas mode free tetap jelas sesudah app dibuka ulang.
+    private(set) var lastUsedFreeModelID: String =
+        UserDefaults.standard.string(forKey: "free_router_last_used_model_id") ?? ""
+    private(set) var lastUsedFreeModelLabel: String =
+        UserDefaults.standard.string(forKey: "free_router_last_used_model_label") ?? ""
+    private(set) var lastUsedFreeModelAt: Date? =
+        UserDefaults.standard.object(forKey: "free_router_last_used_at") as? Date
+
+    /// Label siap tampil; kosong berarti router belum pernah berhasil memakai model gratis.
+    var lastUsedFreeModelDescription: String {
+        lastUsedFreeModelLabel.isEmpty
+            ? "belum ada (router gratis belum pernah berhasil dipakai)"
+            : lastUsedFreeModelLabel
+    }
     var isRefreshingCatalog = false
     var catalogStatus: String?
     var didFallbackRecently = false
@@ -72,6 +87,12 @@ final class FreeModelRouter {
            cooldownRemaining(for: last.id) == 0 {
             return last
         }
+        // Sesudah app dibuka ulang, kandidat terakhir dipulihkan dari ID terpersist.
+        if !lastUsedFreeModelID.isEmpty,
+           let persisted = settings.freeModels.first(where: { $0.id == lastUsedFreeModelID && $0.enabled }),
+           cooldownRemaining(for: persisted.id) == 0 {
+            return persisted
+        }
         return orderedCandidates(settings: settings, needsVision: false).first
             ?? settings.freeModels.first
             ?? FreeModelCandidate.defaults[0]
@@ -125,6 +146,12 @@ final class FreeModelRouter {
         st.lastLatencyMs = latencyMs
         states[candidate.id] = st
         lastUsedCandidate = candidate
+        lastUsedFreeModelID = candidate.id
+        lastUsedFreeModelLabel = "\(candidate.providerName) · \(candidate.model)"
+        lastUsedFreeModelAt = Date()
+        UserDefaults.standard.set(lastUsedFreeModelID, forKey: "free_router_last_used_model_id")
+        UserDefaults.standard.set(lastUsedFreeModelLabel, forKey: "free_router_last_used_model_label")
+        UserDefaults.standard.set(lastUsedFreeModelAt, forKey: "free_router_last_used_at")
     }
 
     private func recordFailure(for candidate: FreeModelCandidate, error: Error) {

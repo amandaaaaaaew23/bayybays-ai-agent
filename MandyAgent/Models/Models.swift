@@ -680,22 +680,27 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
         exposeMCPToolsToAgent = try c.decodeIfPresent(Bool.self, forKey: .exposeMCPToolsToAgent) ?? true
     }
 
+    /// Preset bawaan berstatus BELUM DIATUR (enabled=false) sampai user mengisi
+    /// token/URL nyata sendiri; preset tidak boleh dipanggil sebelum itu.
     static var presets: [ConnectorProfile] {
         [
             ConnectorProfile(name: "GitHub", baseURL: "https://api.github.com",
                              headersJSON: #"{"Accept":"application/vnd.github+json"}"#,
+                             enabled: false,
                              notes: "Token Keychain: GitHub Fine-Grained PAT. Contoh path: /user/repos",
                              servicePreset: "github"),
             ConnectorProfile(name: "Telegram Bot", baseURL: "https://api.telegram.org",
-                             auth: .none,
+                             auth: .none, enabled: false,
                              notes: "Token Bot disimpan di Keychain. Path otomatis: /bot{token}/sendMessage",
                              servicePreset: "telegram"),
             ConnectorProfile(name: "Discord", kind: .http, baseURL: "https://discord.com/api/v10",
                              auth: .apiKeyHeader, authHeaderName: "Authorization",
+                             enabled: false,
                              notes: "Isi Keychain 'Bot <DISCORD_BOT_TOKEN>' atau pakai mode Webhook.",
                              servicePreset: "discord"),
             ConnectorProfile(name: "Notion", baseURL: "https://api.notion.com/v1",
                              headersJSON: #"{"Notion-Version":"2022-06-28"}"#,
+                             enabled: false,
                              notes: "Token Keychain: Internal Integration Secret. Path mis. /search",
                              servicePreset: "notion"),
             ConnectorProfile(name: "MCP Server", kind: .mcp, baseURL: "https://contoh-mcp-server.com/mcp",
@@ -703,6 +708,56 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
                              notes: "Streamable HTTP JSON-RPC: tools/list & tools/call otomatis masuk agent.",
                              servicePreset: "mcp"),
         ]
+    }
+}
+
+extension ConnectorProfile {
+    /// True bila nilai masih contoh/placeholder, bukan token/URL nyata user.
+    static func isPlaceholderValue(_ raw: String) -> Bool {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if v.isEmpty || v == "https://" || v == "http://" { return true }
+        let markers = ["contoh", "example", "placeholder", "<", ">", "your_", "your-",
+                       "xxx", "discord_bot_token", "token_kamu", "isi_token", "{token}"]
+        return markers.contains(where: { v.contains($0) })
+    }
+
+    /// Konektor hanya AKTIF bila diaktifkan user DAN kredensialnya nyata:
+    /// token Keychain non-placeholder untuk auth bertoken/telegram, atau
+    /// URL webhook/API nyata untuk auth none. Preset bawaan tanpa token
+    /// user = belum diatur (bukan rusak), termasuk instalasi lama yang
+    /// presetnya terlanjur tersimpan enabled=true.
+    func isConfigured(token: String) -> Bool {
+        guard enabled else { return false }
+        guard !Self.isPlaceholderValue(baseURL),
+              let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host != nil else { return false }
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRealToken = !cleanToken.isEmpty && !Self.isPlaceholderValue(cleanToken)
+        if servicePreset == "telegram" { return hasRealToken }
+        switch auth {
+        case .bearer, .apiKeyHeader, .basic:
+            return hasRealToken
+        case .none:
+            // Webhook Discord nyata berbentuk .../api/webhooks/<id>/<token>;
+            // URL API preset tanpa token bukan konfigurasi nyata.
+            if kind == .webhook {
+                return baseURL.lowercased().contains("/webhooks/")
+            }
+            if kind == .mcp { return true } // server MCP nyata tanpa auth
+            return servicePreset == "custom" || servicePreset.isEmpty
+        }
+    }
+
+    var isConfiguredWithStoredToken: Bool {
+        isConfigured(token: KeychainStore.load(account: keychainAccount))
+    }
+
+    /// Label status siap tampil untuk get_state/UI: aktif vs belum diatur.
+    var configurationStatusLabel: String {
+        if isConfiguredWithStoredToken { return "aktif (terkonfigurasi)" }
+        if !enabled { return "belum diatur (nonaktif, token/URL nyata belum diisi)" }
+        return "belum diatur (token/URL nyata belum diisi)"
     }
 }
 

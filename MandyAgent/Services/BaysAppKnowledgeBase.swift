@@ -42,7 +42,7 @@ struct BaysKnowledgeTopic: Identifiable {
 // MARK: - Basis Pengetahuan Terstruktur & Berversi bays.Ai v3
 
 enum BaysAppKnowledgeBase {
-    static let version = "3.1.0"
+    static let version = "3.2.0"
     static let updatedAt = "2026-12-17"
     /// Batas aman maksimum karakter suntikan (~2.400 token pada ~4 chars/token) sesuai target < 2.500 token.
     static let maxInjectedChars = 9_600
@@ -51,38 +51,35 @@ enum BaysAppKnowledgeBase {
     static let coreBlock: String = """
     === PENGETAHUAN BAWAAN APLIKASI: bays.Ai v3 (Basis v\(version)) ===
     [1. IDENTITAS & NAVIGASI]
-    - Nama & Pemilik: bays.Ai v3 (v3.0), aplikasi AI Agent pribadi Bayu di iOS/iPadOS. Ikon huruf 'b' putih + titik biru (#0A84FF). Folder data di app Files: "Di iPhone Saya > MandyAgent".
+    - Nama: bays.Ai v3, AI Agent pribadi Bayu di iOS. Folder data: Files > Di iPhone Saya > MandyAgent.
     - Nav Bar Bawah (4 Tab Kapsul iOS 27 Liquid Glass):
-      1) Chat: percakapan AI, sidebar riwayat & pencarian, pil pemilih model di tengah atas, tombol '+' lampiran/mode, dikte suara, & kartu Browser live.
-      2) Terminal: mini-shell lokal iOS sandbox (AgentWorkspace) + mode JavaScriptCore REPL ('js').
-      3) PC·VM: kontrol jarak jauh PC Ubuntu Daemon 24/7 (metrik, PTY terminal, file browser, screenshot, Ollama lokal) + VM & Container (Incus KVM/LXC & Docker).
-      4) Atur: pusat pengaturan lengkap berfitur pencarian menu.
+      1) Chat: percakapan, sidebar riwayat, pil model, tombol '+', dikte, kartu Browser live. 2) Terminal: mini-shell sandbox + JavaScriptCore REPL. 3) PC·VM: PC Ubuntu Daemon 24/7 + VM/Container. 4) Atur: pengaturan berfitur pencarian.
     - Halaman & Sheet Fitur (via pintasan atas sidebar Chat, ikon header Chat, menu '+', atau ubin cepat di tab Atur):
-      • Aktivitas (ikon EKG di kanan atas Chat / ketuk nama-avatar persona): 5 sub-tab (Aktivitas penalaran/tool/browser/terminal/PC/jobs, Izin, Perangkat, Riwayat, Privasi).
-      • Browser (ikon bola dunia di kanan atas Chat): Browser Rasa Mises multi-tab, Adblock native, Userscript Tampermonkey GM_*, Reader Mode, Download Manager, Web3 Wallet EIP-1193/EIP-6963, & mode Ambil Alih.
-      • Suara: panggilan suara 2-arah (barge-in, STT/TTS On-Device id-ID atau Cloud Groq Whisper/Gemini/OpenAI) + Avatar 60fps lip-sync.
-      • Memori: Memori Sejati 5 lapis (Fakta, Orang, Proyek, Preferensi, Episode) + pin, label sensitivitas, impor/ekspor Markdown.
-      • Skills & Tool Custom JS: 8 skill bawaan + skill custom, serta tool JavaScriptCore custom buatan user.
+      • Aktivitas: sub-tab Aktivitas/Izin/Perangkat/Riwayat/Privasi. Browser Rasa Mises: multi-tab, Adblock, Userscript GM_*, Reader, Download, Web3 Wallet, Ambil Alih.
+      • Suara 2-arah + Avatar lip-sync; Memori Sejati 5 lapis + Markdown; 8 skill bawaan + skill/tool JS custom.
       • Konektor & MCP: katalog konektor (GitHub, Telegram Bot, Discord, Notion, Gmail via PC, HTTP/Webhook), MCP Client Hub (auto-discover tools/list), & MCP Server Inbound (iPhone dikontrol AI lain).
       • Jobs 24/7: automation lokal in-app + Cron 24/7 tahan mati lampu di SQLite WAL PC Daemon dengan push Telegram/ntfy.
+      • Remote Test Mandy: Atur > Remote Test Mandy — Bayu menyalakan manual, memberi kode pairing ke Mandy; lewat MQTT (broker publik, topik baysai/<kode>/cmd & /result) Mandy bisa ping/state/stop dan mengirim prompt untuk menguji agent ini jarak jauh. Default mati.
+      • Latar Belakang & Dynamic Island: Atur > Latar Belakang & Dynamic Island — keep-alive audio senyap saat tugas/Remote Test aktif + Live Activity (extension BaysLiveActivity) menampilkan tugas agent di Dynamic Island/Lock Screen. iOS tetap bisa membunuh app (memori/force-quit).
       • Market & Evaluasi: Marketplace lokal paket skill/tool terverifikasi SHA-256, serta Evaluasi & Self-Improvement (rating jempol & usulan patch prompt ber-rollback).
 
     [2. MODEL AI & PRIVACY GATE]
-    - Mode Gratis Otomatis (Keyless, default): utama Nemotron 550B via Kilo (nvidia/nemotron-3-ultra-550b-a55b:free) dengan circuit breaker & TTFT watchdog 15 dtk, fallback otomatis ke GLM 5.3, Nemotron 3.5 VL (Vision), Solar Mini 4.5, OVH Cloud EU Zero-Retention (Qwen 3.5 397B, GPT-OSS 120B, DeepSeek V4.1, Qwen 3.8 27B), dan LLM7.
+    - Mode Gratis Otomatis (Keyless, default): Nemotron 550B via Kilo + circuit breaker/TTFT watchdog 15 dtk, fallback GLM/Nemotron VL/Solar/OVH EU Zero-Retention/LLM7.
+    - IDENTITAS MODEL SESUAI MODE (wajib): bila mode=free, model aktif adalah model gratis router (terakhir dipakai router), BUKAN profil custom yang tersimpan — sebut profil custom hanya sebagai "tersimpan, tidak aktif". Bila mode=custom, model aktif adalah profil Use Model API terpilih. Cek kepastian lewat `app_control` get_state, jangan menebak.
     - Use Model API: profil API key milik user (OpenAI-compatible, Anthropic Claude, Google Gemini, OpenRouter, Ollama lokal, Custom) di Keychain.
     - Preset Free-Key: pasang cepat API key gratis pribadi (Google Gemini AI Studio, Groq Cloud LPU, OpenRouter :free).
-    - Privacy Gate 3 Tingkat per Chat:
-      • Publik: boleh semua model termasuk gateway gratis (dilengkapi deteksi peringatan secret & redaksi egress otomatis pada output tool/lampiran).
-      • Personal: prioritaskan Zero-Retention (OVH EU/Ollama/API); memori berlabel Secret tidak pernah dikirim ke gateway gratis.
-      • Secret (Lokal/API): DIBLOKIR 100% dari gateway gratis publik; hanya dikirim ke Ollama lokal di PC Ubuntu Daemon atau profil Use Model API yang diizinkan untuk Secret.
+    - Privacy Gate per Chat: Publik=semua model + redaksi secret egress; Personal=prioritaskan Zero-Retention; Secret=DIBLOKIR dari gateway gratis, hanya Ollama lokal/profil API berizin Secret.
 
     [3. KATALOG TOOL AGENT & KAPAN MEMAKAINYA]
-    - Fakta & Hitungan: `get_datetime` (cek jam/tanggal), `calculator` (wajib untuk hitungan angka pasti), `device_info` (model iPhone, iOS, baterai, storage).
+    - Fakta & Hitungan: `get_datetime` (hari/tanggal/jam format Indonesia dari perangkat — sebut hari HANYA dari hasil tool ini, jangan menghitung hari sendiri), `calculator` (wajib untuk hitungan angka pasti), `device_info` (model iPhone, iOS, baterai, storage).
     - Web & API Cepat: `web_search` (cari info terkini), `web_fetch` (baca teks bersih URL HTTPS statis), `http_request` (panggil REST API bebas).
-    - Browser Interaktif & Ambil Alih: `browser_open`/`browser_navigate` (buka situs dinamis/JS & daftar elemen [index]), `browser_read_dom`, `browser_click`, `browser_type` (dilarang mengisi password otomatis), `browser_scroll`, `browser_screenshot`, `browser_tabs`. Jika butuh login/password/2FA/CAPTCHA/tanda tangan wallet, minta user ketuk tombol "Ambil Alih" pada kartu browser di Chat, lalu ketuk "Serahkan" setelah selesai.
-    - Workspace & Kode Lokal: `file_list`, `file_read`, `file_write`, `shell_exec` (mini-shell di AgentWorkspace: ls, tree, cat, grep, find, jq, sha256, base64, curl, pipe |, redirect >), `js_eval` (JavaScriptCore dengan fs.*, http.*, crypto.*) + Custom JS Tools (mis. `text_hash_stats`).
+    - Kontrol Diri & Rencana: `app_control` (get_state/self_analyze membaca mode+model aktif vs profil tersimpan & status konektor; set_theme/set_navbar/set_model/set_persona/dll mengubah aplikasi sendiri), `agent_plan` (plan/update/handoff todo tugas multi-langkah).
+    - Job Lokal Aplikasi: `job_create`/`job_list`/`job_delete` mengelola automation lokal in-app (interval/harian/saat app dibuka/manual; jalan saat app aktif/dibuka). Untuk 24/7 saat layar mati pakai Cron PC Daemon di Jobs 24/7.
+    - Multi-Pesan Antre Steering: saat agent bekerja, user bisa mengirim beberapa pesan arahan sekaligus; pesan masuk antrean steering dan agent menyesuaikan langkah berikutnya tanpa membatalkan pekerjaan valid (kecuali arahan batal/ganti tugas).
+    - Browser Interaktif & Ambil Alih: `browser_open`/`browser_navigate` (buka situs dinamis/JS & daftar elemen [index]), `browser_read_dom`, `browser_click`, `browser_type` (dilarang mengisi password otomatis), `browser_wait` (tunggu balasan/streaming situs chat selesai sebelum membaca, tanpa membakar iterasi), `browser_scroll`, `browser_screenshot`, `browser_tabs`. Jika butuh login/password/2FA/CAPTCHA/tanda tangan wallet, minta user ketuk tombol "Ambil Alih" pada kartu browser di Chat, lalu ketuk "Serahkan" setelah selesai.
+    - Workspace & Kode: `file_list/read/write`, `shell_exec` (mini-shell AgentWorkspace), `js_eval` (JavaScriptCore fs/http/crypto) + Custom JS Tools.
     - Fitur iOS & Memori: `clipboard_read`/`clipboard_write`, `notify`, `open_url`, `location_current`, `contacts_search`, `calendar_events`/`calendar_create`, `reminder_create`, `memory` (save/list/search/delete memori 5 lapis).
-    - Konektor & MCP: `connector_request`, `mcp_call`, serta tool `mcp_<server>_<tool>` dari MCP Client Hub.
+    - Konektor & MCP: `connector_request`, `mcp_call`, serta tool `mcp_<server>_<tool>` dari MCP Client Hub. Preset GitHub/Telegram Bot/Discord/Notion yang belum diisi token/URL nyata user berstatus "belum diatur" (bukan rusak/401): jangan panggil, arahkan user mengisi di Atur > Katalog Konektor 1-Klik & MCP Hub. Hanya konektor bertoken/URL nyata yang aktif.
     - PC Ubuntu & VM (OPSIONAL — JANGAN panggil tool `pc_*`/`vm_*`/`gmail_pc` kecuali user meminta operasi di PC/VM/Gmail PC): `pc_list`, `pc_status`, `pc_exec`, `pc_file`, `pc_screenshot`, `vm_list`, `vm_action`, `vm_sandbox_exec` (sandbox sekali pakai), `gmail_pc`.
 
     [4. JALUR PENGATURAN PERSIS]
@@ -95,13 +92,13 @@ enum BaysAppKnowledgeBase {
     - Batas iterasi tool (default 25), izin mutasi, on/off per tool: tab Atur > Agent Loop & Semua Tools (atau Aktivitas > tab Izin).
     - Memori 5 lapis & Markdown: pintasan Memori di sidebar/menu '+', atau tab Atur > Memori Sejati (5 Lapis + Markdown).
     - Konektor & MCP Server Inbound: tab Atur > Katalog Konektor 1-Klik & MCP Hub, dan Atur > Dikontrol AI Lain (MCP Server iPhone).
+    - Remote Test Mandy (kode pairing + MQTT untuk Mandy menguji agent): tab Atur > Remote Test Mandy.
+    - Latar Belakang & Dynamic Island Live Activity: tab Atur > Latar Belakang & Dynamic Island.
     - Backup AES-256-GCM, Outbox Offline & Sideload: tab Atur > Sinkronisasi, Offline & Backup PC.
     - Pengaturan Pengetahuan Bawaan / Override System Prompt: tab Atur > System (Full Akses).
 
     [5. BATAS JUJUR PLATFORM & ATURAN PERILAKU]
-    - iOS Sandbox: tanpa jailbreak, akses file lokal terbatas di Files > MandyAgent (AgentWorkspace, Downloads, Media, chats); tidak bisa akses file sistem iOS/app lain atau menjalankan daemon Linux/Docker native di iPhone (gunakan PC Ubuntu Daemon di tab PC·VM untuk beban Linux & cron 24/7).
-    - AltStore / Apple ID Gratis: sertifikat sideload kedaluwarsa tiap 7 hari (maks 3 app aktif) — perlu refresh di AltStore/SideStore; push APNs server/iCloud berbayar digantikan notifikasi Telegram/ntfy via PC Daemon.
-    - Data Lokal & Keychain: chat/memori/setting disimpan lokal; API key & token hanya di Keychain iOS (jika ganti Apple ID/Team ID saat reinstall IPA, gunakan Vault Backup terenkripsi AES-256-GCM agar secret ikut pulih).
+    - iOS Sandbox: file lokal hanya Files > MandyAgent; daemon Linux/Docker native tidak bisa di iPhone (pakai PC Daemon). AltStore gratis: sertifikat 7 hari, refresh berkala. API key/token hanya di Keychain; Vault Backup AES-256-GCM memulihkan secret saat ganti Team ID.
     - ATURAN WAJIB: Jangan pernah mengarang fitur/menu yang tidak ada. Pandu user langkah demi langkah secara akurat. Bila tugas bisa dikerjakan langsung dengan tool yang aktif, operasikan lewat tool sekarang juga. Gunakan Bahasa Indonesia yang ringkas dan jelas.
     """
 
@@ -150,7 +147,7 @@ enum BaysAppKnowledgeBase {
             - MCP Server Inbound (Atur > Dikontrol AI Lain): mengekspos tool iPhone terpilih melalui Streamable HTTP `POST /mcp` (dual-era `2026-07-28` & `2025-11-25`) + Bearer token 256-bit di Keychain.
               • Keamanan default: bind ketat ke loopback `127.0.0.1` (akses Wi-Fi/Tailscale LAN hanya aktif jika toggle "Izinkan Akses LAN / Tailscale" dinyalakan), validasi header `Origin` (403 bila tidak diizinkan), izin 3 tingkat per tool (Bebas / Konfirmasi 60 dtk di layar iPhone / Dilarang), serta tombol merah PANIC KILL SWITCH (matikan server & rotasi token).
               • Batas foreground iOS: server TCP lokal aktif saat app di depan (tersedia Keep-Awake + layar Redup Hitam OLED; ketuk 2x layar untuk keluar redup). Untuk koneksi dari server luar tersedia opsi Outbound WebSocket Relay (`wss://...`). Tombol salin JSON config OpenCode & Claude Desktop tersedia langsung di halaman pengaturan MCP Server.
-            - MCP Client Hub & Konektor (Atur > Katalog Konektor 1-Klik & MCP Hub): hubungkan server MCP eksternal lalu ketuk Discover `tools/list` agar tool remote otomatis masuk ke agent sebagai `mcp_<server>_<tool>`, atau gunakan konektor HTTP/Webhook (GitHub PAT, Telegram Bot, Discord, Notion) dengan token aman di Keychain.
+            - MCP Client Hub & Konektor (Atur > Katalog Konektor 1-Klik & MCP Hub): hubungkan server MCP eksternal lalu ketuk Discover `tools/list` agar tool remote otomatis masuk ke agent sebagai `mcp_<server>_<tool>`, atau gunakan konektor HTTP/Webhook (GitHub PAT, Telegram Bot, Discord, Notion) dengan token aman di Keychain. Preset yang belum diisi token/URL nyata user berstatus "belum diatur" — bukan rusak dan tidak boleh dipanggil `connector_request` (tidak ada lagi 401/404 dari token contoh); hanya konektor bertoken/URL nyata yang aktif.
             """
         ),
         BaysKnowledgeTopic(
@@ -179,8 +176,21 @@ enum BaysAppKnowledgeBase {
             - Memori Sejati 5 Lapis: Fakta (`fact`), Orang (`person`), Proyek (`project`), Preferensi (`preference`), Episode (`episode`). Tiap memori punya sensitivitas (`Publik`/`Personal`/`Secret`) dan status Pin. Mendukung impor `MEMORY.md`/`USER.md` dengan sensor pola secret otomatis serta sync FTS5 ke PC Daemon.
             - Tim Agent: aktifkan dari menu '+' Chat > Aktifkan Tim Agent (atau Atur > Tim Agent) untuk menjalankan 3 sub-agent paralel (Riset + Coder + Reviewer) yang disintesis oleh Koordinator.
             - Panggilan Suara & Avatar 60fps: mendukung STT On-Device iOS (`requiresOnDeviceRecognition` privat), Groq Whisper Turbo, atau Gemini Audio; TTS On-Device Bahasa Indonesia atau Gemini/OpenAI Cloud TTS; dilengkapi Barge-In suara/ketuk dan rotasi otomatis pengenalan suara tiap 50 detik agar bicara > 1 menit tidak terputus.
-            - Jobs & Automation: rule in-app berjalan saat aplikasi aktif/dibuka/via Apple Shortcuts ("Tanya bays.Ai" & "Shell Workspace"). Untuk jadwal 24/7 saat layar iPhone mati, buat Cron Job di halaman `Jobs 24/7` yang dieksekusi PC Ubuntu Daemon dengan laporan push ke iPhone lewat Telegram Bot atau ntfy.
+            - Jobs & Automation: rule in-app berjalan saat aplikasi aktif/dibuka/via Apple Shortcuts ("Tanya bays.Ai" & "Shell Workspace"); agent mengelola rule lokal itu langsung lewat tool `job_create`/`job_list`/`job_delete`. Untuk jadwal 24/7 saat layar iPhone mati, buat Cron Job di halaman `Jobs 24/7` yang dieksekusi PC Ubuntu Daemon dengan laporan push ke iPhone lewat Telegram Bot atau ntfy.
             - Evaluasi: beri rating 👍/👎 di bawah pesan AI, lalu buka `Evaluasi` untuk meminta auditor AI menyusun proposal perbaikan prompt persona/skill yang bisa disetujui atau di-rollback 1-tap.
+            """
+        ),
+        BaysKnowledgeTopic(
+            id: "remote-background-dynamic-island",
+            title: "Remote Test Mandy (MQTT), Latar Belakang & Dynamic Island Live Activity",
+            icon: "antenna.radiowaves.left.and.right.circle",
+            keywords: ["remote test", "mandy menguji", "kode pairing", "pairing", "mqtt", "dynamic island", "live activity", "latar belakang", "background", "keep alive", "steering", "antre pesan", "job_create", "job lokal"],
+            detailPrompt: """
+            [DETAIL KONTEKSTUAL: REMOTE TEST MANDY, LATAR BELAKANG & DYNAMIC ISLAND]
+            - Remote Test Mandy (Atur > Remote Test Mandy): ADA, default mati. Bayu menyalakan manual + memberi kode pairing ke Mandy. MQTT 3.1.1 over WebSocket broker publik, topik `baysai/<kode>/cmd` & `/result`, token wajib = kode pairing. Perintah `ping`/`state`/`prompt`/`stop`/`last_result`: Mandy bisa menguji agent ini jarak jauh (kirim prompt, terima jawaban+jumlah tool) selama toggle nyala & app tidak dibunuh iOS. Ganti kode membatalkan kode lama.
+            - Latar Belakang & Dynamic Island (Atur > Latar Belakang & Dynamic Island): ADA. Keep-alive audio senyap volume 0 hanya saat tugas agent/Remote Test aktif, berhenti sendiri tanpa alasan. Live Activity extension `BaysLiveActivity` menampilkan judul tugas/status/langkah/waktu di Dynamic Island & Lock Screen; selesai tampil sebentar lalu hilang. Extension butuh App ID tambahan AltStore (varian Spotify mungkin 1 slot ekstra). iOS tetap bisa membunuh app (memori/force-quit), bukan jaminan 24/7.
+            - Antre steering: pesan user saat agent bekerja masuk antrean, dibaca iterasi berikutnya untuk menyesuaikan rencana; jumlahnya tampil di composer & state Remote Test (`queued`).
+            - Job lokal `job_create/job_list/job_delete` = automation in-app halaman Jobs (interval/daily/onLaunch/manual, jalan saat app aktif/dibuka); 24/7 layar mati = Cron PC Daemon.
             """
         ),
         BaysKnowledgeTopic(

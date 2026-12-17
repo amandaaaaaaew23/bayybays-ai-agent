@@ -716,6 +716,11 @@ struct ConnectorsHubView: View {
     }
 
     private func runMCPDiscovery(connector: ConnectorProfile) async {
+        // Preset contoh belum diatur: jangan dipanggil, jangan dilaporkan rusak.
+        guard !ConnectorProfile.isPlaceholderValue(connector.baseURL) else {
+            statusBanner = "ℹ️ Server MCP '\(connector.name)' belum diatur — isi URL endpoint nyata dulu di editor konektor."
+            return
+        }
         discoveringID = connector.id
         do {
             let tools = try await MCPClientHub.discoverTools(connector: connector)

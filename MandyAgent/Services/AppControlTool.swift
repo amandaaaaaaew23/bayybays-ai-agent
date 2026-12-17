@@ -3,6 +3,48 @@ import Foundation
 // Kontrol diri aplikasi: agent mengcustom & mengoperasikan bays.Ai sendiri.
 // API key/secret tidak pernah dibaca/ditulis di sini.
 extension AppStore {
+    /// Identitas model terpisah tegas: mode, model aktif sesuai mode,
+    /// model gratis terakhir dipakai router, dan profil custom tersimpan.
+    /// Profil custom TIDAK aktif bila mode free (dan sebaliknya).
+    var modelIdentityLines: [String] {
+        let mode = settings.modelMode
+        let customStored = "\(settings.activeProfile.name)/\(settings.activeProfile.model)"
+        let lastFree = freeRouter.lastUsedFreeModelDescription
+        if mode == "free" {
+            return [
+                "Mode model: free (Gratis Otomatis)",
+                "Model aktif: \(activeModelPillTitle)",
+                "Model gratis terakhir dipakai router: \(lastFree)",
+                "Profil custom tersimpan (TIDAK aktif, mode sedang free): \(customStored)",
+            ]
+        }
+        return [
+            "Mode model: custom (Use Model API)",
+            "Model aktif: \(customStored)",
+            "Model gratis terakhir dipakai router (tidak aktif, mode sedang custom): \(lastFree)",
+            "Profil custom tersimpan: \(customStored) (sedang aktif)",
+        ]
+    }
+
+    /// Versi objek JSON untuk Remote Test ping/state (kunci `model` lama dipertahankan).
+    func modelIdentityObject() -> [String: Any] {
+        let mode = settings.modelMode
+        let customStored = "\(settings.activeProfile.name)/\(settings.activeProfile.model)"
+        var obj: [String: Any] = [
+            "model": activeModelPillTitle,
+            "modelMode": mode,
+            "activeModel": activeModelPillTitle,
+            "lastUsedFreeModel": freeRouter.lastUsedFreeModelDescription,
+            "lastUsedFreeModelID": freeRouter.lastUsedFreeModelID,
+            "customProfileStored": customStored,
+            "customProfileActive": mode != "free",
+        ]
+        if let at = freeRouter.lastUsedFreeModelAt {
+            obj["lastUsedFreeModelAt"] = ISO8601DateFormatter().string(from: at)
+        }
+        return obj
+    }
+
     func handleAppControl(args: [String: Any]) -> (String, Bool) {
         let action = (args["action"] as? String ?? "").lowercased()
         let value = (args["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -18,14 +60,21 @@ extension AppStore {
         switch action {
         case "get_state", "self_analyze":
             let persona = s.activePersona
-            let lines = [
+            let connectorStatus = s.connectors.isEmpty
+                ? "(tidak ada)"
+                : s.connectors.map { "\($0.name): \($0.configurationStatusLabel)" }.joined(separator: "; ")
+            var lines = [
                 "bays.Ai v3 — analisis diri",
-                "Model: mode=\(s.modelMode) profil=\(s.activeProfile.name)/\(s.activeProfile.model) persona=\(persona.name)",
+            ]
+            lines += modelIdentityLines
+            lines += [
+                "Persona: \(persona.name)",
                 "Tema: accent=\(s.theme.accentHex) bg=\(s.theme.backgroundHex) font=\(s.theme.fontFamily) \(Int(s.theme.fontSize))pt customColors=\(s.theme.useCustomColors)",
                 "NavBar: preset=\(s.navBar.preset) size=\(s.navBar.sizePreset) height=\(Int(s.navBar.height)) labels=\(s.navBar.showLabels) active=\(s.navBar.activeColorHex)",
                 "Agent: tools=\(s.toolsEnabled) maxIterasi=\(s.maxToolIterations) confirmMutating=\(s.confirmMutatingTools) disabledTools=\(s.disabledTools.joined(separator: ","))",
                 "Privasi default: \(s.defaultPrivacyLevel.rawValue); chat aktif: \(activeChat.privacyLevel.rawValue)",
-                "Skills: \(s.skills.count) (aktif \(s.activeSkillIDs.count)); JS tools: \(s.customJSTools.count); konektor: \(s.connectors.count); PC: \(s.pcProfiles.count)",
+                "Skills: \(s.skills.count) (aktif \(s.activeSkillIDs.count)); JS tools: \(s.customJSTools.count); PC: \(s.pcProfiles.count); job lokal: \(s.automations.count)",
+                "Konektor (\(s.connectors.count)): \(connectorStatus). Yang berstatus belum diatur bukan rusak dan tidak boleh dipanggil.",
                 "Chat: \(chats.count) tersimpan; aktivitas tercatat: \(activityItems.count); generating=\(isGenerating)",
                 "Browser: tab=\(browser.tabs.count) aktif=\(browser.activeTab.title) \(browser.activeTab.urlString)"
             ]
@@ -188,6 +237,113 @@ extension AppStore {
             return ("Halaman dibuka: \(page).", false)
         default:
             return ("action app_control tidak dikenal: \(action). Pakai get_state/set_theme/set_navbar/set_model/set_persona/set_system_prompt/set_privacy/set_agent_limits/toggle_tool/create_skill/create_js_tool/open_page/self_analyze.", true)
+        }
+    }
+
+    /// Tool job lokal aplikasi: mengelola AutomationRule yang sama dengan
+    /// halaman Jobs, dieksekusi AutomationService (scheduler foreground:
+    /// interval/daily dicek tiap 30 dtk saat app aktif, onLaunch saat dibuka).
+    func handleJobTool(name: String, args: [String: Any]) -> (String, Bool) {
+        func str(_ key: String) -> String {
+            (args[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func describe(_ rule: AutomationRule) -> String {
+            let trigger: String
+            switch rule.triggerKind {
+            case "interval": trigger = "tiap \(rule.intervalMinutes) menit"
+            case "daily": trigger = String(format: "harian %02d:%02d", rule.dailyHour, rule.dailyMinute)
+            case "onLaunch": trigger = "saat app dibuka"
+            default: trigger = "manual"
+            }
+            var line = "- [\(rule.id.uuidString)] \(rule.name) | \(rule.enabled ? "aktif" : "nonaktif") | \(trigger) | aksi \(rule.actionKind)"
+            if rule.actionKind == "toolCall" { line += " (\(rule.toolName))" }
+            if !rule.payload.isEmpty { line += " | payload: \(String(rule.payload.prefix(80)))" }
+            if let last = rule.lastRunAt {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "id_ID")
+                f.dateFormat = "d MMM yyyy HH:mm"
+                line += " | terakhir jalan \(f.string(from: last))"
+                if let summary = rule.lastResultSummary, !summary.isEmpty {
+                    line += ": \(String(summary.prefix(80)))"
+                }
+            }
+            return line
+        }
+
+        switch name {
+        case "job_list":
+            guard !settings.automations.isEmpty else {
+                return ("Belum ada job lokal aplikasi. Buat dengan job_create (jalan saat app aktif/dibuka; cron 24/7 layar mati lewat PC Daemon).", false)
+            }
+            let lines = settings.automations.map(describe).joined(separator: "\n")
+            return ("Job lokal aplikasi (\(settings.automations.count)):\n\(lines)", false)
+
+        case "job_create":
+            let jobName = str("name")
+            guard !jobName.isEmpty else { return ("name job wajib diisi.", true) }
+            let triggerKind = str("trigger_kind").isEmpty ? "interval" : str("trigger_kind")
+            guard ["interval", "daily", "onLaunch", "manual"].contains(triggerKind) else {
+                return ("trigger_kind tidak dikenal: \(triggerKind). Pakai interval|daily|onLaunch|manual.", true)
+            }
+            let actionKind = str("action_kind").isEmpty ? "agentPrompt" : str("action_kind")
+            guard ["agentPrompt", "shellCommand", "jsCode", "toolCall"].contains(actionKind) else {
+                return ("action_kind tidak dikenal: \(actionKind). Pakai agentPrompt|shellCommand|jsCode|toolCall.", true)
+            }
+            let payload = str("payload")
+            if actionKind != "toolCall" && payload.isEmpty {
+                return ("payload wajib diisi untuk action_kind \(actionKind) (prompt/perintah shell/kode JS).", true)
+            }
+            let toolName = str("tool_name").isEmpty ? "get_datetime" : str("tool_name")
+            if actionKind == "toolCall" && LocalTools.spec(toolName, settings: settings) == nil {
+                return ("tool_name tidak dikenal: \(toolName).", true)
+            }
+            let interval = min(max(Int((args["interval_minutes"] as? NSNumber)?.doubleValue ?? 60), 1), 10_080)
+            let dailyHour = min(max(Int((args["daily_hour"] as? NSNumber)?.doubleValue ?? 8), 0), 23)
+            let dailyMinute = min(max(Int((args["daily_minute"] as? NSNumber)?.doubleValue ?? 0), 0), 59)
+            let rule = AutomationRule(
+                name: jobName,
+                enabled: (args["enabled"] as? Bool) ?? true,
+                triggerKind: triggerKind,
+                intervalMinutes: interval,
+                dailyHour: dailyHour,
+                dailyMinute: dailyMinute,
+                actionKind: actionKind,
+                toolName: toolName,
+                payload: payload,
+                notifyOnFinish: (args["notify_on_finish"] as? Bool) ?? true
+            )
+            settings.automations.append(rule) // didSet settings: tersimpan + dibaca AutomationService
+            automation.startForegroundScheduler()
+            logActivity("job_create: \(jobName) (\(triggerKind)/\(actionKind))")
+            showToast("Job dibuat: \(jobName)", icon: "clock.badge.checkmark")
+            return ("Job lokal dibuat:\n\(describe(rule))\nCatatan: job lokal jalan saat app aktif/dibuka (interval dicek scheduler AutomationService), bukan saat layar mati lama — untuk 24/7 pakai Cron PC Daemon.", false)
+
+        case "job_delete":
+            let idText = str("id")
+            let nameText = str("name")
+            guard !idText.isEmpty || !nameText.isEmpty else {
+                return ("Isi id (dari job_list) atau name persis job yang dihapus.", true)
+            }
+            let matches: [AutomationRule]
+            if !idText.isEmpty {
+                matches = settings.automations.filter { $0.id.uuidString.lowercased() == idText.lowercased() }
+            } else {
+                matches = settings.automations.filter { $0.name.localizedCaseInsensitiveCompare(nameText) == .orderedSame }
+            }
+            guard let target = matches.first else {
+                return ("Job tidak ditemukan (id=\(idText) name=\(nameText)). Cek job_list dulu.", true)
+            }
+            guard matches.count == 1 else {
+                let ids = matches.map { "[\($0.id.uuidString)] \($0.name)" }.joined(separator: "\n")
+                return ("Ada \(matches.count) job bernama sama, hapus pakai id persis:\n\(ids)", true)
+            }
+            settings.automations.removeAll { $0.id == target.id }
+            logActivity("job_delete: \(target.name)")
+            showToast("Job dihapus: \(target.name)", icon: "trash")
+            return ("Job lokal dihapus: [\(target.id.uuidString)] \(target.name). Sisa \(settings.automations.count) job.", false)
+
+        default:
+            return ("Tool job tidak dikenal: \(name). Pakai job_create/job_list/job_delete.", true)
         }
     }
 
