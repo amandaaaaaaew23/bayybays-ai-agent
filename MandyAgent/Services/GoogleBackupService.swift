@@ -10,6 +10,9 @@ import UIKit
 @MainActor
 final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let folderName = "data bays.Ai"
+    /// Client ID bawaan bays.Ai: user cukup Login Google, tanpa isi Client ID.
+    static let defaultClientID = "278466958893-7iptec9k8ni6rf4huobp86cvjujtl315.apps.googleusercontent.com"
+    static let defaultRedirectScheme = "com.googleusercontent.apps.278466958893-7iptec9k8ni6rf4huobp86cvjujtl315"
     static let backupFileName = "bays-backup.json"
 
     var profileName: String = UserDefaults.standard.string(forKey: "bays_google_name") ?? ""
@@ -45,10 +48,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     var isLoggedIn: Bool { !KeychainStore.load(account: "google-refresh-token").isEmpty }
-    var clientID: String {
+    /// Custom Client ID opsional (advanced); kosong = pakai bawaan.
+    var customClientID: String {
         get { KeychainStore.load(account: "google-client-id") }
         set { KeychainStore.save(newValue.trimmingCharacters(in: .whitespacesAndNewlines), account: "google-client-id") }
     }
+    var clientID: String { customClientID.isEmpty ? Self.defaultClientID : customClientID }
     private var redirectScheme: String {
         clientID.split(separator: ".").reversed().joined(separator: ".")
     }
@@ -64,7 +69,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     // MARK: - Login OAuth PKCE
 
     func login() async {
-        guard !clientID.isEmpty else { setStatus("Isi Google Client ID dulu di bawah"); return }
+        // Client ID bawaan selalu ada; user cukup Login Google.
         isBusy = true; defer { isBusy = false }
         let verifier = Self.randomURLSafe(64)
         let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncoded()

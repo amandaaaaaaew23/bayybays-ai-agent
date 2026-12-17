@@ -35,7 +35,6 @@ struct GoogleProfileSettingsView: View {
                     Button("Logout", role: .destructive) { google.logout() }
                 } else {
                     Button {
-                        google.clientID = clientIDText
                         Task {
                             await google.login()
                             if google.isLoggedIn { await google.restoreFromDrive(store: store) }
@@ -48,13 +47,20 @@ struct GoogleProfileSettingsView: View {
                 Text(google.statusText).font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Google Client ID") {
-                TextField("xxxx.apps.googleusercontent.com", text: $clientIDText)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .font(.caption.monospaced())
-                Button("Simpan Client ID") { google.clientID = clientIDText }
-                Text("Buat OAuth Client ID tipe iOS di Google Cloud Console, bundle ID com.bays.ai, aktifkan Drive API. Client ID + token disimpan di Keychain.")
-                    .font(.caption).foregroundStyle(.secondary)
+            Section {
+                DisclosureGroup("Advanced: Client ID Custom (Opsional)") {
+                    TextField("Kosong = Client ID bawaan bays.Ai", text: $clientIDText)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                    Button("Simpan Client ID Custom") { google.customClientID = clientIDText }
+                    if !clientIDText.isEmpty {
+                        Button("Pakai Client ID Bawaan", role: .destructive) {
+                            clientIDText = ""; google.customClientID = ""
+                        }
+                    }
+                    Text("Tidak perlu diisi. Hanya untuk yang punya OAuth Client ID iOS sendiri (bundle ID com.bays.ai). Token disimpan di Keychain.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section("Backup Google Drive") {
@@ -99,7 +105,7 @@ struct GoogleProfileSettingsView: View {
         }
         .navigationTitle("Profil & Backup Google")
         .onAppear {
-            clientIDText = google.clientID
+            clientIDText = google.customClientID
             autoOn = google.autoBackupEnabled
             mode = google.scheduleMode
             every = google.scheduleEvery

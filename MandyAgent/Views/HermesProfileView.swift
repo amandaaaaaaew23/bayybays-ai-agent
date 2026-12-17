@@ -2,25 +2,49 @@ import SwiftUI
 
 // MARK: - Komponen gaya Hermes (kartu gelap rounded, baris ikon + chevron)
 
-enum HermesStyle {
-    static let navy = ColorHex.color("#05051A")
-    static let card = ColorHex.color("#17172B")
-    static let cardStroke = Color.white.opacity(0.09)
-    static let muted = ColorHex.color("#9A9AB0")
-    static let accentBlue = ColorHex.color("#3B82F6")
+/// Palet kartu pengaturan mengikuti tema aktif (ThemeConfig), bukan warna hardcode.
+struct HermesPalette: Equatable {
+    var navy: Color
+    var card: Color
+    var cardStroke: Color
+    var muted: Color
+    var accentBlue: Color
+    var text: Color
+
+    init(theme: ThemeConfig = ThemeConfig()) {
+        navy = ColorHex.color(theme.backgroundHex)
+        card = ColorHex.color(theme.surfaceHex)
+        text = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
+        muted = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.mutedTextHex, autoContrast: theme.autoContrastText)
+        accentBlue = ColorHex.color(theme.accentHex)
+        cardStroke = text.opacity(0.09)
+    }
+}
+
+private struct HermesPaletteKey: EnvironmentKey {
+    static let defaultValue = HermesPalette()
+}
+
+extension EnvironmentValues {
+    var hermesPalette: HermesPalette {
+        get { self[HermesPaletteKey.self] }
+        set { self[HermesPaletteKey.self] = newValue }
+    }
 }
 
 struct HermesCard<Content: View>: View {
+    @Environment(\.hermesPalette) private var palette
     @ViewBuilder var content: Content
     var body: some View {
         VStack(spacing: 0) { content }
-            .background(HermesStyle.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background(palette.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .stroke(HermesStyle.cardStroke, lineWidth: 0.8))
+                .stroke(palette.cardStroke, lineWidth: 0.8))
     }
 }
 
 struct HermesRow: View {
+    @Environment(\.hermesPalette) private var palette
     let icon: String
     let title: String
     var value: String = ""
@@ -31,19 +55,19 @@ struct HermesRow: View {
         HStack(spacing: 16) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(HermesStyle.accentBlue)
+                .foregroundStyle(palette.accentBlue)
                 .frame(width: 34, height: 34)
-                .background(HermesStyle.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.accentBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             Text(title)
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.text)
             Spacer()
             if !value.isEmpty {
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(value).font(.system(size: 15)).foregroundStyle(HermesStyle.muted)
+                    Text(value).font(.system(size: 15)).foregroundStyle(palette.muted)
                         .lineLimit(1)
                     if !subValue.isEmpty {
-                        Text(subValue).font(.system(size: 13)).foregroundStyle(HermesStyle.muted.opacity(0.8))
+                        Text(subValue).font(.system(size: 13)).foregroundStyle(palette.muted.opacity(0.8))
                             .lineLimit(1)
                     }
                 }
@@ -51,7 +75,7 @@ struct HermesRow: View {
             if showsChevron {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HermesStyle.muted)
+                    .foregroundStyle(palette.muted)
             }
         }
         .padding(.horizontal, 20)
@@ -61,19 +85,21 @@ struct HermesRow: View {
 }
 
 struct HermesDivider: View {
+    @Environment(\.hermesPalette) private var palette
     var body: some View {
-        Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.7)
+        Rectangle().fill(palette.text.opacity(0.08)).frame(height: 0.7)
             .padding(.leading, 70).padding(.trailing, 20)
     }
 }
 
 struct HermesSectionLabel: View {
+    @Environment(\.hermesPalette) private var palette
     let text: String
     var body: some View {
         Text(text.uppercased())
             .font(.system(size: 12, weight: .semibold))
             .tracking(1.2)
-            .foregroundStyle(HermesStyle.muted)
+            .foregroundStyle(palette.muted)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 6)
     }
@@ -81,20 +107,21 @@ struct HermesSectionLabel: View {
 
 /// Logo bays.Ai: huruf b putih + titik biru di blob gelap gaya Hermes.
 struct BaysLogoMark: View {
+    @Environment(\.hermesPalette) private var palette
     var size: CGFloat = 104
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.34, style: .continuous)
-                .fill(LinearGradient(colors: [ColorHex.color("#4A4A5E"), ColorHex.color("#2A2A3C")],
+                .fill(LinearGradient(colors: [palette.card, palette.navy],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(-4))
             HStack(alignment: .firstTextBaseline, spacing: size * 0.03) {
                 Text("b")
                     .font(.system(size: size * 0.52, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.text)
                 Circle()
-                    .fill(HermesStyle.accentBlue)
+                    .fill(palette.accentBlue)
                     .frame(width: size * 0.13, height: size * 0.13)
             }
         }
@@ -106,6 +133,7 @@ struct BaysLogoMark: View {
 
 struct HermesProfileView: View {
     @Environment(AppStore.self) private var store
+    private var palette: HermesPalette { HermesPalette(theme: store.settings.theme) }
     @Environment(\.dismiss) private var dismiss
     var isEmbeddedInTab: Bool = false
     @State private var searchQuery: String = ""
@@ -148,7 +176,7 @@ struct HermesProfileView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 28)
             }
-            .background(HermesStyle.navy.ignoresSafeArea())
+            .background(palette.navy.ignoresSafeArea())
             .searchable(text: $searchQuery, prompt: "Cari menu…")
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
@@ -161,7 +189,8 @@ struct HermesProfileView: View {
                 }
             }
         }
-        .tint(HermesStyle.accentBlue)
+        .tint(palette.accentBlue)
+        .environment(\.hermesPalette, palette)
     }
 
     private var header: some View {
@@ -170,10 +199,10 @@ struct HermesProfileView: View {
                 .padding(.top, 14)
             Text(agentName)
                 .font(.system(size: 28, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.text)
             Text(store.activeModelPillTitle)
                 .font(.system(size: 16))
-                .foregroundStyle(HermesStyle.muted)
+                .foregroundStyle(palette.muted)
         }
         .frame(maxWidth: .infinity)
     }
@@ -322,11 +351,11 @@ struct HermesProfileView: View {
                 HStack(spacing: 16) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 20)).foregroundStyle(.white.opacity(0.92)).frame(width: 28)
-                    Text("Advanced").font(.system(size: 18)).foregroundStyle(.white)
+                    Text("Advanced").font(.system(size: 18)).foregroundStyle(palette.text)
                     Spacer()
                     Image(systemName: advancedExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(HermesStyle.muted)
+                        .foregroundStyle(palette.muted)
                 }
                 .padding(.horizontal, 20).padding(.vertical, 17)
                 .contentShape(Rectangle())
@@ -420,7 +449,7 @@ struct HermesProfileView: View {
     private var footerNote: some View {
         Text("bays.Ai v3.0 — agent pribadi Bayu. API key & token hanya di Keychain. Data di Files > bays.")
             .font(.caption)
-            .foregroundStyle(HermesStyle.muted)
+            .foregroundStyle(palette.muted)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 12)
     }

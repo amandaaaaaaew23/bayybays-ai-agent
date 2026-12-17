@@ -3,6 +3,7 @@ import SwiftUI
 // MARK: - Projects (chat/proyek nyata)
 
 struct HermesProjectsView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     var body: some View {
         List {
@@ -42,6 +43,7 @@ struct HermesProjectsView: View {
 // MARK: - Routines (jobs lokal + 24/7)
 
 struct HermesRoutinesView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     var body: some View {
         List {
@@ -101,6 +103,7 @@ struct HermesRoutinesView: View {
 // MARK: - Artifacts (file workspace nyata)
 
 struct HermesArtifactsView: View {
+    @Environment(\.hermesPalette) private var palette
     @State private var files: [HermesArtifactFile] = []
     @State private var shareFile: ExportFile?
 
@@ -181,6 +184,7 @@ struct HermesArtifactFile: Identifiable {
 // MARK: - Kanban (todo/aktivitas nyata)
 
 struct HermesKanbanView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
 
     private func items(status: String) -> [AgentActivityItem] {
@@ -197,7 +201,7 @@ struct HermesKanbanView: View {
             }
             .padding(16)
         }
-        .background(HermesStyle.navy.ignoresSafeArea())
+        .background(palette.navy.ignoresSafeArea())
         .navigationTitle("Kanban")
         .navigationBarTitleDisplayMode(.inline)
         .baysScrollBottomInset()
@@ -207,30 +211,30 @@ struct HermesKanbanView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: icon).foregroundStyle(color)
-                Text(title).fontWeight(.bold).foregroundStyle(.white)
-                Text("\(items.count)").foregroundStyle(HermesStyle.muted)
+                Text(title).fontWeight(.bold).foregroundStyle(palette.text)
+                Text("\(items.count)").foregroundStyle(palette.muted)
             }
             if items.isEmpty {
-                Text("Kosong").font(.caption).foregroundStyle(HermesStyle.muted)
+                Text("Kosong").font(.caption).foregroundStyle(palette.muted)
             }
             ForEach(items.prefix(30)) { item in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: item.kind.icon).font(.caption).foregroundStyle(color)
-                        Text(item.kind.label).font(.caption2).foregroundStyle(HermesStyle.muted)
+                        Text(item.kind.label).font(.caption2).foregroundStyle(palette.muted)
                         Spacer()
                         Text(item.timestamp.formatted(date: .omitted, time: .shortened))
-                            .font(.caption2).foregroundStyle(HermesStyle.muted)
+                            .font(.caption2).foregroundStyle(palette.muted)
                     }
-                    Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(2)
+                    Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(palette.text).lineLimit(2)
                     if !item.summary.isEmpty {
-                        Text(item.summary).font(.caption).foregroundStyle(HermesStyle.muted).lineLimit(3)
+                        Text(item.summary).font(.caption).foregroundStyle(palette.muted).lineLimit(3)
                     }
                 }
                 .padding(12)
                 .frame(width: 250, alignment: .leading)
-                .background(HermesStyle.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(HermesStyle.cardStroke))
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.cardStroke))
             }
         }
         .frame(width: 250, alignment: .leading)
@@ -240,6 +244,7 @@ struct HermesKanbanView: View {
 // MARK: - Soul (persona + system prompt)
 
 struct HermesSoulView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     var body: some View {
         List {
@@ -282,6 +287,7 @@ struct HermesSoulView: View {
 // MARK: - Toolsets (toggle tool nyata)
 
 struct HermesToolsetsView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     @State private var searchQuery: String = ""
 
@@ -343,6 +349,7 @@ struct HermesToolsetsView: View {
 // MARK: - Logs (aktivitas + error nyata)
 
 struct HermesLogsView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     var body: some View {
         List {
@@ -398,6 +405,7 @@ struct HermesLogsView: View {
 // MARK: - Keys (status kunci tanpa menampilkan nilai)
 
 struct HermesKeysView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     var body: some View {
         List {

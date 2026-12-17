@@ -79,6 +79,7 @@ extension View {
 struct LiquidGlassNavBar: View {
     @Binding var selectedTab: AppTabKind
     let config: NavBarConfig
+    var theme: ThemeConfig = ThemeConfig()
     var isGeneratingChat: Bool = false
     var isPCOnline: Bool = false
     var onSelectTab: ((AppTabKind) -> Void)? = nil
@@ -90,12 +91,19 @@ struct LiquidGlassNavBar: View {
 
     private let tabs: [AppTabKind] = AppTabKind.primaryFourTabs
 
-    private var activeColor: Color {
-        ColorHex.color(config.activeColorHex)
+    /// Warna nav mengikuti tema aktif; warna custom user (selain default lama) tetap dihormati.
+    private var activeHex: String {
+        config.activeColorHex.uppercased() == "#0A84FF" ? theme.accentHex : config.activeColorHex
     }
-
+    private var capsuleHex: String {
+        config.capsuleColorHex.uppercased() == "#141824" ? theme.surfaceHex : config.capsuleColorHex
+    }
+    private var activeColor: Color { ColorHex.color(activeHex) }
     private var activeForeground: Color {
-        ColorHex.readableTextColor(on: config.activeColorHex, preferredHex: "#FFFFFF", autoContrast: true)
+        ColorHex.readableTextColor(on: activeHex, preferredHex: theme.textHex, autoContrast: true)
+    }
+    private var inactiveForeground: Color {
+        ColorHex.readableTextColor(on: capsuleHex, preferredHex: theme.mutedTextHex, autoContrast: theme.autoContrastText)
     }
 
     private var navAnimation: Animation? {
@@ -175,7 +183,7 @@ struct LiquidGlassNavBar: View {
                                     .lineLimit(1)
                             }
                         }
-                        .foregroundStyle(isSelected ? activeForeground : Color.primary.opacity(0.74))
+                        .foregroundStyle(isSelected ? activeForeground : inactiveForeground)
                         .padding(.horizontal, 6)
                     }
                     .frame(maxWidth: .infinity)
@@ -210,7 +218,7 @@ struct LiquidGlassNavBar: View {
     @ViewBuilder
     private func capsuleBackgroundLayer(radius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let tintCol = ColorHex.color(config.capsuleColorHex)
+        let tintCol = ColorHex.color(capsuleHex)
 
         if reduceTransparency || config.blurStyle == "none" {
             shape.fill(
@@ -335,6 +343,7 @@ struct NavBarSettingsView: View {
                         LiquidGlassNavBar(
                             selectedTab: $previewTab,
                             config: cfg,
+                            theme: store.settings.theme,
                             isGeneratingChat: true,
                             isPCOnline: true
                         )

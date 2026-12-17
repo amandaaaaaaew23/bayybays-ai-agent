@@ -54,6 +54,7 @@ struct RootSplitView: View {
                             set: { store.selectedTab = $0 }
                         ),
                         config: store.settings.navBar,
+                        theme: store.settings.theme,
                         isGeneratingChat: store.isGenerating,
                         isPCOnline: isAnyPCOnline
                     )
@@ -64,6 +65,7 @@ struct RootSplitView: View {
             .animation(.spring(response: 0.28, dampingFraction: 0.82), value: store.toast?.id)
         }
         .tint(store.accentColor)
+        .environment(\.hermesPalette, HermesPalette(theme: store.settings.theme))
         .onAppear {
             if !AppTabKind.primaryFourTabs.contains(store.selectedTab) {
                 store.selectedTab = (store.selectedTab == .vm) ? .pc : .chat

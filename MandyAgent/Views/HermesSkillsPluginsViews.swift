@@ -64,6 +64,7 @@ import SwiftUI
 // MARK: - Skills gaya Hermes
 
 struct HermesSkillsView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     @State private var searchQuery: String = ""
     @State private var showCreate = false
@@ -102,7 +103,7 @@ struct HermesSkillsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
         }
-        .background(HermesStyle.navy.ignoresSafeArea())
+        .background(palette.navy.ignoresSafeArea())
         .searchable(text: $searchQuery, prompt: "Cari skill…")
         .navigationTitle("Skills")
         .navigationBarTitleDisplayMode(.inline)
@@ -138,10 +139,10 @@ struct HermesSkillsView: View {
     private var installedSection: some View {
         HermesCard {
             HStack {
-                Text("Installed").font(.system(size: 16)).foregroundStyle(.white)
+                Text("Installed").font(.system(size: 16)).foregroundStyle(palette.text)
                 Spacer()
                 Text("\(store.settings.skills.count)   \(activeCount) on")
-                    .font(.system(size: 15)).foregroundStyle(HermesStyle.muted)
+                    .font(.system(size: 15)).foregroundStyle(palette.muted)
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
             ForEach(Array(installed.enumerated()), id: \.element.id) { idx, skill in
@@ -150,7 +151,7 @@ struct HermesSkillsView: View {
             }
             if installed.isEmpty {
                 Text("Belum ada skill terpasang. Install dari katalog di bawah.")
-                    .font(.subheadline).foregroundStyle(HermesStyle.muted)
+                    .font(.subheadline).foregroundStyle(palette.muted)
                     .padding(20)
             }
         }
@@ -159,9 +160,9 @@ struct HermesSkillsView: View {
     private var availableSection: some View {
         HermesCard {
             HStack {
-                Text("Available to Install").font(.system(size: 16)).foregroundStyle(.white)
+                Text("Available to Install").font(.system(size: 16)).foregroundStyle(palette.text)
                 Spacer()
-                Text("\(available.count)").font(.system(size: 15)).foregroundStyle(HermesStyle.muted)
+                Text("\(available.count)").font(.system(size: 15)).foregroundStyle(palette.muted)
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
             ForEach(Array(available.enumerated()), id: \.element.id) { idx, entry in
@@ -170,12 +171,12 @@ struct HermesSkillsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.name)
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.text)
                             .tracking(0.6)
                         Text(entry.summary)
-                            .font(.system(size: 14)).foregroundStyle(HermesStyle.muted)
+                            .font(.system(size: 14)).foregroundStyle(palette.muted)
                         Text(entry.category)
-                            .font(.system(size: 13)).foregroundStyle(HermesStyle.muted.opacity(0.75))
+                            .font(.system(size: 13)).foregroundStyle(palette.muted.opacity(0.75))
                     }
                     Spacer()
                     Button { install(entry) } label: {
@@ -184,9 +185,9 @@ struct HermesSkillsView: View {
                             Text("Install").fontWeight(.semibold)
                         }
                         .font(.system(size: 15))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.text)
                         .padding(.horizontal, 16).padding(.vertical, 9)
-                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .background(palette.text.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -226,6 +227,7 @@ struct HermesSkillsView: View {
 }
 
 private struct HermesSkillRow: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     let skill: AgentSkill
 
@@ -239,11 +241,11 @@ private struct HermesSkillRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(skill.name.uppercased())
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.text)
                         .tracking(0.6)
                         .multilineTextAlignment(.leading)
                     Text(skill.summary.isEmpty ? skill.instruction : skill.summary)
-                        .font(.system(size: 14)).foregroundStyle(HermesStyle.muted)
+                        .font(.system(size: 14)).foregroundStyle(palette.muted)
                         .lineLimit(3)
                         .multilineTextAlignment(.leading)
                 }
@@ -256,7 +258,7 @@ private struct HermesSkillRow: View {
                 set: { _ in store.toggleSkillForCurrentChat(skill.id) }
             ))
             .labelsHidden()
-            .tint(HermesStyle.accentBlue)
+            .tint(palette.accentBlue)
         }
         .padding(.horizontal, 20).padding(.vertical, 14)
         .contextMenu {
@@ -271,6 +273,7 @@ private struct HermesSkillRow: View {
 // MARK: - Plugins gaya Hermes
 
 struct HermesPluginsView: View {
+    @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
     @State private var searchQuery: String = ""
 
@@ -287,10 +290,10 @@ struct HermesPluginsView: View {
             VStack(spacing: 22) {
                 HermesCard {
                     HStack {
-                        Text("Installed").font(.system(size: 16)).foregroundStyle(.white)
+                        Text("Installed").font(.system(size: 16)).foregroundStyle(palette.text)
                         Spacer()
                         Text("\(HermesPluginCatalog.definitions.count)   \(HermesPluginState.enabledCount(store: store)) enabled")
-                            .font(.system(size: 15)).foregroundStyle(HermesStyle.muted)
+                            .font(.system(size: 15)).foregroundStyle(palette.muted)
                     }
                     .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
                     ForEach(Array(definitions.enumerated()), id: \.element.id) { idx, def in
@@ -311,13 +314,13 @@ struct HermesPluginsView: View {
                     .buttonStyle(.plain)
                 }
                 Text("Toggle plugin benar-benar mengaktifkan/menonaktifkan tool dan setting terkait di agent.")
-                    .font(.caption).foregroundStyle(HermesStyle.muted)
+                    .font(.caption).foregroundStyle(palette.muted)
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
         }
-        .background(HermesStyle.navy.ignoresSafeArea())
+        .background(palette.navy.ignoresSafeArea())
         .searchable(text: $searchQuery, prompt: "Cari plugin…")
         .navigationTitle("Plugins")
         .navigationBarTitleDisplayMode(.inline)
@@ -329,13 +332,13 @@ struct HermesPluginsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(def.name)
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(HermesPluginState.isEnabled(def, store: store) ? .white : HermesStyle.muted)
+                    .foregroundStyle(HermesPluginState.isEnabled(def, store: store) ? .white : palette.muted)
                     .tracking(0.6)
                 Text(def.summary)
-                    .font(.system(size: 14)).foregroundStyle(HermesStyle.muted)
+                    .font(.system(size: 14)).foregroundStyle(palette.muted)
                     .lineLimit(3)
                 Text(def.version)
-                    .font(.system(size: 13)).foregroundStyle(HermesStyle.muted.opacity(0.75))
+                    .font(.system(size: 13)).foregroundStyle(palette.muted.opacity(0.75))
             }
             Spacer()
             Toggle("", isOn: Binding(
@@ -343,7 +346,7 @@ struct HermesPluginsView: View {
                 set: { HermesPluginState.setEnabled(def, on: $0, store: store) }
             ))
             .labelsHidden()
-            .tint(HermesStyle.accentBlue)
+            .tint(palette.accentBlue)
         }
         .padding(.horizontal, 20).padding(.vertical, 14)
     }

@@ -94,6 +94,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>baysai</string>
+				<string>com.googleusercontent.apps.278466958893-7iptec9k8ni6rf4huobp86cvjujtl315</string>
 				<string>mandyagent</string>
 				<string>bayybays</string>
 			</array>
