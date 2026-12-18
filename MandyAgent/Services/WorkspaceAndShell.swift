@@ -941,7 +941,9 @@ final class MiniShellEngine {
         return ("\(current)", false)
     }
 
-    static func stripANSI(_ s: String) -> String {
+    // Murni (String -> String, tanpa state): nonisolated agar aman dipanggil
+    // dari konteks nonisolated seperti Event.plainText (error compile CI #1).
+    nonisolated static func stripANSI(_ s: String) -> String {
         s.replacingOccurrences(of: #"\u{001B}\[[0-9;]*[A-Za-z]"#, with: "", options: .regularExpression)
     }
 
