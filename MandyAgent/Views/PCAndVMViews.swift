@@ -474,92 +474,10 @@ struct RemotePTYTerminalView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Status koneksi PTY
-                HStack {
-                    Circle().fill(pty.isConnected ? Color.green : Color.red).frame(width: 8, height: 8)
-                    Text(pty.statusMessage).font(.caption.monospaced()).foregroundStyle(.gray)
-                    Spacer()
-                    Button("Reconnect") {
-                        pty.reconnect()
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Color(red: 0.08, green: 0.09, blue: 0.12))
-
-                // Layar PTY
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(LocalTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                            Color.clear.frame(height: 1).id("ptyBottom")
-                        }
-                        .padding(10)
-                    }
-                    .background(Color.black)
-                    .scrollDismissesKeyboard(.interactively)
-                    .onTapGesture {
-                        KeyboardHelper.dismiss()
-                    }
-                    .onChange(of: pty.screenText) { _, _ in
-                        proxy.scrollTo("ptyBottom", anchor: .bottom)
-                    }
-                }
-
-                // Extra Keys Bar (Esc, Ctrl, Tab, Panah)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button {
-                            pty.ctrlArmed.toggle()
-                            store.haptic()
-                        } label: {
-                            Text("Ctrl")
-                                .font(.caption.monospaced().weight(.bold))
-                                .foregroundStyle(pty.ctrlArmed ? .black : .white)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(pty.ctrlArmed ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        ForEach(extraKeys, id: \.code) { k in
-                            Button {
-                                pty.sendSpecialKey(k.code)
-                                store.haptic()
-                            } label: {
-                                Text(k.label)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                }
-                .background(Color(red: 0.10, green: 0.11, blue: 0.15))
-
-                // Input baris ke PTY
-                HStack(spacing: 8) {
-                    TextField("Kirim perintah / teks ke PTY…", text: $inputLine)
-                        .font(.system(size: 14, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .autocapitalization(.none).autocorrectionDisabled()
-                        .submitLabel(.send)
-                        .onSubmit {
-                            pty.sendText(inputLine + "\n")
-                            inputLine = ""
-                        }
-                    Button("Enter") {
-                        pty.sendText(inputLine + "\n")
-                        inputLine = ""
-                    }
-                    .font(.caption.weight(.bold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Color(red: 0.07, green: 0.08, blue: 0.11))
+                ptyStatusBar
+                ptyScreen
+                ptyExtraKeysBar
+                ptyInputBar
             }
             .navigationTitle(targetContainer.isEmpty ? "PTY \(pc.name)" : "Console \(targetContainer)")
             .navigationBarTitleDisplayMode(.inline)
@@ -590,6 +508,105 @@ struct RemotePTYTerminalView: View {
                 store.pcService.unregisterPTYSession(pty)
             }
         }
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyStatusBar: some View {
+        // Status koneksi PTY
+        HStack {
+            Circle().fill(pty.isConnected ? Color.green : Color.red).frame(width: 8, height: 8)
+            Text(pty.statusMessage).font(.caption.monospaced()).foregroundStyle(.gray)
+            Spacer()
+            Button("Reconnect") {
+                pty.reconnect()
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyScreen: some View {
+        // Layar PTY
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(LocalTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    Color.clear.frame(height: 1).id("ptyBottom")
+                }
+                .padding(10)
+            }
+            .background(Color.black)
+            .scrollDismissesKeyboard(.interactively)
+            .onTapGesture {
+                KeyboardHelper.dismiss()
+            }
+            .onChange(of: pty.screenText) { _, _ in
+                proxy.scrollTo("ptyBottom", anchor: .bottom)
+            }
+        }
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyExtraKeysBar: some View {
+        // Extra Keys Bar (Esc, Ctrl, Tab, Panah)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    pty.ctrlArmed.toggle()
+                    store.haptic()
+                } label: {
+                    Text("Ctrl")
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(pty.ctrlArmed ? .black : .white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(pty.ctrlArmed ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                }
+                ForEach(extraKeys, id: \.code) { k in
+                    Button {
+                        pty.sendSpecialKey(k.code)
+                        store.haptic()
+                    } label: {
+                        Text(k.label)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+        }
+        .background(Color(red: 0.10, green: 0.11, blue: 0.15))
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyInputBar: some View {
+        // Input baris ke PTY
+        HStack(spacing: 8) {
+            TextField("Kirim perintah / teks ke PTY…", text: $inputLine)
+                .font(.system(size: 14, design: .monospaced))
+                .foregroundStyle(.white)
+                .autocapitalization(.none).autocorrectionDisabled()
+                .submitLabel(.send)
+                .onSubmit {
+                    pty.sendText(inputLine + "\n")
+                    inputLine = ""
+                }
+            Button("Enter") {
+                pty.sendText(inputLine + "\n")
+                inputLine = ""
+            }
+            .font(.caption.weight(.bold))
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color(red: 0.07, green: 0.08, blue: 0.11))
     }
 }
 
