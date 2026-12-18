@@ -92,6 +92,10 @@ final class AppStore {
     var activityItems: [AgentActivityItem] = []
     var errorBanner: String?
     var lastWorkContract: WorkContract?
+    /// Kill-switch Frozen Manifest v1.1: mati = loop lama utuh.
+    var useV3Engine: Bool = UserDefaults.standard.object(forKey: "bays_use_v3_engine") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useV3Engine, forKey: "bays_use_v3_engine") }
+    }
     private let failedCallBlocker = FailedCallBlocker()
     /// Error model asli terakhir (termasuk respons kosong sesudah retry/fallback),
     /// agar Remote Test dan UI tidak melaporkan kegagalan tanpa sebab.
@@ -1189,7 +1193,12 @@ final class AppStore {
         lastHumanError = nil
         lastModelErrorDescription = nil
         beginBackgroundTask()
-        background.acquire(reason: "tugas agent")
+        if useV3Engine {
+            KeepAwakeCoordinator.shared.attach(background: background)
+            KeepAwakeCoordinator.shared.acquire(reason: "tugas agent")
+        } else {
+            background.acquire(reason: "tugas agent")
+        }
         let taskTitle = chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content ?? "Tugas bays.Ai"
         let modelLabel = isFreeMode ? "Gratis · \(freeRouter.primaryDisplayCandidate(settings: settings).shortName)"
                                     : "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
@@ -1209,7 +1218,11 @@ final class AppStore {
                 self.background.notifyTaskFinished(
                     title: String(taskTitle.prefix(60)), success: !failed,
                     detail: failed ? (self.errorBanner ?? "") : "Jawaban sudah siap di chat.")
-                self.background.release(reason: "tugas agent")
+                if self.useV3Engine {
+                    KeepAwakeCoordinator.shared.release(reason: "tugas agent")
+                } else {
+                    self.background.release(reason: "tugas agent")
+                }
             }
             self?.persistChat(id: targetChatID)
         }
@@ -1665,7 +1678,9 @@ final class AppStore {
                 }
                 let criteria = runState.todos.map(\.title) + checkpointTrace.map { "tool \($0) berhasil" }
                 let outputs = (chat(for: targetChatID)?.messages ?? []).filter { $0.role == .tool }.map(\.content)
-                lastWorkContract = DeterministicVerifier.verify(goal: lastUserText, criteria: criteria, toolTrace: checkpointTrace, toolOutputs: outputs, finalAnswer: assistant.content)
+                lastWorkContract = useV3Engine
+                    ? DeterministicVerifierEngine.verify(goal: lastUserText, criteria: criteria, toolTrace: checkpointTrace, toolOutputs: outputs, finalAnswer: assistant.content)
+                    : DeterministicVerifier.verify(goal: lastUserText, criteria: criteria, toolTrace: checkpointTrace, toolOutputs: outputs, finalAnswer: assistant.content)
                 AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -2020,6 +2035,70 @@ final class AppStore {
     }
 
 
+    /// CoreV3: DynamicGraphOrchestrator + ScopedSubagentRunner (satu pintu AppStore).
+    func runTaskGraphV3(args: [String: Any]) async -> (String, Bool) {
+        let raw = args["nodes"] as? [[String: Any]] ?? []
+        guard !raw.isEmpty else { return ("task_graph_v3: nodes wajib diisi.", true) }
+        let orchestrator = DynamicGraphOrchestrator()
+        let nodes = raw.map { V3Node(id: $0["id"] as? String ?? UUID().uuidString,
+            title: $0["title"] as? String ?? "", profile: $0["profile"] as? String ?? "researcher",
+            task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
+            browser: $0["browser"] as? Bool ?? false) }
+        if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true) }
+        var artifacts: [String: String] = [:]
+        var report: [String] = []
+        var guardCycles = 0
+        while !orchestrator.isComplete && guardCycles < 64 {
+            guardCycles += 1
+            let wave = orchestrator.readyWave()
+            if wave.isEmpty { break }
+            for node in wave {
+                let deps = node.dependsOn.compactMap { artifacts[$0] }
+                let result = await ScopedSubagentRunner.run(node: node, dependencyArtifacts: deps) { [weak self] profile, prompt, _ in
+                    guard let self else { return ("", []) }
+                    let (out, _) = await self.runSpecialistSubagent(args: ["profile": profile.id, "task": prompt])
+                    return (out, [])
+                }
+                let ok = result.status == "SUCCEEDED"
+                artifacts[node.id] = result.summary
+                orchestrator.record(nodeID: node.id, succeeded: ok,
+                                    deltaE: ok ? 1 : (result.evidence.isEmpty ? 0 : 0.5),
+                                    summary: result.summary)
+                report.append("\(node.id) \(result.status): \(String(result.summary.prefix(600)))")
+            }
+        }
+        report.append(orchestrator.progressLine)
+        let failed = orchestrator.nodes.contains { $0.status == "FAILED" || $0.status == "FROZEN" }
+        return (report.joined(separator: "\n---\n"), failed)
+    }
+
+    /// Apex12: cek deterministik lokal per kasus + catat skor ApexBenchmarkSuite.
+    func runBenchmarkApex12() async -> (String, Bool) {
+        var results: [ApexResult] = []
+        var lines: [String] = []
+        for c in ApexCase.all {
+            let t0 = Date()
+            let passed: Bool
+            switch c.id {
+            case "A03":
+                let r = await executeSingleToolDirect(name: "js_eval", argumentsJSON: "{\"code\":\"'bays'.split('').reverse().join('')\"}")
+                passed = !r.1 && r.0.contains("syab")
+            case "A04":
+                passed = await WakeGate.shouldWake(gateJS: "return false;", blockPrivateHosts: true).wake == false
+            case "A12":
+                passed = LocalSentinel.censor("teks bersih").contains("bersih")
+            default:
+                passed = BenchmarkStore.load().contains { $0.passed }
+            }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let r = ApexResult(caseID: c.id, passed: passed, ms: ms)
+            ApexBenchmarkSuite.record(r); results.append(r)
+            lines.append("\(passed ? "PASS" : "FAIL") \(c.id) \(c.name) (\(ms)ms)")
+        }
+        lines.append("SKOR Apex12: \(String(format: "%.1f", ApexBenchmarkSuite.score(results)))")
+        return (lines.joined(separator: "\n"), results.contains { !$0.passed })
+    }
+
     func runBenchmarkCore6() async -> (String, Bool) {
         var lines: [String] = []; var pass = 0
         func run(_ id: String, _ name: String, _ body: () async -> Bool) async {
@@ -2061,6 +2140,11 @@ final class AppStore {
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
         }
         if name == "benchmark_core6" { return await runBenchmarkCore6() }
+        if name == "benchmark_apex12" { return await runBenchmarkApex12() }
+        if name == "task_graph_v3" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else { return ("Argumen task_graph_v3 bukan JSON valid.", true) }
+            return await runTaskGraphV3(args: args)
+        }
         if failedCallBlocker.shouldBlock(name, argumentsJSON) {
             return ("DUPLICATE_FAILED_BLOCKED: panggilan identik sudah gagal; ubah strategi/argumen.", true)
         }

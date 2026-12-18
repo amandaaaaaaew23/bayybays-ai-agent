@@ -149,7 +149,7 @@ enum ToolRouterService {
             var score = 0
             if f.contains(s.name) { score += 10 }
             for w in s.name.split(separator: "_") where f.contains(w) { score += 3 }
-            if ["agent_plan", "app_control", "subagent_run", "task_graph", "benchmark_core6"].contains(s.name) { score += 5 }
+            if ["agent_plan", "app_control", "subagent_run", "task_graph", "task_graph_v3", "benchmark_core6", "benchmark_apex12"].contains(s.name) { score += 5 }
             return (s, score)
         }.sorted { $0.1 > $1.1 }
         return Array(scored.prefix(cap).map(\.0))

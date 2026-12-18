@@ -29,6 +29,7 @@ targets:
     dependencies:
       - target: BaysLiveActivity
         embed: true
+      - sdk: libsqlite3.tbd
     settings:
       base:
         INFOPLIST_FILE: MandyAgent/Info.plist

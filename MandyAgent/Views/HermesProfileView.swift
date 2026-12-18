@@ -519,6 +519,7 @@ struct HermesConfigView: View {
                 NavigationLink { SystemHealthView() } label: { Label("Health & Privacy Gate", systemImage: "waveform.path.ecg") }
                 NavigationLink { ParameterSettingsView() } label: { Label("Gaya Jawaban & Parameter", systemImage: "slider.horizontal.3") }
                 NavigationLink { AgentSettingsView() } label: { Label("Agent Loop", systemImage: "wrench.and.screwdriver") }
+                NavigationLink { V3EngineSettingsView(store: store) } label: { Label("Engine V3 (CoreV3)", systemImage: "cpu") }
                 NavigationLink { BaysKnowledgeInspectorView() } label: { Label("Pengetahuan Bawaan bays.Ai", systemImage: "book.closed.fill") }
             }
             Section("Browser & Konektor") {
