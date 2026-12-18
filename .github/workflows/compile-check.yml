@@ -1,0 +1,61 @@
+name: Compile check (simulator, tanpa IPA)
+
+# Gate compile saja: membuktikan Swift ter-compile di macOS CI.
+# Sengaja TIDAK membuat/mengunggah IPA dan TIDAK jalan di push main,
+# supaya build IPA tidak terpicu sebelum emulator + uji menyeluruh lulus.
+on:
+  workflow_dispatch:
+  push:
+    branches: [compile-check]
+
+concurrency:
+  group: compile-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decode app icon (dikirim sebagai base64)
+        run: |
+          base64 -D -i MandyAgent/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o MandyAgent/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          ls -lh MandyAgent/Assets.xcassets/AppIcon.appiconset/
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Compile untuk iOS Simulator (tanpa IPA, tanpa signing)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project MandyAgent.xcodeproj \
+            -scheme MandyAgent \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee compile-check.log
+
+      - name: Ringkas error compile (bila gagal)
+        if: failure()
+        run: |
+          echo "=== error: ==="
+          grep -E "error:|BUILD FAILED" compile-check.log | head -100 || true
+
+      - name: Upload log compile saja
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-check-log
+          path: compile-check.log
+          retention-days: 14
