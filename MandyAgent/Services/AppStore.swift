@@ -1663,7 +1663,9 @@ final class AppStore {
                     assistant.content = AgentVerifierGate.redactElementRefs(assistant.content)
                     updateStreamingMessage(assistant, in: targetChatID)
                 }
-                lastWorkContract = DeterministicVerifier.verify(goal: lastUserText, criteria: [], toolTrace: checkpointTrace, toolOutputs: [], finalAnswer: assistant.content)
+                let criteria = runState.todos.map(\.title) + checkpointTrace.map { "tool \($0) berhasil" }
+                let outputs = (chat(for: targetChatID)?.messages ?? []).filter { $0.role == .tool }.map(\.content)
+                lastWorkContract = DeterministicVerifier.verify(goal: lastUserText, criteria: criteria, toolTrace: checkpointTrace, toolOutputs: outputs, finalAnswer: assistant.content)
                 AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -2017,6 +2019,40 @@ final class AppStore {
         return (report.joined(separator: "\n---\n"), report.contains { $0.contains("FAILED") })
     }
 
+
+    func runBenchmarkCore6() async -> (String, Bool) {
+        var lines: [String] = []; var pass = 0
+        func run(_ id: String, _ name: String, _ body: () async -> Bool) async {
+            let start = Date(); let ok = await body()
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            if ok { pass += 1 }
+            BenchmarkStore.record(.init(caseID: id, passed: ok, ms: ms))
+            lines.append("\(ok ? "PASS" : "FAIL") \(name) \(ms)ms")
+        }
+        await run("calc", "Hitung") { let r = await self.executeSingleToolDirect(name: "calculator", argumentsJSON: "{\"expression\":\"123*456\"}"); return !r.1 && r.0.contains("56088") }
+        await run("file", "File") {
+            _ = await self.executeSingleToolDirect(name: "file_write", argumentsJSON: "{\"path\":\"benchmark-tes.txt\",\"content\":\"halo bays\"}")
+            let r = await self.executeSingleToolDirect(name: "file_read", argumentsJSON: "{\"path\":\"benchmark-tes.txt\"}")
+            return !r.1 && r.0.contains("halo bays")
+        }
+        await run("plugin", "Plugin") { let r = await self.executeSingleToolDirect(name: "js_eval", argumentsJSON: "{\"code\":\"'bays'.split('').reverse().join('')\"}"); return !r.1 && r.0.contains("syab") }
+        await run("browser", "Browser") { let r = await self.executeSingleToolDirect(name: "web_fetch", argumentsJSON: "{\"url\":\"https://news.ycombinator.com\"}"); return !r.1 && r.0.count > 200 }
+        await run("discuss", "Diskusi") {
+            _ = await self.executeSingleToolDirect(name: "browser_navigate", argumentsJSON: "{\"url\":\"https://gemini.google.com/app\"}")
+            let a = await self.executeSingleToolDirect(name: "browser_chat_turn", argumentsJSON: "{\"text\":\"Halo Gemini, diskusi singkat AI agent iOS.\"}")
+            guard !a.1 else { return false }
+            let b = await self.executeSingleToolDirect(name: "browser_chat_turn", argumentsJSON: "{\"text\":\"Lanjutkan satu kalimat.\"}")
+            return !b.1
+        }
+        await run("memory", "Memori") {
+            _ = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"save\",\"text\":\"Warna favorit Bayu biru\",\"category\":\"preference\"}")
+            let r = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"search\",\"text\":\"warna favorit\"}")
+            return !r.1 && r.0.lowercased().contains("biru")
+        }
+        lines.append("SKOR core6: \(pass)/6")
+        return (lines.joined(separator: "\n"), pass < 6)
+    }
+
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
         if name == "app_control" || name == "agent_plan" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
@@ -2024,6 +2060,7 @@ final class AppStore {
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
         }
+        if name == "benchmark_core6" { return await runBenchmarkCore6() }
         if failedCallBlocker.shouldBlock(name, argumentsJSON) {
             return ("DUPLICATE_FAILED_BLOCKED: panggilan identik sudah gagal; ubah strategi/argumen.", true)
         }
