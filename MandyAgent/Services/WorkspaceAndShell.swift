@@ -97,6 +97,8 @@ final class MiniShellEngine {
     var agentAskHandler: ((String) async -> String)?
     var blockPrivateHostsProvider: (() -> Bool)?
     var onCommandLogged: ((TerminalEntry) -> Void)?
+    /// Output shell agent mentah (ANSI utuh) untuk Terminal Agent realtime.
+    var onToolExecution: ((_ command: String, _ rawOutput: String, _ isError: Bool) -> Void)?
 
     var promptLabel: String {
         if isJSMode { return "js>" }
@@ -182,6 +184,7 @@ final class MiniShellEngine {
     /// Dipakai oleh tool agent `shell_exec` maupun automation.
     func executeForTool(_ commandLine: String) async -> (String, Bool) {
         let (out, isErr, _) = await executeLine(commandLine)
+        onToolExecution?(commandLine, out, isErr)
         return (Self.stripANSI(out), isErr)
     }
 

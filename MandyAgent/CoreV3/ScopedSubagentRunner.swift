@@ -186,8 +186,30 @@ enum ScopedSubagentRunner {
     /// (prosa, pagar ```json, prefix laporan induk, dsb). Kurung di dalam
     /// string JSON tidak dihitung; escape dihormati.
 
+    /// Objek JSON skema pertama yang valid: prosa berkurung seperti
+    /// "Catatan {contoh} awal" sebelum JSON asli tidak memblokir parse.
+    static func extractSchemaJSONObject(_ raw: String) -> String? {
+        var searchFrom = raw.startIndex
+        while let start = raw[searchFrom...].firstIndex(of: "{") {
+            if let candidate = extractBalancedJSONObject(raw, from: start),
+               let data = candidate.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(TolerantResult.self, from: data),
+               normalizeStatus(decoded.status) != nil
+                || decoded.summary != nil || decoded.evidence != nil {
+                return candidate
+            }
+            searchFrom = raw.index(after: start)
+        }
+        return nil
+    }
+
     static func extractJSONObject(_ raw: String) -> String? {
+        if let schema = extractSchemaJSONObject(raw) { return schema }
         guard let start = raw.firstIndex(of: "{") else { return nil }
+        return extractBalancedJSONObject(raw, from: start)
+    }
+
+    private static func extractBalancedJSONObject(_ raw: String, from start: String.Index) -> String? {
         var depth = 0
         var inString = false
         var escaped = false
@@ -218,8 +240,11 @@ enum ScopedSubagentRunner {
     }
 
     /// Parse output sub-agen menjadi hasil ternormalisasi. Tidak pernah
-    /// melempar: teks bebas menjadi ringkasan, kekosongan menjadi FAILED,
-    /// penanda auth menjadi BLOCKED_AUTH, secret mentah membatalkan sukses.
+    /// melempar: teks bebas tanpa JSON skema TIDAK pernah SUCCEEDED
+    /// (trace tool saja tidak cukup, teks keluhan bisa ikut lolos),
+    /// kekosongan/dump/"tanpa laporan" menjadi FAILED, penanda auth
+    /// menjadi BLOCKED_AUTH, secret mentah membatalkan sukses.
+    /// toolsUsed hasil hanya dari trace nyata executor, bukan klaim JSON.
 
     static func parseResult(_ raw: String, profileID: String, toolsUsed: [String]) -> V3SubagentResult {
         let leakedSecret = PhysicalAndSecurityGovernor.containsRawSecret(raw)
@@ -228,24 +253,33 @@ enum ScopedSubagentRunner {
         if let json = extractJSONObject(safeRaw), let data = json.data(using: .utf8) {
             decoded = try? JSONDecoder().decode(TolerantResult.self, from: data)
         }
+        let trimmed = safeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let blocked = safeRaw.contains("AUTH_WALL") || safeRaw.contains("BLOCKED_AUTH") || safeRaw.contains("Ambil Alih")
+        let noReport = trimmed.lowercased().contains("selesai tanpa laporan")
+            || ["untrusted_page_content", "FIND_RESULTS", "ACTION_RESULT"]
+                .contains { trimmed.contains($0) }
         var status = normalizeStatus(decoded?.status)
-            ?? (blocked ? "BLOCKED_AUTH" : (safeRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "FAILED" : "SUCCEEDED"))
+            ?? (blocked ? "BLOCKED_AUTH" : "FAILED")
         if blocked && status == "SUCCEEDED" { status = "BLOCKED_AUTH" }
+        if noReport && status == "SUCCEEDED" { status = "FAILED" }
         var summary = decoded?.summary ?? ""
-        if summary.isEmpty {
-            summary = safeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if summary.isEmpty && status != "SUCCEEDED" {
+            summary = trimmed
         }
         var evidence = decoded?.evidence ?? ""
-        if evidence.isEmpty && decoded?.summary != nil {
-            evidence = "tanpa bukti eksplisit"
-        }
-        if evidence.isEmpty {
+        if evidence.isEmpty && status != "SUCCEEDED" {
             evidence = String(safeRaw.prefix(maxEvidenceChars))
         }
-        let claimedTools = (decoded?.toolsUsed?.isEmpty == false)
-            ? (decoded?.toolsUsed ?? []) : toolsUsed
-        let filtered = filterTools(profileID: profileID, requested: claimedTools)
+        // Ground truth = trace executor. Klaim toolsUsed di JSON tanpa
+        // trace nyata dibuang, bukan diterima sebagai bukti.
+        let filtered = filterTools(profileID: profileID, requested: toolsUsed)
+        let claimedDropped = filterTools(profileID: profileID,
+                                         requested: decoded?.toolsUsed ?? []).allowed
+            .filter { !filtered.allowed.contains($0) }
+        if !claimedDropped.isEmpty {
+            evidence += " [klaim tool tanpa trace nyata dibuang: "
+                + claimedDropped.joined(separator: ",") + "]"
+        }
         if !filtered.dropped.isEmpty {
             evidence += " [tool di luar allowlist dibuang: "
                 + filtered.dropped.joined(separator: ",") + "]"
@@ -254,9 +288,17 @@ enum ScopedSubagentRunner {
             status = "FAILED"
             evidence += " [sentinel: secret mentah terdeteksi, output diredaksi]"
         }
-        if status == "SUCCEEDED" && evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Dinilai dari evidence asli JSON, sebelum catatan klaim ditambah.
+        let evidenceNorm = (decoded?.evidence ?? evidence)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let genericEvidence = ["", "ok", "bukti", "selesai", "berhasil",
+                               "success", "done", "tool trace",
+                               "tanpa bukti eksplisit"].contains(evidenceNorm)
+            || evidenceNorm.count < 4
+        if status == "SUCCEEDED" && (genericEvidence
+            || summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
             status = "FAILED"
-            evidence = "SUCCEEDED tanpa bukti ditolak skema"
+            evidence = "SUCCEEDED tanpa laporan/bukti eksplisit ditolak skema"
         }
         return V3SubagentResult( profile: profileID, status: status, toolsUsed: filtered.allowed,
             evidence: String(evidence.prefix(maxEvidenceChars)), summary: String(summary.prefix(maxSummaryChars)))
@@ -316,7 +358,7 @@ enum ScopedSubagentRunner {
     @MainActor
 
     static func run(node: V3Node, dependencyArtifacts: [String], maxRepairAttempts: Int = 1,
-                    executor: (SpecialistProfile, String, [String]) async -> (String, [String]) ) async -> V3SubagentResult {
+                    executor: (SpecialistProfile, String, [String]) async -> (String, [String], Bool) ) async -> V3SubagentResult {
         let profile = SpecialistProfile.resolve(node.profile)
         guard node.depth <= maxDepth else {
             return V3SubagentResult( profile: node.profile, status: "FAILED", toolsUsed: [],
@@ -324,13 +366,24 @@ enum ScopedSubagentRunner {
         }
         let tools = scopedTools(profile: profile)
         let prompt = frozenPrompt(node: node, profile: profile, tools: tools, dependencyArtifacts: dependencyArtifacts)
-        var (raw, trace) = await executor(profile, prompt, tools)
+        var (raw, trace, executorError) = await executor(profile, prompt, tools)
+        // M-Patch 26 think-budget retry: output think-only/kosong diulang sekali
+        // dengan budget ringkas, bukan diterima sebagai laporan.
+        let thinkOnly = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (raw.contains("<think>") && !hasValidSchema(raw))
+        if thinkOnly && !executorError {
+            let (retryRaw, retryTrace, retryError) = await executor(profile,
+                prompt + "\n[THINK BUDGET: jawab langsung JSON skema, reasoning maks 200 token, wajib panggil tool.]", tools)
+            if !retryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                raw = retryRaw; trace += retryTrace; executorError = retryError
+            }
+        }
         // Perbaikan skema: hanya bila tidak ada JSON sah sama sekali dan
         // bukan dinding auth (auth butuh user, bukan retry model).
         var repairs = 0
-        while repairs < max(0, maxRepairAttempts), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasValidSchema(raw), !raw.contains("AUTH_WALL"), !raw.contains("Ambil Alih") {
+        while repairs < max(0, maxRepairAttempts), !executorError, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasValidSchema(raw), !raw.contains("AUTH_WALL"), !raw.contains("Ambil Alih") {
             repairs += 1
-            let (repairRaw, repairTrace) = await executor( profile, repairPrompt(profile: profile, previousRaw: raw), tools)
+            let (repairRaw, repairTrace, _) = await executor( profile, repairPrompt(profile: profile, previousRaw: raw), tools)
             if hasValidSchema(repairRaw) {
                 raw = repairRaw
                 trace += repairTrace
@@ -338,14 +391,26 @@ enum ScopedSubagentRunner {
                 break
             }
         }
-        let result = parseResult(raw, profileID: node.profile, toolsUsed: trace)
+        var result = parseResult(raw, profileID: node.profile, toolsUsed: trace)
+        if executorError && result.status == "SUCCEEDED" {
+            result.status = "FAILED"
+            result.evidence += " [executor error diteruskan, SUCCEEDED ditolak]"
+        }
+        // Artifact gate: SUCCEEDED wajib trace tool nyata, kecuali node
+        // sintesis murni (punya artefak dependensi / profil penulis) yang
+        // lolos skema JSON dengan bukti eksplisit tanpa tool.
+        let synthesisNode = !node.dependsOn.isEmpty || profile.id == "writer"
+        if result.status == "SUCCEEDED" && result.toolsUsed.isEmpty && !synthesisNode {
+            result.status = "FAILED"
+            result.evidence += " [artifact gate: toolCount=0, SUCCEEDED ditolak]"
+        }
         // Konten browser/web = tak tepercaya: sesi induk menjadi tainted
         // agar aksi keluar berikutnya butuh persetujuan user.
         if node.browser || profile.id == "browser" || profile.id == "researcher" {
             PhysicalAndSecurityGovernor.shared.markTainted( source: "subagent:\(profile.id)")
         }
         await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile)
-        await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) tools="
+        await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
                 + result.toolsUsed.joined(separator: ",")
                 + " evidence=" + result.evidence)
         return result

@@ -123,13 +123,14 @@ enum ApexBenchmarkSuite {
 
     // MARK: Pencatatan
 
-    static func record(_ result: ApexResult) {
+    static func record(_ result: ApexResult, source: String = "agent") {
         Task {
             await SQLiteStoreEngine.shared.recordBenchmark( caseID: result.caseID, passed: result.passed, ms: result.ms,
-                detail: "dup \(result.duplicates) iter \(result.iterations) "
+                detail: "source=\(source) dup \(result.duplicates) iter \(result.iterations) "
                     + "penalti \(String(format: "%.1f", penalty(for: result)))")
         }
-        BenchmarkStore.record(.init(caseID: result.caseID, passed: result.passed, ms: result.ms))
+        BenchmarkStore.record(.init(caseID: result.caseID, passed: result.passed,
+                                    ms: result.ms, source: source))
     }
 
     static func recordRun(_ results: [ApexResult], source: String) {
@@ -143,7 +144,7 @@ enum ApexBenchmarkSuite {
         if let data = try? encoder.encode(history) {
             try? data.write(to: historyURL, options: .atomic)
         }
-        for result in deduped { record(result) }
+        for result in deduped { record(result, source: source) }
     }
 
     private static var historyURL: URL {
@@ -160,7 +161,8 @@ enum ApexBenchmarkSuite {
     static var summary: String {
         let stored = BenchmarkStore.load().filter { ApexCase.byID($0.caseID) != nil }
         let passed = Set(stored.filter(\.passed).map(\.caseID)).count
-        return "Apex12 \(passed)/12 lulus"
+        let source = stored.max(by: { $0.at < $1.at })?.source ?? "-"
+        return "Apex12 \(passed)/12 lulus (\(source))"
     }
 
     static func report(_ results: [ApexResult], source: String = "agent") -> String {
@@ -193,6 +195,9 @@ enum ApexBenchmarkSuite {
     static func runLoopback() async -> [ApexResult] {
         var results: [ApexResult] = []
         for testCase in ApexCase.all {
+            // Cancel kooperatif antar-kasus: hasil parsial dikembalikan
+            // apa adanya; pemanggil melaporkan DIBATALKAN tanpa skor.
+            if Task.isCancelled { break }
             let start = Date()
             let outcome = await loopbackCheck(testCase.id)
             let ms = Int(Date().timeIntervalSince(start) * 1000)

@@ -44,11 +44,19 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
             soul: "Kamu subagent PENULIS bays.Ai. Tulis ringkas, tajam, Bahasa Indonesia, langsung inti, tanpa filler.",
             allowedTools: ["memory", "web_search", "web_fetch", "get_datetime"],
             maxSteps: 4),
+        SpecialistProfile(
+            id: "benchmark", name: "Benchmark", emoji: "🏁",
+            soul: "Kamu subagent BENCHMARK bays.Ai. Panggil persis tool benchmark yang diminta (benchmark_apex12 untuk Apex12, benchmark_core6 untuk core6), lalu laporkan PASS/FAIL dan skor apa adanya dari output tool. Jangan mengarang kasus, skor, atau kelulusan; label loopback bukan bukti agent live.",
+            allowedTools: ["benchmark_apex12", "benchmark_core6", "file_read"],
+            maxSteps: 3),
     ]
 
     static func resolve(_ raw: String) -> SpecialistProfile {
         let key = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if let hit = defaults.first(where: { $0.id == key || $0.name.lowercased() == key }) { return hit }
+        // Benchmark dicek sebelum researcher/browser: "benchmark" tidak boleh
+        // jatuh ke default researcher yang tidak punya tool benchmark.
+        if key.contains("benchmark") || key.contains("apex") || key.contains("core6") { return defaults[6] }
         if key.contains("cod") || key.contains("program") { return defaults[0] }
         if key.contains("riset") || key.contains("research") || key.contains("cari") { return defaults[1] }
         if key.contains("browser") || key.contains("web") { return defaults[2] }

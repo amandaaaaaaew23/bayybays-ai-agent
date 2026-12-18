@@ -167,7 +167,7 @@ struct AppSettings: Codable, Equatable {
     // Request behaviour
     var streamEnabled: Bool = true
     var timeoutSeconds: Double = 120
-    var maxRetries: Int = 1
+    var maxRetries: Int = 3
     var contextMessageLimit: Int = 60         // 0 = semua
     var customHeadersJSON: String = "{}"
     var extraBodyJSON: String = "{}"

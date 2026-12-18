@@ -93,7 +93,13 @@ extension AppStore {
             return (lines.joined(separator: "\n"), false)
         case "set_theme":
             let preset = ((args["preset"] as? String) ?? value).lowercased()
-            if preset.contains("amoled") || preset.contains("hitam") {
+            if preset.contains("elegan") || preset.contains("mewah") || preset.contains("nyaman") {
+                s.theme.useCustomColors = true; s.theme.backgroundHex = "#101014"
+                s.theme.surfaceHex = "#1A1A20"; s.theme.userBubbleHex = "#2A2418"
+                s.theme.assistantBubbleHex = "#1A1A20"; s.theme.accentHex = "#C9A86A"
+                s.theme.textHex = "#F5F0E6"; s.theme.mutedTextHex = "#A8A29E"
+                s.theme.fontFamily = "serif"; s.appearance = "dark"
+            } else if preset.contains("amoled") || preset.contains("hitam") {
                 s.theme.useCustomColors = true; s.theme.backgroundHex = "#000000"
                 s.theme.surfaceHex = "#0A0A0C"; s.theme.userBubbleHex = "#1C1C22"; s.theme.accentHex = "#FFFFFF"
                 s.appearance = "dark"

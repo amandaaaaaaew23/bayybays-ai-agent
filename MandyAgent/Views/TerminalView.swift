@@ -1,11 +1,239 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Tab Terminal Lokal (Mini-Shell Workspace Sandbox + JavaScriptCore REPL)
+// MARK: - Tab Terminal Agent Realtime + Mini-Shell Manual
 
 typealias LocalTerminalView = TerminalView
 
+
+/// Tab Terminal utama: stream realtime aktivitas AI agent.
+/// Mode manual tetap tersedia untuk mini-shell/JS REPL, tetapi default
+/// yang dibuka adalah terminal agent agar user melihat bays bekerja live.
 struct TerminalView: View {
+    @Environment(AppStore.self) private var store
+    @State private var mode: Mode = .agent
+
+    private enum Mode: String, CaseIterable, Identifiable {
+        case agent = "Agent Live"
+        case manual = "Manual"
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Terminal Agent")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(store.agentTerminal.isRunning
+                         ? "bays sedang bekerja — stream realtime"
+                         : "Perintah, sub-agen, output, dan status agent")
+                        .font(.caption2)
+                        .foregroundStyle(Color(white: 0.68))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Picker("Mode terminal", selection: $mode) {
+                    ForEach(Mode.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 190)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(red: 0.07, green: 0.09, blue: 0.13))
+
+            if mode == .agent {
+                AgentTerminalView()
+            } else {
+                ManualTerminalView()
+            }
+        }
+        .background(Color(red: 0.04, green: 0.05, blue: 0.08))
+    }
+}
+
+private struct AgentTerminalView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.baysBottomBarInset) private var bottomBarInset
+
+    private var terminal: AgentTerminalStore { store.agentTerminal }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            statusBar
+            stream
+            footer
+            if bottomBarInset > 0 {
+                Color(red: 0.04, green: 0.05, blue: 0.08)
+                    .frame(height: bottomBarInset)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 9) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(terminal.isPaused ? Color.orange
+                              : (terminal.isRunning ? Color.green : Color(white: 0.45)))
+                        .frame(width: 9, height: 9)
+                        .opacity(terminal.isRunning && !terminal.isPaused
+                                 && Int(context.date.timeIntervalSince1970) % 2 == 0 ? 0.45 : 1)
+                    Text(terminal.isPaused ? "DIJEDA" : (terminal.isRunning ? "LIVE" : "SIAP"))
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(.white)
+                    if let active = terminal.activeOperations.last {
+                        Text("\(active.actor) · \(active.label) · \(elapsed(since: active.startedAt, now: context.date))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(Color(white: 0.72))
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer()
+            if terminal.bufferedCount > 0 {
+                Text("+\(terminal.bufferedCount) buffer")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+            controlButton(
+                title: terminal.isPaused ? "Lanjut" : "Pause",
+                icon: terminal.isPaused ? "play.fill" : "pause.fill"
+            ) {
+                terminal.togglePaused()
+                store.haptic()
+            }
+            controlButton(title: "Copy", icon: "doc.on.doc") {
+                UIPasteboard.general.string = terminal.copyText()
+                store.haptic()
+            }
+            controlButton(title: "Clear", icon: "trash") {
+                terminal.clear()
+                store.haptic()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(red: 0.08, green: 0.10, blue: 0.14))
+    }
+
+    private var stream: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 7) {
+                    if terminal.visibleEvents.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("$ menunggu tugas agent…")
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.green)
+                            Text("Kirim tugas dari Chat. Di sini akan tampil perintah tool, sub-agen yang jalan, output, durasi, dan status sukses/gagal secara realtime.")
+                                .font(.caption)
+                                .foregroundStyle(Color(white: 0.68))
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    ForEach(terminal.visibleEvents) { event in
+                        HStack(alignment: .top, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(color(for: event.kind))
+                                .frame(width: 3)
+                            Text(ManualTerminalView.renderANSIText(
+                                event.text,
+                                defaultError: event.kind == .failure))
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .id(event.id)
+                    }
+                    if terminal.isRunning && !terminal.isPaused {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(.green).controlSize(.small)
+                            Text("agent bekerja… output berikutnya tampil otomatis")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Color(white: 0.72))
+                        }
+                        .padding(.top, 2)
+                    }
+                    Color.clear.frame(height: 2).id("agent-terminal-bottom")
+                }
+                .padding(12)
+            }
+            .background(Color(red: 0.025, green: 0.035, blue: 0.06))
+            .onAppear {
+                proxy.scrollTo("agent-terminal-bottom", anchor: .bottom)
+            }
+            .onChange(of: terminal.visibleEvents.count) { _, _ in
+                guard !terminal.isPaused else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("agent-terminal-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: terminal.isPaused) { _, paused in
+                guard !paused else { return }
+                proxy.scrollTo("agent-terminal-bottom", anchor: .bottom)
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Image(systemName: terminal.isRunning ? "bolt.horizontal.circle.fill" : "checkmark.circle")
+                .foregroundStyle(terminal.isRunning ? Color.green : Color(white: 0.55))
+            Text(terminal.lastStatus)
+                .font(.caption.monospaced())
+                .foregroundStyle(Color(white: 0.82))
+                .lineLimit(2)
+            Spacer()
+            Text("\(terminal.totalRecorded) event")
+                .font(.caption2.monospaced())
+                .foregroundStyle(Color(white: 0.55))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(red: 0.07, green: 0.09, blue: 0.13))
+    }
+
+    private func controlButton(title: String, icon: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.12), in: Capsule())
+                .foregroundStyle(.white)
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func elapsed(since start: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        if seconds < 60 { return "\(seconds)d" }
+        return "\(seconds / 60)m \(seconds % 60)d"
+    }
+
+    private func color(for kind: AgentTerminalStore.Event.Kind) -> Color {
+        switch kind {
+        case .agent: return .cyan
+        case .subagent: return .purple
+        case .command: return .green
+        case .output: return Color(white: 0.38)
+        case .status: return .yellow
+        case .success: return .green
+        case .failure: return .red
+        case .system: return .blue
+        }
+    }
+}
+
+struct ManualTerminalView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.baysBottomBarInset) private var bottomBarInset
     @State private var commandInput = ""
@@ -217,7 +445,7 @@ struct TerminalView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .navigationTitle("Terminal Lokal")
+            .navigationTitle("Terminal Manual")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -280,16 +508,18 @@ struct TerminalView: View {
                 continue
             }
             if let mIdx = part.firstIndex(of: "m") {
-                let code = String(part[..<mIdx])
+                let rawCode = String(part[..<mIdx])
+                let code = rawCode.split(separator: ";").last.map(String.init) ?? rawCode
                 let text = String(part[part.index(after: mIdx)...])
                 switch code {
-                case "31", "1;31": currentColor = Color(red: 1.0, green: 0.42, blue: 0.42)
-                case "32", "1;32": currentColor = Color(red: 0.35, green: 0.92, blue: 0.52)
-                case "33", "1;33": currentColor = Color(red: 0.98, green: 0.84, blue: 0.32)
-                case "34", "1;34": currentColor = Color(red: 0.45, green: 0.72, blue: 1.0)
-                case "35", "1;35": currentColor = Color(red: 0.85, green: 0.55, blue: 1.0)
-                case "36", "1;36": currentColor = Color(red: 0.35, green: 0.90, blue: 0.96)
-                case "0", "": currentColor = baseColor
+                case "31": currentColor = Color(red: 1.0, green: 0.42, blue: 0.42)
+                case "32": currentColor = Color(red: 0.35, green: 0.92, blue: 0.52)
+                case "33": currentColor = Color(red: 0.98, green: 0.84, blue: 0.32)
+                case "34": currentColor = Color(red: 0.45, green: 0.72, blue: 1.0)
+                case "35": currentColor = Color(red: 0.85, green: 0.55, blue: 1.0)
+                case "36": currentColor = Color(red: 0.35, green: 0.90, blue: 0.96)
+                case "0", "", "1": currentColor = code == "1" ? Color.white : baseColor
+                case "2": currentColor = Color(white: 0.52)
                 default: break
                 }
                 if !text.isEmpty {

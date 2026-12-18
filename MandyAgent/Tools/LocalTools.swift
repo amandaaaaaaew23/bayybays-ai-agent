@@ -49,7 +49,7 @@ enum LocalTools {
                  description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
         ToolSpec(name: "subagent_run", label: "Subagent spesialis",
-                 description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
+                 description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer|benchmark. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
                  parametersJSON: #"{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"}},\"required\":[\"task\"]}"#, isMutating: false),
         ToolSpec(name: "task_graph", label: "Task graph DAG",
                  description: "Jalankan DAG maks 6 node depth1: node paralel maks2 stateless, browser serial. nodes: [{id,title,profile,task,depends_on,browser}]. Output schema tiap node terverifikasi.",

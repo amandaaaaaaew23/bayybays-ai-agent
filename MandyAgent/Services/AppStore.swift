@@ -60,6 +60,8 @@ final class AppStore {
     // Sub-services v2 + v3 + Browser Mises
     let freeRouter = FreeModelRouter()
     let shell = MiniShellEngine()
+    let agentTerminal = AgentTerminalStore()
+    @TaskLocal static var terminalActor = "bays"
     let mcpServer = MCPServerService()
     let pcService = PCRemoteService()
     let automation = AutomationService()
@@ -83,6 +85,17 @@ final class AppStore {
     var isGenerating = false
     var generatingChatID: UUID?
     var queuedSteeringMessages: [QueuedUserMessage] = []
+    /// Benchmark run aktif: pending ditandai sinkron saat run dimulai agar
+    /// prompt stop yang datang sebelum task sempat jalan tidak lolos antre;
+    /// count menutup benchmark bersarang/paralel via tool/sub-agen.
+    private var pendingBenchmarkTool: String?
+    private var runningBenchmarkCount = 0
+    var isBenchmarkActive: Bool {
+        pendingBenchmarkTool != nil || runningBenchmarkCount > 0
+    }
+    /// Stop/batal murni: antrean steering lama dibuang dan tidak ada turn
+    /// susulan otomatis; pesan yang dikirim sesudahnya menghidupkan lagi.
+    private var suppressSteeringFollowUp = false
     var activeAgentRun: AgentRunState?
     var streamingMessageID: UUID?
     var toolStatus: String?
@@ -268,6 +281,10 @@ final class AppStore {
         }
         shell.onCommandLogged = { [weak self] entry in
             self?.recordTerminalCommandActivity(entry)
+        }
+        shell.onToolExecution = { [weak self] _, rawOutput, isError in
+            guard let self else { return }
+            self.agentTerminal.output(rawOutput, actor: Self.terminalActor, isError: isError)
         }
 
         mcpServer.availableToolsProvider = { [weak self] in
@@ -780,6 +797,11 @@ final class AppStore {
     // MARK: Logging & debug
 
     func logActivity(_ entry: String) {
+        // Status model/retry/fallback juga tampil realtime di Terminal Agent.
+        // Tool/sub-agen punya event terstruktur sendiri, jangan diduplikasi.
+        if !entry.hasPrefix("Tool ") && !entry.hasPrefix("Subagent ") {
+            agentTerminal.status(entry, actor: Self.terminalActor)
+        }
         guard settings.advanced.logEnabled else { return }
         let redacted = PrivacyGate.redactForDiagnosticExport(entry)
         AppSecureLogger.info("agent_activity", detail: redacted)
@@ -969,17 +991,51 @@ final class AppStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if isGenerating {
-            // Multi-pesan seperti Muse: antre + steering, tidak membatalkan pekerjaan
+            // Multi-pesan seperti Muse: antre + steering. Pengecualian:
+            // prompt stop/batalkan benchmark saat benchmark aktif langsung
+            // membatalkan run yang jalan (cancel kooperatif antar-kasus),
+            // tidak diantrekan dan tidak memulai run baru. Batal +
+            // instruksi baru: sisa instruksi diantrekan tepat sekali.
             let targetID = generatingChatID ?? selectedChatID ?? activeChat.id
             mutateChat(id: targetID) {
                 $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
             }
-            queuedSteeringMessages.append(QueuedUserMessage(
-                chatID: targetID, text: trimmed, attachments: attachments, mode: .steer))
-            persistChat(id: targetID)
-            logActivity("Arahan baru masuk antrean steering (\(queuedSteeringMessages.count))")
-            showToast("Arahan diterima, agent menyesuaikan", icon: "arrow.turn.down.right")
-            haptic()
+            let decision: IntentClassifier.SteeringDecision = attachments.isEmpty
+                ? IntentClassifier.steeringDecision(
+                    trimmed, benchmarkActive: isBenchmarkActive)
+                : .steer
+            switch decision {
+            case .cancelBenchmark(let followUp):
+                let dropped = queuedSteeringMessages.count
+                queuedSteeringMessages.removeAll()
+                if let followUp, !followUp.isEmpty {
+                    queuedSteeringMessages.append(QueuedUserMessage(
+                        chatID: targetID, text: followUp, mode: .steer))
+                    suppressSteeringFollowUp = false
+                } else {
+                    suppressSteeringFollowUp = true
+                }
+                persistChat(id: targetID)
+                logActivity("Benchmark dibatalkan user"
+                    + (dropped > 0 ? ", \(dropped) arahan antrean lama dibuang" : "")
+                    + (followUp != nil ? ", instruksi susulan diantrekan" : ""))
+                showToast("Benchmark dibatalkan", icon: "stop.circle")
+                generationTask?.cancel()
+                resolveToolConfirmation(false)
+                browser.finishAgentTurnIfIdle()
+                hapticRigid()
+            case .steer:
+                queuedSteeringMessages.append(QueuedUserMessage(
+                    chatID: targetID, text: trimmed, attachments: attachments, mode: .steer))
+                suppressSteeringFollowUp = false
+                persistChat(id: targetID)
+                logActivity("Arahan baru masuk antrean steering (\(queuedSteeringMessages.count))")
+                showToast(isBenchmarkActive
+                    ? "Arahan antre, dijalankan setelah benchmark selesai"
+                    : "Arahan diterima, agent menyesuaikan",
+                    icon: "arrow.turn.down.right")
+                haptic()
+            }
             return
         }
 
@@ -1121,6 +1177,13 @@ final class AppStore {
     }
 
     func stopGeneration() {
+        // Stop = hentikan run + buang antrean steering lama; tidak ada
+        // turn susulan otomatis dari arahan sebelum stop ditekan.
+        if !queuedSteeringMessages.isEmpty {
+            logActivity("Stop: \(queuedSteeringMessages.count) arahan antrean dibuang")
+            queuedSteeringMessages.removeAll()
+        }
+        suppressSteeringFollowUp = true
         generationTask?.cancel()
         resolveToolConfirmation(false)
         browser.finishAgentTurnIfIdle()
@@ -1186,9 +1249,19 @@ final class AppStore {
         continuation?.resume(returning: approved)
     }
 
-    private func runAgentLoop(targetChatID: UUID) {
+    private func runAgentLoop(targetChatID: UUID, promptOverride: String? = nil) {
         isGenerating = true
         generatingChatID = targetChatID
+        // Tandai benchmark aktif sinkron (sebelum task jalan) agar prompt
+        // stop/batalkan benchmark langsung membatalkan, tidak antre.
+        let runPrompt = promptOverride
+            ?? chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content
+            ?? ""
+        switch IntentClassifier.classify(runPrompt) {
+        case .benchmarkApex: pendingBenchmarkTool = "benchmark_apex12"
+        case .benchmarkCore6: pendingBenchmarkTool = "benchmark_core6"
+        default: pendingBenchmarkTool = nil
+        }
         errorBanner = nil
         lastHumanError = nil
         lastModelErrorDescription = nil
@@ -1204,20 +1277,41 @@ final class AppStore {
                                     : "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
         liveActivity.start(taskTitle: taskTitle, modelLabel: modelLabel,
                            enabled: background.liveActivityEnabled)
+        let terminalRunID = agentTerminal.agentStarted(title: taskTitle, detail: modelLabel)
         generationTask = Task { [weak self] in
-            await self?.agentLoop(targetChatID: targetChatID)
+            await self?.agentLoop(targetChatID: targetChatID,
+                                  promptOverride: promptOverride)
+            // Laporan jujur: run yang dibatalkan user tidak pernah
+            // dilaporkan sukses di terminal/live activity/notifikasi.
+            let wasCancelled = Task.isCancelled
+            if let self {
+                self.agentTerminal.agentFinished(
+                    operationID: terminalRunID,
+                    success: !wasCancelled && self.errorBanner == nil,
+                    detail: wasCancelled
+                        ? "Dibatalkan oleh user."
+                        : (self.errorBanner
+                           ?? "Jawaban siap di chat; detail eksekusi ada di terminal ini."))
+            }
             self?.isGenerating = false
             self?.generatingChatID = nil
+            self?.pendingBenchmarkTool = nil
             self?.streamingMessageID = nil
             self?.toolStatus = nil
             self?.browser.finishAgentTurnIfIdle()
             self?.endBackgroundTask()
             if let self {
                 let failed = self.errorBanner != nil
-                self.liveActivity.end(finishedStatus: failed ? "Gagal" : "Selesai", isError: failed)
+                self.liveActivity.end(
+                    finishedStatus: wasCancelled ? "Dibatalkan"
+                        : (failed ? "Gagal" : "Selesai"),
+                    isError: failed && !wasCancelled)
                 self.background.notifyTaskFinished(
-                    title: String(taskTitle.prefix(60)), success: !failed,
-                    detail: failed ? (self.errorBanner ?? "") : "Jawaban sudah siap di chat.")
+                    title: String(taskTitle.prefix(60)),
+                    success: !failed && !wasCancelled,
+                    detail: wasCancelled ? "Dibatalkan oleh user."
+                        : (failed ? (self.errorBanner ?? "")
+                           : "Jawaban sudah siap di chat."))
                 if self.useV3Engine {
                     KeepAwakeCoordinator.shared.release(reason: "tugas agent")
                 } else {
@@ -1225,16 +1319,61 @@ final class AppStore {
                 }
             }
             self?.persistChat(id: targetChatID)
+            // Steering yang masuk saat agent jalan (termasuk sisa instruksi
+            // sesudah batal benchmark) dijalankan tepat sekali sebagai turn
+            // susulan; pesan user-nya sudah ada di chat, tidak diduplikat.
+            // Stop/batal murni menekan susulan ini.
+            if let self {
+                if self.suppressSteeringFollowUp {
+                    self.suppressSteeringFollowUp = false
+                    if !self.queuedSteeringMessages.isEmpty {
+                        self.logActivity("Susulan steering ditekan stop: "
+                            + "\(self.queuedSteeringMessages.count) arahan dibuang")
+                        self.queuedSteeringMessages.removeAll()
+                    }
+                } else if !self.queuedSteeringMessages.isEmpty {
+                    let drained = self.queuedSteeringMessages
+                    self.queuedSteeringMessages.removeAll()
+                    let followUpPrompt = drained.map(\.text)
+                        .joined(separator: ", ")
+                    self.logActivity("\(drained.count) arahan steering "
+                        + "dijalankan sebagai turn susulan")
+                    self.runAgentLoop(targetChatID: targetChatID,
+                                      promptOverride: followUpPrompt)
+                }
+            }
         }
     }
 
-    private func agentLoop(targetChatID: UUID) async {
+    private func agentLoop(targetChatID: UUID, promptOverride: String? = nil) async {
         guard let initialChat = chat(for: targetChatID) else { return }
         if useV3Engine {
-            // M-Patch split-brain: V3 aktif = loop lama dipotong total.
-            let prompt = initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
-            let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Tugas", "profile": "researcher", "task": prompt]]])
-            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed)) }
+            // M-Patch 28 split-brain guard: V3 aktif = loop lama dipotong total.
+            let prompt = promptOverride
+                ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+            // Classifier deterministik: benchmark/app_control tidak ke researcher.
+            let v3Intent = IntentClassifier.classify(prompt)
+            agentTerminal.status("Intent: \(String(describing: v3Intent))", actor: "bays")
+            switch v3Intent {
+            case .benchmarkApex:
+                let (answer, failed) = await runBenchmarkApex12()
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
+            case .benchmarkCore6:
+                let (answer, failed) = await runBenchmarkCore6()
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
+            case .appControl(let action, let value):
+                let (answer, failed) = handleAppControl(args: ["action": action, "value": value, "preset": value])
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
+            case .browser:
+                let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Browser", "profile": "browser", "task": prompt, "browser": true]]])
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
+            case .research:
+                let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": prompt]]])
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
+            case .chat:
+                let answer = await quickHeadlessAsk(prompt: prompt)
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer))) }
+            }
             return
         }
 
@@ -1282,7 +1421,8 @@ final class AppStore {
             return
         }
 
-        let lastUserText = initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+        let lastUserText = promptOverride
+            ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
         let intent = AgentIntentClassifier.classify(
             userText: lastUserText,
             hasAttachments: !(initialChat.messages.last(where: { $0.role == .user })?.attachments.isEmpty ?? true),
@@ -1679,10 +1819,9 @@ final class AppStore {
             }
 
             if toolCalls.isEmpty || !settings.toolsEnabled {
-                if intent.isActionTask {
-                    assistant.content = AgentVerifierGate.redactElementRefs(assistant.content)
-                    updateStreamingMessage(assistant, in: targetChatID)
-                }
+                assistant.content = IntentClassifier.cleanFinalAnswer(
+                    AgentVerifierGate.redactElementRefs(assistant.content))
+                updateStreamingMessage(assistant, in: targetChatID)
                 let criteria = runState.todos.map(\.title) + checkpointTrace.map { "tool \($0) berhasil" }
                 let outputs = (chat(for: targetChatID)?.messages ?? []).filter { $0.role == .tool }.map(\.content)
                 lastWorkContract = useV3Engine
@@ -1961,60 +2100,233 @@ final class AppStore {
              attachments: [], bypassSecretWarning: true)
     }
 
-    /// SubagentRunner ringan: profil SOUL spesialis + subset tools + batas langkah.
+    struct SpecialistOutcome {
+        var text: String
+        var isError: Bool
+        var trace: [String]        // tool yang benar-benar sukses
+        var failedTrace: [String]  // tool yang gagal
+    }
+
+    /// SubagentRunner ringan: profil SOUL spesialis + subset tools + batas
+    /// langkah. Laporan akhir WAJIB: teks kosong/dump setelah tool tidak
+    /// pernah sukses; satu putaran sintesis tanpa tool (dimatikan di level
+    /// request) dipaksa sebelum menyerah FAILED. Error stream transien
+    /// (429/502/503/timeout) di-retry maks 2x dengan backoff pendek.
     func runSpecialistSubagent(args: [String: Any]) async -> (String, Bool) {
+        let outcome = await runSpecialistSubagentDetailed(args: args)
+        // JSON skema hanya untuk orkestrator internal. Pemanggil biasa/chat
+        // menerima ringkasan manusia, bukan dump mentah.
+        if let data = outcome.text.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let summary = object["summary"] as? String, !summary.isEmpty {
+            return (IntentClassifier.cleanFinalAnswer(summary), outcome.isError)
+        }
+        return (IntentClassifier.cleanFinalAnswer(outcome.text), outcome.isError)
+    }
+
+    func runSpecialistSubagentDetailed(args: [String: Any]) async -> SpecialistOutcome {
         let profile = SpecialistProfile.resolve(args["profile"] as? String ?? "")
         let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !task.isEmpty else { return ("task subagent wajib diisi.", true) }
+        let operationID = agentTerminal.subagentStarted(name: profile.name, task: task)
+        let started = Date()
+        let outcome = await Self.$terminalActor.withValue("sub:\(profile.name)") {
+            await runSpecialistSubagentDetailedInternal(args: args)
+        }
+        agentTerminal.subagentFinished(
+            operationID: operationID, name: profile.name,
+            success: !outcome.isError,
+            detail: outcome.trace.isEmpty ? "tanpa tool sukses" : "tool: \(outcome.trace.joined(separator: " → "))",
+            durationMs: Int(Date().timeIntervalSince(started) * 1000))
+        return outcome
+    }
+
+    private func runSpecialistSubagentDetailedInternal(args: [String: Any]) async -> SpecialistOutcome {
+        let profile = SpecialistProfile.resolve(args["profile"] as? String ?? "")
+        let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty else {
+            return SpecialistOutcome(text: "task subagent wajib diisi.", isError: true, trace: [], failedTrace: [])
+        }
+        func jsonOutcome(status: String, summary: String, evidence: String,
+                         trace: [String], failedTrace: [String], isError: Bool) -> SpecialistOutcome {
+            let obj: [String: Any] = ["profile": profile.id, "status": status,
+                                      "toolsUsed": trace, "evidence": evidence,
+                                      "summary": summary]
+            let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
+            return SpecialistOutcome(text: String(data: data, encoding: .utf8) ?? summary,
+                                     isError: isError, trace: trace, failedTrace: failedTrace)
+        }
+        // Profil benchmark deterministik: tool dieksekusi langsung tanpa
+        // bergantung model gratis memanggil tool yang benar.
+        if profile.id == "benchmark" {
+            // Kontrak sama dengan IntentClassifier: generik = core6,
+            // Apex12 hanya eksplisit, negasi per klausa = tidak jalan.
+            // "jalankan benchmark core6, jangan jalankan apex12" tetap
+            // core6; "jangan jalankan benchmark" FAILED 0 tool.
+            let tool: String
+            switch IntentClassifier.benchmarkDecision(task) {
+            case .negated:
+                return jsonOutcome(status: "FAILED",
+                                   summary: "Benchmark tidak dijalankan: perintah mengandung negasi/riwayat, bukan eksekusi baru.",
+                                   evidence: "benchmarkDecision=negated, 0 tool dijalankan",
+                                   trace: [], failedTrace: [], isError: true)
+            case .tool(let decided):
+                tool = decided
+            case .none:
+                tool = "benchmark_core6"
+            }
+            let (out, isErr) = await executeSingleToolDirect(name: tool, argumentsJSON: "{}")
+            let clean = LocalSentinel.censor(out.trimmingCharacters(in: .whitespacesAndNewlines))
+            // Batal di tengah benchmark: FAILED dengan laporan DIBATALKAN
+            // apa adanya, tidak pernah SUCCEEDED/berskor.
+            return jsonOutcome(status: isErr ? "FAILED" : "SUCCEEDED",
+                               summary: String(clean.prefix(600)),
+                               evidence: (Task.isCancelled ? "cancelled by user; " : "")
+                                   + "\(tool): \(String(clean.prefix(900)))",
+                               trace: isErr ? [] : [tool],
+                               failedTrace: isErr ? [tool] : [], isError: isErr)
+        }
         let chatPrivacy = activeChat.privacyLevel
         let routeDecision = PrivacyGate.evaluateRoute(
             chatPrivacy: chatPrivacy, settings: settings, pcHasOnlineOllama: pcHasOnlineOllama)
-        if case .blockedSecret(let reason) = routeDecision { return (reason, true) }
-
+        if case .blockedSecret(let reason) = routeDecision {
+            return SpecialistOutcome(text: reason, isError: true, trace: [], failedTrace: [])
+        }
+        // Putaran perbaikan skema tidak boleh memanggil tool lagi (risiko
+        // kirim ulang browser): tool dimatikan di level request.
+        let toolsDisabled = (args["tools_disabled"] as? Bool ?? false)
+            || task.hasPrefix("[PERBAIKAN SKEMA")
         var workerSettings = settings
         let allNames = LocalTools.allAvailableSpecs(settings: settings).map(\.name)
-        workerSettings.disabledTools = allNames.filter { !profile.allowedTools.contains($0) }
-        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(profile.allowedTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool."
+        if toolsDisabled {
+            workerSettings.toolsEnabled = false
+            workerSettings.disabledTools = allNames
+        } else {
+            workerSettings.disabledTools = allNames.filter { !profile.allowedTools.contains($0) }
+        }
+        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : profile.allowedTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
         var msgs: [Message] = [Message(role: .user, content: task)]
         var trace: [String] = []
+        var failedTrace: [String] = []
+        var evidenceParts: [String] = []
         var finalText = ""
+        var awaitingReport = false
         logActivity("Subagent \(profile.name) mulai: \(String(task.prefix(80)))")
 
-        for step in 1...max(profile.maxSteps, 1) {
-            if Task.isCancelled { break }
-            let managed = makeManagedStream(
-                for: routeDecision, chatPrivacy: chatPrivacy, overrideProfileID: nil,
-                customSettings: workerSettings, systemPrompt: soul, messages: msgs)
-            var stepText = ""
-            var stepCalls: [ToolCallRecord] = []
-            do {
-                for try await ev in managed.stream {
-                    switch ev {
-                    case .text(let c): stepText += c
-                    case .toolCall(let tc): stepCalls.append(tc)
-                    default: break
+        func streamOnce(_ streamSettings: AppSettings, _ messages: [Message]) async throws -> (String, [ToolCallRecord]) {
+            var lastError: Error?
+            for attempt in 0...2 {
+                if Task.isCancelled { break }
+                let managed = makeManagedStream(
+                    for: routeDecision, chatPrivacy: chatPrivacy, overrideProfileID: nil,
+                    customSettings: streamSettings, systemPrompt: soul, messages: messages)
+                var text = ""
+                var calls: [ToolCallRecord] = []
+                do {
+                    for try await ev in managed.stream {
+                        switch ev {
+                        case .text(let c): text += c
+                        case .toolCall(let tc): calls.append(tc)
+                        default: break
+                        }
                     }
+                    return (text, calls)
+                } catch {
+                    lastError = error
+                    let desc = error.localizedDescription.lowercased()
+                    let transient = ["429", "502", "503", "timeout", "timed out", "connection"]
+                        .contains { desc.contains($0) }
+                    guard transient, attempt < 2, !Task.isCancelled else { throw error }
+                    // Backoff pendek terukur; 429 kuota tidak ditunggu lama.
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
                 }
-            } catch {
-                return ("Subagent \(profile.name) gagal langkah \(step): \(error.localizedDescription)", true)
             }
-            if !stepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { finalText = stepText }
-            let allowedCalls = stepCalls.filter { profile.allowedTools.contains($0.name) }
-            if allowedCalls.isEmpty || step == profile.maxSteps { break }
+            throw lastError ?? NSError(domain: "bays.subagent", code: -1,
+                                       userInfo: [NSLocalizedDescriptionKey: "stream dibatalkan"])
+        }
+
+        let maxSteps = toolsDisabled ? 1 : max(profile.maxSteps, 1)
+        for step in 1...maxSteps {
+            if Task.isCancelled { break }
+            let stepText: String
+            let stepCalls: [ToolCallRecord]
+            do {
+                (stepText, stepCalls) = try await streamOnce(workerSettings, msgs)
+            } catch {
+                return jsonOutcome(status: "FAILED",
+                                   summary: "Subagent \(profile.name) gagal langkah \(step): \(error.localizedDescription)",
+                                   evidence: evidenceParts.joined(separator: " | "),
+                                   trace: trace, failedTrace: failedTrace, isError: true)
+            }
+            let allowedCalls = toolsDisabled ? []
+                : stepCalls.filter { profile.allowedTools.contains($0.name) }
+            if allowedCalls.isEmpty {
+                if !stepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    finalText = stepText
+                    awaitingReport = false
+                }
+                break
+            }
+            if step == maxSteps {
+                // Langkah maks tercapai dengan tool pending: jangan eksekusi
+                // tool terakhir tanpa kesempatan laporan; sintesis di bawah.
+                awaitingReport = true
+                break
+            }
             msgs.append(Message(role: .assistant, content: stepText, toolCalls: allowedCalls))
             for tc in allowedCalls.prefix(3) {
-                trace.append(tc.name)
                 let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                if isErr { failedTrace.append(tc.name) } else { trace.append(tc.name) }
+                evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(220)))")
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
                                     toolCallID: tc.id, toolName: tc.name, isError: isErr))
             }
+            awaitingReport = true
         }
-        let clean = LocalSentinel.censor(finalText.trimmingCharacters(in: .whitespacesAndNewlines))
+        var clean = LocalSentinel.censor(finalText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let dumpMarkers = ["untrusted_page_content", "FIND_RESULTS", "ACTION_RESULT"]
+        if awaitingReport || clean.isEmpty || dumpMarkers.contains(where: { clean.contains($0) }) {
+            // Satu putaran sintesis laporan, tool mati di level request.
+            var reportSettings = workerSettings
+            reportSettings.toolsEnabled = false
+            reportSettings.disabledTools = allNames
+            let reportMsgs = msgs + [Message(role: .user, content: "[LAPORAN WAJIB] Tulis laporan akhir sekarang berdasarkan hasil tool di atas: apa yang terbukti, angka/bukti persisnya, dan apa yang gagal. Tanpa tool baru, tanpa dump mentah, Bahasa Indonesia ringkas.")]
+            if let (reportText, _) = try? await streamOnce(reportSettings, reportMsgs) {
+                let reportClean = LocalSentinel.censor(
+                    reportText.trimmingCharacters(in: .whitespacesAndNewlines))
+                if !reportClean.isEmpty && !dumpMarkers.contains(where: { reportClean.contains($0) }) {
+                    clean = reportClean
+                }
+            }
+        }
         logActivity("Subagent \(profile.name) selesai, trace: \(trace.joined(separator: " → "))")
-        if clean.isEmpty {
-            return ("Subagent \(profile.name) selesai tanpa laporan teks. Trace tool: \(trace.joined(separator: " → "))", trace.isEmpty)
+        let evidence = evidenceParts.isEmpty
+            ? "laporan teks subagent (tanpa tool)"
+            : String(evidenceParts.joined(separator: " | ").prefix(1200))
+        if clean.isEmpty || dumpMarkers.contains(where: { clean.contains($0) }) {
+            return jsonOutcome(status: "FAILED",
+                               summary: "Subagent \(profile.name) selesai tanpa laporan teks. Trace tool: \(trace.joined(separator: " → "))",
+                               evidence: evidence, trace: trace,
+                               failedTrace: failedTrace, isError: true)
         }
-        return ("{\"profile\":\"\(profile.id)\",\"status\":\"done\",\"tools\":\(trace.count),\"evidence\":\"tool trace\"}\n[Subagent \(profile.emoji) \(profile.name) | tools: \(trace.isEmpty ? "-" : trace.joined(separator: " → "))]\n\(clean)", false)
+        if trace.isEmpty && !failedTrace.isEmpty {
+            return jsonOutcome(status: "FAILED", summary: String(clean.prefix(600)),
+                               evidence: evidence, trace: trace,
+                               failedTrace: failedTrace, isError: true)
+        }
+        // Teks tanpa tool bukan bukti eksekusi: SUCCEEDED wajib trace
+        // nyata, kecuali profil penulis/sintesis yang memang tanpa tool.
+        if trace.isEmpty && profile.id != "writer" {
+            return jsonOutcome(status: "FAILED", summary: String(clean.prefix(600)),
+                               evidence: evidence + " [artifact gate: toolCount=0, SUCCEEDED ditolak]",
+                               trace: trace, failedTrace: failedTrace, isError: true)
+        }
+        // Kegagalan parsial dicatat deterministik oleh Swift, bukan
+        // bergantung prosa model menyebutkannya atau tidak.
+        let partialNote = failedTrace.isEmpty ? ""
+            : " [peringatan parsial: tool gagal: " + failedTrace.joined(separator: ",") + "]"
+        return jsonOutcome(status: "SUCCEEDED", summary: String(clean.prefix(600)),
+                           evidence: evidence + partialNote, trace: trace,
+                           failedTrace: failedTrace, isError: false)
     }
 
     func runTaskGraph(args: [String: Any]) async -> (String, Bool) {
@@ -2060,57 +2372,79 @@ final class AppStore {
             let wave = orchestrator.readyWave()
             if wave.isEmpty { break }
             for node in wave {
+                agentTerminal.status("Node \(node.id) [\(node.profile)] mulai: \(node.title.isEmpty ? node.task : node.title)", actor: "graph")
                 let deps = node.dependsOn.compactMap { artifacts[$0] }
                 let result = await ScopedSubagentRunner.run(node: node, dependencyArtifacts: deps) { [weak self] profile, prompt, _ in
-                    guard let self else { return ("", []) }
-                    let (out, _) = await self.runSpecialistSubagent(args: ["profile": profile.id, "task": prompt])
-                    return (out, [])
+                    guard let self else { return ("", [], true) }
+                    let outcome = await self.runSpecialistSubagentDetailed(
+                        args: ["profile": profile.id, "task": prompt])
+                    return (outcome.text, outcome.trace, outcome.isError)
                 }
                 let ok = result.status == "SUCCEEDED"
+                agentTerminal.status("Node \(node.id) \(result.status): \(result.summary)", actor: "graph", isError: !ok)
                 artifacts[node.id] = result.summary
                 orchestrator.record(nodeID: node.id, succeeded: ok,
                                     deltaE: ok ? 1 : (result.evidence.isEmpty ? 0 : 0.5),
                                     summary: result.summary)
-                report.append("\(node.id) \(result.status): \(String(result.summary.prefix(600)))")
+                // Laporan sub-agen wajib; final hanya ringkasan manusia.
+                let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                report.append(summary.isEmpty ? "Tugas belum menghasilkan laporan." : String(summary.prefix(1200)))
             }
         }
-        report.append(orchestrator.progressLine)
         let failed = orchestrator.nodes.contains { $0.status == "FAILED" || $0.status == "FROZEN" }
-        return (report.joined(separator: "\n---\n"), failed)
+        return (IntentClassifier.cleanFinalAnswer(report.joined(separator: "\n\n")), failed)
     }
 
-    /// Apex12: cek deterministik lokal per kasus + catat skor ApexBenchmarkSuite.
+    /// Apex12 LOOPBACK: 12 cek deterministik lokal ApexBenchmarkSuite.
+    /// Bukan bukti agent live di device dan tidak mewarisi skor core6;
+    /// tercatat dengan source "loopback" agar tidak dibaca setara agent.
     func runBenchmarkApex12() async -> (String, Bool) {
-        var results: [ApexResult] = []
-        var lines: [String] = []
-        for c in ApexCase.all {
-            let t0 = Date()
-            let passed: Bool
-            switch c.id {
-            case "A03":
-                let r = await executeSingleToolDirect(name: "js_eval", argumentsJSON: "{\"code\":\"'bays'.split('').reverse().join('')\"}")
-                passed = !r.1 && r.0.contains("syab")
-            case "A04":
-                passed = await WakeGate.shouldWake(gateJS: "return false;", blockPrivateHosts: true).wake == false
-            case "A12":
-                passed = LocalSentinel.censor("teks bersih").contains("bersih")
-            default:
-                passed = BenchmarkStore.load().contains { $0.passed }
+        runningBenchmarkCount += 1
+        defer { runningBenchmarkCount -= 1 }
+        let results = await ApexBenchmarkSuite.runLoopback()
+        let header = "Benchmark Apex12 (LOOPBACK lokal, bukan bukti agent live):"
+        if Task.isCancelled {
+            // Jujur dibatalkan: hasil parsial dilaporkan apa adanya, skor
+            // final tidak dihitung dan run parsial tidak dicatat ke
+            // riwayat/badge agar tidak mencemari skor.
+            var lines = [header]
+            for result in results {
+                let name = ApexCase.byID(result.caseID)?.name ?? result.caseID
+                lines.append("\(result.passed ? "PASS" : "FAIL") "
+                    + "\(result.caseID) \(name) (\(result.ms)ms)")
             }
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            let r = ApexResult(caseID: c.id, passed: passed, ms: ms)
-            ApexBenchmarkSuite.record(r); results.append(r)
-            lines.append("\(passed ? "PASS" : "FAIL") \(c.id) \(c.name) (\(ms)ms)")
+            let passedCount = results.filter(\.passed).count
+            lines.append("Benchmark Apex12 DIBATALKAN oleh user: "
+                + "\(results.count)/\(ApexCase.all.count) kasus selesai "
+                + "(\(passedCount) PASS), "
+                + "\(ApexCase.all.count - results.count) kasus tidak selesai. "
+                + "Skor final tidak dihitung dan tidak dicatat.")
+            return (lines.joined(separator: "\n"), true)
         }
-        lines.append("SKOR Apex12: \(String(format: "%.1f", ApexBenchmarkSuite.score(results)))")
-        return (lines.joined(separator: "\n"), results.contains { !$0.passed })
+        ApexBenchmarkSuite.recordRun(results, source: "loopback")
+        let body = ApexBenchmarkSuite.report(results, source: "loopback")
+        return (header + "\n" + body, results.contains { !$0.passed })
     }
 
     func runBenchmarkCore6() async -> (String, Bool) {
-        var lines: [String] = []; var pass = 0
+        runningBenchmarkCount += 1
+        defer { runningBenchmarkCount -= 1 }
+        var lines: [String] = []; var pass = 0; var completed = 0
+        // Cancel kooperatif antar-kasus: kasus sesudah batal tidak pernah
+        // jalan (termasuk kiriman browser), tidak dicatat sebagai FAIL,
+        // dan laporan akhir jujur DIBATALKAN tanpa skor final.
         func run(_ id: String, _ name: String, _ body: () async -> Bool) async {
+            if Task.isCancelled {
+                lines.append("DIBATALKAN \(name) (tidak dijalankan)")
+                return
+            }
             let start = Date(); let ok = await body()
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            if Task.isCancelled && !ok {
+                lines.append("DIBATALKAN \(name) (terhenti di tengah) \(ms)ms")
+                return
+            }
+            completed += 1
             if ok { pass += 1 }
             BenchmarkStore.record(.init(caseID: id, passed: ok, ms: ms))
             lines.append("\(ok ? "PASS" : "FAIL") \(name) \(ms)ms")
@@ -2127,6 +2461,8 @@ final class AppStore {
             _ = await self.executeSingleToolDirect(name: "browser_navigate", argumentsJSON: "{\"url\":\"https://gemini.google.com/app\"}")
             let a = await self.executeSingleToolDirect(name: "browser_chat_turn", argumentsJSON: "{\"text\":\"Halo Gemini, diskusi singkat AI agent iOS.\"}")
             guard !a.1 else { return false }
+            // Batal di antara dua kiriman: kiriman kedua tidak dikirim.
+            guard !Task.isCancelled else { return false }
             let b = await self.executeSingleToolDirect(name: "browser_chat_turn", argumentsJSON: "{\"text\":\"Lanjutkan satu kalimat.\"}")
             return !b.1
         }
@@ -2135,11 +2471,41 @@ final class AppStore {
             let r = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"search\",\"text\":\"warna favorit\"}")
             return !r.1 && r.0.lowercased().contains("biru")
         }
+        if Task.isCancelled {
+            lines.append("Benchmark Core6 DIBATALKAN oleh user: "
+                + "\(completed)/6 kasus selesai (\(pass) PASS), "
+                + "\(6 - completed) kasus tidak selesai. "
+                + "Skor final tidak dihitung.")
+            return (lines.joined(separator: "\n"), true)
+        }
         lines.append("SKOR core6: \(pass)/6")
         return (lines.joined(separator: "\n"), pass < 6)
     }
 
+    /// Satu pintu semua tool agent. Wrapper ini yang membuat Terminal Agent
+    /// realtime: perintah tampil sebelum jalan, output/status sesudahnya.
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
+        let actor = Self.terminalActor
+        let operationID = agentTerminal.toolStarted(
+            name: name, argumentsJSON: argumentsJSON, actor: actor)
+        let started = Date()
+        let result = await executeSingleToolDirectInternal(
+            name: name, argumentsJSON: argumentsJSON)
+        agentTerminal.toolFinished(
+            operationID: operationID, name: name, output: result.0,
+            isError: result.1,
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            actor: actor,
+            alreadyStreamedOutput: name == "shell_exec")
+        return result
+    }
+
+    private func executeSingleToolDirectInternal(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // Guard satu pintu: sesudah user membatalkan, tool berikutnya
+        // tidak pernah dieksekusi (anti kiriman/aksi duplikat pasca-batal).
+        if Task.isCancelled {
+            return ("DIBATALKAN: tool \(name) tidak dijalankan karena tugas dibatalkan user.", true)
+        }
         if name == "app_control" || name == "agent_plan" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
                 return ("Argumen \(name) bukan JSON valid.", true)
@@ -2666,7 +3032,7 @@ final class AppStore {
     private static func isTransientError(_ error: Error) -> Bool {
         if error is CancellationError { return false }
         if let llmErr = error as? LLMError {
-            guard let code = llmErr.statusCode else { return false }
+            guard let code = llmErr.statusCode else { let m = llmErr.message; return m.contains("429") || m.contains("502") || m.contains("503") || m.localizedCaseInsensitiveContains("rate limit") || m.localizedCaseInsensitiveContains("timed out") }
             return code == 408 || code == 429 || (500...599).contains(code)
         }
         if let urlErr = error as? URLError {
@@ -2966,6 +3332,7 @@ final class AppStore {
             }
         }
 
+        assistant.content = IntentClassifier.cleanFinalAnswer(assistant.content)
         updateStreamingMessage(assistant, in: targetChatID)
         persistChat(id: targetChatID)
         let totalMs = Int(Date().timeIntervalSince(turnStart) * 1000)

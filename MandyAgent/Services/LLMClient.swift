@@ -276,6 +276,8 @@ enum PayloadBuilder {
                  ["pc_list","pc_status","pc_exec","pc_file","pc_screenshot","vm_list","vm_action","vm_sandbox_exec","gmail_pc"]),
                 (["tema", "model", "persona", "skill", "pengaturan", "setting", "nav bar", "suara", "avatar"],
                  ["app_control","app_knowledge"]),
+                (["benchmark", "apex12", "apex 12", "core6", "core 6"],
+                 ["benchmark_apex12","benchmark_core6"]),
             ]
             let matched = domainTools.filter { entry in entry.keywords.contains { focus.contains($0) } }
             if !matched.isEmpty {

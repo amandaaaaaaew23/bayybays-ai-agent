@@ -87,6 +87,8 @@ actor SQLiteStoreEngine {
         addColumnIfMissing(table: "nodes", column: "depth", definition: "INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(table: "nodes", column: "attempts", definition: "INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(table: "nodes", column: "heartbeat", definition: "REAL NOT NULL DEFAULT 0")
+        addColumnIfMissing(table: "nodes", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(table: "artifacts", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(table: "playbooks", column: "successes", definition: "INTEGER NOT NULL DEFAULT 0")
         // memory_fts lama mungkin tanpa kolom created; FTS5 tidak bisa
         // ALTER ADD COLUMN, jadi catat keberadaannya dan sesuaikan INSERT.

@@ -173,10 +173,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     // MARK: - Drive mirror folder Documents/bays (file asli, struktur sama)
+    //
+    // Kontrak keamanan (audit paritas emulator 18 Des 2026, diskusi
+    // Gemini Neon->Carbon): file secret tidak pernah diupload, field
+    // sensitif JSON diredaksi sentinel bertipe sebelum upload dan
+    // digabung balik dari lokal saat restore, path restore divalidasi
+    // sebelum unduh, swap restore rollback-safe berjurnal, dan hapus
+    // orphan Drive tidak boleh menyapu folder induk/isi yang masih
+    // dipertahankan. Token/API key di Keychain tidak pernah ikut.
 
     private struct DriveItem {
         var id: String; var name: String; var isFolder: Bool
         var modified: Date?; var md5: String
+        var parentID: String = ""; var managedByBays: Bool = false
     }
 
     private func driveJSON(_ urlString: String, access: String) async throws -> [String: Any] {
@@ -196,16 +205,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         repeat {
             var q = "'\(folderID)' in parents and trashed=false"
             q = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-            var url = "https://www.googleapis.com/drive/v3/files?q=\(q)&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum)"
+            var url = "https://www.googleapis.com/drive/v3/files?q=\(q)&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,parents,appProperties)"
             if let pageToken { url += "&pageToken=\(pageToken)" }
             let list = try await driveJSON(url, access: access)
             for f in (list["files"] as? [[String: Any]] ?? []) {
                 guard let id = f["id"] as? String, let name = f["name"] as? String else { continue }
+                let props = f["appProperties"] as? [String: Any]
                 items.append(DriveItem(
                     id: id, name: name,
                     isFolder: (f["mimeType"] as? String) == "application/vnd.google-apps.folder",
                     modified: (f["modifiedTime"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
-                    md5: f["md5Checksum"] as? String ?? ""))
+                    md5: f["md5Checksum"] as? String ?? "",
+                    parentID: (f["parents"] as? [String])?.first ?? folderID,
+                    managedByBays: (props?["managedBy"] as? String) == "bays.Ai"))
             }
             pageToken = list["nextPageToken"] as? String
         } while pageToken != nil
@@ -233,6 +245,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
+            "appProperties": ["managedBy": "bays.Ai"],
         ])
         let (data, _) = try await URLSession.shared.data(for: req)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
@@ -250,32 +263,324 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return try await createDriveFolder(name: Self.folderName, parentID: "root", access: access)
     }
 
-    /// Seluruh file asli Documents/bays dengan path relatifnya.
-    private func localFiles() -> [(relative: String, url: URL)] {
+    // MARK: Klasifikasi nama file secret (2 tingkat, per komponen path)
+
+    private enum SecretTier { case none, tier1, tier2 }
+
+    private static func tokens(of raw: String) -> [String] {
+        var out: [String] = []; var cur = ""
+        var prevLower = false
+        for ch in raw {
+            if ch.isLetter || ch.isNumber {
+                if ch.isUppercase && prevLower && !cur.isEmpty {
+                    out.append(cur.lowercased()); cur = ""
+                }
+                cur.append(ch); prevLower = ch.isLowercase || ch.isNumber
+            } else {
+                if !cur.isEmpty { out.append(cur.lowercased()); cur = "" }
+                prevLower = false
+            }
+        }
+        if !cur.isEmpty { out.append(cur.lowercased()) }
+        return out
+    }
+
+    private static func secretTier(relativePath: String) -> SecretTier {
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard let baseRaw = components.last else { return .none }
+        let base = baseRaw.precomposedStringWithCanonicalMapping.lowercased()
+        let tier1Names: Set<String> = [".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+            "credentials.json", "client_secret.json", "service-account.json",
+            "service_account.json", "keychain.db", "keychain-2.db", "cookies.sqlite",
+            "cookies.binarycookies", ".netrc", ".npmrc", ".pypirc"]
+        if tier1Names.contains(base) || base.hasPrefix(".env.") { return .tier1 }
+        var exts = base.split(separator: ".").dropFirst().map(String.init)
+        if let last = exts.last, ["bak", "old", "orig", "tmp"].contains(last) { exts.removeLast() }
+        let tier1Exts: Set<String> = ["pem", "key", "p12", "pfx", "mobileprovision",
+                                      "keystore", "jks", "kdbx"]
+        if let ext = exts.last, tier1Exts.contains(ext) { return .tier1 }
+        let stem = (base as NSString).deletingPathExtension
+        let toks = tokens(of: stem)
+        if toks == ["secret"] || toks == ["secrets"] || toks == ["mnemonic"] { return .tier2 }
+        let single: Set<String> = ["keychain", "credential", "credentials", "apikey",
+            "apikeys", "privatekey", "privatekeys", "clientsecret", "accesstoken",
+            "refreshtoken", "authtoken", "seedphrase"]
+        if toks.contains(where: { single.contains($0) }) { return .tier2 }
+        let pairs: Set<String> = ["api|key", "api|keys", "private|key", "private|keys",
+            "signing|key", "master|key", "encryption|key", "client|secret",
+            "app|secret", "jwt|secret", "webhook|secret", "access|token",
+            "refresh|token", "auth|token", "bearer|token", "seed|phrase",
+            "recovery|phrase"]
+        for i in toks.indices.dropLast() where pairs.contains("\(toks[i])|\(toks[i + 1])") {
+            return .tier2
+        }
+        return .none
+    }
+
+    private static func isHiddenPath(_ relativePath: String) -> Bool {
+        relativePath.split(separator: "/").contains { $0.hasPrefix(".") }
+    }
+
+    private static func isTransientSQLiteSidecar(_ relativePath: String) -> Bool {
+        let base = (relativePath as NSString).lastPathComponent.lowercased()
+        return base.hasSuffix(".sqlite-wal") || base.hasSuffix(".sqlite-shm")
+            || base.hasSuffix(".db-wal") || base.hasSuffix(".db-shm")
+    }
+
+    // MARK: Persiapan isi file sebelum upload (redaksi/scan, tanpa mutasi biner)
+
+    private enum Prepared {
+        case upload(Data)
+        /// retainRemote: salinan bersih lama di Drive jangan dihapus orphan.
+        case excluded(reason: String, retainRemote: Bool)
+    }
+
+    private static let redactedSentinel = "__BAYS_REDACTED_V1__"
+    private static let redactedNumberSentinel = "__BAYS_REDACTED_V1_NUM__"
+    private static let jsonByteLimit = 2_097_152
+    private static let textByteLimit = 1_048_576
+
+    private static let secretContentPatterns: [(String, String)] = [
+        ("pem_private_key", #"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"#),
+        ("llm_key", #"\bsk-(?:proj-|svcacct-|ant-api03-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}"#),
+        ("groq_key", #"\bgsk_[A-Za-z0-9]{20,}"#),
+        ("google_key", #"\bAIza[0-9A-Za-z_-]{35}"#),
+        ("google_oauth", #"\bya29\.[0-9A-Za-z_-]{20,}"#),
+        ("github_token", #"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{50,}"#),
+        ("gitlab_token", #"\bglpat-[A-Za-z0-9_-]{20,}"#),
+        ("slack_token", #"\bxox[baprs]-[0-9A-Za-z-]{20,}"#),
+        ("hf_token", #"\bhf_[A-Za-z0-9]{30,}"#),
+        ("aws_key", #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#),
+        ("telegram_token", #"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}\b"#),
+        ("jwt", #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}"#),
+        ("bearer", #"(?i)authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{16,}"#),
+        ("env_assignment", #"\b[A-Z0-9_]*(?:API_KEY|CLIENT_SECRET|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|SECRET_KEY)\s*=\s*[^\s\"']{12,}"#),
+    ]
+
+    private static func secretRule(in text: String) -> String? {
+        let placeholders = ["__bays_redacted", "your_", "your-", "example",
+                            "placeholder", "changeme", "replace_me", "dummy",
+                            "todo", "xxx"]
+        for (rule, pattern) in secretContentPatterns {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            for match in re.matches(in: text, range: range) {
+                guard let r = Range(match.range, in: text) else { continue }
+                let hit = text[r].lowercased()
+                if placeholders.contains(where: { hit.contains($0) }) { continue }
+                return rule
+            }
+        }
+        return nil
+    }
+
+    private static func isSensitiveJSONKey(_ key: String) -> Bool {
+        let toks = tokens(of: key)
+        let joined = toks.joined()
+        let safeJoined: Set<String> = ["maxtokens", "mintokens", "prompttokens",
+            "completiontokens", "totaltokens", "cachedtokens", "reasoningtokens",
+            "tokencount", "tokenlimit", "tokenbudget", "tokenspersecond",
+            "pagetoken", "nextpagetoken", "synctoken", "primarykey", "foreignkey",
+            "sortkey", "cachekey", "hotkey", "hotkeys", "keybinding",
+            "keybindings", "publickey", "tokenenabled"]
+        if safeJoined.contains(joined) || joined.hasPrefix("keyboard") { return false }
+        let sensitiveJoined: Set<String> = ["apikey", "apikeys", "secret", "secrets",
+            "clientsecret", "privatekey", "password", "passwd", "passphrase"]
+        if sensitiveJoined.contains(joined) { return true }
+        let sensitiveTokens: Set<String> = ["password", "passwd", "passphrase",
+            "mnemonic", "credential", "credentials", "cookie", "authorization",
+            "bearer", "keychain"]
+        if toks.contains(where: { sensitiveTokens.contains($0) }) { return true }
+        let pairs: Set<String> = ["api|key", "api|keys", "private|key", "private|keys",
+            "client|secret", "app|secret", "jwt|secret", "webhook|secret",
+            "secret|key", "access|token", "refresh|token", "auth|token",
+            "bearer|token", "id|token", "session|token", "seed|phrase",
+            "recovery|phrase", "signing|key", "master|key", "encryption|key"]
+        for i in toks.indices.dropLast() where pairs.contains("\(toks[i])|\(toks[i + 1])") {
+            return true
+        }
+        return false
+    }
+
+    private static func jsonDepth(_ value: Any, _ depth: Int = 0) -> Int {
+        if depth > 64 { return depth }
+        if let dict = value as? [String: Any] {
+            return dict.values.map { jsonDepth($0, depth + 1) }.max() ?? depth
+        }
+        if let arr = value as? [Any] {
+            return arr.map { jsonDepth($0, depth + 1) }.max() ?? depth
+        }
+        return depth
+    }
+
+    private static func redactJSONValue(_ value: Any, sensitive: Bool) -> Any {
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                out[k] = redactJSONValue(v, sensitive: sensitive || isSensitiveJSONKey(k))
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            return arr.map { redactJSONValue($0, sensitive: sensitive) }
+        }
+        if value is NSNull { return value }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return value }
+            return sensitive ? redactedNumberSentinel : value
+        }
+        if let str = value as? String {
+            if str.isEmpty { return str }
+            if sensitive || secretRule(in: str) != nil { return redactedSentinel }
+            return str
+        }
+        return value
+    }
+
+    /// Gabung sentinel remote dengan nilai lokal; sentinel sisa dibersihkan
+    /// jadi kosong/0 agar tidak pernah tertulis ke disk. Mengembalikan
+    /// (nilai, jumlah field yang dikosongkan).
+    private static func mergeRedactedJSON(remote: Any, local: Any?) -> (Any, Int) {
+        if let dict = remote as? [String: Any] {
+            let localDict = local as? [String: Any]
+            var out: [String: Any] = [:]; var cleared = 0
+            for (k, v) in dict {
+                let (merged, n) = mergeRedactedJSON(remote: v, local: localDict?[k])
+                out[k] = merged; cleared += n
+            }
+            return (out, cleared)
+        }
+        if let arr = remote as? [Any] {
+            let localArr = local as? [Any]
+            var out: [Any] = []; var cleared = 0
+            for (i, v) in arr.enumerated() {
+                let localItem = (localArr != nil && localArr!.count == arr.count)
+                    ? localArr![i] : nil
+                let (merged, n) = mergeRedactedJSON(remote: v, local: localItem)
+                out.append(merged); cleared += n
+            }
+            return (out, cleared)
+        }
+        if let str = remote as? String {
+            if str == redactedSentinel {
+                if let localStr = local as? String, !localStr.isEmpty,
+                   localStr != redactedSentinel { return (localStr, 0) }
+                return ("", 1)
+            }
+            if str == redactedNumberSentinel {
+                if let num = local as? NSNumber,
+                   CFGetTypeID(num) != CFBooleanGetTypeID() { return (num, 0) }
+                return (0, 1)
+            }
+        }
+        return (remote, 0)
+    }
+
+    private func prepareForUpload(relativePath: String, url: URL) -> Prepared {
+        let tier = Self.secretTier(relativePath: relativePath)
+        if tier == .tier1 { return .excluded(reason: "nama_file_secret_tier1", retainRemote: false) }
+        if tier == .tier2 { return .excluded(reason: "nama_file_secret_tier2", retainRemote: true) }
+        if Self.isHiddenPath(relativePath) {
+            return .excluded(reason: "hidden", retainRemote: false)
+        }
+        if Self.isTransientSQLiteSidecar(relativePath) {
+            return .excluded(reason: "sqlite_sidecar_transient", retainRemote: false)
+        }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let ext = (relativePath as NSString).pathExtension.lowercased()
+        let binaryExts: Set<String> = ["sqlite", "sqlite3", "db", "png", "jpg",
+            "jpeg", "webp", "gif", "heic", "pdf", "mp3", "m4a", "wav", "mp4", "mov"]
+        if ext == "json" {
+            guard size <= Self.jsonByteLimit else {
+                return .excluded(reason: "oversized_json_excluded", retainRemote: true)
+            }
+            guard let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data, options: [.allowFragments]),
+                  Self.jsonDepth(obj) <= 64,
+                  let cleaned = try? JSONSerialization.data(
+                    withJSONObject: Self.redactJSONValue(obj, sensitive: false),
+                    options: [.sortedKeys, .withoutEscapingSlashes])
+            else { return .excluded(reason: "malformed_json_excluded", retainRemote: true) }
+            return .upload(cleaned)
+        }
+        if binaryExts.contains(ext) {
+            guard let data = try? Data(contentsOf: url) else {
+                return .excluded(reason: "read_error", retainRemote: true)
+            }
+            return .upload(data)
+        }
+        // Non-JSON non-biner dikenal: stat dulu, baca header 8 KiB.
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .excluded(reason: "read_error", retainRemote: true)
+        }
+        let header = (try? handle.read(upToCount: 8192)) ?? Data()
+        try? handle.close()
+        let looksBinary = header.contains(0)
+            || header.starts(with: [0x89, 0x50, 0x4E, 0x47])
+            || header.starts(with: [0xFF, 0xD8, 0xFF])
+            || header.starts(with: Array("%PDF".utf8))
+            || header.starts(with: Array("PK\u{03}\u{04}".utf8))
+            || header.starts(with: Array("SQLite format 3".utf8))
+            || header.starts(with: Array("bplist00".utf8))
+        if looksBinary {
+            if ext == "plist" {
+                guard let data = try? Data(contentsOf: url) else {
+                    return .excluded(reason: "read_error", retainRemote: true)
+                }
+                return .upload(data)
+            }
+            return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
+        }
+        let textExts: Set<String> = ["txt", "md", "markdown", "jsonl", "ndjson",
+            "yaml", "yml", "toml", "ini", "cfg", "conf", "xml", "plist", "csv",
+            "tsv", "log", "sh", "zsh", "bash", "py", "js", "ts", "jsx", "tsx",
+            "swift", "html", "css", "sql", "graphql", "bak", "old", "orig", "tmp", ""]
+        guard textExts.contains(ext) else {
+            return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
+        }
+        guard size <= Self.textByteLimit else {
+            return .excluded(reason: "oversized_text_excluded", retainRemote: true)
+        }
+        guard let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else {
+            return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
+        }
+        if let rule = Self.secretRule(in: text) {
+            return .excluded(reason: "secret_dalam_file:\(rule)", retainRemote: true)
+        }
+        return .upload(data)
+    }
+
+    /// Seluruh file reguler non-symlink Documents/bays + flag error enumerasi.
+    private func localFiles() -> (files: [(relative: String, url: URL)], hadError: Bool) {
         let root = PersistenceStore.root
         let fm = FileManager.default
-        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return [] }
+        var hadError = false
+        guard let en = fm.enumerator(at: root,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [],
+                errorHandler: { _, _ in hadError = true; return true })
+        else { return ([], true) }
         var out: [(String, URL)] = []
         for case let url as URL in en {
             let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
             let rel = String(url.path.dropFirst(root.path.count + 1))
-            if rel.hasPrefix(".") || rel.contains("/.") { continue }
             out.append((rel, url))
         }
-        return out.sorted { $0.0 < $1.0 }
+        return (out.sorted { $0.0 < $1.0 }, hadError)
     }
 
-    private func localMD5(_ url: URL) -> String {
-        guard let data = try? Data(contentsOf: url) else { return "" }
-        return Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    private static func md5Hex(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func uploadFile(local: URL, name: String, parentID: String, existingID: String?, access: String) async throws {
-        let data = try Data(contentsOf: local)
+    private func uploadFile(data: Data, name: String, parentID: String, existingID: String?, access: String) async throws {
         let boundary = "bays-\(UUID().uuidString)"
         var body = Data()
-        let meta: [String: Any] = existingID == nil ? ["name": name, "parents": [parentID]] : ["name": name]
+        var meta: [String: Any] = ["name": name,
+                                   "appProperties": ["managedBy": "bays.Ai"]]
+        if existingID == nil { meta["parents"] = [parentID] }
         body.append("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".data(using: .utf8)!)
         body.append(try JSONSerialization.data(withJSONObject: meta))
         body.append("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
@@ -295,24 +600,107 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
     }
 
-    private func deleteDriveItem(id: String, access: String) async {
+    private func deleteDriveItem(id: String, access: String) async -> Bool {
         var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(id)")!)
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        _ = try? await URLSession.shared.data(for: req)
+        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        return code == 200 || code == 204 || code == 404
+    }
+
+    // MARK: Jurnal swap restore (rollback-safe, deterministik)
+
+    private struct RestoreJournal: Codable {
+        var phase: String
+        var manifest: [String: Int64]
+    }
+
+    private var documentsDir: URL {
+        PersistenceStore.root.deletingLastPathComponent()
+    }
+    private var restoreStagingDir: URL {
+        documentsDir.appendingPathComponent(".bays-restore-staging", isDirectory: true)
+    }
+    private var restoreRollbackDir: URL {
+        documentsDir.appendingPathComponent(".bays-restore-rollback", isDirectory: true)
+    }
+    private var restoreJournalURL: URL {
+        documentsDir.appendingPathComponent(".bays-restore-journal.json")
+    }
+
+    private func writeJournal(phase: String, manifest: [String: Int64]) {
+        let journal = RestoreJournal(phase: phase, manifest: manifest)
+        guard let data = try? JSONEncoder().encode(journal) else { return }
+        try? data.write(to: restoreJournalURL, options: .atomic)
+        if let handle = try? FileHandle(forWritingTo: restoreJournalURL) {
+            try? handle.synchronize(); try? handle.close()
+        }
+    }
+
+    private func readJournal() -> RestoreJournal? {
+        guard let data = try? Data(contentsOf: restoreJournalURL) else { return nil }
+        return try? JSONDecoder().decode(RestoreJournal.self, from: data)
+    }
+
+    private func manifestMatches(root: URL, manifest: [String: Int64]) -> Bool {
+        for (path, size) in manifest {
+            let url = root.appendingPathComponent(path)
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true,
+                  Int64(vals?.fileSize ?? -1) == size else { return false }
+        }
+        return true
+    }
+
+    /// Pulihkan swap restore yang terputus (kill/crash) sebelum backup/restore.
+    private func recoverInterruptedRestoreIfNeeded() {
+        let fm = FileManager.default
+        let root = PersistenceStore.root
+        let rootExists = fm.fileExists(atPath: root.path)
+        let rollbackExists = fm.fileExists(atPath: restoreRollbackDir.path)
+        let journal = readJournal()
+        if !rootExists && rollbackExists {
+            try? fm.moveItem(at: restoreRollbackDir, to: root)
+            try? fm.removeItem(at: restoreStagingDir)
+            try? fm.removeItem(at: restoreJournalURL)
+            setStatus("Restore terputus dipulihkan dari rollback")
+            return
+        }
+        if rootExists && rollbackExists {
+            let committed = journal?.phase == "committed"
+                || (journal?.phase == "swapped_unverified"
+                    && manifestMatches(root: root, manifest: journal?.manifest ?? [:]))
+            if committed {
+                try? fm.removeItem(at: restoreRollbackDir)
+            } else {
+                try? fm.removeItem(at: root)
+                try? fm.moveItem(at: restoreRollbackDir, to: root)
+            }
+            try? fm.removeItem(at: restoreStagingDir)
+            try? fm.removeItem(at: restoreJournalURL)
+            return
+        }
+        if rootExists && !rollbackExists && fm.fileExists(atPath: restoreStagingDir.path) {
+            try? fm.removeItem(at: restoreStagingDir)
+            try? fm.removeItem(at: restoreJournalURL)
+        }
     }
 
     /// Mirror: upload/update tiap file asli Documents/bays ke Drive/data bays.Ai
-    /// dengan subfolder sama; file Drive yang sudah tidak ada lokal dihapus.
+    /// dengan subfolder sama, setelah redaksi/scan keamanan; file Drive yang
+    /// sudah tidak ada lokal dihapus hanya bila semua sirkuit aman lolos.
     /// Token/API key di Keychain tidak pernah ikut.
     func backupNow(store: AppStore) async {
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
+        recoverInterruptedRestoreIfNeeded()
+        await SQLiteStoreEngine.shared.checkpoint()
         do {
             let access = try await validAccessToken()
             let rootID = try await ensureRootFolder(access: access)
-            var remote = try await remoteTree(rootID: rootID, access: access)
-            let files = localFiles()
+            let remote = try await remoteTree(rootID: rootID, access: access)
+            let (files, scanHadError) = localFiles()
             var folderIDs: [String: String] = ["": rootID]
             for (path, item) in remote where item.isFolder { folderIDs[path] = item.id }
 
@@ -325,41 +713,112 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 return id
             }
 
-            var uploaded = 0
+            var uploaded = 0; var excluded = 0
+            var keptPaths = Set<String>()
             for file in files {
-                let dir = (file.relative as NSString).deletingLastPathComponent
-                let parentID = try await ensureFolderPath(dir == "." ? "" : dir)
-                if let existing = remote[file.relative], !existing.isFolder,
-                   !existing.md5.isEmpty, existing.md5 == localMD5(file.url) {
-                    continue // tidak berubah
+                switch prepareForUpload(relativePath: file.relative, url: file.url) {
+                case .excluded(_, let retainRemote):
+                    excluded += 1
+                    if retainRemote { keptPaths.insert(file.relative) }
+                case .upload(let data):
+                    keptPaths.insert(file.relative)
+                    let dir = (file.relative as NSString).deletingLastPathComponent
+                    let parentID = try await ensureFolderPath(dir == "." ? "" : dir)
+                    if let existing = remote[file.relative], !existing.isFolder,
+                       !existing.md5.isEmpty, existing.md5 == Self.md5Hex(data) {
+                        continue // tidak berubah (md5 atas byte teredaksi)
+                    }
+                    try await uploadFile(data: data,
+                                         name: (file.relative as NSString).lastPathComponent,
+                                         parentID: parentID,
+                                         existingID: remote[file.relative]?.id,
+                                         access: access)
+                    uploaded += 1
                 }
-                try await uploadFile(local: file.url, name: (file.relative as NSString).lastPathComponent,
-                                     parentID: parentID, existingID: remote[file.relative]?.id, access: access)
-                uploaded += 1
             }
-            // Hapus sisa Drive yang tidak ada lagi lokal (termasuk bays-backup.json lama).
-            let localPaths = Set(files.map(\.relative))
-            let localDirs = Set(files.map { ($0.relative as NSString).deletingLastPathComponent })
-            for (path, item) in remote.sorted(by: { $0.key.count > $1.key.count }) {
-                if item.isFolder {
-                    if !localDirs.contains(path) { await deleteDriveItem(id: item.id, access: access) }
-                } else if !localPaths.contains(path) {
-                    await deleteDriveItem(id: item.id, access: access)
+            // Hapus orphan hanya bila aman: scan bersih, ada file dipertahankan,
+            // dan tidak ada upload gagal (kegagalan upload melempar sebelum sini).
+            let remoteFileCount = remote.values.filter { !$0.isFolder }.count
+            var deletedOrphans = 0
+            if !scanHadError && !(keptPaths.isEmpty && remoteFileCount > 0) {
+                var live = remote
+                // File orphan dulu. Tier-2 remote tanpa lokal dipertahankan;
+                // Tier-1 remote hanya dipurge bila terkelola bays.Ai.
+                for (path, item) in remote where !item.isFolder && !keptPaths.contains(path) {
+                    let tier = Self.secretTier(relativePath: path)
+                    if tier == .tier2 { continue }
+                    if tier == .tier1 && !item.managedByBays { continue }
+                    if await deleteDriveItem(id: item.id, access: access) {
+                        live.removeValue(forKey: path); deletedOrphans += 1
+                    }
+                }
+                // Folder: lindungi semua ancestor path yang dipertahankan,
+                // hapus terdalam dulu, dan hanya bila tidak ada anak hidup.
+                var protectedFolders = Set<String>()
+                for path in keptPaths {
+                    let parts = path.split(separator: "/").map(String.init)
+                    for i in 1..<max(parts.count, 1) {
+                        protectedFolders.insert(parts[..<i].joined(separator: "/"))
+                    }
+                }
+                let orphanFolders = live.filter { $0.value.isFolder && !protectedFolders.contains($0.key) }
+                    .sorted {
+                        let da = $0.key.split(separator: "/").count
+                        let db = $1.key.split(separator: "/").count
+                        return da != db ? da > db : $0.key.utf8.count > $1.key.utf8.count
+                    }
+                for (path, item) in orphanFolders {
+                    let hasLiveChild = live.keys.contains { $0.hasPrefix(path + "/") }
+                    if hasLiveChild { continue }
+                    if await deleteDriveItem(id: item.id, access: access) {
+                        live.removeValue(forKey: path); deletedOrphans += 1
+                    }
                 }
             }
-            remote = [:]
             lastBackupAt = Date()
             UserDefaults.standard.set(lastBackupAt, forKey: "bays_google_last_backup")
-            setStatus("Backup mirror \(files.count) file (\(uploaded) berubah) ke Drive/\(Self.folderName)")
+            setStatus("Backup mirror \(keptPaths.count) file (\(uploaded) berubah, \(excluded) dikecualikan keamanan, \(deletedOrphans) orphan dihapus) ke Drive/\(Self.folderName)")
         } catch {
             setStatus("Backup gagal: \(error.localizedDescription)")
         }
     }
 
+    // MARK: Validasi path restore
+
+    private enum RestorePathVerdict { case ok, skipPolicy, abort(String) }
+
+    private static func restorePathVerdict(_ path: String) -> RestorePathVerdict {
+        if path.isEmpty || path.hasPrefix("/") || path.hasSuffix("/")
+            || path.hasPrefix("~") || path.contains("\\") { return .abort(path) }
+        if path.unicodeScalars.contains(where: { $0.value < 0x20 }) { return .abort(path) }
+        if path.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil {
+            return .abort(path)
+        }
+        if let decoded = path.removingPercentEncoding, decoded != path {
+            let bad = decoded.contains("/") && decoded.split(separator: "/").count
+                    != path.split(separator: "/").count
+                || decoded.contains("\\")
+                || decoded.split(separator: "/").contains { $0 == "." || $0 == ".." }
+            if bad { return .abort(path) }
+        }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        for part in parts {
+            if part.isEmpty || part == "." || part == ".." || part.utf8.count > 255 {
+                return .abort(path)
+            }
+        }
+        if isHiddenPath(path) || secretTier(relativePath: path) != .none
+            || isTransientSQLiteSidecar(path) { return .skipPolicy }
+        return .ok
+    }
+
     /// Restore seluruh struktur Drive/data bays.Ai kembali ke Documents/bays.
+    /// Path divalidasi sebelum unduh; staging diverifikasi; swap berjurnal
+    /// dengan rollback; file lokal yang dikecualikan keamanan dipertahankan.
     func restoreFromDrive(store: AppStore, force: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
+        recoverInterruptedRestoreIfNeeded()
         do {
             let access = try await validAccessToken()
             let rootID = try await ensureRootFolder(access: access)
@@ -368,7 +827,41 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             guard !remoteFiles.isEmpty else {
                 setStatus("Belum ada backup di Drive/\(Self.folderName)"); return
             }
-            let remoteNewest = remoteFiles.values.compactMap(\.modified).max() ?? .distantPast
+            // Validasi struktural semua path sebelum byte apa pun diunduh.
+            var seenNormalized = Set<String>()
+            var accepted: [(path: String, item: DriveItem)] = []
+            var skippedPolicy = 0
+            for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
+                switch Self.restorePathVerdict(path) {
+                case .abort(let bad):
+                    throw NSError(domain: "bays.google", code: 11,
+                                  userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote tidak aman (\(bad.prefix(80)))"])
+                case .skipPolicy:
+                    skippedPolicy += 1
+                case .ok:
+                    let normalized = path.precomposedStringWithCanonicalMapping.lowercased()
+                    guard seenNormalized.insert(normalized).inserted else {
+                        throw NSError(domain: "bays.google", code: 12,
+                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote duplikat/tabrak huruf (\(path.prefix(80)))"])
+                    }
+                    accepted.append((path, item))
+                }
+            }
+            let acceptedPaths = Set(accepted.map { $0.path.lowercased() })
+            for entry in accepted {
+                let parts = entry.path.split(separator: "/").map(String.init)
+                for i in 1..<max(parts.count, 1) {
+                    let prefix = parts[..<i].joined(separator: "/").lowercased()
+                    if acceptedPaths.contains(prefix) {
+                        throw NSError(domain: "bays.google", code: 13,
+                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: tabrakan file/folder remote (\(entry.path.prefix(80)))"])
+                    }
+                }
+            }
+            guard !accepted.isEmpty else {
+                setStatus("Backup Drive hanya berisi file yang dikecualikan keamanan"); return
+            }
+            let remoteNewest = accepted.compactMap { $0.item.modified }.max() ?? .distantPast
             let localNewest = store.chats.map(\.updatedAt).max() ?? .distantPast
             if !force && localNewest > remoteNewest && !store.chats.isEmpty {
                 pendingRestore = true
@@ -376,38 +869,137 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 setStatus("Data lokal lebih baru dari backup Drive. Konfirmasi restore?")
                 return
             }
-            // Unduh ke folder staging dulu; data lokal hanya diganti bila semua sukses.
+            await SQLiteStoreEngine.shared.checkpoint()
             let fm = FileManager.default
-            let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let staging = docs.appendingPathComponent("bays-restore-staging", isDirectory: true)
+            let root = PersistenceStore.root
+            let staging = restoreStagingDir
             try? fm.removeItem(at: staging)
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-            for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
-                var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(item.id)?alt=media")!)
-                req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                    throw NSError(domain: "bays.google", code: 10,
-                                  userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
+            var stagingURL = staging
+            var excluded = URLResourceValues(); excluded.isExcludedFromBackup = true
+            try? stagingURL.setResourceValues(excluded)
+            writeJournal(phase: "staging", manifest: [:])
+            var manifest: [String: Int64] = [:]
+            var clearedFields = 0
+            do {
+                // Pertahankan file lokal yang tidak pernah ikut backup
+                // (hidden/secret/sidecar) agar swap tidak menghapusnya.
+                let (local, _) = localFiles()
+                for file in local where Self.isHiddenPath(file.relative)
+                    || Self.secretTier(relativePath: file.relative) != .none
+                    || Self.isTransientSQLiteSidecar(file.relative) {
+                    let dest = staging.appendingPathComponent(file.relative)
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    try fm.copyItem(at: file.url, to: dest)
+                    let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    manifest[file.relative] = Int64(size)
                 }
-                let dest = staging.appendingPathComponent(path)
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: dest, options: .atomic)
+                for (path, item) in accepted {
+                    var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(item.id)?alt=media")!)
+                    req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                        throw NSError(domain: "bays.google", code: 10,
+                                      userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])
+                    }
+                    if !item.md5.isEmpty && item.md5 != Self.md5Hex(data) {
+                        throw NSError(domain: "bays.google", code: 14,
+                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: md5 \(path) tidak cocok"])
+                    }
+                    var finalData = data
+                    if (path as NSString).pathExtension.lowercased() == "json" {
+                        guard let remoteObj = try? JSONSerialization.jsonObject(
+                                with: data, options: [.allowFragments]) else {
+                            throw NSError(domain: "bays.google", code: 15,
+                                          userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: JSON remote rusak (\(path))"])
+                        }
+                        let localURL = root.appendingPathComponent(path)
+                        let localObj = (try? Data(contentsOf: localURL)).flatMap {
+                            try? JSONSerialization.jsonObject(with: $0, options: [.allowFragments])
+                        }
+                        let (merged, cleared) = Self.mergeRedactedJSON(remote: remoteObj, local: localObj)
+                        clearedFields += cleared
+                        finalData = try JSONSerialization.data(
+                            withJSONObject: merged,
+                            options: [.sortedKeys, .withoutEscapingSlashes])
+                    } else if !["sqlite", "sqlite3", "db", "png", "jpg",
+                                  "jpeg", "webp", "gif", "heic", "pdf",
+                                  "mp3", "m4a", "wav", "mp4", "mov"]
+                                  .contains((path as NSString).pathExtension.lowercased()),
+                              !data.prefix(8192).contains(0),
+                              let text = String(data: data, encoding: .utf8),
+                              data.count <= Self.textByteLimit,
+                              Self.secretRule(in: text) != nil {
+                        skippedPolicy += 1
+                        continue
+                    }
+                    let dest = staging.appendingPathComponent(path)
+                    let canonicalStaging = staging.standardizedFileURL.path
+                    guard dest.standardizedFileURL.path.hasPrefix(canonicalStaging + "/") else {
+                        throw NSError(domain: "bays.google", code: 16,
+                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path keluar staging (\(path))"])
+                    }
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(),
+                                           withIntermediateDirectories: true)
+                    try finalData.write(to: dest, options: .atomic)
+                    manifest[path] = Int64(finalData.count)
+                }
+            } catch {
+                try? fm.removeItem(at: staging)
+                try? fm.removeItem(at: restoreJournalURL)
+                throw error
             }
-            let root = PersistenceStore.root
-            for item in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
-                try? fm.removeItem(at: root.appendingPathComponent(item))
+            // Verifikasi staging utuh sebelum swap menyentuh data lokal.
+            guard manifestMatches(root: staging, manifest: manifest) else {
+                try? fm.removeItem(at: staging)
+                try? fm.removeItem(at: restoreJournalURL)
+                throw NSError(domain: "bays.google", code: 17,
+                              userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: verifikasi staging gagal"])
             }
-            for item in (try? fm.contentsOfDirectory(atPath: staging.path)) ?? [] {
-                try fm.moveItem(at: staging.appendingPathComponent(item), to: root.appendingPathComponent(item))
+            writeJournal(phase: "swapping", manifest: manifest)
+            let rollback = restoreRollbackDir
+            try? fm.removeItem(at: rollback)
+            do {
+                if fm.fileExists(atPath: root.path) {
+                    try fm.moveItem(at: root, to: rollback)
+                }
+                do {
+                    try fm.moveItem(at: staging, to: root)
+                } catch {
+                    if fm.fileExists(atPath: rollback.path) {
+                        try? fm.removeItem(at: root)
+                        try? fm.moveItem(at: rollback, to: root)
+                    }
+                    throw error
+                }
+                writeJournal(phase: "swapped_unverified", manifest: manifest)
+                guard manifestMatches(root: root, manifest: manifest) else {
+                    try? fm.removeItem(at: root)
+                    if fm.fileExists(atPath: rollback.path) {
+                        try? fm.moveItem(at: rollback, to: root)
+                    }
+                    throw NSError(domain: "bays.google", code: 18,
+                                  userInfo: [NSLocalizedDescriptionKey: "Restore gagal verifikasi, data lokal dipulihkan dari rollback"])
+                }
+                writeJournal(phase: "committed", manifest: manifest)
+                try? fm.removeItem(at: rollback)
+                try? fm.removeItem(at: restoreJournalURL)
+            } catch {
+                try? fm.removeItem(at: staging)
+                if !fm.fileExists(atPath: root.path) && fm.fileExists(atPath: rollback.path) {
+                    try? fm.moveItem(at: rollback, to: root)
+                }
+                try? fm.removeItem(at: restoreJournalURL)
+                throw error
             }
-            try? fm.removeItem(at: staging)
             store.settings = PersistenceStore.loadSettings()
             store.chats = PersistenceStore.loadChats()
             store.memoriesV3 = PersistenceStore.loadMemoriesV3()
             lastRestoreAt = Date()
             UserDefaults.standard.set(lastRestoreAt, forKey: "bays_google_last_restore")
-            setStatus("Restore mirror \(remoteFiles.count) file selesai dari Google Drive")
+            setStatus("Restore mirror \(accepted.count) file selesai dari Google Drive (\(skippedPolicy) dilewati keamanan, \(clearedFields) field teredaksi dikosongkan)")
         } catch {
             setStatus("Restore gagal: \(error.localizedDescription)")
         }
