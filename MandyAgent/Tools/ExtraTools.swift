@@ -12,6 +12,17 @@ extension Notification.Name {
 extension LocalTools {
     static func connectorRequest(args: [String: Any], context: ToolContext,
                                  extraHeaders: [String: String] = [:]) async throws -> String {
+        let (body, status, _) = try await connectorRequestDetailed(
+            args: args, context: context, extraHeaders: extraHeaders)
+        let name = args["connector"] as? String ?? ""
+        let shown = context.connectors.first(where: {
+            $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+        })?.name ?? name
+        return "[\(shown)] HTTP \(status)\n\n\(body)"
+    }
+
+    static func connectorRequestDetailed(args: [String: Any], context: ToolContext,
+                                         extraHeaders: [String: String] = [:]) async throws -> (String, Int, [String: String]) {
         let name = args["connector"] as? String ?? ""
         guard let connector = context.connectors.first(where: {
             $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
@@ -103,12 +114,80 @@ extension LocalTools {
         if let body = args["body"] as? String, !body.isEmpty {
             req.httpBody = Data(body.utf8)
         }
-        let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
-        return "[\(connector.name)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+        let (data, status, respHeaders) = try await fetchLimitedWithHeaders(req: req, maxKB: context.maxFetchKB)
+        return (String(decoding: data, as: UTF8.self), status, respHeaders)
     }
 
     static func mcpCall(args: [String: Any], context: ToolContext) async throws -> String {
+        try await mcpCallInternal(args: args, context: context, allowReinit: true)
+    }
+
+    private static func mcpAmbiguousJSON(method: String, detail: String) -> String {
+        let obj: [String: Any] = [
+            "ok": false,
+            "errorCode": "MCP_CALL_OUTCOME_AMBIGUOUS",
+            "outcomeAmbiguous": true,
+            "retrySafe": false,
+            "method": method,
+            "detail": detail,
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Ekstrak object JSON-RPC ber-id cocok dari body JSON polos atau SSE data:.
+    static func extractJSONRPCObject(body: String, requestId: String) -> [String: Any]? {
+        func matches(_ obj: [String: Any]) -> Bool {
+            guard let id = obj["id"] else { return false }
+            return "\(id)" == requestId
+        }
+        if let d = body.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           matches(obj) {
+            return obj
+        }
+        for line in body.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if let d = payload.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               matches(obj) {
+                return obj
+            }
+        }
+        return nil
+    }
+
+    private static func mcpRawSend(args: [String: Any], context: ToolContext,
+                                   rpcObject: [String: Any],
+                                   sessionId: String?) async throws -> (String, Int, [String: String]) {
+        let bodyData = try JSONSerialization.data(withJSONObject: rpcObject)
+        var forwarded = args
+        forwarded["method"] = "POST"
+        forwarded["path"] = ""
+        forwarded["body"] = String(decoding: bodyData, as: UTF8.self)
+        var headers = [
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-03-26",
+        ]
+        if let sessionId, !sessionId.isEmpty {
+            headers["Mcp-Session-Id"] = sessionId
+        }
+        return try await connectorRequestDetailed(args: forwarded, context: context,
+                                                  extraHeaders: headers)
+    }
+
+    private static func mcpCallInternal(args: [String: Any], context: ToolContext,
+                                        allowReinit: Bool) async throws -> String {
         let method = args["method"] as? String ?? "tools/list"
+        let allowed: Set<String> = ["initialize", "notifications/initialized", "ping",
+                                    "tools/list", "tools/call", "resources/list",
+                                    "resources/read", "prompts/list", "prompts/get"]
+        guard allowed.contains(method) else {
+            throw NSError(domain: "mcp", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "Method MCP '\(method)' tidak diizinkan."])
+        }
         let paramsObj: Any
         if let dict = args["params"] as? [String: Any] {
             paramsObj = dict
@@ -128,22 +207,83 @@ extension LocalTools {
             paramsObj = [String: Any]()
         }
 
-        let rpcObject: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": paramsObj,
-        ]
-        let bodyData = try JSONSerialization.data(withJSONObject: rpcObject)
-        let bodyString = String(decoding: bodyData, as: UTF8.self)
-        var forwarded = args
-        forwarded["method"] = "POST"
-        forwarded["path"] = ""
-        forwarded["body"] = bodyString
-        return try await connectorRequest(
-            args: forwarded,
-            context: context,
-            extraHeaders: ["Accept": "application/json, text/event-stream"])
+        let connectorName = args["connector"] as? String ?? ""
+        let sessionKey = connectorName.lowercased()
+        let isNotification = method.hasPrefix("notifications/")
+
+        // Handshake sesi sekali per konektor (fallback stateless bila server menolak).
+        if method != "initialize", !isNotification, mcpSessions.session(for: sessionKey) == nil,
+           !mcpSessions.hasSessionRecord(sessionKey) {
+            let initId = mcpSessions.nextId()
+            let initObj: [String: Any] = [
+                "jsonrpc": "2.0", "id": initId, "method": "initialize",
+                "params": ["protocolVersion": "2025-03-26",
+                           "capabilities": [String: Any](),
+                           "clientInfo": ["name": "bays.Ai-iOS", "version": "3.0.0"]],
+            ]
+            if let (_, initStatus, initHeaders) = try? await mcpRawSend(
+                args: args, context: context, rpcObject: initObj, sessionId: nil),
+               initStatus < 400 {
+                let sid = initHeaders["mcp-session-id"] ?? ""
+                mcpSessions.store(sid, for: sessionKey)
+                _ = try? await mcpRawSend(
+                    args: args, context: context,
+                    rpcObject: ["jsonrpc": "2.0", "method": "notifications/initialized"],
+                    sessionId: sid.isEmpty ? nil : sid)
+            } else {
+                // Server stateless/tanpa handshake: tandai agar tidak dicoba tiap panggilan.
+                mcpSessions.store("", for: sessionKey)
+            }
+        }
+
+        let requestId = mcpSessions.nextId()
+        var rpcObject: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": paramsObj]
+        if !isNotification { rpcObject["id"] = requestId }
+        let sessionId = mcpSessions.session(for: sessionKey)
+
+        let body: String
+        let status: Int
+        let respHeaders: [String: String]
+        do {
+            (body, status, respHeaders) = try await mcpRawSend(
+                args: args, context: context, rpcObject: rpcObject, sessionId: sessionId)
+        } catch let urlError as URLError {
+            // Terkirim tapi hasil tidak diketahui: tools/call tidak boleh di-retry buta.
+            if method == "tools/call" {
+                return mcpAmbiguousJSON(method: method, detail: urlError.localizedDescription)
+            }
+            throw urlError
+        }
+
+        if method == "initialize", status < 400 {
+            mcpSessions.store(respHeaders["mcp-session-id"] ?? "", for: sessionKey)
+        }
+        if status == 404, sessionId != nil, allowReinit {
+            mcpSessions.clear(sessionKey)
+            if method == "tools/call" {
+                return mcpAmbiguousJSON(method: method,
+                                        detail: "HTTP 404 sesi kedaluwarsa sesudah tools/call terkirim; tidak diulang otomatis.")
+            }
+            return try await mcpCallInternal(args: args, context: context, allowReinit: false)
+        }
+        if [502, 503, 504].contains(status), method == "tools/call" {
+            return mcpAmbiguousJSON(method: method, detail: "HTTP \(status) sesudah tools/call terkirim.")
+        }
+
+        if let obj = extractJSONRPCObject(body: body, requestId: requestId) {
+            if let result = obj["result"] as? [String: Any],
+               (result["isError"] as? Bool) == true {
+                let structured: [String: Any] = [
+                    "ok": false, "mcpToolError": true, "retrySafe": false,
+                    "result": result,
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: structured)) ?? Data("{}".utf8)
+                return String(decoding: data, as: UTF8.self)
+            }
+            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data(body.utf8)
+            return "[\(connectorName)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+        }
+        return "[\(connectorName)] HTTP \(status)\n\n\(body)"
     }
 
     static func webSearch(query: String, context: ToolContext) async throws -> String {

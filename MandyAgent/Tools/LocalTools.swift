@@ -35,6 +35,43 @@ struct ToolContext {
 }
 
 enum LocalTools {
+    // Sesi MCP outbound: cache terbatas per konektor (maks 8, TTL 15 mnt),
+    // id monoton, handshake initialize + notifications/initialized.
+    final class MCPSessionBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seq = 0
+        private var sessions: [String: (sessionId: String, at: Date)] = [:]
+        func nextId() -> String {
+            lock.lock(); defer { lock.unlock() }
+            seq += 1
+            return "bays-rpc-\(seq)"
+        }
+        func session(for key: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = sessions[key], Date().timeIntervalSince(entry.at) < 900 else {
+                sessions.removeValue(forKey: key)
+                return nil
+            }
+            return entry.sessionId
+        }
+        func store(_ sessionId: String, for key: String) {
+            lock.lock(); defer { lock.unlock() }
+            if sessions.count >= 8, sessions[key] == nil,
+               let oldest = sessions.min(by: { $0.value.at < $1.value.at })?.key {
+                sessions.removeValue(forKey: oldest)
+            }
+            sessions[key] = (sessionId, Date())
+        }
+        func clear(_ key: String) {
+            lock.lock(); sessions.removeValue(forKey: key); lock.unlock()
+        }
+        func hasSessionRecord(_ key: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return sessions[key] != nil
+        }
+    }
+    static let mcpSessions = MCPSessionBox()
+
     static let all: [ToolSpec] = [
         ToolSpec(name: "get_datetime", label: "Tanggal & waktu",
                  description: "Tanggal, jam, dan zona waktu perangkat saat ini.",
@@ -595,16 +632,28 @@ enum LocalTools {
     }
 
     static func fetchLimited(req: URLRequest, maxKB: Int) async throws -> (Data, Int) {
+        let (data, status, _) = try await fetchLimitedWithHeaders(req: req, maxKB: maxKB)
+        return (data, status)
+    }
+
+    static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int) async throws -> (Data, Int, [String: String]) {
         let limitBytes = max(maxKB, 16) * 1024
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        var headers: [String: String] = [:]
+        if let http {
+            for (k, v) in http.allHeaderFields {
+                headers[String(describing: k).lowercased()] = String(describing: v)
+            }
+        }
         var buffer = Data()
         buffer.reserveCapacity(min(limitBytes, 65_536))
         for try await b in bytes {
             buffer.append(b)
             if buffer.count >= limitBytes { break }
         }
-        return (buffer, status)
+        return (buffer, status, headers)
     }
 
     static func webFetch(urlString: String, context: ToolContext) async throws -> String {
