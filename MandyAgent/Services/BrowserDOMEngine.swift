@@ -106,6 +106,7 @@ enum BrowserDOMEngine {
       window.__baysDOM = (function() {
         const state = {
           rev: 0,
+          epoch: 1,
           lastUrl: '',
           nextRefNum: 1,
           elToRef: new WeakMap(),
@@ -219,7 +220,7 @@ enum BrowserDOMEngine {
               }
             }
           }
-          const assigned = 'e' + (state.nextRefNum++);
+          const assigned = 's' + state.epoch + ':e' + (state.nextRefNum++);
           state.elToRef.set(el, assigned);
           state.refToEl.set(assigned, el);
           return assigned;
@@ -388,6 +389,48 @@ enum BrowserDOMEngine {
             dismissed: false,
             summary: btnRefs.length ? ('active [' + btnRefs.join(', ') + ']') : 'active'
           };
+        }
+
+        function deepQueryAll(rootNode, selector, limit) {
+          const out = [];
+          const seenRoots = new Set();
+          function walk(node) {
+            if (!node || out.length >= (limit || 400) || seenRoots.has(node)) return;
+            seenRoots.add(node);
+            try {
+              node.querySelectorAll(selector).forEach(el => { if (out.length < (limit || 400)) out.push(el); });
+            } catch (_) {}
+            let all = [];
+            try { all = Array.from(node.querySelectorAll('*')); } catch (_) {}
+            for (const el of all) {
+              if (el.shadowRoot) walk(el.shadowRoot);
+              if (out.length >= (limit || 400)) break;
+            }
+          }
+          walk(rootNode || document);
+          return out;
+        }
+
+        function deepElementFromPoint(x, y) {
+          let el = document.elementFromPoint(x, y);
+          let guard = 0;
+          while (el && el.shadowRoot && guard++ < 6) {
+            const inner = el.shadowRoot.elementFromPoint ? el.shadowRoot.elementFromPoint(x, y) : null;
+            if (!inner || inner === el) break;
+            el = inner;
+          }
+          return el;
+        }
+
+        function isComposedAncestor(ancestor, el) {
+          let cur = el;
+          let guard = 0;
+          while (cur && guard++ < 40) {
+            if (cur === ancestor) return true;
+            cur = cur.parentNode || (cur.getRootNode && cur.getRootNode().host) || null;
+            if (cur && cur.nodeType === 11) cur = cur.host;
+          }
+          return false;
         }
 
         function formatElementLine(ref, meta) {
@@ -559,6 +602,13 @@ enum BrowserDOMEngine {
 
           const currentUrl = location.href || 'about:blank';
           if (currentUrl !== state.lastUrl) {
+            if (state.lastUrl) {
+              state.epoch += 1;
+              state.nextRefNum = 1;
+              state.refToEl = new Map();
+              state.refMeta = new Map();
+              state.elToRef = new WeakMap();
+            }
             state.lastUrl = currentUrl;
             state.prevLineMap = new Map();
           }
@@ -611,7 +661,7 @@ enum BrowserDOMEngine {
             ? 'a[href]'
             : 'a[href], button, input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="combobox"], [role="textbox"], [role="switch"], [contenteditable="true"], [onclick]';
 
-          const rawCandidates = Array.from(root.querySelectorAll(query)).filter(isElementVisible);
+          const rawCandidates = deepQueryAll(root, query, 400).filter(isElementVisible);
 
           // Urutkan elemen dalam viewport lebih dulu, sambil menjaga urutan baca vertikal
           const decorated = rawCandidates.map(function(el, domOrder) {
@@ -709,7 +759,7 @@ enum BrowserDOMEngine {
 
           const out = [
             'PAGE:',
-            '  rev: r' + state.rev,
+            '  rev: r' + state.rev + ' epoch: s' + state.epoch,
             '  url: ' + currentUrl,
             '  title: ' + normText(document.title, 100),
             '  scroll: ' + pct + '% (y=' + sy + ', viewport=' + vw + 'x' + vh + ', doc=' + docH + ', at_bottom: ' + atBottom + ')',
@@ -744,8 +794,13 @@ enum BrowserDOMEngine {
           if (raw === null || raw === undefined) return '';
           let s = String(raw).trim();
           if (s.startsWith('@')) s = s.slice(1);
-          if (/^\d+$/.test(s)) return 'e' + s;
-          if (/^e\d+$/i.test(s)) return s.toLowerCase();
+          if (/^\d+$/.test(s)) return 's' + state.epoch + ':e' + s;
+          const m = s.match(/^(?:s(\d+):)?e(\d+)$/i);
+          if (m) {
+            const ep = m[1] ? Number(m[1]) : state.epoch;
+            if (ep !== state.epoch) return 'stale-epoch:s' + ep + ':e' + m[2];
+            return 's' + ep + ':e' + m[2];
+          }
           return '';
         }
 
@@ -802,7 +857,7 @@ enum BrowserDOMEngine {
             if (partial) return partial;
           }
           if (typeof spec.x === 'number' && typeof spec.y === 'number') {
-            return document.elementFromPoint(spec.x, spec.y);
+            return deepElementFromPoint(spec.x, spec.y);
           }
           return null;
         }
@@ -814,11 +869,13 @@ enum BrowserDOMEngine {
           }
           const cx = Math.min(Math.max(Math.round(r.left + r.width / 2), 1), (window.innerWidth || 390) - 2);
           const cy = Math.min(Math.max(Math.round(r.top + r.height / 2), 1), (window.innerHeight || 780) - 2);
-          const topEl = document.elementFromPoint(cx, cy);
+          const topEl = deepElementFromPoint(cx, cy);
           if (!topEl) {
             return { ok: true, cx: cx, cy: cy };
           }
-          if (el === topEl || el.contains(topEl) || topEl.contains(el)) {
+          // Hit-test pakai contains (target/anak/induk sah), bukan kesamaan persis ===;
+          // isComposedAncestor menutup kasus shadow DOM yang tidak terjangkau contains.
+          if (el.contains(topEl) || topEl.contains(el) || isComposedAncestor(el, topEl) || isComposedAncestor(topEl, el)) {
             return { ok: true, cx: cx, cy: cy };
           }
           // Izinkan <label> yang membungkus atau menunjuk ke input ini
@@ -1114,41 +1171,66 @@ enum BrowserDOMEngine {
           const actualAfter = el.isContentEditable ? String(el.innerText || '').trim() : String(el.value || '');
           const valueVerified = actualAfter === expectedVal || actualAfter.includes(rawText);
 
-          if (spec.submit === true) {
-            const keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-            el.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-            el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
-            el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-            if (el.form) {
-              try {
-                if (el.form.requestSubmit) el.form.requestSubmit();
-                else el.form.submit();
-              } catch (_) {}
-            }
-          }
-
-          // Verifikasi kirim nyata + tangga retry: tombol kirim -> Enter -> form submit.
+          // IDEMPOTENT SUBMIT GUARD: satu upaya kirim, lalu WAJIB cek bubble/stream
+          // sebelum retry apa pun. Retry hanya bila tidak ada bubble user baru,
+          // tidak ada sinyal streaming/jaringan, dan teks masih utuh di input.
           let submittedVerified = false;
+          let submitAttempts = 0;
           if (spec.submit === true) {
-            const sentCheck = () => {
-              const v = el.isContentEditable ? String(el.innerText || '').trim() : String(el.value || '').trim();
-              if (!v || !v.includes(rawText.slice(0, Math.min(20, rawText.length)))) return true;
+            const needle = rawText.slice(0, Math.min(40, rawText.length));
+            const bubbleCount = () => {
               const bodyTxt = String(document.body ? document.body.innerText : '');
-              const occurrences = bodyTxt.split(rawText.slice(0, Math.min(40, rawText.length))).length - 1;
-              return occurrences >= 2;
+              return needle ? (bodyTxt.split(needle).length - 1) : 0;
             };
-            await new Promise(r => setTimeout(r, 600));
-            submittedVerified = sentCheck();
-            if (!submittedVerified) {
-              const sendBtn = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
+            const streamSignal = () => {
+              const ds = (document.documentElement && document.documentElement.dataset) || {};
+              if (Number(ds.baysNetActive || 0) > 0 || Number(ds.baysSseActive || 0) > 0) return true;
+              if (document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming,[data-testid*="stop" i]')) return true;
+              return Array.from(document.querySelectorAll('button,[role="button"]')).some(b => {
+                const l = String(b.getAttribute('aria-label') || b.innerText || '').trim().toLowerCase();
+                return isElementVisible(b) && /^(stop|berhenti)/.test(l);
+              });
+            };
+            const inputStillHasText = () => {
+              const v = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
+              return needle && v.includes(needle.slice(0, Math.min(20, needle.length)));
+            };
+            const baselineBubbles = bubbleCount();
+            const sentCheck = () => !inputStillHasText() || bubbleCount() > baselineBubbles;
+            const pressEnter = () => {
+              const keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+              el.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
+              el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
+              el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
+            };
+            const clickSend = () => {
+              const sendBtn = deepQueryAll(document, 'button, [role="button"], input[type="submit"]', 200)
                 .find(b => isElementVisible(b) && !b.disabled &&
                   /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || '')));
-              if (sendBtn) { sendBtn.click(); await new Promise(r => setTimeout(r, 700)); submittedVerified = sentCheck(); }
+              if (sendBtn) { sendBtn.click(); return true; }
+              return false;
+            };
+            // Upaya 1: tombol kirim bila ada, selain itu Enter. BUKAN keduanya.
+            submitAttempts = 1;
+            if (!clickSend()) pressEnter();
+            await new Promise(r => setTimeout(r, 900));
+            submittedVerified = sentCheck();
+            // Cek bubble/stream dulu: bila ada sinyal terkirim, DILARANG retry.
+            if (!submittedVerified && !streamSignal() && bubbleCount() <= baselineBubbles && inputStillHasText()) {
+              submitAttempts = 2;
+              pressEnter();
+              await new Promise(r => setTimeout(r, 900));
+              submittedVerified = sentCheck();
             }
-            if (!submittedVerified && el.form) {
+            if (!submittedVerified && !streamSignal() && bubbleCount() <= baselineBubbles && inputStillHasText() && el.form) {
+              submitAttempts = 3;
               try { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); } catch (_) {}
               await new Promise(r => setTimeout(r, 700));
               submittedVerified = sentCheck();
+            }
+            if (!submittedVerified && (streamSignal() || bubbleCount() > baselineBubbles)) {
+              // Sudah terkirim walau input belum kosong: anggap terverifikasi, jangan kirim ulang.
+              submittedVerified = true;
             }
           }
           const isFallback = spec.fallback === true;
@@ -1168,7 +1250,7 @@ enum BrowserDOMEngine {
             '  ok: ' + valueVerified,
             '  verify:',
             '    input_value_verified: ' + valueVerified,
-            '    submitted: ' + (spec.submit === true) + '\n    submitted_verified: ' + submittedVerified,
+            '    submitted: ' + (spec.submit === true) + '\n    submitted_verified: ' + submittedVerified + '\n    submit_attempts: ' + submitAttempts + '\n    submit_guard: idempotent (retry hanya tanpa bubble/stream)',
             '    url_changed: ' + urlChanged,
             '    dom_changed: ' + (urlChanged || snap.domChanged),
             '    settle_ms: ' + settleMs,
@@ -1540,11 +1622,14 @@ extension BrowserSessionStore {
         let blocker = (envelope["blocker"] as? String ?? "none")
         let errCode = (envelope["error_code"] as? String ?? "")
         if blocker == "AUTH_REQUIRED" || errCode == "AUTH_TAKEOVER_REQUIRED" {
-            blockerNotice = "Butuh Anda: Login / Password"
-            needsUserTakeoverPrompt = true
+            // Auto-pause: agent berhenti, kendali pindah ke user (Ambil Alih).
+            if controlMode != .userTakeover {
+                requestTakeoverForBlocker(reason: "Butuh Anda: Login / Password")
+            }
         } else if blocker == "CAPTCHA_OR_BOT_WALL" {
-            blockerNotice = "Butuh Anda: Verifikasi CAPTCHA / Bot Wall"
-            needsUserTakeoverPrompt = true
+            if controlMode != .userTakeover {
+                requestTakeoverForBlocker(reason: "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
+            }
         } else if blocker == "none" && errCode != "AUTH_TAKEOVER_REQUIRED" {
             if controlMode != .userTakeover {
                 blockerNotice = nil
@@ -1655,25 +1740,36 @@ extension BrowserSessionStore {
             let probeJS = """
             const bodyText = (document.body ? document.body.innerText : '') || '';
             const lower = bodyText.toLowerCase();
+            const ds = (document.documentElement && document.documentElement.dataset) || {};
+            const netActive = Number(ds.baysNetActive || 0);
+            const sseActive = Number(ds.baysSseActive || 0);
+            const netLastActivity = Number(ds.baysNetLastActivity || 0);
             const stopLabels = ['stop generating','stop response','berhenti membuat','berhenti menghasilkan','stop'];
-            let streaming = false;
+            let stopSignal = false;
             document.querySelectorAll('button,[role="button"]').forEach(el => {
               const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
-              if (stopLabels.some(s => label === s || label.startsWith(s + ' '))) streaming = true;
+              if (stopLabels.some(s => label === s || label.startsWith(s + ' '))) stopSignal = true;
+              if (/stop|berhenti/.test(label) && el.offsetParent !== null) stopSignal = true;
             });
-            if (document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming,[class*="typing" i],[class*="thinking" i],[data-testid*="stop" i]')) streaming = true;
-            document.querySelectorAll('button,[role="button"]').forEach(el => {
-              const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
-              if (/stop|berhenti/.test(label) && el.offsetParent !== null) streaming = true;
-            });
-            const msgEls = document.querySelectorAll('model-response,[data-message-author-role="assistant"],.model-response-text');
+            const busySignal = !!document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming,[data-testid*="stop" i]');
+            const typingSignal = !!document.querySelector('[class*="typing" i],[class*="thinking" i],[class*="loading-dots" i]');
+            const msgEls = document.querySelectorAll('model-response,[data-message-author-role="assistant"],.model-response-text,message-content');
             const lastMsgLen = msgEls.length ? String(msgEls[msgEls.length-1].innerText || '').length : 0;
             let selectorFound = false;
             if (wantSelector) { try { selectorFound = !!document.querySelector(wantSelector); } catch (e) {} }
+            let blocker = 'none';
+            const cap = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha');
+            if (cap && cap.getBoundingClientRect().width > 10) blocker = 'CAPTCHA_OR_BOT_WALL';
+            const pw = Array.from(document.querySelectorAll('input[type="password"]'))
+              .some(el => el.getBoundingClientRect().width > 10);
+            if (blocker === 'none' && pw && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())) blocker = 'AUTH_REQUIRED';
             return JSON.stringify({
               len: bodyText.length,
               hash: bodyText.slice(-4000),
-              streaming: streaming,
+              streaming: stopSignal || busySignal || netActive > 0 || sseActive > 0,
+              stopSignal: stopSignal, busySignal: busySignal, typingSignal: typingSignal,
+              netActive: netActive, sseActive: sseActive, netLastActivity: netLastActivity,
+              blocker: blocker,
               hasText: wantText ? lower.includes(wantText.toLowerCase()) : false,
               hasAbsent: absentText ? lower.includes(absentText.toLowerCase()) : false,
               selectorFound: selectorFound,
@@ -1691,15 +1787,22 @@ extension BrowserSessionStore {
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
                 return [:]
             }
+            // Dual-timer: total budget timeoutSec + stall timer 35 detik tanpa
+            // perubahan sinyal apa pun (teks/pesan/jaringan/streaming).
             let waitStart = Date()
+            let stallLimitSec: Double = 35
             var lastHash = ""
             var baselineHash: String? = nil
             var baselineLen = -1
             var sawContentChange = false
             var stableSince = Date()
+            var lastProgressAt = Date()
+            var lastNetActivity: Double = 0
+            var lastMsgLen = -1
             var sawStreaming = false
             var matched = false
-            var reason = "timeout"
+            var reason = "timeout total budget"
+            var blockerHit = "none"
             while Date().timeIntervalSince(waitStart) < timeoutSec {
                 if Task.isCancelled { reason = "dibatalkan"; break }
                 let p = await probe()
@@ -1707,19 +1810,38 @@ extension BrowserSessionStore {
                 let streaming = p["streaming"] as? Bool ?? false
                 if streaming { sawStreaming = true }
                 let curLen = (p["len"] as? NSNumber)?.intValue ?? 0
-                if baselineHash == nil { baselineHash = hash; baselineLen = curLen }
+                let netAct = (p["netLastActivity"] as? NSNumber)?.doubleValue ?? 0
+                let msgLen = (p["lastMsgLen"] as? NSNumber)?.intValue ?? 0
+                if baselineHash == nil { baselineHash = hash; baselineLen = curLen; lastMsgLen = msgLen; lastNetActivity = netAct }
                 else if hash != baselineHash || abs(curLen - baselineLen) > 40 { sawContentChange = true }
-                if hash != lastHash { lastHash = hash; stableSince = Date() }
+                if hash != lastHash || msgLen != lastMsgLen || netAct != lastNetActivity {
+                    lastHash = hash; lastMsgLen = msgLen; lastNetActivity = netAct
+                    stableSince = Date(); lastProgressAt = Date()
+                }
                 let stableFor = Date().timeIntervalSince(stableSince) * 1000
+                blockerHit = p["blocker"] as? String ?? "none"
+                if blockerHit != "none" {
+                    reason = "auto-pause blocker: \(blockerHit)"
+                    requestTakeoverForBlocker(reason: blockerHit == "AUTH_REQUIRED"
+                        ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
+                    break
+                }
                 if !wantText.isEmpty, p["hasText"] as? Bool == true { matched = true; reason = "teks muncul"; break }
                 if !absentText.isEmpty, p["hasAbsent"] as? Bool == false { matched = true; reason = "teks hilang"; break }
                 if !wantSelector.isEmpty, p["selectorFound"] as? Bool == true { matched = true; reason = "selector muncul"; break }
                 if wantText.isEmpty && absentText.isEmpty && wantSelector.isEmpty {
-                    if sawStreaming && !streaming && stableFor >= 1200 { matched = true; reason = "streaming selesai"; break }
+                    // Selesai hanya bila SEMUA sinyal diam: stop/busy/net/SSE mati + teks stabil.
+                    if sawStreaming && !streaming && stableFor >= 1200 { matched = true; reason = "streaming selesai (multi-signal diam)"; break }
                     if !streaming && (sawContentChange || sawStreaming)
                         && stableFor >= stableMs && Date().timeIntervalSince(waitStart) > 3 {
-                        matched = true; reason = "konten baru stabil"; break
+                        matched = true; reason = "konten baru stabil (multi-signal diam)"; break
                     }
+                }
+                if Date().timeIntervalSince(lastProgressAt) >= stallLimitSec
+                    && Date().timeIntervalSince(waitStart) >= stallLimitSec {
+                    reason = "stall 35 detik tanpa perubahan sinyal"
+                    matched = sawContentChange || sawStreaming
+                    break
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -1728,8 +1850,8 @@ extension BrowserSessionStore {
             _ = await tab.captureSnapshot(width: 320)
             let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 12000)
             recordAgentLog(tool: name, summary: "Wait \(waited)s: \(reason)", succeeded: matched && !snapErr)
-            let header = "ACTION_RESULT:\n  tool: browser_wait\n  ok: \(matched)\n  waited_seconds: \(waited)\n  reason: \(reason)\n\n"
-            return (header + snapText, snapErr && matched)
+            let header = "ACTION_RESULT:\n  tool: browser_wait\n  ok: \(matched)\n  waited_seconds: \(waited)\n  total_budget_seconds: \(Int(timeoutSec))\n  stall_limit_seconds: 35\n  reason: \(reason)\n\n"
+            return (header + snapText, blockerHit != "none" || (snapErr && matched))
 
         case "browser_find":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1872,7 +1994,14 @@ extension BrowserSessionStore {
               }
               await new Promise(r => setTimeout(r, 900));
               const afterVal = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
-              if (afterVal.includes(txt.slice(0, Math.min(24, txt.length)))) {
+              const ds = (document.documentElement && document.documentElement.dataset) || {};
+              const streamingNow = Number(ds.baysNetActive || 0) > 0 || Number(ds.baysSseActive || 0) > 0 ||
+                !!document.querySelector('[aria-busy="true"],[data-streaming="true"]');
+              const bubbleNow = String(document.body ? document.body.innerText : '')
+                .split(txt.slice(0, Math.min(40, txt.length))).length - 1;
+              // Idempotent guard: retry Enter HANYA bila teks masih di input,
+              // tidak ada bubble terkirim, dan tidak ada stream/jaringan aktif.
+              if (afterVal.includes(txt.slice(0, Math.min(24, txt.length))) && !streamingNow && bubbleNow < 2) {
                 for (const type of ['keydown','keypress','keyup']) {
                   el.dispatchEvent(new KeyboardEvent(type, {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true}));
                 }
@@ -1889,6 +2018,12 @@ extension BrowserSessionStore {
             var raw = await tab.callAgentDOMAsyncJS(
                 body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
             let liteOK = (BrowserDOMEngine.parseEnvelopeJSON(raw)["ok"] as? Bool) ?? false
+            // Idempotent guard Swift: timeout sesudah submit bisa berarti pesan SUDAH
+            // terkirim. Dilarang menjalankan ulang browser_type; verifikasi via wait/read.
+            if shouldSubmit && raw.contains("JS_TIMEOUT") {
+                recordAgentLog(tool: name, summary: "Ketik+submit timeout: verifikasi bubble/stream, tanpa kirim ulang", succeeded: true)
+                return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: unknown_timeout\n    submit_guard: idempotent_no_resend\n  hint: \"Panggil browser_wait lalu browser_read_dom untuk verifikasi bubble/balasan. JANGAN kirim ulang pesan yang sama.\"", false)
+            }
             if !liteOK {
                 // Pendekatan 2: jalur ref/snapshot penuh.
                 raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
@@ -1897,10 +2032,12 @@ extension BrowserSessionStore {
                     specDict["fallback"] = true
                     raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
                 }
-                if raw.contains("JS_TIMEOUT") {
-                    // Pendekatan 4: lite sekali lagi — jangan berhenti 0 kirim.
+                if raw.contains("JS_TIMEOUT") && !shouldSubmit {
+                    // Pendekatan 4 hanya untuk ketik tanpa submit (aman diulang).
                     raw = await tab.callAgentDOMAsyncJS(
                         body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 15)
+                } else if raw.contains("JS_TIMEOUT") && shouldSubmit {
+                    return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: unknown_timeout\n    submit_guard: idempotent_no_resend\n  hint: \"Verifikasi via browser_wait/browser_read_dom. JANGAN kirim ulang.\"", false)
                 }
             }
             if shouldSubmit && tab.isLoading {

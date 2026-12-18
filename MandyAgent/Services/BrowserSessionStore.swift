@@ -229,6 +229,11 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     private var progressPollingTask: Task<Void, Never>?
     private var loadCompletionContinuations: [CheckedContinuation<Void, Never>] = []
     private var processCrashTimestamps: [Date] = []
+    /// URL thread percakapan terakhir (mis. gemini.google.com/app/<id>) untuk recovery
+    /// WebContent termination TANPA mengirim ulang pesan.
+    var lastKnownThreadURL: String = ""
+    var webContentRecoveryCount: Int = 0
+    var lastRecoveryAt: Date? = nil
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -702,10 +707,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         syncNavState(loading: true)
+        if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncNavState(loading: false)
+        if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
         flushLoadContinuations()
         if !isPrivate {
             owner?.recordHistoryVisit(title: title, urlString: urlString)
@@ -725,22 +732,35 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         handleNavError(error)
     }
 
-    /// Pemulihan otomatis saat proses WebContent dimatikan iOS karena tekanan memori / background (anti-layar-putih & anti-loop maks 2x).
+    /// Handler WebContent termination: muat ulang URL thread terakhir apa adanya.
+    /// DILARANG mengirim ulang pesan/form — recovery hanya membaca ulang thread,
+    /// agent memverifikasi bubble/balasan via browser_wait/browser_read_dom.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let recoveryURL = webView.url?.absoluteString
+            ?? (lastKnownThreadURL.isEmpty ? urlString : lastKnownThreadURL)
         syncNavState(loading: false)
         flushLoadContinuations()
         let now = Date()
-        processCrashTimestamps = processCrashTimestamps.filter { now.timeIntervalSince($0) < 30 }
-        if processCrashTimestamps.count < 2 {
+        processCrashTimestamps = processCrashTimestamps.filter { now.timeIntervalSince($0) < 60 }
+        webContentRecoveryCount += 1
+        lastRecoveryAt = now
+        if processCrashTimestamps.count < 3 {
             processCrashTimestamps.append(now)
             errorMessage = nil
-            if webView.url != nil {
-                webView.reload()
+            owner?.currentAgentActionLabel = "Browser dipulihkan ke thread terakhir (tanpa kirim ulang)…"
+            owner?.recordAgentLog(tool: "webcontent_recovery",
+                                  summary: "WebContent terminate -> reload \(recoveryURL), tanpa resubmit",
+                                  succeeded: true)
+            if let u = URL(string: recoveryURL), u.scheme?.hasPrefix("http") == true {
+                urlString = recoveryURL
+                lastKnownThreadURL = recoveryURL
+                webView.load(URLRequest(url: u))
             } else if !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 load(urlString)
             }
         } else {
-            errorMessage = "Halaman dihentikan iOS karena beban memori tinggi. Ketuk muat ulang untuk membuka kembali."
+            errorMessage = "Halaman dihentikan iOS berulang karena beban memori. Thread terakhir: \(recoveryURL). Ketuk muat ulang untuk membuka kembali tanpa mengirim ulang."
+            owner?.requestTakeoverForBlocker(reason: "Browser crash berulang: perlu Ambil Alih")
         }
     }
 
@@ -1163,6 +1183,16 @@ final class BrowserSessionStore {
             ucc.add(ruleList)
         }
 
+
+        // Multi-signal network tracker (fetch/XHR/SSE) di page world sejak document-start.
+        // Sinyal ditulis ke dataset <html> agar terbaca agent (defaultClient world).
+        ucc.addUserScript(WKUserScript(
+            source: Self.networkTrackerJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        ))
+
         let bridge = WeakScriptReplyBridge(session: self, tab: tab)
         // Isolasi bridge & skrip Userscript di WKContentWorld terpisah dari skrip halaman & Web3 Wallet
         ucc.addScriptMessageHandler(bridge, contentWorld: Self.userscriptContentWorld, name: "baysGM")
@@ -1192,6 +1222,122 @@ final class BrowserSessionStore {
             }
         }
     }
+
+
+    /// Tracker fetch/XHR/EventSource: menghitung request aktif + aktivitas terakhir.
+    /// Tidak mengubah respons; SSE fetch dibaca lewat clone hanya untuk sinyal selesai.
+    static let networkTrackerJS: String = #"""
+    (function() {
+      if (window.__baysNetInstalled) return;
+      window.__baysNetInstalled = true;
+      var active = 0, sse = 0;
+      var TTL_MS = 18000; // sanity-check: tracker kedaluwarsa 15-20 detik tanpa aktivitas
+      function publish() {
+        try {
+          var d = document.documentElement && document.documentElement.dataset;
+          if (!d) return;
+          d.baysNetActive = String(active);
+          d.baysSseActive = String(sse);
+          d.baysNetLastActivity = String(Date.now());
+        } catch (_) {}
+      }
+      // Satu token per request: decrement idempoten via finish() (dipanggil dari
+      // finally/catch/loadend/close), TTL memaksa decrement bila sinyal selesai
+      // tidak pernah datang; aktivitas nyata (chunk/progress/message) memperbarui TTL.
+      function track(isSse) {
+        active++;
+        var countedSse = !!isSse;
+        if (countedSse) sse++;
+        publish();
+        var done = false, timer = null;
+        function arm() {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(finish, TTL_MS);
+        }
+        function finish() {
+          if (done) return;
+          done = true;
+          if (timer) { clearTimeout(timer); timer = null; }
+          active = Math.max(0, active - 1);
+          if (countedSse) sse = Math.max(0, sse - 1);
+          publish();
+        }
+        function touch() { if (!done) { publish(); arm(); } }
+        function markSse() {
+          if (!done && !countedSse) { countedSse = true; sse++; publish(); arm(); }
+        }
+        arm();
+        return { finish: finish, touch: touch, markSse: markSse };
+      }
+      try {
+        var origFetch = window.fetch;
+        if (origFetch) {
+          window.fetch = function() {
+            var tk = track(false);
+            var p;
+            try { p = origFetch.apply(this, arguments); }
+            catch (e) { tk.finish(); throw e; }
+            return Promise.resolve(p).then(function(res) {
+              var ct = '';
+              try { ct = (res.headers && res.headers.get('content-type')) || ''; } catch (_) {}
+              if (ct.indexOf('text/event-stream') !== -1 && res.clone && res.clone().body) {
+                tk.markSse();
+                try {
+                  var reader = res.clone().body.getReader();
+                  (function pump() {
+                    reader.read().then(function(r) {
+                      tk.touch();
+                      if (r.done) { tk.finish(); } else { pump(); }
+                    }).catch(function() { tk.finish(); });
+                  })();
+                } catch (_) { tk.finish(); }
+                return res;
+              }
+              try { return res; } finally { tk.finish(); }
+            }, function(err) {
+              try { throw err; } finally { tk.finish(); }
+            });
+          };
+        }
+      } catch (_) {}
+      try {
+        var XHR = window.XMLHttpRequest;
+        if (XHR && XHR.prototype) {
+          var origSend = XHR.prototype.send;
+          XHR.prototype.send = function() {
+            var xhr = this;
+            var tk = track(false);
+            xhr.addEventListener('loadend', tk.finish);
+            xhr.addEventListener('error', tk.finish);
+            xhr.addEventListener('abort', tk.finish);
+            xhr.addEventListener('progress', tk.touch);
+            try { return origSend.apply(this, arguments); }
+            catch (e) { tk.finish(); throw e; }
+          };
+        }
+      } catch (_) {}
+      try {
+        var OrigES = window.EventSource;
+        if (OrigES) {
+          var WrappedES = function(url, opts) {
+            var es = new OrigES(url, opts);
+            var tk = track(true);
+            es.addEventListener('message', tk.touch);
+            es.addEventListener('error', function() {
+              if (es.readyState === 2) tk.finish(); else tk.touch();
+            });
+            var origClose = es.close.bind(es);
+            es.close = function() { try { return origClose(); } finally { tk.finish(); } };
+            return es;
+          };
+          WrappedES.prototype = OrigES.prototype;
+          WrappedES.CONNECTING = 0; WrappedES.OPEN = 1; WrappedES.CLOSED = 2;
+          window.EventSource = WrappedES;
+        }
+      } catch (_) {}
+      publish();
+    })();
+    """#
 
     private func buildWrappedUserscript(_ script: BrowserUserscript) -> String {
         let initialStore = gmStorage[script.id] ?? [:]
@@ -1980,6 +2126,7 @@ final class BrowserSessionStore {
     // MARK: - AI Browser Operator + Ambil Alih seperti Muse
 
     func takeOverByUser() {
+        endLongBrowserTaskIdleGuard()
         let wasAgent = (controlMode == .agentWorking)
         controlMode = .userTakeover
         currentAgentActionLabel = "Diambil alih oleh kamu"
@@ -1998,6 +2145,7 @@ final class BrowserSessionStore {
     }
 
     func finishAgentTurnIfIdle() {
+        endLongBrowserTaskIdleGuard()
         if controlMode == .agentWorking {
             controlMode = .userIdle
             currentAgentActionLabel = ""
@@ -2008,6 +2156,7 @@ final class BrowserSessionStore {
     }
 
     func requestTakeoverForBlocker(reason: String) {
+        endLongBrowserTaskIdleGuard()
         blockerNotice = reason.isEmpty ? "Butuh Anda: Login / Verifikasi di Browser" : reason
         needsUserTakeoverPrompt = true
         controlMode = .userTakeover
@@ -2040,7 +2189,35 @@ final class BrowserSessionStore {
     /// Entry-point terpadu untuk tool browser agent berbasis Snapshot Ref Stabil v2:
     /// browser_navigate, browser_read_dom, browser_find, browser_click, browser_type,
     /// browser_select, browser_fill_form, browser_scroll, browser_screenshot, browser_tabs
+    private var idleGuardToken: Int = 0
+
+    /// Tugas browser panjang (>30 detik: wait/type/navigate) mematikan idle timer
+    /// sementara agar layar tidak tidur di tengah streaming; dipulihkan otomatis.
+    func beginLongBrowserTaskIdleGuard(seconds: Double = 150) {
+        idleGuardToken += 1
+        let token = idleGuardToken
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, self.idleGuardToken == token else { return }
+            // Sanity-check: timeout selalu memulihkan idle timer, tanpa syarat mode.
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    func endLongBrowserTaskIdleGuard() {
+        idleGuardToken += 1
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     func executeAgentBrowserTool(name: String, args: [String: Any]) async -> (String, Bool) {
+        // Sanity-check: idle timer WAJIB dipulihkan di semua jalur keluar fungsi ini.
+        var idleGuardStarted = false
+        defer {
+            if idleGuardStarted {
+                endLongBrowserTaskIdleGuard() // isIdleTimerDisabled = false
+            }
+        }
         if let blocked = ensureAgentAllowedOrReturnTakeoverNotice() {
             return (blocked, true)
         }
@@ -2050,6 +2227,10 @@ final class BrowserSessionStore {
             if walletConfig.enabled {
                 refreshAllLiveTabScripts()
             }
+        }
+        if ["browser_wait", "browser_type", "browser_navigate", "browser_click"].contains(name) {
+            beginLongBrowserTaskIdleGuard()
+            idleGuardStarted = true
         }
 
         switch name {
