@@ -3553,6 +3553,25 @@ final class AppStore {
         }
     }
 
+    // MARK: BG Wake (ronde 7)
+
+    /// Kerja nyata saat iOS membangunkan app via BGTask. appRefresh
+    /// jendela ~30 dtk: hanya tick automation (catch-up daily/interval).
+    /// processing: tick + cek auto-backup. flushOfflineOutbox sengaja
+    /// TIDAK di sini: ia memulai generasi penuh yang tidak terikat
+    /// pembatalan wake dan pasti melewati jendela appRefresh.
+    /// Mengembalikan false jujur bila dibatalkan expiration handler.
+    func performBackgroundWake(kind: BackgroundWakeKind) async -> Bool {
+        background.noteBackgroundWake(kind: kind)
+        guard !Task.isCancelled else { return false }
+        await automation.tickScheduledRules()
+        guard !Task.isCancelled else { return false }
+        if kind == .processing {
+            await googleBackup.checkAutoBackup(store: self)
+        }
+        return !Task.isCancelled
+    }
+
     // MARK: Offline Outbox Auto-Flush
 
     func flushOfflineOutbox() async {

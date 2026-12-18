@@ -44,8 +44,15 @@ final class KeepAwakeCoordinator {
     private var background: BackgroundKeepAliveService?
     /// Nilai idle timer sebelum kita sentuh; dipulihkan saat kosong.
     private var idleTimerWasDisabled = false
-    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    /// nonisolated(unsafe) agar expiration handler UIKit bisa
+    /// endBackgroundTask SINKRON sebelum handler kembali (kontrak UIKit;
+    /// ronde 7). Akses lain tetap MainActor; handler UIKit jalan di
+    /// main thread, jadi tidak ada balapan nyata.
+    nonisolated(unsafe) private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    /// Timeout per pegangan, bukan per alasan (ronde 7): acquire timeout
+    /// kedua dengan alasan sama dulu menimpa task pertama sehingga satu
+    /// hold menggantung selamanya.
+    private var timeoutTasks: [String: [Task<Void, Never>]] = [:]
     private var observers: [NSObjectProtocol] = []
     private(set) var lastChangeAt: Date?
     private(set) var lastReleaseReason: String?
@@ -131,13 +138,13 @@ final class KeepAwakeCoordinator {
     func acquire(reason: String, timeout seconds: TimeInterval) {
         acquire(reason: reason)
         let key = normalize(reason)
-        timeoutTasks[key]?.cancel()
         guard seconds > 0 else { return }
-        timeoutTasks[key] = Task { [weak self] in
+        let task = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.release(reason: key)
         }
+        timeoutTasks[key, default: []].append(task)
     }
 
     /// Lepas satu pegangan alasan. Melepas alasan yang tidak dipegang
@@ -145,10 +152,15 @@ final class KeepAwakeCoordinator {
     func release(reason: String) {
         let key = normalize(reason)
         guard let current = counts[key], current > 0 else { return }
+        // Satu pegangan lepas = satu timeout tertua dibatalkan/dibuang.
+        if var queue = timeoutTasks[key], !queue.isEmpty {
+            queue.removeFirst().cancel()
+            timeoutTasks[key] = queue.isEmpty ? nil : queue
+        }
         if current == 1 {
             counts.removeValue(forKey: key)
             background?.release(reason: key)
-            timeoutTasks[key]?.cancel()
+            timeoutTasks[key]?.forEach { $0.cancel() }
             timeoutTasks.removeValue(forKey: key)
         } else {
             counts[key] = current - 1
@@ -171,7 +183,7 @@ final class KeepAwakeCoordinator {
         }
         for reason in counts.keys { background?.release(reason: reason) }
         counts.removeAll()
-        for task in timeoutTasks.values { task.cancel() }
+        for queue in timeoutTasks.values { queue.forEach { $0.cancel() } }
         timeoutTasks.removeAll()
         restoreIdleTimer()
         endBackgroundTask()
@@ -215,8 +227,13 @@ final class KeepAwakeCoordinator {
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(
             withName: "bays.keepawake"
         ) { [weak self] in
-            // iOS akan men-suspend: lepas semuanya sekarang juga,
-            // jangan tinggalkan idle timer/audio menggantung.
+            // Kontrak UIKit: endBackgroundTask wajib SINKRON sebelum
+            // expiration handler kembali, kalau tidak watchdog membunuh
+            // proses (0x8badf00d). Pembersihan state menyusul di MainActor.
+            if let self, self.backgroundTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                self.backgroundTaskID = .invalid
+            }
             Task { @MainActor in self?.releaseAll() }
         }
     }

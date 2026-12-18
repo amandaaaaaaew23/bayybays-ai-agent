@@ -10,6 +10,42 @@ import BackgroundTasks
 import ActivityKit
 #endif
 
+/// Jenis bangun BGTask: appRefresh jendela pendek (~30 dtk, kerja ringan
+/// saja), processing jendela lebih longgar (backup boleh di sini).
+enum BackgroundWakeKind: String, Sendable {
+    case appRefresh
+    case processing
+}
+
+/// Protokol tipis di atas BGTask agar alur wake bisa diuji di
+/// emulator/simulator tanpa objek konkret OS (tidak punya init publik).
+protocol BackgroundTaskHandle: AnyObject {
+    var expirationHandler: (() -> Void)? { get set }
+    func setTaskCompleted(success: Bool)
+}
+
+#if canImport(BackgroundTasks)
+extension BGTask: BackgroundTaskHandle {}
+#endif
+
+/// Gerbang tepat-sekali: setTaskCompleted maksimal satu kali walau
+/// jalur normal dan expirationHandler balapan.
+final class SingleShotTaskGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private let finish: @Sendable (Bool) -> Void
+
+    init(_ finish: @escaping @Sendable (Bool) -> Void) { self.finish = finish }
+
+    func complete(success: Bool) {
+        lock.lock()
+        let shouldFire = !completed
+        completed = true
+        lock.unlock()
+        if shouldFire { finish(success) }
+    }
+}
+
 /// Menjaga bays.Ai tetap hidup di latar belakang secara sah:
 /// 1) Audio senyap volume 0 (mode background "audio") — hanya saat ada alasan
 ///    aktif (tugas agent jalan / Remote Test nyala), bisa dimatikan user.
@@ -39,6 +75,7 @@ final class BackgroundKeepAliveService {
     private(set) var activeReasons: Set<String> = []
     private(set) var isSilentAudioPlaying = false
     private(set) var lastBackgroundWake: Date?
+    private(set) var lastWakeKind: BackgroundWakeKind?
     private var silentPlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -131,19 +168,41 @@ final class BackgroundKeepAliveService {
     // MARK: - BGTaskScheduler
 
     /// Wajib dipanggil sebelum aplikasi selesai launching (dari init App).
-    static func registerBackgroundTasks(onWake: @escaping @Sendable () -> Void) {
+    /// onWake menjalankan kerja nyata dan mengembalikan sukses/gagal jujur;
+    /// expirationHandler membatalkan kerja dan menutup task false tepat
+    /// sekali (ronde 7: sebelumnya closure kosong + selalu success true).
+    static func registerBackgroundTasks(
+        onWake: @escaping @Sendable (BackgroundWakeKind) async -> Bool
+    ) {
         #if canImport(BackgroundTasks)
         BGTaskScheduler.shared.register(forTaskWithIdentifier: refreshTaskID, using: nil) { task in
-            scheduleBackgroundTasks()
-            onWake()
-            task.setTaskCompleted(success: true)
+            handleWake(task: task, kind: .appRefresh, onWake: onWake)
         }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: processingTaskID, using: nil) { task in
-            scheduleBackgroundTasks()
-            onWake()
-            task.setTaskCompleted(success: true)
+            handleWake(task: task, kind: .processing, onWake: onWake)
         }
         #endif
+    }
+
+    /// Alur wake yang bisa diuji tanpa BGTask konkret milik OS:
+    /// jadwalkan ulang dulu, jalankan kerja async yang bisa dibatalkan,
+    /// setTaskCompleted tepat sekali — true hanya bila kerja selesai
+    /// tanpa batal/gagal, false segera saat kedaluwarsa.
+    static func handleWake(
+        task: BackgroundTaskHandle,
+        kind: BackgroundWakeKind,
+        onWake: @escaping @Sendable (BackgroundWakeKind) async -> Bool
+    ) {
+        scheduleBackgroundTasks()
+        let gate = SingleShotTaskGate { ok in task.setTaskCompleted(success: ok) }
+        let workTask = Task {
+            let ok = await onWake(kind)
+            gate.complete(success: ok && !Task.isCancelled)
+        }
+        task.expirationHandler = {
+            workTask.cancel()
+            gate.complete(success: false)
+        }
     }
 
     static func scheduleBackgroundTasks() {
@@ -164,8 +223,9 @@ final class BackgroundKeepAliveService {
         refreshAudioState()
     }
 
-    func noteBackgroundWake() {
+    func noteBackgroundWake(kind: BackgroundWakeKind) {
         lastBackgroundWake = Date()
+        lastWakeKind = kind
     }
 
     // MARK: - Notifikasi lokal selesai/gagal

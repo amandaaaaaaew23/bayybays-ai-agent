@@ -3,10 +3,18 @@ import SwiftUI
 @main
 struct MandyAgentApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var store = AppStore()
+    @State private var store: AppStore
 
     init() {
-        BackgroundKeepAliveService.registerBackgroundTasks { }
+        // AppStore dibuat di init agar handler BG wake siap walau iOS
+        // membangunkan app di latar tanpa merender View; weak agar
+        // tidak ada retain cycle (ronde 7: dulu closure kosong).
+        let appStore = AppStore()
+        _store = State(initialValue: appStore)
+        BackgroundKeepAliveService.registerBackgroundTasks { [weak appStore] kind in
+            guard let appStore else { return false }
+            return await appStore.performBackgroundWake(kind: kind)
+        }
         BackgroundKeepAliveService.scheduleBackgroundTasks()
     }
     @State private var speech = SpeechService()

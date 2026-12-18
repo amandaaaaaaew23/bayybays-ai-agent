@@ -49,12 +49,35 @@ final class AutomationService {
         }
     }
 
-    private func tickScheduledRules() async {
-        let now = Date()
-        let cal = Calendar.current
+    /// Predikat daily catch-up tepat-sekali (ronde 7): jalan bila jam
+    /// terjadwal hari ini sudah lewat dan belum jalan hari kalender ini.
+    /// Sebelumnya hanya bila tick mendarat tepat di menit jadwal, jadi
+    /// rule hilang sehari penuh bila app tidak aktif menit itu.
+    /// Rule baru yang dibuat sesudah jam targetnya hari ini mulai besok,
+    /// bukan meledak seketika (guard createdAt).
+    static func shouldRunDaily(_ rule: AutomationRule, now: Date,
+                               calendar: Calendar = .current) -> Bool {
+        guard rule.enabled, rule.triggerKind == "daily" else { return false }
+        guard let scheduledToday = calendar.date(
+            bySettingHour: rule.dailyHour, minute: rule.dailyMinute,
+            second: 0, of: now) else { return false }
+        guard now >= scheduledToday else { return false }
+        if let last = rule.lastRunAt {
+            if calendar.isDate(last, inSameDayAs: now) || last >= scheduledToday {
+                return false
+            }
+        } else if let createdAt = rule.createdAt, createdAt > scheduledToday {
+            return false
+        }
+        return true
+    }
+
+    /// Tick rule terjadwal; dipanggil ticker foreground dan BG wake.
+    func tickScheduledRules(now: Date = Date()) async {
         let rules = (rulesProvider?() ?? []).filter(\.enabled)
 
         for rule in rules {
+            if Task.isCancelled { break }
             if runningRuleIDs.contains(rule.id) { continue }
             switch rule.triggerKind {
             case "interval":
@@ -68,12 +91,9 @@ final class AutomationService {
                 }
 
             case "daily":
-                let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: now)
-                guard comps.hour == rule.dailyHour && comps.minute == rule.dailyMinute else { continue }
-                if let last = rule.lastRunAt, cal.isDate(last, inSameDayAs: now) {
-                    continue
+                if Self.shouldRunDaily(rule, now: now) {
+                    await runNow(rule)
                 }
-                await runNow(rule)
 
             default:
                 break
@@ -88,6 +108,10 @@ final class AutomationService {
         }
         runningRuleIDs.insert(rule.id)
         defer { runningRuleIDs.remove(rule.id) }
+        // Claim-before-await (ronde 7): cap lastRunAt sebelum kerja async
+        // agar ticker foreground dan BG wake yang balapan tidak menjalankan
+        // rule yang sama dua kali; ringkasan final menimpa cap ini.
+        updateRuleStateHandler?(rule.id, Date(), "Berjalan…")
 
         let resultText = await (executeRuleHandler?(rule) ?? "Handler automation belum siap.")
         let summary = String(resultText.replacingOccurrences(of: "\n", with: " ").prefix(220))

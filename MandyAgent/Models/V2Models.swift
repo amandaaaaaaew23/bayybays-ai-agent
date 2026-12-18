@@ -1115,12 +1115,16 @@ struct AutomationRule: Identifiable, Codable, Equatable {
     var lastRunAt: Date? = nil
     var lastResultSummary: String? = nil
     var wakeGateJS: String = ""
+    /// Kapan rule dibuat (ronde 7, guard daily catch-up). Opsional agar
+    /// data lama tanpa kunci ini tetap ter-decode (nil = rule lama).
+    var createdAt: Date? = nil
 
     init(id: UUID = UUID(), name: String, enabled: Bool = true, triggerKind: String = "interval",
          intervalMinutes: Int = 60, dailyHour: Int = 8, dailyMinute: Int = 0,
          actionKind: String = "agentPrompt", toolName: String = "get_datetime",
          payload: String = "", notifyOnFinish: Bool = true,
-         lastRunAt: Date? = nil, lastResultSummary: String? = nil, wakeGateJS: String = "") {
+         lastRunAt: Date? = nil, lastResultSummary: String? = nil, wakeGateJS: String = "",
+         createdAt: Date? = Date()) {
         self.id = id
         self.name = name
         self.enabled = enabled
@@ -1135,6 +1139,7 @@ struct AutomationRule: Identifiable, Codable, Equatable {
         self.lastRunAt = lastRunAt
         self.lastResultSummary = lastResultSummary
         self.wakeGateJS = wakeGateJS
+        self.createdAt = createdAt
     }
 
     init(from decoder: Decoder) throws {
@@ -1153,5 +1158,6 @@ struct AutomationRule: Identifiable, Codable, Equatable {
         lastRunAt = try c.decodeIfPresent(Date.self, forKey: .lastRunAt)
         lastResultSummary = try c.decodeIfPresent(String.self, forKey: .lastResultSummary)
         wakeGateJS = try c.decodeIfPresent(String.self, forKey: .wakeGateJS) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
     }
 }
