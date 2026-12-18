@@ -1,35 +1,269 @@
 import Foundation
 import UIKit
 
-// Keep-awake: layar tetap menyala selama tugas panjang + silent background
-// audio (BackgroundKeepAliveService existing). Selalu dipulihkan di semua jalur.
+// MARK: - KeepAwakeCoordinator (CoreV3)
+//
+// Koordinator keep-awake dual-mode untuk tugas agent panjang:
+//   Mode 1 (foreground): idle timer dimatikan agar layar tidak tidur
+//     di tengah tugas yang sedang ditonton user.
+//   Mode 2 (background): silent audio lewat BackgroundKeepAliveService
+//     yang sudah ada, agar proses tetap hidup saat aplikasi di latar.
+// Ditambah satu background task UIKit sebagai jembatan transisi
+// foreground -> background, dengan expiration handler yang melepas
+// semuanya bila iOS kehabisan kesabaran.
+//
+// Kontrak pelepasan (semua jalur wajib bersih):
+//   - release(reason:) menyeimbangkan acquire(reason:) per alasan,
+//     dengan ref-count: alasan yang sama boleh di-acquire berulang.
+//   - releaseAll() melepas semua alasan sekaligus (stop darurat).
+//   - Timeout per alasan (acquire dengan batas waktu) melepas sendiri.
+//   - Notifikasi willTerminate melepas semua sebelum proses mati.
+//   - Expiration background task melepas semua, tidak menggantung.
+//   - Nilai isIdleTimerDisabled SEBELUM acquire pertama dipulihkan,
+//     bukan dipaksa false — menghormati pengaturan pemanggil lain.
+//
+// Semua state di MainActor; tidak ada akses dari thread lain.
 
 @MainActor
 final class KeepAwakeCoordinator {
+
     static let shared = KeepAwakeCoordinator()
-    private var reasons: Set<String> = []
+
+    /// Mode yang sedang benar-benar aktif saat ini.
+    enum Mode: String {
+        case off
+        case idleTimerOnly = "layar"
+        case silentBackgroundOnly = "latar senyap"
+        case dual = "layar + latar senyap"
+    }
+
+    // MARK: State
+
+    /// Ref-count per alasan: alasan -> berapa kali di-acquire.
+    private var counts: [String: Int] = [:]
     private var background: BackgroundKeepAliveService?
-    private init() {}
+    /// Nilai idle timer sebelum kita sentuh; dipulihkan saat kosong.
+    private var idleTimerWasDisabled = false
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    private var observers: [NSObjectProtocol] = []
+    private(set) var lastChangeAt: Date?
+    private(set) var lastReleaseReason: String?
 
-    func attach(background: BackgroundKeepAliveService) { self.background = background }
+    private init() {
+        installLifecycleObservers()
+    }
 
+    // MARK: Introspeksi
+
+    var isActive: Bool { !counts.isEmpty }
+    var activeReasons: [String] { counts.keys.sorted() }
+    func count(for reason: String) -> Int { counts[reason] ?? 0 }
+    var totalHolds: Int { counts.values.reduce(0, +) }
+
+    var mode: Mode {
+        guard isActive else { return .off }
+        let idle = UIApplication.shared.isIdleTimerDisabled
+        let silent = background?.isSilentAudioPlaying ?? false
+        switch (idle, silent) {
+        case (true, true): return .dual
+        case (true, false): return .idleTimerOnly
+        case (false, true): return .silentBackgroundOnly
+        case (false, false): return .off
+        }
+    }
+
+    var statusLine: String {
+        guard isActive else { return "keep-awake mati" }
+        let reasons = activeReasons
+            .map { "\($0) x\(count(for: $0))" }
+            .joined(separator: ", ")
+        return "keep-awake \(mode.rawValue): \(reasons)"
+    }
+
+    // MARK: Attach layanan latar
+
+    /// Pasang layanan silent-background. Bila layanan lama masih
+    /// memegang alasan aktif, alasan itu dilepas dari yang lama dan
+    /// dipasang ke yang baru agar tidak ada audio yatim.
+    func attach(background newBackground: BackgroundKeepAliveService) {
+        guard background !== newBackground else { return }
+        if let old = background {
+            for reason in counts.keys { old.release(reason: reason) }
+        }
+        background = newBackground
+        for reason in counts.keys { newBackground.acquire(reason: reason) }
+        if isActive { applyIdleTimer() }
+    }
+
+    /// Lepas layanan latar tanpa melepas alasan (mode layar saja).
+    func detachBackground() {
+        if let old = background {
+            for reason in counts.keys { old.release(reason: reason) }
+        }
+        background = nil
+    }
+
+    var hasBackgroundService: Bool { background != nil }
+
+    // MARK: Acquire / release
+
+    /// Pegang keep-awake untuk satu alasan. Aman dipanggil berulang
+    /// dengan alasan sama (ref-count); layanan latar hanya di-acquire
+    /// pada transisi 0 -> 1 karena ia sendiri berbasis Set.
     func acquire(reason: String) {
-        reasons.insert(reason)
-        UIApplication.shared.isIdleTimerDisabled = true
-        background?.acquire(reason: reason)
+        let key = normalize(reason)
+        let wasEmpty = counts.isEmpty
+        if wasEmpty {
+            idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled
+        }
+        let previous = counts[key] ?? 0
+        counts[key] = previous + 1
+        if previous == 0 { background?.acquire(reason: key) }
+        applyIdleTimer()
+        if wasEmpty { beginBackgroundTask() }
+        lastChangeAt = Date()
     }
 
+    /// Acquire dengan batas waktu: alasan dilepas otomatis setelah
+    /// `seconds` kecuali sudah dilepas manual lebih dulu. Melindungi
+    /// dari tugas yang lupa release dan menguras baterai semalaman.
+    func acquire(reason: String, timeout seconds: TimeInterval) {
+        acquire(reason: reason)
+        let key = normalize(reason)
+        timeoutTasks[key]?.cancel()
+        guard seconds > 0 else { return }
+        timeoutTasks[key] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.release(reason: key)
+        }
+    }
+
+    /// Lepas satu pegangan alasan. Melepas alasan yang tidak dipegang
+    /// adalah no-op (bukan crash, bukan negatif).
     func release(reason: String) {
-        reasons.remove(reason)
-        background?.release(reason: reason)
-        if reasons.isEmpty { UIApplication.shared.isIdleTimerDisabled = false }
+        let key = normalize(reason)
+        guard let current = counts[key], current > 0 else { return }
+        if current == 1 {
+            counts.removeValue(forKey: key)
+            background?.release(reason: key)
+            timeoutTasks[key]?.cancel()
+            timeoutTasks.removeValue(forKey: key)
+        } else {
+            counts[key] = current - 1
+        }
+        lastReleaseReason = key
+        lastChangeAt = Date()
+        if counts.isEmpty {
+            restoreIdleTimer()
+            endBackgroundTask()
+        }
     }
 
+    /// Lepas SEMUA alasan sekaligus: idle timer dipulihkan, silent
+    /// audio berhenti, background task diakhiri, timeout dibatalkan.
+    /// Idempoten — aman dipanggil dari jalur error mana pun.
     func releaseAll() {
-        for r in reasons { background?.release(reason: r) }
-        reasons.removeAll()
-        UIApplication.shared.isIdleTimerDisabled = false
+        guard isActive || backgroundTaskID != .invalid else {
+            restoreIdleTimer()
+            return
+        }
+        for reason in counts.keys { background?.release(reason: reason) }
+        counts.removeAll()
+        for task in timeoutTasks.values { task.cancel() }
+        timeoutTasks.removeAll()
+        restoreIdleTimer()
+        endBackgroundTask()
+        lastReleaseReason = "semua"
+        lastChangeAt = Date()
     }
 
-    var isActive: Bool { !reasons.isEmpty }
+    /// Jalankan kerja async dengan keep-awake terjamin lepas di semua
+    /// jalur keluar: selesai normal, throw, maupun pembatalan task.
+    func withKeepAwake<T>(reason: String,
+                          _ work: () async throws -> T) async rethrows -> T {
+        acquire(reason: reason)
+        defer { release(reason: reason) }
+        return try await work()
+    }
+
+    /// Varian sinkron dari `withKeepAwake`.
+    func withKeepAwakeSync<T>(reason: String,
+                              _ work: () throws -> T) rethrows -> T {
+        acquire(reason: reason)
+        defer { release(reason: reason) }
+        return try work()
+    }
+
+    // MARK: Idle timer
+
+    private func applyIdleTimer() {
+        if isActive {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
+    private func restoreIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = idleTimerWasDisabled
+    }
+
+    // MARK: Background task jembatan
+
+    private func beginBackgroundTask() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "bays.keepawake"
+        ) { [weak self] in
+            // iOS akan men-suspend: lepas semuanya sekarang juga,
+            // jangan tinggalkan idle timer/audio menggantung.
+            Task { @MainActor in self?.releaseAll() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+
+    // MARK: Siklus hidup aplikasi
+
+    private func installLifecycleObservers() {
+        let center = NotificationCenter.default
+        func observe(_ name: Notification.Name,
+                     _ handler: @escaping @MainActor () -> Void) {
+            let token = center.addObserver(forName: name, object: nil,
+                                           queue: .main) { _ in
+                Task { @MainActor in handler() }
+            }
+            observers.append(token)
+        }
+        // Masuk latar: idle timer tidak relevan, silent audio yang
+        // bekerja. Pastikan background task jembatan masih terpasang.
+        observe(UIApplication.didEnterBackgroundNotification) { [weak self] in
+            guard let self, self.isActive else { return }
+            self.beginBackgroundTask()
+            self.background?.handleSceneDidEnterBackground()
+        }
+        // Kembali ke depan: tegakkan lagi idle timer bila masih aktif
+        // (iOS bisa meresetnya selama di latar).
+        observe(UIApplication.didBecomeActiveNotification) { [weak self] in
+            self?.applyIdleTimer()
+        }
+        // Peringatan memori: jangan jadi penyebab aplikasi dibunuh;
+        // keep-awake dilepas, tugas boleh acquire lagi bila selamat.
+        observe(UIApplication.didReceiveMemoryWarningNotification) { [weak self] in
+            self?.releaseAll()
+        }
+        // Proses akan mati: jalur pelepasan terakhir.
+        observe(UIApplication.willTerminateNotification) { [weak self] in
+            self?.releaseAll()
+        }
+    }
+
+    private func normalize(_ reason: String) -> String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "tugas agent" : trimmed
+    }
 }
