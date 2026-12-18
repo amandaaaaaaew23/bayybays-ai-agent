@@ -1,0 +1,164 @@
+import Foundation
+import SwiftUI
+
+// Blueprint Gemini Carbon Fase 0-2: Swift deterministik, LLM hanya taktis.
+
+enum WorkVerdict: String, Codable { case succeeded = "SUCCEEDED", failed = "FAILED", paused = "PAUSED", running = "RUNNING" }
+
+struct EvidenceItem: Identifiable, Codable, Equatable {
+    var id = UUID(); var label: String; var detail: String; var passed: Bool
+}
+
+struct WorkContract: Identifiable, Codable, Equatable {
+    var id = UUID(); var goal: String; var criteria: [String] = []
+    var evidence: [EvidenceItem] = []; var verdict: WorkVerdict = .running
+    var updatedAt = Date()
+}
+
+/// Hanya verifier ini boleh menyatakan SUCCEEDED. LLM tidak bisa.
+enum DeterministicVerifier {
+    static func verify(goal: String, criteria: [String], toolTrace: [String],
+                       toolOutputs: [String], finalAnswer: String) -> WorkContract {
+        var ev: [EvidenceItem] = []
+        let answer = finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+        ev.append(.init(label: "Jawaban akhir ada", detail: "\(answer.count) karakter", passed: !answer.isEmpty))
+        let joined = toolOutputs.joined(separator: "\n")
+        let hasError = joined.contains("error_code:") && !joined.contains("error_code: NONE")
+        ev.append(.init(label: "Tanpa error tool terbuka", detail: hasError ? "error_code ditemukan" : "bersih", passed: !hasError))
+        let dump = ["untrusted_page_content", "FIND_RESULTS", "ACTION_RESULT"].contains { answer.contains($0) }
+        ev.append(.init(label: "Laporan bersih", detail: dump ? "dump tool terdeteksi" : "tanpa dump", passed: !dump))
+        for c in criteria {
+            let key = c.lowercased().split(separator: " ").filter { $0.count > 3 }.first.map(String.init) ?? c.lowercased()
+            let ok = joined.lowercased().contains(key) || answer.lowercased().contains(key)
+            ev.append(.init(label: "Kriteria: \(c)", detail: ok ? "bukti ditemukan" : "bukti tidak ditemukan", passed: ok))
+        }
+        let paused = joined.contains("AUTH_WALL") || joined.contains("Ambil Alih")
+        let verdict: WorkVerdict = paused ? .paused : (ev.allSatisfy(\.passed) ? .succeeded : .failed)
+        return WorkContract(goal: goal, criteria: criteria, evidence: ev, verdict: verdict)
+    }
+}
+
+struct WorkContractCard: View {
+    var contract: WorkContract
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: contract.verdict == .succeeded ? "checkmark.seal.fill" : contract.verdict == .paused ? "pause.circle.fill" : "xmark.seal.fill")
+                Text("Kontrak Kerja · \(contract.verdict.rawValue)").font(.headline)
+                Spacer()
+            }
+            Text(contract.goal).font(.subheadline).lineLimit(2)
+            ForEach(contract.evidence) { e in
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: e.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(e.passed ? .green : .red)
+                    VStack(alignment: .leading) {
+                        Text(e.label).font(.caption.bold())
+                        Text(e.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+// MARK: Benchmark core6
+struct BenchmarkCase: Identifiable, Codable {
+    var id: String; var name: String; var prompt: String; var expect: String
+    static let core6: [BenchmarkCase] = [
+        .init(id: "calc", name: "Hitung", prompt: "Hitung 123x456 pakai tool", expect: "56088"),
+        .init(id: "file", name: "File", prompt: "Tulis tes.txt halo bays lalu baca", expect: "halo bays"),
+        .init(id: "plugin", name: "Plugin", prompt: "Buat plugin pembalik lalu jalankan pada bays", expect: "syab"),
+        .init(id: "browser", name: "Browser", prompt: "Buka Hacker News, 3 topik teratas", expect: "Hacker News"),
+        .init(id: "discuss", name: "Diskusi", prompt: "Diskusi Gemini 2 putaran", expect: "2 kiriman nyata"),
+        .init(id: "memory", name: "Memori", prompt: "Simpan lalu baca warna favorit biru", expect: "biru"),
+    ]
+}
+struct BenchmarkScore: Codable { var caseID: String; var passed: Bool; var ms: Int; var at = Date() }
+enum BenchmarkStore {
+    private static var url: URL { PersistenceStore.root.appendingPathComponent("benchmark_core6.json") }
+    static func load() -> [BenchmarkScore] {
+        guard let d = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([BenchmarkScore].self, from: d)) ?? []
+    }
+    static func record(_ s: BenchmarkScore) {
+        var all = load().filter { $0.caseID != s.caseID }; all.append(s)
+        if let d = try? JSONEncoder().encode(all) { try? d.write(to: url, options: .atomic) }
+    }
+    static var summary: String {
+        let s = load(); return "core6 \(s.filter(\.passed).count)/6 lulus"
+    }
+}
+struct BenchmarkScoreboardView: View {
+    var body: some View {
+        List(BenchmarkCase.core6) { c in
+            let score = BenchmarkStore.load().first { $0.caseID == c.id }
+            HStack {
+                VStack(alignment: .leading) { Text(c.name).bold(); Text(c.prompt).font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Text(score == nil ? "belum" : score!.passed ? "PASS \(score!.ms)ms" : "FAIL")
+                    .foregroundStyle(score?.passed == true ? .green : .secondary)
+            }
+        }.navigationTitle("Benchmark core6")
+    }
+}
+
+// MARK: TaskGraph DAG maks 6 node, depth 1, paralel 2 stateless, browser serial
+struct TaskNode: Identifiable, Codable {
+    var id: String; var title: String; var profile: String; var task: String
+    var dependsOn: [String] = []; var browser: Bool = false
+}
+enum TaskGraphEngine {
+    static func validate(_ nodes: [TaskNode]) -> String? {
+        if nodes.count > 6 { return "Maks 6 node" }
+        let ids = Set(nodes.map(\.id))
+        for n in nodes {
+            if !Set(n.dependsOn).isSubset(of: ids) { return "Dependensi tidak dikenal: \(n.id)" }
+            if n.dependsOn.contains(n.id) { return "Siklus: \(n.id)" }
+            // depth 1: dependensi tidak boleh punya dependensi lagi
+            for d in n.dependsOn where !(nodes.first { $0.id == d }?.dependsOn.isEmpty ?? true) {
+                return "Depth >1 pada \(n.id)"
+            }
+        }
+        return nil
+    }
+    /// Gelombang eksekusi: node siap, maks 2 paralel stateless, browser selalu serial sendirian.
+    static func waves(_ nodes: [TaskNode]) -> [[TaskNode]] {
+        var done = Set<String>(); var remaining = nodes; var out: [[TaskNode]] = []
+        while !remaining.isEmpty {
+            let ready = remaining.filter { Set($0.dependsOn).isSubset(of: done) }
+            if ready.isEmpty { break }
+            var wave: [TaskNode] = []
+            if let b = ready.first(where: \.browser) { wave = [b] }
+            else { wave = Array(ready.prefix(2)) }
+            out.append(wave); done.formUnion(wave.map(\.id))
+            remaining.removeAll { wave.map(\.id).contains($0.id) }
+        }
+        return out
+    }
+}
+
+// MARK: ToolRouter pruning + duplicate failed block
+enum ToolRouterService {
+    static func prune(_ specs: [ToolSpec], focus: String, cap: Int = 18) -> [ToolSpec] {
+        guard specs.count > cap else { return specs }
+        let f = focus.lowercased()
+        let scored = specs.map { s -> (ToolSpec, Int) in
+            var score = 0
+            if f.contains(s.name) { score += 10 }
+            for w in s.name.split(separator: "_") where f.contains(w) { score += 3 }
+            if ["agent_plan", "app_control", "subagent_run", "task_graph"].contains(s.name) { score += 5 }
+            return (s, score)
+        }.sorted { $0.1 > $1.1 }
+        return Array(scored.prefix(cap).map(\.0))
+    }
+}
+final class FailedCallBlocker {
+    private var failed = Set<String>()
+    func key(_ name: String, _ args: String) -> String { name + "|" + args }
+    func shouldBlock(_ name: String, _ args: String) -> Bool { failed.contains(key(name, args)) }
+    func recordFailure(_ name: String, _ args: String) { failed.insert(key(name, args)) }
+    func reset() { failed.removeAll() }
+}

@@ -17,22 +17,22 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
         SpecialistProfile(
             id: "coder", name: "Coder", emoji: "💻",
             soul: "Kamu subagent CODER bays.Ai. Tulis kode lengkap siap jalan, uji dengan js_eval/shell_exec/file, laporkan bukti hasil uji. Jangan mengarang output.",
-            allowedTools: ["file_list", "file_read", "file_write", "shell_exec", "js_eval", "calculator", "app_control"],
+            allowedTools: ["file_read", "file_write", "shell_exec", "js_eval", "calculator"],
             maxSteps: 6),
         SpecialistProfile(
             id: "researcher", name: "Riset", emoji: "🔎",
             soul: "Kamu subagent RISET bays.Ai. Cari sumber nyata via web_search/web_fetch/browser, bedakan fakta/inferensi/dugaan, sebut URL sumber.",
-            allowedTools: ["web_search", "web_fetch", "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find", "get_datetime"],
+            allowedTools: ["web_search", "web_fetch", "browser_navigate", "browser_read_dom", "get_datetime"],
             maxSteps: 6),
         SpecialistProfile(
             id: "browser", name: "Browser", emoji: "🌐",
             soul: "Kamu subagent BROWSER bays.Ai. Operasikan browser sampai tugas selesai: buka, ketik, kirim, tunggu, baca balasan. Jangan berhenti di halaman terbuka dan jangan menyuruh user mengetik. Login/OTP/CAPTCHA = minta Ambil Alih.",
-            allowedTools: ["browser_navigate", "browser_read_dom", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_find", "browser_scroll", "browser_tabs", "browser_chat_turn"],
+            allowedTools: ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_chat_turn"],
             maxSteps: 8),
         SpecialistProfile(
             id: "data", name: "Data", emoji: "📊",
             soul: "Kamu subagent DATA bays.Ai. Hitung dengan calculator/js_eval, jangan hitung mental. Tampilkan tabel, metode, dan angka persis.",
-            allowedTools: ["calculator", "js_eval", "file_list", "file_read", "file_write", "shell_exec"],
+            allowedTools: ["calculator", "js_eval", "file_read", "file_write"],
             maxSteps: 5),
         SpecialistProfile(
             id: "security", name: "Keamanan", emoji: "🛡️",

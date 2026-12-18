@@ -199,6 +199,9 @@ struct ChatThreadView: View {
                                     .buttonStyle(.plain)
                                 }
 
+                                if let contract = store.lastWorkContract, !store.isGenerating {
+                                    WorkContractCard(contract: contract)
+                                }
                                 ForEach(visibleTurns) { turn in
                                     switch turn {
                                     case .user(let message):

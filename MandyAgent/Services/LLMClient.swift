@@ -293,7 +293,7 @@ enum PayloadBuilder {
             let allowedUnion = Set(restrictingSkills.flatMap(\.allowedTools))
             filtered = filtered.filter { allowedUnion.contains($0.name) }
         }
-        return filtered
+        return ToolRouterService.prune(filtered, focus: focusText)
     }
 
 

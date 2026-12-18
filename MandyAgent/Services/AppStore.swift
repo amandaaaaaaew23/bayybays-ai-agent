@@ -91,6 +91,8 @@ final class AppStore {
     var activityLogs: [String] = []
     var activityItems: [AgentActivityItem] = []
     var errorBanner: String?
+    var lastWorkContract: WorkContract?
+    private let failedCallBlocker = FailedCallBlocker()
     /// Error model asli terakhir (termasuk respons kosong sesudah retry/fallback),
     /// agar Remote Test dan UI tidak melaporkan kegagalan tanpa sebab.
     var lastModelErrorDescription: String?
@@ -1661,6 +1663,7 @@ final class AppStore {
                     assistant.content = AgentVerifierGate.redactElementRefs(assistant.content)
                     updateStreamingMessage(assistant, in: targetChatID)
                 }
+                lastWorkContract = DeterministicVerifier.verify(goal: lastUserText, criteria: [], toolTrace: checkpointTrace, toolOutputs: [], finalAnswer: assistant.content)
                 AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -1987,7 +1990,31 @@ final class AppStore {
         if clean.isEmpty {
             return ("Subagent \(profile.name) selesai tanpa laporan teks. Trace tool: \(trace.joined(separator: " → "))", trace.isEmpty)
         }
-        return ("[Subagent \(profile.emoji) \(profile.name) | tools: \(trace.isEmpty ? "-" : trace.joined(separator: " → "))]\n\(clean)", false)
+        return ("{\"profile\":\"\(profile.id)\",\"status\":\"done\",\"tools\":\(trace.count),\"evidence\":\"tool trace\"}\n[Subagent \(profile.emoji) \(profile.name) | tools: \(trace.isEmpty ? "-" : trace.joined(separator: " → "))]\n\(clean)", false)
+    }
+
+    func runTaskGraph(args: [String: Any]) async -> (String, Bool) {
+        let raw = args["nodes"] as? [[String: Any]] ?? []
+        let nodes = raw.map { TaskNode(id: $0["id"] as? String ?? UUID().uuidString,
+            title: $0["title"] as? String ?? "", profile: $0["profile"] as? String ?? "researcher",
+            task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
+            browser: $0["browser"] as? Bool ?? false) }
+        if let err = TaskGraphEngine.validate(nodes) { return ("TASK_GRAPH_INVALID: \(err)", true) }
+        var report: [String] = []
+        for wave in TaskGraphEngine.waves(nodes) {
+            // stateless maks 2 paralel; browser wave selalu 1 (serial)
+            await withTaskGroup(of: String.self) { group in
+                for node in wave {
+                    group.addTask { [weak self] in
+                        guard let self else { return "\(node.id): unavailable" }
+                        let (out, err) = await self.runSpecialistSubagent(args: ["profile": node.profile, "task": node.task])
+                        return "\(node.id) \(err ? "FAILED" : "DONE"): \(String(out.prefix(800)))"
+                    }
+                }
+                for await r in group { report.append(r) }
+            }
+        }
+        return (report.joined(separator: "\n---\n"), report.contains { $0.contains("FAILED") })
     }
 
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
@@ -1996,6 +2023,13 @@ final class AppStore {
                 return ("Argumen \(name) bukan JSON valid.", true)
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
+        }
+        if failedCallBlocker.shouldBlock(name, argumentsJSON) {
+            return ("DUPLICATE_FAILED_BLOCKED: panggilan identik sudah gagal; ubah strategi/argumen.", true)
+        }
+        if name == "task_graph" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else { return ("Argumen task_graph bukan JSON valid.", true) }
+            return await runTaskGraph(args: args)
         }
         if name == "subagent_run" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
@@ -2049,7 +2083,9 @@ final class AppStore {
                 return self.handleJobTool(name: toolName, args: args)
             }
         )
-        return await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)
+        let result = await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)
+        if result.1 { failedCallBlocker.recordFailure(name, argumentsJSON) }
+        return result
     }
 
     // MARK: - Headless Ask (untuk Terminal `agent ask` & Automation)
