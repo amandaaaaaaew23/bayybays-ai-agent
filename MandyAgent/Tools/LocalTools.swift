@@ -544,8 +544,20 @@ enum LocalTools {
     // MARK: - Web & jaringan
 
     static func isPrivateHost(_ rawHost: String) -> Bool {
-        let h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
-        if h.isEmpty || h == "localhost" || h.hasSuffix(".local") || h.hasSuffix(".internal") || h == "0.0.0.0" {
+        var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        while h.hasSuffix(".") { h.removeLast() } // localhost. / 127.0.0.1. trailing-dot
+        if h.isEmpty || h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || h.hasSuffix(".internal") || h == "0.0.0.0" {
+            return true
+        }
+        // Bentuk IP tersamar: integer desimal (2130706433), hex (0x7f000001 / 0x7f.1),
+        // oktal leading-zero (0177.0.0.1) — semua ditolak sebagai host privat.
+        if h.allSatisfy({ $0.isNumber }) || h.hasPrefix("0x") {
+            return true
+        }
+        if h.split(separator: ".").contains(where: { $0.hasPrefix("0x") || ($0.count > 1 && $0.hasPrefix("0") && $0.allSatisfy { $0.isNumber }) }) {
+            return true
+        }
+        if false {
             return true
         }
         // IPv6 loopback, unspecified, link-local (fe80::/10), unique local (fc00::/7), IPv4-mapped
@@ -571,6 +583,7 @@ enum LocalTools {
         if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
         if parts[0] == 169 && parts[1] == 254 { return true }
         if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
+        if (224...239).contains(parts[0]) { return true } // multicast
         return false
     }
 

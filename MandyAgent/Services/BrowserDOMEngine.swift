@@ -1280,7 +1280,7 @@ enum BrowserDOMEngine {
             '  ok: ' + valueVerified,
             '  verify:',
             '    input_value_verified: ' + valueVerified,
-            '    submitted: ' + (spec.submit === true) + '\n    submitted_verified: ' + submittedVerified + '\n    submit_attempts: ' + submitAttempts + '\n    submit_guard: idempotent (retry hanya tanpa bubble/stream)',
+            '    submitted: ' + submittedVerified + '\n    submitted_verified: ' + submittedVerified + '\n    submit_attempts: ' + submitAttempts + '\n    submit_guard: idempotent (retry hanya tanpa bubble/stream)',
             '    url_changed: ' + urlChanged,
             '    dom_changed: ' + (urlChanged || snap.domChanged),
             '    settle_ms: ' + settleMs,
@@ -1609,7 +1609,8 @@ enum BrowserDOMEngine {
           actSelect: actSelect,
           actFillForm: actFillForm,
           actFind: actFind,
-          actScroll: actScroll
+          actScroll: actScroll,
+          detectBlockers: detectBlockers
         };
       })();
     }
@@ -1709,6 +1710,24 @@ extension BrowserSessionStore {
     func executeRefBrowserAction(name: String, args: [String: Any]) async -> (String, Bool) {
         let tab = resolveTargetTab(args["tab_id"] as? String)
         _ = tab.webView
+
+        // Ronde8 B3: gate blocker universal untuk tool langsung yang
+        // memutasi halaman — auth/CAPTCHA wall menolak click/type/fill_form,
+        // bukan hanya makro chat_turn.
+        if ["browser_click", "browser_type", "browser_fill_form"].contains(name) {
+            let gateJS = "\(BrowserDOMEngine.bootstrapLibraryJS)\nreturn JSON.stringify({blocker: window.__baysDOM.detectBlockers()});"
+            let gateRaw = await tab.callAgentDOMAsyncJS(body: gateJS, timeoutSeconds: 6)
+            let gateBlocker = (BrowserDOMEngine.parseEnvelopeJSON(gateRaw)["blocker"] as? String) ?? "none"
+            if gateBlocker != "none" {
+                requestTakeoverForBlocker(reason: gateBlocker == "CAPTCHA_OR_BOT_WALL"
+                    ? "Butuh Anda: Verifikasi CAPTCHA / Bot Wall" : "Butuh Anda: Login / Password")
+                recordAgentLog(tool: name, summary: "Ditolak gate blocker \(gateBlocker) sebelum mutasi DOM", succeeded: false)
+                return ("ACTION_RESULT:\n  tool: \(name)\n  ok: false\n  submitted: false\n  error_code: BLOCKED_AUTH_OR_CAPTCHA\n  blocker: \(gateBlocker)\n  retry_policy: takeover_only", true)
+            }
+            if controlMode == .userTakeover {
+                return ("AGENT_CONTROL_REVOKED: user mengambil alih saat gate blocker berjalan; aksi dibatalkan. submitted: false", true)
+            }
+        }
 
         switch name {
         case "browser_navigate":
@@ -1944,10 +1963,12 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actClick(spec));
             """
-            var raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            // Ronde8 B2: timeout bisa terjadi SETELAH klik terkirim; retry
+            // fallback el.click() dilarang (klik Send/Hapus/Beli dobel).
             if raw.contains("JS_TIMEOUT") {
-                specDict["fallback"] = true
-                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+                recordAgentLog(tool: name, summary: "Klik timeout: hasil tidak diketahui, tanpa klik ulang", succeeded: false)
+                return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: false\n  submitted: unknown_timeout\n  error_code: SUBMIT_OUTCOME_AMBIGUOUS\n  submit_guard: idempotent_no_reclick\n  hint: \"Verifikasi via browser_snapshot/browser_read_dom. JANGAN klik ulang target yang sama sebelum terbukti belum terjadi.\"", true)
             }
             // Bila klik memicu navigasi halaman penuh WebKit, tunggu halaman baru siap lalu ambil snapshot segar
             if tab.isLoading {
@@ -2065,8 +2086,9 @@ extension BrowserSessionStore {
             if !liteOK {
                 // Pendekatan 2: jalur ref/snapshot penuh.
                 raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
-                if raw.contains("JS_TIMEOUT") {
-                    // Pendekatan 3: fallback tanpa snapshot mahal.
+                if raw.contains("JS_TIMEOUT") && !shouldSubmit {
+                    // Pendekatan 3 hanya tanpa submit: fallback actType yang
+                    // submit ulang sesudah timeout = pesan dobel (ronde8 B2).
                     specDict["fallback"] = true
                     raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
                 }
@@ -2228,10 +2250,7 @@ extension BrowserSessionStore {
             let inputVisible = probe["inputVisible"] as? Bool ?? false
             decisions.append("observasi: url=\(tab.urlString) input_chat_terlihat=\(inputVisible) blocker=\(blockerNow) sinyal=[\(probe["signals"] as? String ?? "")] user_bubbles=\(baselineUserCount)")
 
-            if blockerNow != "none" && inputVisible {
-                decisions.append("keputusan: LANJUT meski sinyal blocker; alasan: kotak chat usable terlihat, blocker kemungkinan panel/form samping bukan penghalang tugas; bukti: inputVisible=true sinyal multi-sinyal tidak menutup composer")
-                blockerNow = "none"
-            } else if blockerNow == "AUTH_WALL" {
+            if blockerNow == "AUTH_WALL" {
                 // AUTH_WALL eksplisit: bypass kewajiban 2 strategi, langsung Ambil Alih.
                 decisions.append("keputusan: AUTH_WALL eksplisit terverifikasi; bypass 2 strategi alternatif, langsung Ambil Alih; alasan: target login eksplisit tidak boleh diutak-atik agent")
                 requestTakeoverForBlocker(reason: "Butuh Anda: Login / Password")
@@ -2260,7 +2279,7 @@ extension BrowserSessionStore {
                 blockerNow = probe["blocker"] as? String ?? "none"
                 let inputNow = probe["inputVisible"] as? Bool ?? false
                 decisions.append("observasi ulang: blocker=\(blockerNow) input_chat_terlihat=\(inputNow) sinyal=[\(probe["signals"] as? String ?? "")]")
-                if blockerNow != "none" && !inputNow {
+                if blockerNow != "none" {
                     requestTakeoverForBlocker(reason: blockerNow == "AUTH_REQUIRED"
                         ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
                     let report = """
@@ -2280,7 +2299,7 @@ extension BrowserSessionStore {
                     recordAgentLog(tool: name, summary: "Chat turn terhalang \(blockerNow) terverifikasi", succeeded: false)
                     return (report, true)
                 }
-                decisions.append("keputusan: LANJUT; alasan: rute alternatif membuka jalan (blocker hilang atau composer terlihat)")
+                decisions.append("keputusan: LANJUT; alasan: rute alternatif membuka jalan (blocker hilang sesudah observasi ulang); inputVisible=\(inputNow) tidak membatalkan blocker multi-sinyal")
             }
 
             // 2) EKSEKUSI ketik+submit idempoten (guard anti pesan ganda di browser_type).
@@ -2289,7 +2308,18 @@ extension BrowserSessionStore {
             var (typeOut, typeErr) = await executeRefBrowserAction(name: "browser_type", args: typeArgs)
             var submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
             let submitUnknown = typeOut.contains("unknown_timeout")
-            if !submittedVerified && !submitUnknown && (typeErr || !submittedVerified) {
+            // Ronde8 B2: retry by-ref hanya bila probe ulang membuktikan
+            // bubble user belum bertambah (belum terkirim).
+            var retryProbeUserCount = baselineUserCount
+            if !submittedVerified && !submitUnknown {
+                let retryProbe = await chatProbe()
+                retryProbeUserCount = (retryProbe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                if retryProbeUserCount > baselineUserCount {
+                    submittedVerified = true
+                    decisions.append("probe sebelum retry: user_bubbles \(baselineUserCount)->\(retryProbeUserCount); pesan terbukti terkirim, retry dibatalkan")
+                }
+            }
+            if !submittedVerified && !submitUnknown && retryProbeUserCount == baselineUserCount && (typeErr || !submittedVerified) {
                 // Hipotesis: target input lite gagal -> strategi ref snapshot.
                 decisions.append("hipotesis: jalur input langsung gagal (err=\(typeErr)); strategi berubah: cari ref kotak teks via snapshot lalu ketik by-ref; bukti: \(String(typeOut.prefix(160)))")
                 let (findOut, _) = await executeRefBrowserAction(name: "browser_find", args: ["query": "Minta Gemini"])

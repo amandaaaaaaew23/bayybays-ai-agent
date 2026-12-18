@@ -666,8 +666,32 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 }
                 return
             }
+            // Ronde8 B1: kebijakan navigasi di SEMUA jalur (redirect/link/
+            // window.open/form), bukan hanya pintu masuk tool agent.
+            let scheme = (url.scheme ?? "").lowercased()
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if isMainFrame && !["http", "https", "about", "blob"].contains(scheme) {
+                decisionHandler(.cancel, preferences)
+                return
+            }
+            if (scheme == "http" || scheme == "https"),
+               let host = url.host,
+               owner?.blockPrivateHosts == true,
+               owner?.controlMode != .userTakeover,
+               LocalTools.isPrivateHost(host) {
+                owner?.recordAgentLog(tool: "ssrf_blocked",
+                    summary: "Navigasi ke host lokal/privat \(host) dibatalkan (SSRF guard ronde8)",
+                    succeeded: false)
+                decisionHandler(.cancel, preferences)
+                return
+            }
             if navigationAction.shouldPerformDownload {
-                decisionHandler(.download, preferences)
+                // Ronde8 B5: agent tidak boleh memicu unduhan otomatis.
+                if owner?.controlMode == .agentWorking {
+                    decisionHandler(.cancel, preferences)
+                } else {
+                    decisionHandler(.download, preferences)
+                }
                 return
             }
         }
@@ -677,6 +701,14 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // Ronde8 B5: respons attachment saat agent bekerja tidak jadi unduhan.
+        let dispHeader = (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        if owner?.controlMode == .agentWorking
+            && (!navigationResponse.canShowMIMEType || dispHeader.contains("attachment")) {
+            decisionHandler(.cancel)
+            return
+        }
         if !navigationResponse.canShowMIMEType {
             decisionHandler(.download)
             return
@@ -706,6 +738,19 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // Ronde8 B1: cek ulang pasca-commit (bfcache/SPA) — host privat yang
+        // lolos jalur lain dihentikan dan dikosongkan sebelum agent membaca DOM.
+        if let u = webView.url, let host = u.host,
+           owner?.blockPrivateHosts == true,
+           owner?.controlMode != .userTakeover,
+           LocalTools.isPrivateHost(host) {
+            webView.stopLoading()
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+            owner?.recordAgentLog(tool: "ssrf_blocked",
+                summary: "didCommit host lokal/privat \(host) dikosongkan ke about:blank",
+                succeeded: false)
+            return
+        }
         syncNavState(loading: true)
         if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
     }
@@ -802,11 +847,14 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                  runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (Bool) -> Void) {
-        // Jangan bekukan WebView saat agent berjalan; setujui dialog ringan secara deterministik
-        if owner?.controlMode != .agentWorking {
-            owner?.jsAlertMessage = message
-        }
-        completionHandler(true)
+        // Ronde8 B3: confirm() TIDAK pernah disetujui otomatis — halaman
+        // tidak boleh memperoleh persetujuan destruktif tanpa manusia.
+        // Pesan ditampilkan ke user; jawaban selalu Batal (false).
+        owner?.jsAlertMessage = "Dialog konfirmasi halaman ditolak otomatis demi keamanan: \(message)"
+        owner?.recordAgentLog(tool: "js_confirm_denied",
+            summary: "confirm() ditolak otomatis: \(String(message.prefix(120)))",
+            succeeded: false)
+        completionHandler(false)
     }
 
     func webView(_ webView: WKWebView,
@@ -866,6 +914,11 @@ final class BrowserSessionStore {
 
     // AI Browser Operator + Ambil Alih (Muse-style) + Ref Telemetry
     var controlMode: BrowserControlMode = .userIdle
+    /// Ronde8 B4: epoch kendali; naik tiap Ambil Alih agar tool yang antre/
+    /// berjalan sebelum takeover tidak men-submit sesudah user mengambil alih.
+    private(set) var takeoverEpoch: Int = 0
+    private var agentToolRunning = false
+    private var agentToolWaiters: [CheckedContinuation<Void, Never>] = []
     var currentAgentActionLabel: String = ""
     var agentActionLogs: [BrowserAgentActionLog] = []
     var blockerNotice: String? = nil
@@ -965,6 +1018,14 @@ final class BrowserSessionStore {
 
     @discardableResult
     func openNewTab(urlString: String? = nil, isPrivate: Bool = false, makeActive: Bool = true) -> BrowserTabController {
+        // Ronde8 B5: cap tab keras; window.open beruntun tidak menumbuhkan
+        // tab/snapshot tanpa batas. Evict tab non-aktif tertua.
+        let maxOpenTabs = 12
+        while tabs.count >= maxOpenTabs,
+              let victim = tabs.first(where: { $0.id != activeTabID }) {
+            victim.suspendToSaveMemory()
+            tabs.removeAll { $0.id == victim.id }
+        }
         let target = (urlString ?? homepage).trimmingCharacters(in: .whitespacesAndNewlines)
         let resolved = target.isEmpty ? homepage : target
         let hostPrefDesktop = URL(string: resolved)?.host.map { isDesktopPreferred(host: $0) } ?? false
@@ -2141,6 +2202,7 @@ final class BrowserSessionStore {
     }
 
     func takeOverByUser() {
+        takeoverEpoch += 1
         capturePausedPlan(reason: blockerNotice ?? "User mengambil alih browser")
         endLongBrowserTaskIdleGuard()
         let wasAgent = (controlMode == .agentWorking)
@@ -2172,6 +2234,7 @@ final class BrowserSessionStore {
     }
 
     func requestTakeoverForBlocker(reason: String) {
+        takeoverEpoch += 1
         capturePausedPlan(reason: reason)
         endLongBrowserTaskIdleGuard()
         blockerNotice = reason.isEmpty ? "Butuh Anda: Login / Verifikasi di Browser" : reason
@@ -2227,7 +2290,31 @@ final class BrowserSessionStore {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    /// Ronde8 B4: antre serial FIFO tool browser agent (satu per satu,
+    /// sesuai model emulator wave maks 1) + cek epoch sesudah antre.
     func executeAgentBrowserTool(name: String, args: [String: Any]) async -> (String, Bool) {
+        let epochAtEntry = takeoverEpoch
+        if agentToolRunning {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                agentToolWaiters.append(cont)
+            }
+        } else {
+            agentToolRunning = true
+        }
+        defer {
+            if agentToolWaiters.isEmpty {
+                agentToolRunning = false
+            } else {
+                agentToolWaiters.removeFirst().resume()
+            }
+        }
+        if takeoverEpoch != epochAtEntry || controlMode == .userTakeover {
+            return ("AGENT_CONTROL_REVOKED: kendali diambil alih user saat tool antre; aksi dibatalkan sebelum menyentuh halaman. submitted: false", true)
+        }
+        return await executeAgentBrowserToolSerial(name: name, args: args)
+    }
+
+    private func executeAgentBrowserToolSerial(name: String, args: [String: Any]) async -> (String, Bool) {
         // Sanity-check: idle timer WAJIB dipulihkan di semua jalur keluar fungsi ini.
         var idleGuardStarted = false
         defer {
