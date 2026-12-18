@@ -2228,7 +2228,7 @@ final class BrowserSessionStore {
                 refreshAllLiveTabScripts()
             }
         }
-        if ["browser_wait", "browser_type", "browser_navigate", "browser_click"].contains(name) {
+        if ["browser_wait", "browser_type", "browser_navigate", "browser_click", "browser_chat_turn"].contains(name) {
             beginLongBrowserTaskIdleGuard()
             idleGuardStarted = true
         }
@@ -2236,7 +2236,7 @@ final class BrowserSessionStore {
         switch name {
         case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
              "browser_click", "browser_type", "browser_select",
-             "browser_fill_form", "browser_scroll":
+             "browser_fill_form", "browser_scroll", "browser_chat_turn":
             return await executeRefBrowserAction(name: name, args: args)
 
         case "browser_screenshot":

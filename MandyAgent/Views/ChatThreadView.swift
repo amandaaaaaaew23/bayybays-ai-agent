@@ -1769,6 +1769,7 @@ struct BrowserChatCardView: View {
         case "browser_type": return "Mengetik input…"
         case "browser_scroll": return "Menggulir halaman…"
         case "browser_screenshot": return "Mengambil tangkapan layar…"
+        case "browser_chat_turn": return "Diskusi satu putaran…"
         case "browser_tabs": return "Mengelola tab…"
         default: return "Mengoperasikan browser…"
         }

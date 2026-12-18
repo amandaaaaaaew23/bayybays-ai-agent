@@ -262,7 +262,7 @@ enum PayloadBuilder {
         if !focus.isEmpty {
             let domainTools: [(keywords: [String], tools: [String])] = [
                 (["browser", "buka situs", "website", "gemini", "hacker news", "wikipedia", "klik", "login", "halaman web"],
-                 ["browser_open","browser_navigate","browser_snapshot","browser_read_dom","browser_click","browser_type","browser_select","browser_fill_form","browser_scroll","browser_find","browser_wait","browser_screenshot","browser_tabs"]),
+                 ["browser_open","browser_navigate","browser_snapshot","browser_read_dom","browser_click","browser_type","browser_select","browser_fill_form","browser_scroll","browser_find","browser_wait","browser_screenshot","browser_tabs","browser_chat_turn"]),
                 (["file", "terminal", "shell", "javascript", "js_eval", "plugin", "tool baru", "install tool", "workspace", "kode", "script"],
                  ["file_list","file_read","file_write","shell_exec","js_eval"]),
                 (["memori", "ingat", "memory"], ["memory"]),

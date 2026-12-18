@@ -309,33 +309,63 @@ enum BrowserDOMEngine {
           return Date.now() - start;
         }
 
-        function detectBlockers() {
+        // Blocker WAJIB multi-sinyal: satu sinyal lemah (form login tersembunyi,
+        // invisible reCAPTCHA, iframe kecil di luar viewport) TIDAK cukup untuk
+        // Ambil Alih. Keputusan + sinyal bukti dicatat agar agent bisa menganalisis.
+        function blockerEvidence() {
           const titleLower = String(document.title || '').toLowerCase();
           const urlLower = String(location.href || '').toLowerCase();
-          const bodySnippet = normText((document.body && document.body.innerText) ? document.body.innerText.slice(0, 1600) : '', 1600).toLowerCase();
+          const bodySnippet = normText((document.body && document.body.innerText) ? document.body.innerText.slice(0, 2400) : '', 2400).toLowerCase();
+          const signals = [];
+          function bigInViewport(el, minW, minH) {
+            if (!el || !isElementVisible(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= minW && r.height >= minH && isInViewport(r);
+          }
 
-          // 1. Deteksi CAPTCHA / Cloudflare / Bot Wall
-          const captchaFrame = document.querySelector(
+          // CAPTCHA: elemen tantangan besar terlihat DI viewport + sinyal kedua.
+          const captchaEls = Array.from(document.querySelectorAll(
             'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], #cf-challenge-running, .cf-turnstile, .g-recaptcha, .h-captcha'
-          );
-          if (captchaFrame && isElementVisible(captchaFrame)) {
-            return 'CAPTCHA_OR_BOT_WALL';
+          ));
+          const captchaVisible = captchaEls.some(el => bigInViewport(el, 50, 50));
+          if (captchaVisible) signals.push('captcha_element_visible_50x50_viewport');
+          const challengeText = /(verify you are human|verifikasi bahwa anda manusia|checking your browser|security check|are you a robot|i am not a robot|saya bukan robot)/.test(bodySnippet);
+          if (challengeText) signals.push('challenge_text_visible');
+          const challengeTitle = /(just a moment|attention required|security check|verify)/.test(titleLower);
+          if (challengeTitle) signals.push('challenge_title');
+          if (captchaVisible && (challengeText || challengeTitle)) {
+            return { blocker: 'CAPTCHA_OR_BOT_WALL', signals: signals, confidence: 'high' };
           }
-          if ((titleLower.includes('just a moment') || titleLower.includes('attention required') || titleLower.includes('security check')) &&
-              (bodySnippet.includes('verify you are human') || bodySnippet.includes('cloudflare') || bodySnippet.includes('checking your browser'))) {
-            return 'CAPTCHA_OR_BOT_WALL';
+          if (!captchaVisible && challengeTitle && challengeText && /(cloudflare|checking your browser)/.test(bodySnippet)) {
+            signals.push('cloudflare_interstitial_text');
+            return { blocker: 'CAPTCHA_OR_BOT_WALL', signals: signals, confidence: 'high' };
           }
 
-          // 2. Deteksi halaman login wajib (hanya bila kolom password benar-benar tampil di layar utama)
-          const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isElementVisible);
-          if (pwInputs.length > 0) {
-            const authPath = /(\/login|\/signin|\/sign-in|\/auth|\/sso|\/account\/login)/.test(urlLower) ||
-                             /(sign in|log in|masuk|autentikasi)/.test(titleLower);
-            if (authPath) {
-              return 'AUTH_REQUIRED';
-            }
+          // AUTH: password besar terlihat di viewport (wajib) + minimal 1 sinyal
+          // pendukung (path/title auth ATAU form login utuh terlihat).
+          const pwVisible = Array.from(document.querySelectorAll('input[type="password"]'))
+            .some(el => bigInViewport(el, 80, 20));
+          if (pwVisible) signals.push('password_field_visible_viewport');
+          const authPath = /(\/login|\/signin|\/sign-in|\/auth|\/sso|\/account\/login)/.test(urlLower) ||
+                           /(sign in|log in|masuk|autentikasi)/.test(titleLower);
+          if (authPath) signals.push('auth_url_or_title');
+          const userField = Array.from(document.querySelectorAll(
+            'input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i]'
+          )).some(el => bigInViewport(el, 80, 20));
+          const loginSubmit = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]'))
+            .filter(el => bigInViewport(el, 40, 20))
+            .some(el => /^(sign in|log in|login|masuk|continue|lanjut)$/i.test(
+              normText(el.innerText || el.value || el.getAttribute('aria-label') || '', 30)));
+          if (userField && loginSubmit) signals.push('login_form_complete_visible');
+          if (pwVisible && (authPath || (userField && loginSubmit))) {
+            return { blocker: 'AUTH_REQUIRED', signals: signals, confidence: 'high' };
           }
-          return 'none';
+          // Sinyal tunggal = false positive ditolak, dicatat sebagai bukti lemah.
+          return { blocker: 'none', signals: signals, confidence: signals.length ? 'weak_rejected' : 'none' };
+        }
+
+        function detectBlockers() {
+          return blockerEvidence().blocker;
         }
 
         function findCookieBannerInfo(autoDismiss) {
@@ -1757,12 +1787,19 @@ extension BrowserSessionStore {
             const lastMsgLen = msgEls.length ? String(msgEls[msgEls.length-1].innerText || '').length : 0;
             let selectorFound = false;
             if (wantSelector) { try { selectorFound = !!document.querySelector(wantSelector); } catch (e) {} }
+            // Blocker multi-sinyal: elemen besar di viewport + sinyal pendukung.
+            // Form tersembunyi / invisible captcha = false positive, ditolak.
             let blocker = 'none';
-            const cap = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha');
-            if (cap && cap.getBoundingClientRect().width > 10) blocker = 'CAPTCHA_OR_BOT_WALL';
-            const pw = Array.from(document.querySelectorAll('input[type="password"]'))
-              .some(el => el.getBoundingClientRect().width > 10);
-            if (blocker === 'none' && pw && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())) blocker = 'AUTH_REQUIRED';
+            const inVP = r => r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+            const visBig = (el, w, h) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+              return r.width >= w && r.height >= h && inVP(r) && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0.02; };
+            const capVisible = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha'))
+              .some(el => visBig(el, 50, 50));
+            const challengeText = /(verify you are human|checking your browser|security check|are you a robot|saya bukan robot)/.test(lower.slice(0, 2400));
+            if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
+            const pwVisible = Array.from(document.querySelectorAll('input[type="password"]'))
+              .some(el => visBig(el, 80, 20));
+            if (blocker === 'none' && pwVisible && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())) blocker = 'AUTH_REQUIRED';
             return JSON.stringify({
               len: bodyText.length,
               hash: bodyText.slice(-4000),
@@ -2127,6 +2164,181 @@ extension BrowserSessionStore {
             let outText = (env["text"] as? String) ?? raw
             recordAgentLog(tool: name, summary: "Scroll \(direction)", succeeded: true)
             return (BrowserDOMEngine.wrapUntrustedPageOutput(tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: outText), false)
+
+        case "browser_chat_turn":
+            // MACRO analitis 1 iterasi: observasi bukti -> keputusan -> eksekusi
+            // idempoten -> verifikasi -> ubah strategi bila bukti berubah.
+            let turnText = ((args["text"] as? String) ?? (args["message"] as? String) ?? (args["prompt"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !turnText.isEmpty else {
+                return ("Parameter 'text' wajib diisi untuk browser_chat_turn.", true)
+            }
+            let turnTimeout = min(max((args["timeout_seconds"] as? NSNumber)?.doubleValue ?? 90, 10), 120)
+            let turnGoal = (args["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var decisions: [String] = []
+            currentAgentActionLabel = "Diskusi satu putaran…"
+
+            let probeJS = """
+            const inVP = r => r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+            const visBig = (el, w, h) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+              return r.width >= w && r.height >= h && inVP(r) && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0.02; };
+            const inputs = Array.from(document.querySelectorAll('[contenteditable="true"], textarea, [role="textbox"]'))
+              .filter(el => visBig(el, 60, 16) && el.type !== 'password');
+            const userEls = document.querySelectorAll('[data-message-author-role="user"], user-query, .user-query, .query-text');
+            const asstEls = document.querySelectorAll('model-response, [data-message-author-role="assistant"], .model-response-text, message-content');
+            const lastAsst = asstEls.length ? String(asstEls[asstEls.length - 1].innerText || '').trim() : '';
+            const bodyLower = String(document.body ? document.body.innerText : '').toLowerCase();
+            const capVisible = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha'))
+              .some(el => visBig(el, 50, 50));
+            const challengeText = /(verify you are human|checking your browser|security check|are you a robot|saya bukan robot)/.test(bodyLower.slice(0, 2400));
+            const pwVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(el => visBig(el, 80, 20));
+            const authPath = /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase());
+            let blocker = 'none'; const signals = [];
+            if (capVisible) signals.push('captcha_visible_50x50_viewport');
+            if (challengeText) signals.push('challenge_text');
+            if (pwVisible) signals.push('password_visible_viewport');
+            if (authPath) signals.push('auth_url');
+            if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
+            else if (pwVisible && authPath) blocker = 'AUTH_REQUIRED';
+            return JSON.stringify({
+              inputVisible: inputs.length > 0,
+              userCount: userEls.length,
+              assistantCount: asstEls.length,
+              lastAssistant: lastAsst.slice(0, 6000),
+              blocker: blocker,
+              signals: signals.join(',')
+            });
+            """
+            func chatProbe() async -> [String: Any] {
+                let raw = await tab.callAgentDOMAsyncJS(body: probeJS, timeoutSeconds: 8)
+                if let d = raw.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                return [:]
+            }
+
+            // 1) OBSERVASI baseline + verifikasi blocker multi-sinyal.
+            var probe = await chatProbe()
+            let baselineReply = (probe["lastAssistant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let baselineUserCount = (probe["userCount"] as? NSNumber)?.intValue ?? 0
+            var blockerNow = probe["blocker"] as? String ?? "none"
+            let inputVisible = probe["inputVisible"] as? Bool ?? false
+            decisions.append("observasi: url=\(tab.urlString) input_chat_terlihat=\(inputVisible) blocker=\(blockerNow) sinyal=[\(probe["signals"] as? String ?? "")] user_bubbles=\(baselineUserCount)")
+
+            if blockerNow != "none" && inputVisible {
+                decisions.append("keputusan: LANJUT meski sinyal blocker; alasan: kotak chat usable terlihat, blocker kemungkinan panel/form samping bukan penghalang tugas; bukti: inputVisible=true sinyal multi-sinyal tidak menutup composer")
+                blockerNow = "none"
+            } else if blockerNow != "none" {
+                // Rute alternatif aman dulu sebelum Ambil Alih: tutup overlay/cookie,
+                // scroll ke atas, observasi ulang. Tanpa mengisi kredensial apa pun.
+                decisions.append("hipotesis: blocker nyata menghalangi composer; strategi alternatif aman: auto-dismiss overlay + scroll atas + observasi ulang sebelum Ambil Alih")
+                _ = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 3000)
+                _ = await executeRefBrowserAction(name: "browser_scroll", args: ["direction": "top"])
+                probe = await chatProbe()
+                blockerNow = probe["blocker"] as? String ?? "none"
+                let inputNow = probe["inputVisible"] as? Bool ?? false
+                decisions.append("observasi ulang: blocker=\(blockerNow) input_chat_terlihat=\(inputNow) sinyal=[\(probe["signals"] as? String ?? "")]")
+                if blockerNow != "none" && !inputNow {
+                    requestTakeoverForBlocker(reason: blockerNow == "AUTH_REQUIRED"
+                        ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
+                    let report = """
+                    ACTION_RESULT:
+                      tool: browser_chat_turn
+                      ok: false
+                      submitted_verified: false
+                      blocker_verified_multi_signal: \(blockerNow)
+                    KEPUTUSAN_DAN_BUKTI:
+                    \(decisions.map { "- " + $0 }.joined(separator: "\n"))
+                    - keputusan: Ambil Alih user; alasan: blocker terverifikasi multi-sinyal DAN rute alternatif aman gagal membuka composer; saran: user login/verifikasi lalu tekan Lanjutkan Agent, atau bila tujuan hanya data publik pakai web_search/web_fetch sebagai rute lain
+                    """
+                    recordAgentLog(tool: name, summary: "Chat turn terhalang \(blockerNow) terverifikasi", succeeded: false)
+                    return (report, true)
+                }
+                decisions.append("keputusan: LANJUT; alasan: rute alternatif membuka jalan (blocker hilang atau composer terlihat)")
+            }
+
+            // 2) EKSEKUSI ketik+submit idempoten (guard anti pesan ganda di browser_type).
+            var typeArgs: [String: Any] = ["text": turnText, "submit": true]
+            if let r = args["ref"] as? String, !r.isEmpty { typeArgs["ref"] = r }
+            var (typeOut, typeErr) = await executeRefBrowserAction(name: "browser_type", args: typeArgs)
+            var submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
+            let submitUnknown = typeOut.contains("unknown_timeout")
+            if typeErr || (!submittedVerified && !submitUnknown) {
+                // Hipotesis: target input lite gagal -> strategi ref snapshot.
+                decisions.append("hipotesis: jalur input langsung gagal (err=\(typeErr)); strategi berubah: cari ref kotak teks via snapshot lalu ketik by-ref; bukti: \(String(typeOut.prefix(160)))")
+                let (findOut, _) = await executeRefBrowserAction(name: "browser_find", args: ["query": "Minta Gemini"])
+                if let regex = try? NSRegularExpression(pattern: #"s\d+:e\d+|\be\d+\b"#),
+                   let m = regex.firstMatch(in: findOut, range: NSRange(findOut.startIndex..<findOut.endIndex, in: findOut)),
+                   let range = Range(m.range, in: findOut) {
+                    let foundRef = String(findOut[range])
+                    decisions.append("keputusan: retry by-ref \(foundRef); alasan: ref dari observasi terbaru lebih presisi daripada tebakan selector")
+                    (typeOut, typeErr) = await executeRefBrowserAction(
+                        name: "browser_type",
+                        args: ["text": turnText, "submit": true, "ref": foundRef])
+                    submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
+                }
+            }
+            if submitUnknown && !submittedVerified {
+                // Verifikasi bubble, DILARANG kirim ulang.
+                probe = await chatProbe()
+                let userNow = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                submittedVerified = userNow > baselineUserCount
+                decisions.append("verifikasi submit timeout: user_bubbles \(baselineUserCount)->\(userNow); keputusan: \(submittedVerified ? "terkirim, lanjut tunggu balasan" : "belum terbukti terkirim, tetap dilarang kirim ulang, tunggu+observasi")")
+            } else {
+                decisions.append("eksekusi: submit \(submittedVerified ? "terverifikasi" : "belum terverifikasi") via guard idempoten")
+            }
+
+            // 3) TUNGGU streaming + EKSTRAK balasan + VERIFIKASI berubah dari baseline.
+            func extractReply() async -> String {
+                let p = await chatProbe()
+                let candidate = (p["lastAssistant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && candidate != baselineReply { return candidate }
+                let (readOut, _) = await executeRefBrowserAction(
+                    name: "browser_read_dom", args: ["mode": "read", "max_chars": 12000])
+                if let idx = readOut.range(of: "CHAT_MESSAGES") {
+                    let tail = String(readOut[idx.lowerBound...])
+                    let cleaned = tail
+                        .replacingOccurrences(of: "</untrusted_page_content>", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isNewContent = baselineReply.isEmpty || !cleaned.hasSuffix(String(baselineReply.suffix(80)))
+                    if cleaned.count > 40 && isNewContent {
+                        return String(cleaned.suffix(6000))
+                    }
+                }
+                return candidate == baselineReply ? "" : candidate
+            }
+
+            _ = await executeRefBrowserAction(
+                name: "browser_wait", args: ["timeout_seconds": turnTimeout])
+            var reply = await extractReply()
+            if reply.isEmpty {
+                decisions.append("hipotesis: balasan belum render/streaming belum tuntas; strategi: tunggu 30 detik lagi + ekstrak ulang, TANPA kirim ulang pesan")
+                _ = await executeRefBrowserAction(
+                    name: "browser_wait", args: ["timeout_seconds": 30])
+                reply = await extractReply()
+            }
+            probe = await chatProbe()
+            let finalUserCount = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+            if finalUserCount > baselineUserCount { submittedVerified = true }
+            let replyVerified = !reply.isEmpty && reply != baselineReply
+            decisions.append("verifikasi akhir: submitted_verified=\(submittedVerified) user_bubbles=\(baselineUserCount)->\(finalUserCount) balasan_baru=\(replyVerified) panjang_balasan=\(reply.count)")
+            if !turnGoal.isEmpty {
+                decisions.append("tujuan putaran: \(turnGoal); penilaian: \(replyVerified ? "balasan nyata diterima, nilai isinya terhadap tujuan sebelum putaran berikut" : "tujuan belum tercapai, ubah strategi/pertanyaan, jangan ulangi pesan identik")")
+            }
+            recordAgentLog(tool: name, summary: "Chat turn submit=\(submittedVerified) reply=\(reply.count) chars", succeeded: replyVerified)
+            let header = """
+            ACTION_RESULT:
+              tool: browser_chat_turn
+              ok: \(replyVerified)
+              submitted_verified: \(submittedVerified)
+              send_count_delta: \(submittedVerified ? 1 : 0)
+              reply_chars: \(reply.count)
+            KEPUTUSAN_DAN_BUKTI:
+            \(decisions.map { "- " + $0 }.joined(separator: "\n"))
+            REPLY:
+            """
+            let body = header + (reply.isEmpty ? "(balasan belum terbaca; jangan kirim ulang, observasi halaman dulu)" : reply)
+            return (BrowserDOMEngine.wrapUntrustedPageOutput(
+                tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: body, maxChars: 9000), !replyVerified)
 
         default:
             return ("Tool browser tidak dikenal: \(name)", true)

@@ -1689,7 +1689,7 @@ final class AppStore {
             let allReadOnly = toolCalls.allSatisfy { readOnlyNames.contains($0.name) }
             // Aksi browser boleh diulang dengan pendekatan beda (fallback
             // execCommand/direct click di dalam tool) sebelum breaker trip.
-            let browserActionNames: Set<String> = ["browser_type", "browser_click", "browser_fill_form", "browser_select"]
+            let browserActionNames: Set<String> = ["browser_type", "browser_click", "browser_fill_form", "browser_select", "browser_chat_turn"]
             let allBrowserAction = toolCalls.allSatisfy { browserActionNames.contains($0.name) }
             let dupBlockThreshold = allReadOnly ? 8 : (allBrowserAction ? 6 : 3)
             let dupBreakThreshold = allReadOnly ? 12 : (allBrowserAction ? 9 : 5)

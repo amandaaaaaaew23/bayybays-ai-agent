@@ -141,6 +141,9 @@ enum LocalTools {
         ToolSpec(name: "browser_screenshot", label: "Browser: Tangkapan Layar",
                  description: "Ambil screenshot visual dari tab browser aktif dan simpan ke workspace sebagai browser_snapshot.jpg.",
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"}}}"#, isMutating: false),
+        ToolSpec(name: "browser_chat_turn", label: "Browser: Satu Putaran Chat AI",
+                 description: "MACRO 1 iterasi untuk diskusi situs chat AI (Gemini/ChatGPT/Claude dll): analisis state, ketik pesan, submit idempoten (anti pesan ganda), tunggu streaming selesai multi-sinyal, ekstrak teks balasan nyata, verifikasi balasan berubah dari baseline. Gagal = hipotesis sebab + strategi alternatif otomatis (ref snapshot, wait ulang) tanpa kirim ulang. Hasil memuat keputusan+alasan+bukti dan REPLY. Pakai ini untuk tiap putaran diskusi, bukan browser_type+browser_wait+browser_read_dom terpisah.",
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"goal":{"type":"string"},"timeout_seconds":{"type":"number"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
         ToolSpec(name: "browser_tabs", label: "Browser: Kelola Tab",
                  description: "Kelola multi-tab browser. action: list | new | switch | close. tab_id untuk switch/close, url untuk new.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: false),
@@ -444,7 +447,7 @@ enum LocalTools {
                 result = "Membuka \(urlString) di browser dalam aplikasi."
             case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
                  "browser_click", "browser_type", "browser_select", "browser_fill_form",
-                 "browser_scroll", "browser_screenshot", "browser_tabs":
+                 "browser_scroll", "browser_screenshot", "browser_tabs", "browser_chat_turn":
                 guard let bHandler = context.browserToolHandler else {
                     return ("Sesi browser tidak tersedia.", true)
                 }

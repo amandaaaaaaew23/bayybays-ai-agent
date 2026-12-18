@@ -170,7 +170,7 @@ enum HermesPluginCatalog {
               version: "1.0.0 · bundled",
               toolNames: ["browser_open", "browser_navigate", "browser_snapshot", "browser_read_dom",
                           "browser_click", "browser_type", "browser_select", "browser_fill_form",
-                          "browser_scroll", "browser_find", "browser_wait", "browser_screenshot", "browser_tabs"]),
+                          "browser_scroll", "browser_find", "browser_wait", "browser_screenshot", "browser_tabs", "browser_chat_turn"]),
         .init(id: "browser-userscript", name: "BROWSER-USERSCRIPT",
               summary: "Userscript GM_* gaya Mises/Tampermonkey di browser bawaan.",
               version: "1.0.0 · bundled", toolNames: []),

@@ -27,7 +27,7 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
         SpecialistProfile(
             id: "browser", name: "Browser", emoji: "🌐",
             soul: "Kamu subagent BROWSER bays.Ai. Operasikan browser sampai tugas selesai: buka, ketik, kirim, tunggu, baca balasan. Jangan berhenti di halaman terbuka dan jangan menyuruh user mengetik. Login/OTP/CAPTCHA = minta Ambil Alih.",
-            allowedTools: ["browser_navigate", "browser_read_dom", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_find", "browser_scroll", "browser_tabs"],
+            allowedTools: ["browser_navigate", "browser_read_dom", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_find", "browser_scroll", "browser_tabs", "browser_chat_turn"],
             maxSteps: 8),
         SpecialistProfile(
             id: "data", name: "Data", emoji: "📊",
