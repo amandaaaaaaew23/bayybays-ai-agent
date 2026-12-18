@@ -20,8 +20,8 @@ import ActivityKit
 @Observable
 @MainActor
 final class BackgroundKeepAliveService {
-    static let refreshTaskID = "com.bayybays.mandyagent.refresh"
-    static let processingTaskID = "com.bayybays.mandyagent.processing"
+    static let refreshTaskID = "com.bays.ai.refresh"
+    static let processingTaskID = "com.bays.ai.processing"
 
     var keepAliveEnabled: Bool = UserDefaults.standard.object(forKey: "bg_keepalive_enabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(keepAliveEnabled, forKey: "bg_keepalive_enabled"); refreshAudioState() }

@@ -1230,6 +1230,13 @@ final class AppStore {
 
     private func agentLoop(targetChatID: UUID) async {
         guard let initialChat = chat(for: targetChatID) else { return }
+        if useV3Engine {
+            // M-Patch split-brain: V3 aktif = loop lama dipotong total.
+            let prompt = initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+            let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Tugas", "profile": "researcher", "task": prompt]]])
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed)) }
+            return
+        }
 
         // Mode Multi-Agent Ringan ("Tim Agent" paralel maks 3 peran)
         if initialChat.teamModeEnabled {

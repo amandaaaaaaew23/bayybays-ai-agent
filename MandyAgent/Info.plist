@@ -108,8 +108,8 @@
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.bayybays.mandyagent.refresh</string>
-		<string>com.bayybays.mandyagent.processing</string>
+		<string>com.bays.ai.refresh</string>
+		<string>com.bays.ai.processing</string>
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>

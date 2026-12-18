@@ -158,7 +158,7 @@ final class MCPServerService {
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        let lanEnabled = currentConfig.allowLANAccess
+        let lanEnabled = false // M-Patch: NWListener loopback 127.0.0.1 saja
         if !lanEnabled {
             // Default ketat sesuai spec MCP 2026-07-28: hanya bind ke loopback 127.0.0.1
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
