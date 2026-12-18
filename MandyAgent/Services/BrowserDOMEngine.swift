@@ -1799,7 +1799,7 @@ extension BrowserSessionStore {
             if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
             const pwVisible = Array.from(document.querySelectorAll('input[type="password"]'))
               .some(el => visBig(el, 80, 20));
-            const authHost = /(^|\.)(accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|auth0\.com|okta\.com)$/.test(location.hostname.toLowerCase());
+            const authHost = /(^|\\.)(accounts\\.google\\.com|login\\.microsoftonline\\.com|appleid\\.apple\\.com|auth0\\.com|okta\\.com)$/.test(location.hostname.toLowerCase());
             if (blocker === 'none' && (authHost || (pwVisible && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())))) blocker = authHost || pwVisible ? 'AUTH_WALL' : 'AUTH_REQUIRED';
             return JSON.stringify({
               len: bodyText.length,
@@ -2199,7 +2199,7 @@ extension BrowserSessionStore {
             if (challengeText) signals.push('challenge_text');
             if (pwVisible) signals.push('password_visible_viewport');
             if (authPath) signals.push('auth_url');
-            const authHost = /(^|\.)(accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|auth0\.com|okta\.com)$/.test(location.hostname.toLowerCase());
+            const authHost = /(^|\\.)(accounts\\.google\\.com|login\\.microsoftonline\\.com|appleid\\.apple\\.com|auth0\\.com|okta\\.com)$/.test(location.hostname.toLowerCase());
             if (authHost) signals.push('explicit_auth_host');
             if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
             else if ((authHost || pwVisible) && authPath) blocker = 'AUTH_WALL';
