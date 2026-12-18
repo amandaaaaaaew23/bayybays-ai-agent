@@ -1697,7 +1697,7 @@ struct BrowserChatCardView: View {
 
                 if info.isTakeover {
                     Button {
-                        store.handOverBrowserToAgent(autoContinueInChat: false)
+                        store.handOverBrowserToAgent(autoContinueInChat: true)
                     } label: {
                         Text("Serahkan")
                             .font(.caption.weight(.semibold))

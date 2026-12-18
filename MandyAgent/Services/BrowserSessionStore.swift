@@ -257,7 +257,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             return existing
         }
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
+        config.websiteDataStore = isPrivate ? .nonPersistent() : WKWebsiteDataStore.default() // semua tab utama berbagi sesi login persisten yang sama
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
         config.defaultWebpagePreferences.allowsContentJavaScript = owner?.javaScriptEnabled ?? true
@@ -870,6 +870,10 @@ final class BrowserSessionStore {
     var agentActionLogs: [BrowserAgentActionLog] = []
     var blockerNotice: String? = nil
     var needsUserTakeoverPrompt: Bool = false
+    /// Rencana pause saat Ambil Alih, dikonsumsi tombol Serahkan untuk resume.
+    var pausedPlanSummary: String = ""
+    var pausedPlanURL: String = ""
+    var pausedPlanTitle: String = ""
     var domRevisionByTab: [UUID: Int] = [:]
     var scrollBucketByTab: [UUID: Int] = [:]
 
@@ -2125,7 +2129,19 @@ final class BrowserSessionStore {
 
     // MARK: - AI Browser Operator + Ambil Alih seperti Muse
 
+    func capturePausedPlan(reason: String) {
+        pausedPlanSummary = [reason, currentAgentActionLabel].filter { !$0.isEmpty }.joined(separator: " | ")
+        pausedPlanURL = activeTab.urlString
+        pausedPlanTitle = activeTab.title
+    }
+
+    func consumePausedPlan() -> (summary: String, url: String, title: String) {
+        defer { pausedPlanSummary = ""; pausedPlanURL = ""; pausedPlanTitle = "" }
+        return (pausedPlanSummary, pausedPlanURL, pausedPlanTitle)
+    }
+
     func takeOverByUser() {
+        capturePausedPlan(reason: blockerNotice ?? "User mengambil alih browser")
         endLongBrowserTaskIdleGuard()
         let wasAgent = (controlMode == .agentWorking)
         controlMode = .userTakeover
@@ -2156,6 +2172,7 @@ final class BrowserSessionStore {
     }
 
     func requestTakeoverForBlocker(reason: String) {
+        capturePausedPlan(reason: reason)
         endLongBrowserTaskIdleGuard()
         blockerNotice = reason.isEmpty ? "Butuh Anda: Login / Verifikasi di Browser" : reason
         needsUserTakeoverPrompt = true

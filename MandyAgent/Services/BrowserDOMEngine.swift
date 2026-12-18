@@ -1651,7 +1651,7 @@ extension BrowserSessionStore {
         }
         let blocker = (envelope["blocker"] as? String ?? "none")
         let errCode = (envelope["error_code"] as? String ?? "")
-        if blocker == "AUTH_REQUIRED" || errCode == "AUTH_TAKEOVER_REQUIRED" {
+        if blocker == "AUTH_REQUIRED" || blocker == "AUTH_WALL" || errCode == "AUTH_TAKEOVER_REQUIRED" {
             // Auto-pause: agent berhenti, kendali pindah ke user (Ambil Alih).
             if controlMode != .userTakeover {
                 requestTakeoverForBlocker(reason: "Butuh Anda: Login / Password")
@@ -1799,7 +1799,8 @@ extension BrowserSessionStore {
             if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
             const pwVisible = Array.from(document.querySelectorAll('input[type="password"]'))
               .some(el => visBig(el, 80, 20));
-            if (blocker === 'none' && pwVisible && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())) blocker = 'AUTH_REQUIRED';
+            const authHost = /(^|\.)(accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|auth0\.com|okta\.com)$/.test(location.hostname.toLowerCase());
+            if (blocker === 'none' && (authHost || (pwVisible && /(login|signin|sign-in|auth|sso)/.test(location.href.toLowerCase())))) blocker = authHost || pwVisible ? 'AUTH_WALL' : 'AUTH_REQUIRED';
             return JSON.stringify({
               len: bodyText.length,
               hash: bodyText.slice(-4000),
@@ -1859,7 +1860,7 @@ extension BrowserSessionStore {
                 blockerHit = p["blocker"] as? String ?? "none"
                 if blockerHit != "none" {
                     reason = "auto-pause blocker: \(blockerHit)"
-                    requestTakeoverForBlocker(reason: blockerHit == "AUTH_REQUIRED"
+                    requestTakeoverForBlocker(reason: (blockerHit == "AUTH_REQUIRED" || blockerHit == "AUTH_WALL")
                         ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
                     break
                 }
@@ -2171,7 +2172,7 @@ extension BrowserSessionStore {
             let turnText = ((args["text"] as? String) ?? (args["message"] as? String) ?? (args["prompt"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !turnText.isEmpty else {
-                return ("Parameter 'text' wajib diisi untuk browser_chat_turn.", true)
+                return ("ACTION_RESULT:\n  tool: browser_chat_turn\n  ok: false\n  submitted: false\n  submitted_verified: false\n  error_code: MISSING_TEXT\n  retry_policy: fix_parameters", true)
             }
             let turnTimeout = min(max((args["timeout_seconds"] as? NSNumber)?.doubleValue ?? 90, 10), 120)
             let turnGoal = (args["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2198,7 +2199,10 @@ extension BrowserSessionStore {
             if (challengeText) signals.push('challenge_text');
             if (pwVisible) signals.push('password_visible_viewport');
             if (authPath) signals.push('auth_url');
+            const authHost = /(^|\.)(accounts\.google\.com|login\.microsoftonline\.com|appleid\.apple\.com|auth0\.com|okta\.com)$/.test(location.hostname.toLowerCase());
+            if (authHost) signals.push('explicit_auth_host');
             if (capVisible && challengeText) blocker = 'CAPTCHA_OR_BOT_WALL';
+            else if ((authHost || pwVisible) && authPath) blocker = 'AUTH_WALL';
             else if (pwVisible && authPath) blocker = 'AUTH_REQUIRED';
             return JSON.stringify({
               inputVisible: inputs.length > 0,
@@ -2227,6 +2231,25 @@ extension BrowserSessionStore {
             if blockerNow != "none" && inputVisible {
                 decisions.append("keputusan: LANJUT meski sinyal blocker; alasan: kotak chat usable terlihat, blocker kemungkinan panel/form samping bukan penghalang tugas; bukti: inputVisible=true sinyal multi-sinyal tidak menutup composer")
                 blockerNow = "none"
+            } else if blockerNow == "AUTH_WALL" {
+                // AUTH_WALL eksplisit: bypass kewajiban 2 strategi, langsung Ambil Alih.
+                decisions.append("keputusan: AUTH_WALL eksplisit terverifikasi; bypass 2 strategi alternatif, langsung Ambil Alih; alasan: target login eksplisit tidak boleh diutak-atik agent")
+                requestTakeoverForBlocker(reason: "Butuh Anda: Login / Password")
+                let report = """
+                ACTION_RESULT:
+                  tool: browser_chat_turn
+                  ok: false
+                  submitted: false
+                  submitted_verified: false
+                  send_count_delta: 0
+                  error_code: AUTH_WALL
+                  retry_policy: takeover_only
+                KEPUTUSAN_DAN_BUKTI:
+                \(decisions.map { "- " + $0 }.joined(separator: "\n"))
+                - keputusan: Ambil Alih user langsung tanpa strategi alternatif; sesudah Serahkan lanjutkan rencana pause dari halaman ini
+                """
+                recordAgentLog(tool: name, summary: "AUTH_WALL eksplisit, langsung Ambil Alih", succeeded: false)
+                return (report, true)
             } else if blockerNow != "none" {
                 // Rute alternatif aman dulu sebelum Ambil Alih: tutup overlay/cookie,
                 // scroll ke atas, observasi ulang. Tanpa mengisi kredensial apa pun.
@@ -2244,7 +2267,11 @@ extension BrowserSessionStore {
                     ACTION_RESULT:
                       tool: browser_chat_turn
                       ok: false
+                      submitted: false
                       submitted_verified: false
+                      send_count_delta: 0
+                      error_code: \(blockerNow)
+                      retry_policy: takeover_only
                       blocker_verified_multi_signal: \(blockerNow)
                     KEPUTUSAN_DAN_BUKTI:
                     \(decisions.map { "- " + $0 }.joined(separator: "\n"))
@@ -2262,7 +2289,7 @@ extension BrowserSessionStore {
             var (typeOut, typeErr) = await executeRefBrowserAction(name: "browser_type", args: typeArgs)
             var submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
             let submitUnknown = typeOut.contains("unknown_timeout")
-            if typeErr || (!submittedVerified && !submitUnknown) {
+            if !submittedVerified && !submitUnknown && (typeErr || !submittedVerified) {
                 // Hipotesis: target input lite gagal -> strategi ref snapshot.
                 decisions.append("hipotesis: jalur input langsung gagal (err=\(typeErr)); strategi berubah: cari ref kotak teks via snapshot lalu ketik by-ref; bukti: \(String(typeOut.prefix(160)))")
                 let (findOut, _) = await executeRefBrowserAction(name: "browser_find", args: ["query": "Minta Gemini"])
@@ -2329,9 +2356,13 @@ extension BrowserSessionStore {
             ACTION_RESULT:
               tool: browser_chat_turn
               ok: \(replyVerified)
+              submitted: \(submittedVerified)
               submitted_verified: \(submittedVerified)
+              submitted_unknown: \(submitUnknown && !submittedVerified)
               send_count_delta: \(submittedVerified ? 1 : 0)
               reply_chars: \(reply.count)
+              error_code: \(replyVerified ? "none" : (submittedVerified || submitUnknown ? "REPLY_NOT_VERIFIED" : "SUBMIT_NOT_VERIFIED"))
+              retry_policy: \(submittedVerified || submitUnknown ? "wait_read_only_no_resend" : "reobserve_then_retry")
             KEPUTUSAN_DAN_BUKTI:
             \(decisions.map { "- " + $0 }.joined(separator: "\n"))
             REPLY:

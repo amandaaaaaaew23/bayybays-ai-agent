@@ -1147,6 +1147,9 @@ final class AppStore {
     func handOverBrowserToAgent(autoContinueInChat: Bool = false) {
         let tabTitle = browser.activeTab.title
         let tabURL = browser.activeTab.urlString
+        let paused = browser.consumePausedPlan()
+        let goal = activeAgentRun?.goal ?? ""
+        let todos = (activeAgentRun?.todos ?? []).map { "- [\($0.status.rawValue)] \($0.title)" }.joined(separator: "\n")
         browser.handBackToAgent()
         hapticSuccess()
         showToast("Kendali diserahkan kembali ke Agent", icon: "sparkles")
@@ -1154,7 +1157,16 @@ final class AppStore {
             showBrowserSheet = false
             selectedTab = .chat
             send(
-                text: "Aku sudah selesai mengambil alih di tab browser '\(tabTitle)' (\(tabURL)). Silakan baca halaman saat ini dengan browser_read_dom dan lanjutkan tugasmu.",
+                text: """
+                Aku sudah selesai mengambil alih di tab browser '\(tabTitle)' (\(tabURL)).
+                RESUME RENCANA PAUSE — jangan mulai dari nol dan jangan kirim ulang pesan yang sudah terkirim.
+                Alasan pause: \(paused.summary.isEmpty ? "Ambil Alih user" : paused.summary)
+                Halaman saat pause: \(paused.title) \(paused.url)
+                Tujuan awal: \(goal.isEmpty ? "(lihat konteks chat)" : goal)
+                Rencana/todo pause:
+                \(todos.isEmpty ? "- Lanjutkan tugas browser terakhir dari konteks chat" : todos)
+                Baca halaman saat ini dengan browser_read_dom, verifikasi login/blocker sudah lewat, lalu lanjutkan langkah belum selesai.
+                """,
                 attachments: []
             )
         }
