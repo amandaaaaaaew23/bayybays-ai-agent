@@ -418,6 +418,11 @@ struct VoiceCallView: View {
                 VoiceAndAvatarTuningSheet()
             }
         }
+        .onDisappear {
+            // Sabuk pengaman V4 (bukan tab tertanam): view hilang =
+            // panggilan berakhir, mic tidak jalan tanpa UI.
+            if !isEmbeddedInTab, vc.isCallActive { vc.endCall() }
+        }
     }
 
     private var transcriptPanel: some View {

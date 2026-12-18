@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import AVFoundation
 import Speech
+import UIKit
 
 struct VoiceTurn: Identifiable, Equatable {
     let id = UUID()
@@ -51,6 +52,18 @@ final class VoiceCallEngine: NSObject {
     private var currentSegmentTranscript: String = ""
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
+
+    // Ronde 9: generasi anti-callback-basi (V1/V2) + fase interupsi (V3).
+    // callGeneration naik tiap start/end/barge-in/interupsi-began;
+    // asrGeneration naik tiap beginListeningTurn/stopAudioCapture.
+    private var callGeneration = 0
+    private var asrGeneration = 0
+    private var isStartingCall = false
+    private var interruptedPhase: AvatarExpression?
+    private var currentUtterance: AVSpeechUtterance?
+    private var playbackGate: SingleShotPlaybackGate?
 
     // Buffer PCM 16kHz mono untuk opsi Cloud STT (Groq Whisper / Gemini)
     private let pcmCollector = PCM16MonoCollector()
@@ -69,9 +82,18 @@ final class VoiceCallEngine: NSObject {
             queue: .main
         ) { [weak self] note in
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
+            let rawOptions = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                .contains(.shouldResume)
             if AVAudioSession.InterruptionType(rawValue: rawType) == .began {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCallActive else { return }
+                    // Ronde 9: batalkan turn berjalan agar balasan tidak
+                    // diucapkan di tengah interupsi; simpan fase untuk resume.
+                    self.interruptedPhase = self.expression
+                    self.callGeneration += 1
+                    self.activeTurnTask?.cancel()
+                    self.activeTurnTask = nil
                     self.statusText = "Audio dijeda sistem (telepon/alarm)…"
                     self.stopAudioCapture()
                     self.stopAllPlayback()
@@ -79,8 +101,14 @@ final class VoiceCallEngine: NSObject {
                 }
             } else if AVAudioSession.InterruptionType(rawValue: rawType) == .ended {
                 Task { @MainActor [weak self] in
-                    guard let self, self.isCallActive else { return }
-                    await self.beginListeningTurn()
+                    guard let self, self.isCallActive,
+                          self.interruptedPhase != nil else { return }
+                    self.interruptedPhase = nil
+                    if shouldResume {
+                        await self.beginListeningTurn()
+                    } else {
+                        self.statusText = "Audio tidak dilanjutkan sistem. Ketuk avatar untuk mendengarkan lagi."
+                    }
                 }
             }
         }
@@ -90,11 +118,42 @@ final class VoiceCallEngine: NSObject {
             queue: .main
         ) { [weak self] note in
             let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
-            if AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable {
+            let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
+            if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable {
                 Task { @MainActor [weak self] in
+                    // Format hardware input berubah (HFP 8/16kHz vs 48kHz):
+                    // bangun ulang tap dengan format baru, jangan pakai lama.
                     guard let self, self.isCallActive, self.expression == .listening else { return }
-                    await self.beginListeningTurn()
+                    await self.beginListeningTurn(preserveExistingTranscript: true)
                 }
+            }
+        }
+        mediaResetObserver = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isCallActive else { return }
+                self.callGeneration += 1
+                self.activeTurnTask?.cancel()
+                self.activeTurnTask = nil
+                self.stopAudioCapture()
+                self.stopAllPlayback()
+                await self.beginListeningTurn()
+            }
+        }
+        didBecomeActiveObserver = nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Cadangan bila interupsi .ended hilang (Siri/telepon):
+                guard let self, self.isCallActive,
+                      self.interruptedPhase != nil else { return }
+                self.interruptedPhase = nil
+                await self.beginListeningTurn()
             }
         }
     }
@@ -119,8 +178,13 @@ final class VoiceCallEngine: NSObject {
     // MARK: - Kontrol Siklus Panggilan
 
     func startCall(settings: AppSettings) async {
+        // Ronde 9: tap ganda / start saat dialog izin tampil = 1 sesi saja.
+        guard !isCallActive, !isStartingCall else { return }
+        isStartingCall = true
+        defer { isStartingCall = false }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
+        let generation = callGeneration
 
         let micOK = await AVAudioApplication.requestRecordPermission()
         guard micOK else {
@@ -134,23 +198,40 @@ final class VoiceCallEngine: NSObject {
             statusText = "Izin pengenalan suara ditolak. Aktifkan di Pengaturan iOS."
             return
         }
+        // Sheet ditutup/Akhiri saat dialog izin tampil: jangan nyalakan mic
+        // tanpa UI (endCall menaikkan callGeneration).
+        guard generation == callGeneration, !isCallActive else { return }
 
+        callGeneration += 1
         isCallActive = true
+        AudioSessionArbiter.shared.claim(.voiceCall)
         startLipSyncTicker()
         await beginListeningTurn()
     }
 
+    /// Idempoten: aman dipanggil dari Akhiri, Tutup, onDisappear, onDismiss.
     func endCall() {
+        callGeneration += 1
+        interruptedPhase = nil
+        guard isCallActive else {
+            // Tetap hentikan sisa playback/capture yatim, tanpa release
+            // arbiter yang tidak kita pegang.
+            stopAudioCapture()
+            stopAllPlayback()
+            return
+        }
         isCallActive = false
         silenceTimerTask?.cancel()
         activeTurnTask?.cancel()
+        activeTurnTask = nil
         lipSyncTimerTask?.cancel()
         stopAudioCapture()
         stopAllPlayback()
         expression = .idle
         audioLevel = 0
         statusText = "Panggilan selesai"
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        // Engine/player sudah berhenti di atas: aman release (anti-isBusy).
+        AudioSessionArbiter.shared.release(.voiceCall)
     }
 
     /// Barge-in: memutus bicara AI / proses saat ini dan langsung mendengarkan user.
@@ -159,6 +240,7 @@ final class VoiceCallEngine: NSObject {
             latestSettings = settings
             currentConfig = settings.voiceCallConfig
         }
+        callGeneration += 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
         stopAllPlayback()
@@ -190,11 +272,20 @@ final class VoiceCallEngine: NSObject {
 
         let lang = currentConfig.language.isEmpty ? "id-ID" : currentConfig.language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer()
+        let recognizerReady = recognizer?.isAvailable ?? false
+        // Ronde 9 (V3): recognizer tidak tersedia + STT on-device =
+        // gagal bersih SEBELUM mic menyala (dulu mic zombie "Mendengarkan").
+        // Mode cloud STT tetap boleh merekam PCM tanpa recognizer.
+        if !recognizerReady && currentConfig.sttMode == "onDevice" {
+            expression = .idle
+            statusText = "Pengenalan suara bahasa \(lang) tidak tersedia di perangkat ini. Ganti bahasa/mode STT di pengaturan Suara."
+            return
+        }
+        asrGeneration += 1
+        let generation = asrGeneration
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            AudioSessionArbiter.shared.claim(.voiceCall)
 
             let engine = AVAudioEngine()
             let input = engine.inputNode
@@ -220,8 +311,11 @@ final class VoiceCallEngine: NSObject {
                 collectPCM: wantPCM,
                 collector: collectorRef
             ) { [weak self] rmsLevel in
+                // Generasi ditangkap by-value sebelum tap dipasang;
+                // callback RMS basi diabaikan di MainActor (V2).
                 Task { @MainActor [weak self] in
-                    self?.handleMicRMS(rmsLevel)
+                    guard let self, generation == self.asrGeneration else { return }
+                    self.handleMicRMS(rmsLevel)
                 }
             }
 
@@ -230,7 +324,9 @@ final class VoiceCallEngine: NSObject {
             self.audioEngine = engine
             self.speechRequest = req
             self.expression = .listening
-            if currentConfig.sttMode == "onDevice" && !usingOnDeviceASR {
+            if !recognizerReady {
+                self.statusText = "Mendengarkan (Cloud STT — recognizer perangkat tidak tersedia)…"
+            } else if currentConfig.sttMode == "onDevice" && !usingOnDeviceASR {
                 self.statusText = "Mendengarkan (Cloud Apple — bahasa belum ada on-device)…"
             } else {
                 self.statusText = "Mendengarkan… (bicara sekarang)"
@@ -241,6 +337,7 @@ final class VoiceCallEngine: NSObject {
             asrRotationTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 50_000_000_000)
                 guard let self, !Task.isCancelled, self.isCallActive,
+                      generation == self.asrGeneration,
                       self.expression == .listening, !self.isCommittingUtterance else { return }
                 self.isRotatingASRSegment = true
                 if !self.currentSegmentTranscript.isEmpty {
@@ -252,10 +349,15 @@ final class VoiceCallEngine: NSObject {
                 await self.beginListeningTurn(preserveExistingTranscript: true)
             }
 
-            if let recognizer, recognizer.isAvailable {
+            if let recognizer, recognizerReady {
+                let reqRef = req
                 speechTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                     Task { @MainActor [weak self] in
-                        guard let self, self.isCallActive, self.expression == .listening else { return }
+                        // V2: callback segmen lama (rotasi/barge-in) ditolak
+                        // lewat identitas request + generasi ASR.
+                        guard let self, self.isCallActive, self.expression == .listening,
+                              generation == self.asrGeneration,
+                              self.speechRequest === reqRef else { return }
                         if let result {
                             let segText = result.bestTranscription.formattedString
                             self.currentSegmentTranscript = segText
@@ -282,7 +384,9 @@ final class VoiceCallEngine: NSObject {
                 }
             }
         } catch {
-            statusText = "Gagal memulai mikrofon: \(error.localizedDescription)"
+            // Gagal start tidak boleh meninggalkan engine/sesi bocor.
+            stopAudioCapture()
+            statusText = "Gagal memulai mikrofon: \(error.localizedDescription). Ketuk Akhiri lalu Mulai lagi."
             expression = .idle
         }
     }
@@ -328,6 +432,7 @@ final class VoiceCallEngine: NSObject {
     }
 
     private func stopAudioCapture() {
+        asrGeneration += 1
         silenceTimerTask?.cancel()
         silenceTimerTask = nil
         asrRotationTask?.cancel()
@@ -414,6 +519,10 @@ final class VoiceCallEngine: NSObject {
 
     private func speakReplyAndResumeListening(_ text: String) async {
         guard isCallActive else { return }
+        let generation = callGeneration
+        func stillCurrent() -> Bool {
+            generation == callGeneration && isCallActive && !Task.isCancelled
+        }
         let spokenClean = text
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: " blok kode ", options: .regularExpression)
             .replacingOccurrences(of: "[#*_>`~]", with: "", options: .regularExpression)
@@ -426,33 +535,50 @@ final class VoiceCallEngine: NSObject {
         expression = .speaking
         statusText = "Berbicara… (ketuk avatar untuk memotong)"
         bargeInStreak = 0
+        let gate = SingleShotPlaybackGate()
+        playbackGate = gate
 
         // Pasang pemantau mic ringan untuk voice barge-in bila diaktifkan
         if currentConfig.bargeInEnabled {
-            startBargeInMicMonitor()
+            startBargeInMicMonitor(generation: generation)
         }
 
-        // Coba Cloud TTS bila dipilih & key tersedia; fallback mulus ke On-Device
-        if currentConfig.ttsMode == "geminiTTS",
-           let geminiKey = Self.findGeminiAPIKey(settings: latestSettings) {
-            if let wavData = try? await Self.synthesizeWithGeminiTTS(
-                text: String(spokenClean.prefix(1500)),
-                apiKey: geminiKey,
-                voiceName: currentConfig.cloudTTSVoice
-            ), playAudioDataAndWait(wavData) {
-                return
+        // Cloud TTS bila dipilih & key tersedia. Ronde 9 (V1): batal/
+        // Akhiri/barge-in/interupsi = berhenti total, BUKAN fallback
+        // on-device; fallback hanya kegagalan jaringan/API generasi ini.
+        var cloudData: Data?
+        var cloudAttempted = false
+        do {
+            if currentConfig.ttsMode == "geminiTTS",
+               let geminiKey = Self.findGeminiAPIKey(settings: latestSettings) {
+                cloudAttempted = true
+                cloudData = try await Self.synthesizeWithGeminiTTS(
+                    text: String(spokenClean.prefix(1500)),
+                    apiKey: geminiKey,
+                    voiceName: currentConfig.cloudTTSVoice)
+            } else if currentConfig.ttsMode == "openAITTS",
+                      let (baseURL, openAIKey) = Self.findOpenAICompatTTSKey(settings: latestSettings) {
+                cloudAttempted = true
+                cloudData = try await Self.synthesizeWithOpenAITTS(
+                    text: String(spokenClean.prefix(1500)),
+                    baseURL: baseURL,
+                    apiKey: openAIKey,
+                    voiceName: currentConfig.cloudTTSVoice)
             }
-        } else if currentConfig.ttsMode == "openAITTS",
-                  let (baseURL, openAIKey) = Self.findOpenAICompatTTSKey(settings: latestSettings) {
-            if let mp3Data = try? await Self.synthesizeWithOpenAITTS(
-                text: String(spokenClean.prefix(1500)),
-                baseURL: baseURL,
-                apiKey: openAIKey,
-                voiceName: currentConfig.cloudTTSVoice
-            ), playAudioDataAndWait(mp3Data) {
-                return
-            }
+        } catch is CancellationError {
+            return
+        } catch {
+            cloudData = nil
         }
+        guard stillCurrent() else { return }
+
+        if cloudAttempted, let cloudData, playAudioData(cloudData) {
+            await waitPlaybackGate(gate, spokenClean: spokenClean)
+            guard stillCurrent(), expression == .speaking else { return }
+            await beginListeningTurn()
+            return
+        }
+        guard stillCurrent() else { return }
 
         // Default / Fallback: On-Device AVSpeechSynthesizer Bahasa Indonesia
         let utterance = AVSpeechUtterance(string: spokenClean)
@@ -465,16 +591,36 @@ final class VoiceCallEngine: NSObject {
         utterance.rate = Float(min(max(currentConfig.rate, 0.25), 0.75))
         utterance.pitchMultiplier = Float(min(max(currentConfig.pitch, 0.5), 1.8))
 
-        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
-        try? AVAudioSession.sharedInstance().setActive(true)
+        AudioSessionArbiter.shared.claim(.voiceCall)
         speechPulseTarget = 0.55
+        currentUtterance = utterance
         synthesizer.speak(utterance)
+        await waitPlaybackGate(gate, spokenClean: spokenClean)
+        guard stillCurrent(), expression == .speaking else { return }
+        await beginListeningTurn()
     }
 
-    private func playAudioDataAndWait(_ data: Data) -> Bool {
+    /// Tunggu playback selesai tepat sekali: didFinish/didCancel/error
+    /// decode/stop manual menyelesaikan gate; timeout pengaman mencegah
+    /// await menggantung bila delegate tidak pernah datang.
+    private func waitPlaybackGate(_ gate: SingleShotPlaybackGate, spokenClean: String) async {
+        let timeoutSeconds = min(max(Double(spokenClean.count) / 8.0 + 15.0, 20.0), 180.0)
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            gate.resolve()
+        }
+        await withTaskCancellationHandler {
+            await gate.wait()
+        } onCancel: {
+            Task { @MainActor in gate.resolve() }
+        }
+        timeoutTask.cancel()
+        if playbackGate === gate { playbackGate = nil }
+    }
+
+    private func playAudioData(_ data: Data) -> Bool {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
-            try AVAudioSession.sharedInstance().setActive(true)
+            AudioSessionArbiter.shared.claim(.voiceCall)
             let player = try AVAudioPlayer(data: data)
             player.isMeteringEnabled = true
             player.delegate = self
@@ -487,14 +633,15 @@ final class VoiceCallEngine: NSObject {
         }
     }
 
-    private func startBargeInMicMonitor() {
+    private func startBargeInMicMonitor(generation: Int) {
         guard audioEngine == nil else { return }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         try? input.setVoiceProcessingEnabled(true)
         Self.installRMSOnlyTap(on: input) { [weak self] rms in
             Task { @MainActor [weak self] in
-                self?.handleMicRMS(rms)
+                guard let self, generation == self.callGeneration else { return }
+                self.handleMicRMS(rms)
             }
         }
         engine.prepare()
@@ -507,9 +654,12 @@ final class VoiceCallEngine: NSObject {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        currentUtterance = nil
         audioPlayer?.stop()
         audioPlayer = nil
         speechPulseTarget = 0
+        // Stop manual tidak memicu didFinish: selesaikan gate di sini.
+        playbackGate?.resolve()
     }
 
     private func startLipSyncTicker() {
@@ -746,22 +896,44 @@ extension VoiceCallEngine: AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
                                        willSpeakRangeOfSpeechString characterRange: NSRange,
                                        utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.speechPulseTarget = Double.random(in: 0.52...0.92)
+            guard let self, self.currentUtterance === utterance else { return }
+            self.speechPulseTarget = Double.random(in: 0.52...0.92)
         }
     }
 
+    // Ronde 9: delegate hanya menyelesaikan gate tepat-sekali milik
+    // utterance/player yang masih aktif; resume listening diputuskan
+    // speakReplyAndResumeListening sesudah cek generasi. Callback lama
+    // tidak bisa memotong TTS baru atau men-nil-kan player baru.
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            guard let self, self.isCallActive, self.expression == .speaking else { return }
-            await self.beginListeningTurn()
+            guard let self, self.currentUtterance === utterance else { return }
+            self.currentUtterance = nil
+            self.playbackGate?.resolve()
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self, self.currentUtterance === utterance else { return }
+            self.currentUtterance = nil
+            self.playbackGate?.resolve()
         }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            guard let self, self.isCallActive, self.expression == .speaking else { return }
+            guard let self, self.audioPlayer === player else { return }
             self.audioPlayer = nil
-            await self.beginListeningTurn()
+            self.playbackGate?.resolve()
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor [weak self] in
+            guard let self, self.audioPlayer === player else { return }
+            self.audioPlayer = nil
+            self.playbackGate?.resolve()
         }
     }
 }

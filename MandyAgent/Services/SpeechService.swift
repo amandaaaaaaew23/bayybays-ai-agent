@@ -23,6 +23,9 @@ final class SpeechService: NSObject {
     private var currentSegmentText: String = ""
     private var isRotatingSegment = false
     private var activeLanguage: String = "id-ID"
+    // Ronde 9: generasi anti double-start + identitas utterance delegate.
+    private var dictationGeneration = 0
+    private var currentUtterance: AVSpeechUtterance?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -68,22 +71,29 @@ final class SpeechService: NSObject {
     }
 
     func speak(_ text: String, language: String, rate: Double, messageID: UUID? = nil) {
+        // Ronde 9 (V5): TTS chat ditolak, bukan antre, selama panggilan
+        // suara memegang sesi audio.
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
         if isRecording {
             stopDictation()
         }
         stopSpeaking()
+        // stopSpeaking melepas claim di atas; ambil lagi untuk utterance ini.
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
         let clean = text
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: " blok kode ", options: .regularExpression)
             .replacingOccurrences(of: "[#*_>`]", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty else {
+            AudioSessionArbiter.shared.release(.speechTTS)
+            return
+        }
         let utterance = AVSpeechUtterance(string: clean)
         utterance.voice = AVSpeechSynthesisVoice(language: language)
         utterance.rate = Float(rate)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
         speakingMessageID = messageID
         isSpeaking = true
+        currentUtterance = utterance
         synthesizer.speak(utterance)
     }
 
@@ -91,20 +101,28 @@ final class SpeechService: NSObject {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        currentUtterance = nil
         isSpeaking = false
         speakingMessageID = nil
+        AudioSessionArbiter.shared.release(.speechTTS)
     }
 
     func startDictation(language: String) async -> Bool {
+        // Ronde 9 (V5): dikte ditolak selama panggilan suara aktif.
+        guard !AudioSessionArbiter.shared.isHeld(by: .voiceCall) else { return false }
         if isSpeaking { stopSpeaking() }
         if isRecording || audioEngine != nil { stopDictation() }
+        dictationGeneration += 1
+        let generation = dictationGeneration
 
         let speechAuth = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0 == .authorized) }
         }
-        guard speechAuth else { return false }
+        guard speechAuth, generation == dictationGeneration else { return false }
         let micAuth = await AVAudioApplication.requestRecordPermission()
-        guard micAuth else { return false }
+        // Panggilan kedua yang menang selama await izin: yang ini batal,
+        // tidak menimpa task/engine pemenang (V3 double-start).
+        guard micAuth, generation == dictationGeneration, !isRecording else { return false }
 
         let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "id-ID" : language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cleanLang)) ?? self.fallbackRecognizer
@@ -128,9 +146,12 @@ final class SpeechService: NSObject {
 
     private func startCaptureSegment(with recognizer: SFSpeechRecognizer, recreateEngine: Bool) -> Bool {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            guard AudioSessionArbiter.shared.claim(.dictation) else { return false }
+            // Task/request segmen lama dibatalkan sebelum ditimpa (V3).
+            request?.endAudio()
+            task?.cancel()
+            request = nil
+            task = nil
 
             let engine: AVAudioEngine
             if recreateEngine || audioEngine == nil {
@@ -245,21 +266,23 @@ final class SpeechService: NSObject {
         request = nil
         task = nil
         isRecording = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionArbiter.shared.release(.dictation)
     }
 }
 
 extension SpeechService: AVSpeechSynthesizerDelegate {
+    // Identitas utterance: didFinish/didCancel lama tidak mengosongkan
+    // status utterance baru.
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
-            self.speakingMessageID = nil
+            guard self.currentUtterance === utterance else { return }
+            self.stopSpeaking()
         }
     }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
-            self.speakingMessageID = nil
+            guard self.currentUtterance === utterance else { return }
+            self.stopSpeaking()
         }
     }
 }

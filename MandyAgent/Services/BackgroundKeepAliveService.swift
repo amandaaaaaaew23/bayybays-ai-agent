@@ -79,6 +79,15 @@ final class BackgroundKeepAliveService {
     private var silentPlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
 
+    init() {
+        // Ronde 9 (V5): saat voiceCall/dikte/TTS melepas sesi dan
+        // keepAlive jadi pemilik teratas lagi, pastikan audio senyap
+        // jalan lagi dari keadaan player sebenarnya.
+        AudioSessionArbiter.shared.keepAliveRecoveryHandler = { [weak self] in
+            self?.refreshAudioState()
+        }
+    }
+
     var statusLabel: String {
         if !keepAliveEnabled { return "Mati" }
         if activeReasons.isEmpty { return "Siaga (tidak ada tugas/Remote Test)" }
@@ -105,11 +114,20 @@ final class BackgroundKeepAliveService {
     }
 
     private func startSilentAudio() {
+        // Rekonsiliasi dari keadaan player sebenarnya, bukan flag basi:
+        // flag bisa tertinggal true sesudah sesi diambil voiceCall.
+        isSilentAudioPlaying = silentPlayer?.isPlaying ?? false
         guard !isSilentAudioPlaying else { return }
+        AudioSessionArbiter.shared.claim(.keepAlive)
+        // Pemilik lebih tinggi (voiceCall/dikte/TTS) sedang memegang
+        // kategori: jangan timpa, jangan main; pemulihan arbiter akan
+        // memanggil refreshAudioState saat giliran keepAlive kembali.
+        guard AudioSessionArbiter.shared.topOwner == .keepAlive else {
+            silentPlayer?.pause()
+            isSilentAudioPlaying = false
+            return
+        }
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
             if silentPlayer == nil {
                 silentPlayer = try AVAudioPlayer(data: Self.silentWAVData())
                 silentPlayer?.numberOfLoops = -1
@@ -131,7 +149,10 @@ final class BackgroundKeepAliveService {
             NotificationCenter.default.removeObserver(obs)
             interruptionObserver = nil
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        // Release hanya melepas claim keepAlive; arbiter menonaktifkan
+        // sesi hanya bila tidak ada pemilik lain (dulu setActive(false)
+        // sepihak mematikan sesi panggilan suara).
+        AudioSessionArbiter.shared.release(.keepAlive)
     }
 
     private func observeInterruptions() {

@@ -113,10 +113,16 @@ struct MandyAgentApp: App {
             .sheet(isPresented: Binding(
                 get: { store.showVoiceCallSheet },
                 set: { store.showVoiceCallSheet = $0 }
-            )) {
+            ), onDismiss: {
+                // Ronde 9 (V4): dismiss programatik pun mengakhiri panggilan.
+                if store.voiceCall.isCallActive { store.voiceCall.endCall() }
+            }) {
                 VoiceCallView()
                     .environment(store)
                     .environment(speech)
+                    // Swipe tidak boleh menutup sheet saat mic/TTS aktif;
+                    // user wajib Akhiri/Tutup secara sengaja.
+                    .interactiveDismissDisabled(store.voiceCall.isCallActive)
             }
             .sheet(isPresented: Binding(
                 get: { store.showMemorySheet },
