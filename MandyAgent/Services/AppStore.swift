@@ -1266,7 +1266,7 @@ final class AppStore {
         var iteration = 0
         let runStartedAt = Date()
         var pausedConfirmationSeconds: TimeInterval = 0
-        let maxActiveWallClockSeconds: TimeInterval = 95
+        let maxActiveWallClockSeconds: TimeInterval = intent.domainsList.contains("discussion") ? 900 : (intent.domainsList.contains("browser") ? 600 : 300)
         let maxRunToolCharsBudget: Int = useFree ? 48_000 : 128_000
         var accumulatedToolOutputChars: Int = 0
         var callFrequency: [String: Int] = [:]
@@ -1691,12 +1691,12 @@ final class AppStore {
             // execCommand/direct click di dalam tool) sebelum breaker trip.
             let browserActionNames: Set<String> = ["browser_type", "browser_click", "browser_fill_form", "browser_select"]
             let allBrowserAction = toolCalls.allSatisfy { browserActionNames.contains($0.name) }
-            let dupBlockThreshold = allReadOnly ? 6 : (allBrowserAction ? 4 : 2)
-            let dupBreakThreshold = allReadOnly ? 8 : (allBrowserAction ? 6 : 3)
+            let dupBlockThreshold = allReadOnly ? 8 : (allBrowserAction ? 6 : 3)
+            let dupBreakThreshold = allReadOnly ? 12 : (allBrowserAction ? 9 : 5)
             if seenCount >= dupBlockThreshold {
                 var dupResults: [Message] = []
                 for var tc in toolCalls {
-                    let msg = "Circuit Breaker: panggilan tool dengan argumen identik terulang (\(seenCount)x), dihentikan. Gunakan hasil yang sudah ada atau ganti pendekatan."
+                    let msg = "Circuit Breaker: panggilan tool dengan argumen identik terulang (\(seenCount)x), dihentikan. ANALISIS sebabnya lalu GANTI strategi: snapshot ulang, target via teks/CSS/koordinat, tombol Enter, reload halaman, atau tab baru. Jangan ulangi argumen identik."
                     tc.status = "done"
                     tc.isError = true
                     tc.result = msg
@@ -1857,10 +1857,12 @@ final class AppStore {
             let allToolsFailedThisTurn = !results.isEmpty && results.allSatisfy(\.isError)
             if allToolsFailedThisTurn {
                 consecutiveToolErrorTurns += 1
-                if consecutiveToolErrorTurns >= 3 {
-                    logActivity("Circuit breaker trip: 3 giliran tool gagal berturut-turut — menyusun jawaban akhir")
+                if consecutiveToolErrorTurns >= 5 {
+                    logActivity("Circuit breaker trip: 5 giliran tool gagal berturut-turut — menyusun jawaban akhir")
                     break
                 }
+                // Pemulihan mandiri: jangan menyerah, paksa analisis + ganti strategi.
+                correctionDirective = "PEMULIHAN MANDIRI (gagal berturut-turut ke-\(consecutiveToolErrorTurns)): Analisis error_code terakhir (STALE_REF=halaman berubah, snapshot ulang & pakai ref baru; OBSCURED_BY=tutup overlay/banner dulu; JS_TIMEOUT=halaman berat/streaming, browser_wait lalu coba strategi ringan; NO_INPUT=cari kotak teks via browser_find). Lalu coba SOLUSI LAIN yang belum dicoba: target via teks, CSS selector, koordinat, keyboard Enter, reload halaman (browser_navigate URL sama), atau tab baru. DILARANG mengulang panggilan identik, DILARANG menyerah/menyerahkan ke user kecuali login/OTP/CAPTCHA."
             } else {
                 consecutiveToolErrorTurns = 0
             }
@@ -3474,7 +3476,16 @@ final class AppStore {
         var collectedFacts: [String] = []
         for msg in turnSlice where msg.role == .tool {
             let tName = msg.toolName ?? "tool"
-            let snippet = String(msg.content.prefix(1800)).trimmingCharacters(in: .whitespacesAndNewlines)
+            var snippet = String(msg.content.prefix(1800)).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Bersihkan dump mentah agar laporan akhir tidak bocor markup tool.
+            for marker in ["<untrusted_page_content", "</untrusted_page_content>", "<untrusted_web_content", "</untrusted_web_content>"] {
+                snippet = snippet.replacingOccurrences(of: marker, with: "")
+            }
+            snippet = snippet.components(separatedBy: .newlines).filter { line in
+                let l = line.trimmingCharacters(in: .whitespaces)
+                return !l.hasPrefix("FIND_RESULTS") && !l.hasPrefix("ACTION_RESULT")
+                    && l != "cancelled" && !l.hasPrefix("tab=\"") && !l.contains("untrusted_page_content")
+            }.joined(separator: "\n")
             if !snippet.isEmpty && snippet != "cancelled" {
                 collectedFacts.append("[\(tName)]:\n\(snippet)")
             }
@@ -3503,7 +3514,7 @@ final class AppStore {
         Data & Hasil Langkah Tool yang Sudah Berhasil Dikumpulkan (\(collectedFacts.count) hasil, batas \(maxIterations) iterasi tercapai):
         \(joinedFacts.isEmpty ? "(tidak ada output teks tambahan dari tool)" : joinedFacts)
 
-        Instruksi: Batas langkah tool telah tercapai. Jangan memanggil tool lagi. Berikan jawaban akhir yang ringkas, jelas, akurat, dan langsung membantu user berdasarkan seluruh data nyata yang sudah terkumpul di atas. Bila masih ada detail kecil yang belum sempat diambil, sebutkan secara jujur di kalimat penutup singkat.
+        Instruksi: Batas langkah tool telah tercapai. Jangan memanggil tool lagi. Berikan laporan akhir BERSIH: ringkas isi nyata hasil tool dengan bahasamu sendiri. DILARANG menyalin dump mentah, markup untrusted_page_content, FIND_RESULTS, ACTION_RESULT, kata cancelled, kode ref elemen, atau daftar tombol UI. Untuk diskusi web sebut jumlah kiriman nyata dan isi balasan tiap putaran. Bila belum tuntas, jujur sebut yang sudah terbukti dan yang belum, tanpa menyuruh user melanjutkan sendiri.
         """
         cleanPriorMessages.append(Message(role: .user, content: synthesisRequestText))
 

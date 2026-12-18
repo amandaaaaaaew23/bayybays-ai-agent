@@ -956,6 +956,45 @@ enum BrowserDOMEngine {
           const refLabel = state.elToRef.get(el) || normalizeRefToken(spec.ref) || '';
           const targetLabel = (refLabel ? (refLabel + ' ') : '') + '<' + el.tagName.toLowerCase() + '> "' + computeAccessibleName(el) + '"';
 
+          if (!hit.ok && hit.code === 'OBSCURED_BY') {
+            // Pemulihan mandiri: tutup overlay aman, geser posisi, klik koordinat, klik langsung.
+            const attempts = [];
+            const closeBtns = Array.from(document.querySelectorAll('button, a[role="button"]'))
+              .filter(b => isElementVisible(b) && /^(close|tutup|dismiss|got it|ok|accept|accept all|setuju|terima|×|x)$/i
+                .test(normText(b.getAttribute('aria-label') || b.innerText || '', 30)));
+            for (const b of closeBtns.slice(0, 3)) {
+              try { b.click(); attempts.push('tutup-overlay'); } catch (_) {}
+              await new Promise(r => setTimeout(r, 250));
+              hit = checkStrictHitTest(el);
+              if (hit.ok) break;
+            }
+            if (!hit.ok) {
+              el.scrollIntoView({ block: 'start', behavior: 'instant' });
+              await new Promise(r => setTimeout(r, 200));
+              hit = checkStrictHitTest(el);
+              attempts.push('scroll-start');
+            }
+            if (!hit.ok) {
+              // Strategi terakhir: klik langsung elemen (melewati overlay visual).
+              try {
+                el.focus && el.focus({ preventScroll: true });
+                el.click();
+                const sMs = await waitForReadyAndSettle(420, 2200);
+                const snap2 = collectSnapshot({ mode: 'interactive', maxElements: 70 });
+                return {
+                  ok: true, urlChanged: (location.href || '') !== beforeUrl,
+                  domChanged: snap2.domChanged, blocker: snap2.blocker,
+                  rev: snap2.rev, scrollBucket: snap2.scrollBucket,
+                  text: 'ACTION_RESULT:\n  tool: browser_click\n  target: ' + targetLabel +
+                    '\n  ok: true\n  strategy: obscured_recovery_direct_click\n  attempts: [' + attempts.join(', ') + ']' +
+                    '\n  verify:\n    url_changed: ' + ((location.href || '') !== beforeUrl) +
+                    '\n    dom_changed: ' + snap2.domChanged + '\n    settle_ms: ' + sMs +
+                    '\n  diff_since: r' + snap2.prevRev + ' -> r' + snap2.rev + '\n  changes:\n' + snap2.diffText
+                };
+              } catch (_) {}
+            }
+          }
+
           if (!hit.ok) {
             const hintBtns = (hit.obscuringButtons && hit.obscuringButtons.length)
               ? ('\n  obscuring_controls: [' + hit.obscuringButtons.join(', ') + ']\n  hint: "Klik salah satu tombol penutup overlay di atas terlebih dahulu, lalu ulangi."')
@@ -1088,11 +1127,29 @@ enum BrowserDOMEngine {
             }
           }
 
-          if (spec.submit === true && spec.fallback === true) {
-            const sendBtn = Array.from(document.querySelectorAll('button'))
-              .find(b => isElementVisible(b) && !b.disabled &&
-                /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || '')));
-            if (sendBtn) sendBtn.click();
+          // Verifikasi kirim nyata + tangga retry: tombol kirim -> Enter -> form submit.
+          let submittedVerified = false;
+          if (spec.submit === true) {
+            const sentCheck = () => {
+              const v = el.isContentEditable ? String(el.innerText || '').trim() : String(el.value || '').trim();
+              if (!v || !v.includes(rawText.slice(0, Math.min(20, rawText.length)))) return true;
+              const bodyTxt = String(document.body ? document.body.innerText : '');
+              const occurrences = bodyTxt.split(rawText.slice(0, Math.min(40, rawText.length))).length - 1;
+              return occurrences >= 2;
+            };
+            await new Promise(r => setTimeout(r, 600));
+            submittedVerified = sentCheck();
+            if (!submittedVerified) {
+              const sendBtn = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
+                .find(b => isElementVisible(b) && !b.disabled &&
+                  /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || '')));
+              if (sendBtn) { sendBtn.click(); await new Promise(r => setTimeout(r, 700)); submittedVerified = sentCheck(); }
+            }
+            if (!submittedVerified && el.form) {
+              try { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); } catch (_) {}
+              await new Promise(r => setTimeout(r, 700));
+              submittedVerified = sentCheck();
+            }
           }
           const isFallback = spec.fallback === true;
           const settleMs = await waitForReadyAndSettle(
@@ -1111,7 +1168,7 @@ enum BrowserDOMEngine {
             '  ok: ' + valueVerified,
             '  verify:',
             '    input_value_verified: ' + valueVerified,
-            '    submitted: ' + (spec.submit === true),
+            '    submitted: ' + (spec.submit === true) + '\n    submitted_verified: ' + submittedVerified,
             '    url_changed: ' + urlChanged,
             '    dom_changed: ' + (urlChanged || snap.domChanged),
             '    settle_ms: ' + settleMs,
@@ -1564,6 +1621,10 @@ extension BrowserSessionStore {
                 _ = targetTab.webView
             }
             await targetTab.waitForPageReadyAndSettled(navigationTimeoutMs: waitMs, settleQuietMs: 450)
+            if targetTab.errorMessage != nil || targetTab.urlString == "about:blank" {
+                targetTab.load(rawURL)
+                await targetTab.waitForPageReadyAndSettled(navigationTimeoutMs: waitMs, settleQuietMs: 450)
+            }
             _ = await targetTab.captureSnapshot(width: 320)
 
             let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: targetTab, mode: "interactive", maxChars: 7500)
@@ -1600,7 +1661,13 @@ extension BrowserSessionStore {
               const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
               if (stopLabels.some(s => label === s || label.startsWith(s + ' '))) streaming = true;
             });
-            if (document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming')) streaming = true;
+            if (document.querySelector('[aria-busy="true"],[data-streaming="true"],.streaming,[class*="typing" i],[class*="thinking" i],[data-testid*="stop" i]')) streaming = true;
+            document.querySelectorAll('button,[role="button"]').forEach(el => {
+              const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
+              if (/stop|berhenti/.test(label) && el.offsetParent !== null) streaming = true;
+            });
+            const msgEls = document.querySelectorAll('model-response,[data-message-author-role="assistant"],.model-response-text');
+            const lastMsgLen = msgEls.length ? String(msgEls[msgEls.length-1].innerText || '').length : 0;
             let selectorFound = false;
             if (wantSelector) { try { selectorFound = !!document.querySelector(wantSelector); } catch (e) {} }
             return JSON.stringify({
@@ -1609,7 +1676,9 @@ extension BrowserSessionStore {
               streaming: streaming,
               hasText: wantText ? lower.includes(wantText.toLowerCase()) : false,
               hasAbsent: absentText ? lower.includes(absentText.toLowerCase()) : false,
-              selectorFound: selectorFound
+              selectorFound: selectorFound,
+              msgCount: msgEls.length,
+              lastMsgLen: lastMsgLen
             });
             """
             func probe() async -> [String: Any] {
@@ -1624,6 +1693,9 @@ extension BrowserSessionStore {
             }
             let waitStart = Date()
             var lastHash = ""
+            var baselineHash: String? = nil
+            var baselineLen = -1
+            var sawContentChange = false
             var stableSince = Date()
             var sawStreaming = false
             var matched = false
@@ -1634,15 +1706,19 @@ extension BrowserSessionStore {
                 let hash = p["hash"] as? String ?? ""
                 let streaming = p["streaming"] as? Bool ?? false
                 if streaming { sawStreaming = true }
+                let curLen = (p["len"] as? NSNumber)?.intValue ?? 0
+                if baselineHash == nil { baselineHash = hash; baselineLen = curLen }
+                else if hash != baselineHash || abs(curLen - baselineLen) > 40 { sawContentChange = true }
                 if hash != lastHash { lastHash = hash; stableSince = Date() }
                 let stableFor = Date().timeIntervalSince(stableSince) * 1000
                 if !wantText.isEmpty, p["hasText"] as? Bool == true { matched = true; reason = "teks muncul"; break }
                 if !absentText.isEmpty, p["hasAbsent"] as? Bool == false { matched = true; reason = "teks hilang"; break }
                 if !wantSelector.isEmpty, p["selectorFound"] as? Bool == true { matched = true; reason = "selector muncul"; break }
                 if wantText.isEmpty && absentText.isEmpty && wantSelector.isEmpty {
-                    if sawStreaming && !streaming && stableFor >= 800 { matched = true; reason = "streaming selesai"; break }
-                    if !streaming && stableFor >= stableMs && Date().timeIntervalSince(waitStart) > 2 {
-                        matched = true; reason = "konten stabil"; break
+                    if sawStreaming && !streaming && stableFor >= 1200 { matched = true; reason = "streaming selesai"; break }
+                    if !streaming && (sawContentChange || sawStreaming)
+                        && stableFor >= stableMs && Date().timeIntervalSince(waitStart) > 3 {
+                        matched = true; reason = "konten baru stabil"; break
                     }
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -1653,7 +1729,7 @@ extension BrowserSessionStore {
             let (snapText, snapErr) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 12000)
             recordAgentLog(tool: name, summary: "Wait \(waited)s: \(reason)", succeeded: matched && !snapErr)
             let header = "ACTION_RESULT:\n  tool: browser_wait\n  ok: \(matched)\n  waited_seconds: \(waited)\n  reason: \(reason)\n\n"
-            return (header + snapText, snapErr)
+            return (header + snapText, snapErr && matched)
 
         case "browser_find":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1795,9 +1871,19 @@ extension BrowserSessionStore {
                 sent = true;
               }
               await new Promise(r => setTimeout(r, 900));
+              const afterVal = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
+              if (afterVal.includes(txt.slice(0, Math.min(24, txt.length)))) {
+                for (const type of ['keydown','keypress','keyup']) {
+                  el.dispatchEvent(new KeyboardEvent(type, {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true}));
+                }
+                await new Promise(r => setTimeout(r, 900));
+              }
             }
+            const finalVal = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
+            const sentVerified = submit === true && !finalVal.includes(txt.slice(0, Math.min(24, txt.length)));
             return JSON.stringify({ok: typed, text: 'ACTION_RESULT:\\n  tool: browser_type\\n  strategy: lite_chat_input\\n  ok: ' + typed +
               '\\n  verify:\\n    input_value_verified: ' + typed + '\\n    submitted: ' + sent +
+              '\\n    submitted_verified: ' + sentVerified +
               '\\n  hint: "Bila submitted true, panggil browser_wait lalu browser_read_dom untuk membaca balasan."'});
             """
             var raw = await tab.callAgentDOMAsyncJS(
