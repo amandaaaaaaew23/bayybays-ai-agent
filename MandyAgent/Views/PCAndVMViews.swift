@@ -532,7 +532,7 @@ struct RemotePTYTerminalView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(LocalTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
+                    Text(ManualTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
                         .font(.system(size: 12.5, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
