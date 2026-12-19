@@ -302,6 +302,12 @@ enum LocalTools {
         if name == "job_create" || name == "job_delete" {
             return true
         }
+        // Ronde 19 (Carbon): clipboard sering berisi OTP/password dan
+        // hasil bacanya masuk konteks LLM ke provider model, jadi
+        // clipboard_read wajib konfirmasi user di semua kondisi.
+        if name == "clipboard_read" {
+            return true
+        }
         // open_url: skema non-http(s) ditolak total di eksekusi (LocalTools).
         if name == "pc_exec" || name == "vm_action" || name == "vm_sandbox_exec" {
             return true
@@ -473,9 +479,18 @@ enum LocalTools {
             case "file_write":
                 result = try fileWrite(path: str("path"), content: str("content"))
             case "clipboard_read":
-                result = await MainActor.run { UIPasteboard.general.string ?? "(clipboard kosong / bukan teks)" }
+                // Ronde 19: cap 64KB UTF-8 batas scalar + penanda.
+                result = await MainActor.run {
+                    guard let raw = UIPasteboard.general.string else {
+                        return "(clipboard kosong / bukan teks)"
+                    }
+                    return PersistenceStore.capUTF8(raw, maxBytes: 65_536)
+                }
             case "clipboard_write":
                 let text = str("text")
+                guard text.utf8.count <= 65_536 else {
+                    return ("CLIPBOARD_WRITE_TOO_LARGE: teks \(text.utf8.count) byte melewati cap 65536, clipboard lama tidak diubah.", true)
+                }
                 await MainActor.run { UIPasteboard.general.string = text }
                 result = "Tersalin ke clipboard (\(text.count) karakter)."
             case "open_url":
@@ -626,7 +641,15 @@ enum LocalTools {
             return true
         }
         if h.hasPrefix("::ffff:") {
-            return isPrivateHost(String(h.dropFirst(7)))
+            let rest = String(h.dropFirst(7))
+            if rest.contains(".") { return isPrivateHost(rest) }
+            // IPv4-mapped bentuk hex, mis. ::ffff:7f00:1 = 127.0.0.1.
+            let groups = rest.split(separator: ":").map { UInt32($0, radix: 16) }
+            if groups.count == 2, let hi = groups[0], let lo = groups[1],
+               hi <= 0xFFFF, lo <= 0xFFFF {
+                return isPrivateIPv4(Int(hi >> 8), Int(hi & 0xFF))
+            }
+            return true // bentuk mapped tak dikenal = fail-closed
         }
         if h.contains(":") {
             if h.hasPrefix("fe8") || h.hasPrefix("fe9") || h.hasPrefix("fea") || h.hasPrefix("feb") {
@@ -636,15 +659,37 @@ enum LocalTools {
                 return true
             }
         }
-        // IPv4
-        let parts = h.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-        if parts[0] == 0 || parts[0] == 127 || parts[0] == 10 { return true }
-        if parts[0] == 192 && parts[1] == 168 { return true }
-        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-        if parts[0] == 169 && parts[1] == 254 { return true }
-        if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
-        if (224...239).contains(parts[0]) { return true } // multicast
+        // IPv4 termasuk shorthand inet_aton (127.1 = 127.0.0.1,
+        // 192.168.1 = 192.168.0.1) yang diterima browser/URLSession.
+        let rawParts = h.split(separator: ".")
+        if rawParts.count <= 4, rawParts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            let nums = rawParts.compactMap { UInt64($0) }
+            guard nums.count == rawParts.count else { return true }
+            let first = nums[0]
+            let second: UInt64
+            switch nums.count {
+            case 1: second = (first >> 16) & 0xFF
+            case 2: second = (nums[1] >> 16) & 0xFF
+            default: second = nums[1]
+            }
+            let firstOctet = nums.count == 1 ? (first >> 24) & 0xFF : first
+            if firstOctet > 255 || second > 255 { return true }
+            // Batas nilai per bentuk shorthand; lewat = fail-closed.
+            let limits: [UInt64] = [0xFFFF_FFFF, 0xFF_FFFF, 0xFFFF, 0xFF]
+            guard let lastNum = nums.last, lastNum <= limits[nums.count - 1] else { return true }
+            if nums.dropLast().contains(where: { $0 > 255 }) { return true }
+            return isPrivateIPv4(Int(firstOctet), Int(second))
+        }
+        return false
+    }
+
+    private static func isPrivateIPv4(_ a: Int, _ b: Int) -> Bool {
+        if a == 0 || a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        if (224...239).contains(a) { return true } // multicast
         return false
     }
 

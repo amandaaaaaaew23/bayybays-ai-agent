@@ -54,7 +54,28 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         set { KeychainStore.save(newValue.trimmingCharacters(in: .whitespacesAndNewlines), account: "google-client-id") }
     }
     var clientID: String { customClientID.isEmpty ? Self.defaultClientID : customClientID }
-    private var redirectScheme: String {
+
+    // Ronde 19 (Carbon): customClientID bisa terisi dari restore vault;
+    // validasi format Google iOS sebelum menurunkan redirectScheme agar
+    // skema callback tidak bisa diarahkan arbitrer. Kosong = reset bawaan.
+    static func isValidClientID(_ raw: String) -> Bool {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.utf8.count <= 256 else { return false }
+        let pattern = "^[0-9]{6,30}-[A-Za-z0-9_-]{8,160}\\.apps\\.googleusercontent\\.com$"
+        return id.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private func validatedClientID() throws -> String {
+        let custom = customClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if custom.isEmpty { return Self.defaultClientID }
+        guard Self.isValidClientID(custom) else {
+            throw NSError(domain: "bays.google", code: 21, userInfo: [
+                NSLocalizedDescriptionKey: "OAUTH_INVALID_CLIENT_ID: Client ID tidak berformat Google iOS, login dibatalkan"])
+        }
+        return custom
+    }
+
+    private static func redirectScheme(for clientID: String) -> String {
         clientID.split(separator: ".").reversed().joined(separator: ".")
     }
     private var authSession: ASWebAuthenticationSession?
@@ -71,29 +92,40 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     func login() async {
         // Client ID bawaan selalu ada; user cukup Login Google.
         isBusy = true; defer { isBusy = false }
-        let verifier = Self.randomURLSafe(64)
-        let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncoded()
-        var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
-        comps.queryItems = [
-            .init(name: "client_id", value: clientID),
-            .init(name: "redirect_uri", value: "\(redirectScheme):/oauth2redirect"),
-            .init(name: "response_type", value: "code"),
-            .init(name: "scope", value: "openid profile email https://www.googleapis.com/auth/drive.file"),
-            .init(name: "code_challenge", value: challenge),
-            .init(name: "code_challenge_method", value: "S256"),
-            .init(name: "access_type", value: "offline"),
-            .init(name: "prompt", value: "consent"),
-        ]
         do {
-            let callback = try await authenticate(url: comps.url!)
-            guard let code = URLComponents(url: callback, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "code" })?.value else {
-                throw NSError(domain: "bays.google", code: 1, userInfo: [NSLocalizedDescriptionKey: "Kode login tidak diterima"])
+            let cid = try validatedClientID()
+            let scheme = Self.redirectScheme(for: cid)
+            let redirectURI = "\(scheme):/oauth2redirect"
+            // Ronde 19 (Carbon): PKCE + state 32 byte sekali-pakai.
+            let verifier = try Self.randomURLSafe(64)
+            let state = try Self.randomURLSafe(32)
+            let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncoded()
+            var comps = URLComponents()
+            comps.scheme = "https"
+            comps.host = "accounts.google.com"
+            comps.path = "/o/oauth2/v2/auth"
+            comps.queryItems = [
+                .init(name: "client_id", value: cid),
+                .init(name: "redirect_uri", value: redirectURI),
+                .init(name: "response_type", value: "code"),
+                .init(name: "scope", value: "openid profile email https://www.googleapis.com/auth/drive.file"),
+                .init(name: "code_challenge", value: challenge),
+                .init(name: "code_challenge_method", value: "S256"),
+                .init(name: "state", value: state),
+                .init(name: "access_type", value: "offline"),
+                .init(name: "prompt", value: "consent"),
+            ]
+            guard let authURL = comps.url else {
+                throw NSError(domain: "bays.google", code: 22, userInfo: [
+                    NSLocalizedDescriptionKey: "OAUTH_MALFORMED_AUTH_URL: URL login tidak valid, login dibatalkan"])
             }
+            let callback = try await authenticate(url: authURL, callbackScheme: scheme)
+            let code = try Self.validateOAuthCallback(
+                callback, expectedState: state, redirectURI: redirectURI)
             let token = try await tokenRequest([
-                "client_id": clientID, "code": code, "code_verifier": verifier,
+                "client_id": cid, "code": code, "code_verifier": verifier,
                 "grant_type": "authorization_code",
-                "redirect_uri": "\(redirectScheme):/oauth2redirect",
+                "redirect_uri": redirectURI,
             ])
             if let refresh = token["refresh_token"] as? String {
                 KeychainStore.save(refresh, account: "google-refresh-token")
@@ -108,9 +140,60 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
     }
 
-    private func authenticate(url: URL) async throws -> URL {
+    /// Ronde 19 (Carbon): ASWebAuthenticationSession hanya memfilter
+    /// skema; host/path/state/error/code divalidasi ketat di sini.
+    /// Mengembalikan authorization code sah atau throw fail-closed.
+    static func validateOAuthCallback(_ callback: URL, expectedState: String,
+                                      redirectURI: String) throws -> String {
+        func fail(_ message: String) -> NSError {
+            NSError(domain: "bays.google", code: 23,
+                    userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        guard callback.absoluteString.utf8.count <= 4_096,
+              let comps = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+              comps.user == nil, comps.password == nil,
+              let expected = URLComponents(string: redirectURI),
+              comps.scheme?.lowercased() == expected.scheme?.lowercased(),
+              (comps.host ?? "") == (expected.host ?? ""),
+              comps.path == expected.path else {
+            throw fail("OAUTH_CALLBACK_MISMATCH: callback login tidak cocok, login dibatalkan")
+        }
+        let items = comps.queryItems ?? []
+        func values(_ name: String) -> [String] {
+            items.filter { $0.name == name }.compactMap { $0.value }
+        }
+        for name in ["state", "code", "error"] where values(name).count > 1 {
+            throw fail("OAUTH_CALLBACK_DUPLICATE_PARAM: parameter \(name) duplikat, login dibatalkan")
+        }
+        let states = values("state")
+        guard states.count == 1, (1...128).contains(states[0].utf8.count),
+              constantTimeEqual(states[0], expectedState) else {
+            throw fail("OAUTH_STATE_MISMATCH: state login tidak cocok, login dibatalkan")
+        }
+        if let error = values("error").first {
+            let detail = values("error_description").first ?? ""
+            throw fail("Login ditolak Google: \(PersistenceStore.capUTF8(error, maxBytes: 128)) \(PersistenceStore.capUTF8(detail, maxBytes: 256))")
+        }
+        let codes = values("code")
+        guard codes.count == 1, (1...2_048).contains(codes[0].utf8.count),
+              !codes[0].unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            throw fail("Kode login tidak diterima")
+        }
+        return codes[0]
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        var diff: UInt8 = 0
+        for i in x.indices { diff |= x[i] ^ y[i] }
+        return diff == 0
+    }
+
+    private func authenticate(url: URL, callbackScheme: String) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: redirectScheme) { callback, error in
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { callback, error in
                 if let callback { cont.resume(returning: callback) }
                 else { cont.resume(throwing: error ?? NSError(domain: "bays.google", code: 2)) }
             }
@@ -150,7 +233,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         let refresh = KeychainStore.load(account: "google-refresh-token")
         guard !refresh.isEmpty else { throw NSError(domain: "bays.google", code: 4, userInfo: [NSLocalizedDescriptionKey: "Belum login Google"]) }
         let token = try await tokenRequest([
-            "client_id": clientID, "refresh_token": refresh, "grant_type": "refresh_token",
+            "client_id": try validatedClientID(), "refresh_token": refresh, "grant_type": "refresh_token",
         ])
         guard let access = token["access_token"] as? String else {
             throw NSError(domain: "bays.google", code: 5, userInfo: [NSLocalizedDescriptionKey: "Token Google tidak valid, login ulang"])
@@ -1276,9 +1359,14 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         UserDefaults.standard.set(text, forKey: "bays_google_status")
     }
 
-    private static func randomURLSafe(_ length: Int) -> String {
+    /// Acak kriptografis fail-closed: kegagalan SecRandomCopyBytes
+    /// membatalkan login, tanpa fallback generator non-kriptografis.
+    private static func randomURLSafe(_ length: Int) throws -> String {
         var bytes = [UInt8](repeating: 0, count: length)
-        _ = SecRandomCopyBytes(kSecRandomDefault, length, &bytes)
+        guard SecRandomCopyBytes(kSecRandomDefault, length, &bytes) == errSecSuccess else {
+            throw NSError(domain: "bays.google", code: 24, userInfo: [
+                NSLocalizedDescriptionKey: "OAUTH_RANDOM_FAILED: generator acak gagal, login dibatalkan"])
+        }
         return Data(bytes).base64URLEncoded()
     }
 }

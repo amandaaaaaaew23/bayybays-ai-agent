@@ -213,8 +213,10 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
     }
 
     // MARK: - Tier persetujuan
+    // Ronde 19 (Carbon): clipboard_read destruktif (konfirmasi wajib
+    // tainted maupun bersih) karena isinya masuk konteks LLM eksternal.
     nonisolated private static let destructiveTools: [String] = [ "pc_exec", "shell_exec", "file_delete", "connector_call", "mcp_call",
-        "wallet", "send_message", "vm_action", "payment", "transfer_funds", "uninstall", "browser_submit", "form_submit", "post_message", "send_email", "delete_account", "factory_reset", ]
+        "wallet", "send_message", "vm_action", "payment", "transfer_funds", "uninstall", "browser_submit", "form_submit", "post_message", "send_email", "delete_account", "factory_reset", "clipboard_read", ]
     nonisolated private static let writeTools: [String] = [ "file_write", "file_append", "browser_click", "browser_type",
         "browser_chat_turn", "app_control", "job_create", "memory", "skill_install", "clipboard_write", "reminder_create",
         "plugin_install", "settings_write", "outbox", "browser_navigate", "calendar_create", "note_write", ]

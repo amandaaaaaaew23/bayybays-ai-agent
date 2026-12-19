@@ -472,7 +472,13 @@ struct ComposerView: View {
             didPaste = true
         }
         if let clip = UIPasteboard.general.string, !clip.isEmpty {
-            text += (text.isEmpty ? "" : "\n") + clip
+            // Ronde 19 (Carbon): cap paste teks 256KB UTF-8 batas
+            // scalar agar TextEditor tidak membeku; penanda terlihat.
+            let capped = PersistenceStore.capUTF8(clip, maxBytes: 262_144)
+            if capped.utf8.count < clip.utf8.count {
+                store.showToast("Teks tempelan dipotong ke 256KB", icon: "scissors", isError: true)
+            }
+            text += (text.isEmpty ? "" : "\n") + capped
             didPaste = true
         }
         if didPaste { store.hapticSuccess() }

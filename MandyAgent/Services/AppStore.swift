@@ -239,6 +239,12 @@ final class AppStore {
         }
         self.selectedChatID = nil // Cold start masuk ke draft kosong tunggal siap ketik (0 chat kosong baru)
         browser.syncConfiguration(from: loadedSettings)
+        // Ronde 19: migrasi Keychain ke ThisDeviceOnly (satu-kali,
+        // ditunda otomatis bila protected data belum tersedia).
+        KeychainStore.migrateToThisDeviceOnly(dynamicAccounts:
+            loadedSettings.profiles.map(\.keychainAccount)
+            + loadedSettings.connectors.map(\.keychainAccount)
+            + loadedSettings.pcProfiles.map(\.keychainAccount))
         remoteTest.attach(store: self)
         wireServices()
         scheduleAsyncHistoryLoad()
@@ -3085,6 +3091,12 @@ final class AppStore {
     // MARK: - Tool confirmation & memory
 
     private func requestToolConfirmation(_ call: ToolCallRecord, targetBanner: String?) async -> Bool {
+        // Ronde 19 (Carbon): konfirmasi wajib tanpa UI aktif (background
+        // job) gagal tertutup, bukan menggantung menunggu ketukan.
+        guard UIApplication.shared.applicationState == .active else {
+            logActivity("Tool \(call.name) ditolak: butuh konfirmasi user tetapi aplikasi tidak aktif")
+            return false
+        }
         if let stale = confirmationContinuation {
             confirmationContinuation = nil
             stale.resume(returning: false)
@@ -3707,9 +3719,13 @@ final class AppStore {
 
         var restoredKeys = 0
         if let vault = bundle.keychainVault {
-            for (account, secret) in vault where !account.isEmpty && !secret.isEmpty {
-                KeychainStore.save(secret, account: account)
-                restoredKeys += 1
+            // Ronde 19: hanya account allowlist ekspor sah yang dipulihkan;
+            // account arbitrer (mis. google-refresh-token) ditolak.
+            for (account, secret) in vault
+            where KeychainStore.isRestoreAllowedAccount(account) && !secret.isEmpty {
+                if KeychainStore.save(secret, account: account) {
+                    restoredKeys += 1
+                }
             }
         }
 
@@ -3723,17 +3739,37 @@ final class AppStore {
     }
 
     // MARK: Deep-Link Handler (`baysai://`, `mandyagent://`, `bayybays://`)
+    //
+    // Ronde 19 (Carbon): deep link bisa dipicu aplikasi/situs lain, jadi
+    // diperlakukan sebagai input tak tepercaya — cap byte, anti-duplikat
+    // parameter, browser hanya http/https publik tanpa userinfo/LAN,
+    // q hanya mengisi draft (tidak pernah auto-send), voice standby
+    // (mic hanya mulai dari tombol di sheet), new idempoten + cooldown.
+
+    private var lastDeepLinkNewAt: Date?
 
     func handleIncomingURL(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(),
+        guard url.absoluteString.utf8.count <= 8_192,
+              let scheme = url.scheme?.lowercased(),
               ["baysai", "mandyagent", "bayybays"].contains(scheme) else { return }
         let host = url.host?.lowercased() ?? ""
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard items.count <= 16 else { return }
+        func singleValue(_ name: String) -> String?? {
+            let matches = items.filter { $0.name == name }
+            if matches.count > 1 { return nil } // duplikat = tolak route
+            return .some(matches.first?.value)
+        }
 
         switch host {
         case "new":
+            if let last = lastDeepLinkNewAt, Date().timeIntervalSince(last) < 1 {
+                selectedTab = .chat
+                return
+            }
+            lastDeepLinkNewAt = Date()
             selectedTab = .chat
-            newChat()
+            newChat() // idempoten pada draft kosong
         case "thread":
             let rawID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             if let uuid = UUID(uuidString: rawID), chat(for: uuid) != nil {
@@ -3741,16 +3777,29 @@ final class AppStore {
                 selectedChatID = uuid
             }
         case "browser":
-            let target = components?.queryItems?.first(where: { $0.name == "url" })?.value
+            guard let target = singleValue("url") ?? nil,
+                  target.utf8.count <= 2_048,
+                  let parsed = URL(string: target),
+                  let targetScheme = parsed.scheme?.lowercased(),
+                  targetScheme == "http" || targetScheme == "https",
+                  parsed.user == nil, parsed.password == nil,
+                  let targetHost = parsed.host, !targetHost.isEmpty,
+                  !LocalTools.isPrivateHost(targetHost) else { return }
             openBrowser(url: target)
         case "chat":
+            guard let q = singleValue("q") ?? nil else {
+                if items.contains(where: { $0.name == "q" }) { return }
+                selectedTab = .chat
+                newChat()
+                return
+            }
             selectedTab = .chat
             newChat()
-            if let q = components?.queryItems?.first(where: { $0.name == "q" })?.value,
-               !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                composerDraft = q
+            if !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerDraft = PersistenceStore.capUTF8(q, maxBytes: 4_096)
             }
         case "voice":
+            // Standby: VoiceCallView hanya startCall dari tombol user.
             showVoiceCallSheet = true
         case "memory":
             showMemorySheet = true
@@ -3758,7 +3807,12 @@ final class AppStore {
             showActivitySheet = true
         case "job", "jobs":
             let jobID = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            if !jobID.isEmpty { deepLinkJobID = jobID }
+            if !jobID.isEmpty {
+                guard jobID.utf8.count <= 128,
+                      jobID.range(of: "^[A-Za-z0-9._:-]{1,128}$",
+                                  options: .regularExpression) != nil else { return }
+                deepLinkJobID = jobID
+            }
             showJobsSheet = true
         default:
             break

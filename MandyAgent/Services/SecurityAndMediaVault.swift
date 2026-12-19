@@ -133,9 +133,12 @@ enum KeychainVaultHelper {
     @discardableResult
     static func restoreSecretsFromVault(_ map: [String: String]) -> Int {
         var restored = 0
-        for (account, secret) in map where !account.isEmpty && !secret.isEmpty {
-            KeychainStore.save(secret, account: account)
-            restored += 1
+        // Ronde 19: allowlist account ekspor sah saja (lihat KeychainStore).
+        for (account, secret) in map
+        where KeychainStore.isRestoreAllowedAccount(account) && !secret.isEmpty {
+            if KeychainStore.save(secret, account: account) {
+                restored += 1
+            }
         }
         return restored
     }
