@@ -179,7 +179,7 @@ final class AppStore {
             let prof = loadedSettings.activeProfile
             let lowerURL = prof.baseURL.lowercased()
             let isLocal = lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1")
-            let hasActiveKey = !KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "".isEmpty
+            let hasActiveKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
             if hasActiveKey || isLocal {
                 loadedSettings.modelMode = "custom"
             } else {
@@ -745,7 +745,7 @@ final class AppStore {
         if lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1") || lowerURL.contains("192.168.") || lowerURL.contains("100.") {
             return false
         }
-        return KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "".isEmpty
+        return (KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "").isEmpty
     }
 
     func persona(for chat: Chat?) -> Persona {
