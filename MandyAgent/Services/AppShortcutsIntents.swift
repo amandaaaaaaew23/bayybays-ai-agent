@@ -106,6 +106,14 @@ struct RunWorkspaceShellIntent: AppIntent {
                            dialog: "Perintah kosong atau terlalu panjang, ditolak.")
         }
         let preview = PersistenceStore.capUTF8(clean, maxBytes: Self.maxPreviewBytes)
+        // requestConfirmation hanya iOS 18+ (compile CI run #18);
+        // di bawah itu fail-closed, bukan jalan tanpa konfirmasi.
+        guard #available(iOS 18.0, *) else {
+            audit(status: "denied", summary: "SHELL_INTENT_CONFIRMATION_UNAVAILABLE",
+                  detail: preview)
+            return .result(value: "SHELL_INTENT_CONFIRMATION_UNAVAILABLE",
+                           dialog: "Butuh iOS 18+ untuk konfirmasi shell Shortcut.")
+        }
         do {
             try await requestConfirmation(
                 dialog: IntentDialog("Jalankan perintah shell workspace ini?\n\(preview)"))
