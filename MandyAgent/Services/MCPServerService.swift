@@ -27,6 +27,22 @@ final class MCPConnectionBox: @unchecked Sendable {
     }
 }
 
+/// Kotak resume-sekali untuk race timeout eksekusi tool (Ronde 30 A4).
+private final class MCPOnceBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+    func resumeOnce(with value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
+
 /// Server MCP lokal (NWListener HTTP/1.1 Dual-Era + REST) & Outbound WebSocket Relay.
 @Observable
 @MainActor
@@ -86,6 +102,45 @@ final class MCPServerService {
     private var relaySeenReqIds: [RelayDedupeKey: RelayDedupeEntry] = [:]
     private static let relayInFlightCap = 32
     private static let relayCompletedCap = 256
+    // Ronde 30 A5: reqId dan total byte cache dedupe dibatasi;
+    // cap jumlah entri saja tidak membatasi reply raksasa.
+    private static let relayReqIdMaxBytes = 128
+    private static let relayDedupeMaxBytes = 4_194_304
+    // Ronde 30 A4: eksekusi tool berjalan terdaftar agar timeout,
+    // panic, dan disconnect bisa membatalkannya.
+    private static let toolExecutionTimeoutSeconds: UInt64 = 120
+    private var activeExecutionTasks: [UUID: (connectionId: String, source: String,
+                                              task: Task<(String, Bool), Never>)] = [:]
+
+    private func relayDedupeTotalBytes() -> Int {
+        relaySeenReqIds.reduce(0) { sum, pair in
+            sum + pair.key.authFingerprint.utf8.count
+                + pair.key.reqId.utf8.count
+                + pair.value.payloadHash.utf8.count
+                + (pair.value.reply?.utf8.count ?? 0)
+        }
+    }
+
+    /// Eviksi LRU completed sampai total byte cache di bawah cap.
+    /// In-flight tidak pernah di-evict.
+    private func evictRelayDedupeOverByteCap() {
+        while relayDedupeTotalBytes() > Self.relayDedupeMaxBytes,
+              let oldest = relaySeenReqIds
+                .filter({ $0.value.reply != nil })
+                .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
+            relaySeenReqIds.removeValue(forKey: oldest)
+        }
+    }
+
+    private func cancelActiveExecutions(where matches: (String, String) -> Bool) {
+        let doomed = activeExecutionTasks.filter {
+            matches($0.value.connectionId, $0.value.source)
+        }
+        for (id, entry) in doomed {
+            entry.task.cancel()
+            activeExecutionTasks.removeValue(forKey: id)
+        }
+    }
 
     private static func relaySHA256Hex(_ raw: String) -> String {
         SHA256.hash(data: Data(raw.utf8))
@@ -215,6 +270,7 @@ final class MCPServerService {
 
     func panicKillSwitch(rotateAuthToken: Bool = true) -> MCPServerConfig {
         isPanicActive = true
+        cancelActiveExecutions { _, _ in true }
         stopServer()
         disconnectRelay()
         cancelAllApprovals()
@@ -243,6 +299,7 @@ final class MCPServerService {
     /// Client disconnect sebelum respons: approval antre/aktif koneksi itu batal.
     func abortApprovals(connectionId: String) {
         guard !connectionId.isEmpty else { return }
+        cancelActiveExecutions { conn, _ in conn == connectionId }
         let dropped = approvalWaiters.filter { $0.connectionId == connectionId }
         approvalWaiters.removeAll { $0.connectionId == connectionId }
         for waiter in dropped { waiter.continuation.resume(returning: false) }
@@ -1078,8 +1135,30 @@ final class MCPServerService {
         }
 
         activeToolExecutions += 1
-        let (output, isErr) = await executor(actualToolName, actualArgs)
-        activeToolExecutions -= 1
+        defer { activeToolExecutions -= 1 }
+        let execID = UUID()
+        let execTask = Task { await executor(actualToolName, actualArgs) }
+        activeExecutionTasks[execID] = (connectionId, source, execTask)
+        // Race timeout: executor yang mengabaikan cancellation tidak
+        // boleh memegang slot selamanya; slot lepas via defer di atas.
+        let result: (String, Bool)? = await withCheckedContinuation {
+            (cont: CheckedContinuation<(String, Bool)?, Never>) in
+            let box = MCPOnceBox(cont)
+            Task { box.resumeOnce(with: await execTask.value) }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: Self.toolExecutionTimeoutSeconds * 1_000_000_000)
+                box.resumeOnce(with: nil)
+            }
+        }
+        activeExecutionTasks.removeValue(forKey: execID)
+        guard let (output, isErr) = result else {
+            execTask.cancel()
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                        decision: "tool_timeout", durationMs: ms)
+            return ("MCP_TOOL_TIMEOUT: tool '\(name)' melewati batas \(Self.toolExecutionTimeoutSeconds) detik; eksekusi dibatalkan.", true, 504)
+        }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                     decision: perm == .confirm ? "user_approved" : "auto_allowed", durationMs: ms)
@@ -1240,6 +1319,7 @@ final class MCPServerService {
 
     private func disconnectRelay() {
         relayGeneration &+= 1
+        cancelActiveExecutions { _, source in source == "RELAY" }
         // Ronde 29 B8a: in-flight generasi lama tidak akan pernah
         // selesai; buang agar reqId tidak terkunci selamanya.
         relaySeenReqIds = relaySeenReqIds.filter { $0.value.reply != nil }
@@ -1317,6 +1397,12 @@ final class MCPServerService {
                             try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                         }
                     }
+                    if reqId.utf8.count > Self.relayReqIdMaxBytes {
+                        await sendRelayError(
+                            status: 400, code: -32600,
+                            message: "MCP_REQID_TOO_LONG: reqId melebihi relayReqIdMaxBytes=\(Self.relayReqIdMaxBytes) byte.")
+                        continue
+                    }
                     if var seen = relaySeenReqIds[dedupeKey] {
                         if seen.payloadHash != payloadHash {
                             await sendRelayError(
@@ -1351,6 +1437,7 @@ final class MCPServerService {
                             .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
                         relaySeenReqIds.removeValue(forKey: oldest)
                     }
+                    evictRelayDedupeOverByteCap()
                     relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
                         payloadHash: payloadHash, lastUsedAt: now, reply: nil)
                     relayDispatchActive += 1
@@ -1373,6 +1460,7 @@ final class MCPServerService {
                                 self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
                                     payloadHash: payloadHash, lastUsedAt: Date(),
                                     reply: replyText)
+                                self.evictRelayDedupeOverByteCap()
                                 try? await task.send(.string(replyText))
                             } else if self.relaySeenReqIds[dedupeKey]?.reply == nil {
                                 self.relaySeenReqIds.removeValue(forKey: dedupeKey)

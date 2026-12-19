@@ -319,6 +319,17 @@ final class VoiceCallEngine: NSObject {
             stopAudioCapture()
             micActive = false
             isCallActive = false
+            // Ronde 30 (B6) ronde30-audio-release: sheet ditutup selama
+            // beginListeningTurn -> claim .voiceCall + lip-sync wajib
+            // dilepas di sini juga (endCall bisa sudah lewat sebelum
+            // claim terjadi). Release arbiter idempoten; hanya saat
+            // sheet benar-benar tertutup agar sesi baru yang sudah
+            // claim ulang tidak ikut dilepas.
+            if !voiceSheetPresented {
+                lipSyncTimerTask?.cancel()
+                lipSyncTimerTask = nil
+                AudioSessionArbiter.shared.release(.voiceCall)
+            }
         }
     }
 
@@ -634,6 +645,8 @@ final class VoiceCallEngine: NSObject {
         guard !isCommittingUtterance else { return }
         isCommittingUtterance = true
         let fallbackOnDeviceText = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ronde 30 (B7): tangkap status terpotong sebelum reset turn.
+        let cloudTruncated = pcmCollector.cloudTruncated
         let recordedWAV = pcmCollector.buildWAVData()
         stopAudioCapture()
 
@@ -651,16 +664,27 @@ final class VoiceCallEngine: NSObject {
                 self.statusText = "Transkripsi Groq Whisper…"
                 if let cloudText = try? await Self.transcribeWithGroqWhisper(wavData: recordedWAV, endpoint: groqEndpoint, privacyLevel: self.sessionPrivacyLevel, language: self.currentConfig.language),
                    !cloudText.isEmpty {
-                    finalUserText = cloudText
-                    sttLabel = "Groq Whisper"
+                    // Ronde 30 (B7): audio cloud terpotong cap tidak
+                    // menimpa transkrip on-device yang lebih panjang.
+                    if cloudTruncated && cloudText.count < fallbackOnDeviceText.count {
+                        NSLog("VoiceCallEngine: cloudTruncated, transkrip on-device dipertahankan")
+                    } else {
+                        finalUserText = cloudText
+                        sttLabel = "Groq Whisper"
+                    }
                 }
             } else if self.currentConfig.sttMode == "geminiAudio", !recordedWAV.isEmpty,
                       let geminiEndpoint = Self.findGeminiVoiceEndpoint(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
                 self.statusText = "Transkripsi Gemini Audio…"
                 if let cloudText = try? await Self.transcribeWithGemini(wavData: recordedWAV, endpoint: geminiEndpoint, privacyLevel: self.sessionPrivacyLevel, language: self.currentConfig.language),
                    !cloudText.isEmpty {
-                    finalUserText = cloudText
-                    sttLabel = "Gemini STT"
+                    // Ronde 30 (B7): sama seperti Groq di atas.
+                    if cloudTruncated && cloudText.count < fallbackOnDeviceText.count {
+                        NSLog("VoiceCallEngine: cloudTruncated, transkrip on-device dipertahankan")
+                    } else {
+                        finalUserText = cloudText
+                        sttLabel = "Gemini STT"
+                    }
                 }
             }
 
@@ -1287,7 +1311,17 @@ extension VoiceCallEngine: AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
 final class PCM16MonoCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Int16] = []
-    private let maxSamples = 16000 * 25 // maks 25 detik per giliran
+    // Ronde 30 (B7): cap 60 detik selaras rotasi segmen ASR agar
+    // ucapan panjang tidak terpotong di 25 detik.
+    private let maxSamples = 16000 * 60
+    /// Ronde 30 (B7): true bila audio terpotong cap; hasil cloud STT
+    /// tidak boleh menimpa transkrip on-device yang lebih panjang.
+    /// Akses ber-lock (ditulis thread audio, dibaca MainActor).
+    private var cloudTruncatedFlag = false
+    var cloudTruncated: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cloudTruncatedFlag
+    }
 
     var sampleCount: Int {
         lock.lock(); defer { lock.unlock() }
@@ -1297,6 +1331,7 @@ final class PCM16MonoCollector: @unchecked Sendable {
     func reset() {
         lock.lock()
         samples.removeAll(keepingCapacity: true)
+        cloudTruncatedFlag = false
         lock.unlock()
     }
 
@@ -1315,7 +1350,10 @@ final class PCM16MonoCollector: @unchecked Sendable {
         lock.lock()
         if samples.count < maxSamples {
             let room = maxSamples - samples.count
+            if chunk.count > room { cloudTruncatedFlag = true }
             samples.append(contentsOf: chunk.prefix(room))
+        } else if !chunk.isEmpty {
+            cloudTruncatedFlag = true
         }
         lock.unlock()
     }

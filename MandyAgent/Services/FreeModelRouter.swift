@@ -353,7 +353,6 @@ final class FreeModelRouter {
 
         final class FirstTokenState: @unchecked Sendable {
             private let lock = NSLock()
-            private var _emitted = false
             private var _timedOut = false
             private var _meaningful = false
             private var _invalidToolCall = false
@@ -362,23 +361,16 @@ final class FreeModelRouter {
             func markMeaningful() { lock.lock(); _meaningful = true; lock.unlock() }
             func markInvalidToolCall() { lock.lock(); _invalidToolCall = true; lock.unlock() }
 
-            var emitted: Bool {
-                lock.lock(); defer { lock.unlock() }
-                return _emitted
-            }
-            func markEmitted() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if _emitted { return false }
-                _emitted = true
-                return true
-            }
             var timedOut: Bool {
                 lock.lock(); defer { lock.unlock() }
                 return _timedOut
             }
-            func markTimedOutIfNotEmitted() -> Bool {
+            /// Ronde 30 (C6): watchdog TTFT hanya berhenti oleh event
+            /// bermakna (markMeaningful: teks nyata / tool call valid).
+            /// Event reasoning/usage/kosong tidak lagi mengalahkannya.
+            func markTimedOutIfNotMeaningful() -> Bool {
                 lock.lock(); defer { lock.unlock() }
-                if _emitted { return false }
+                if _meaningful { return false }
                 _timedOut = true
                 return true
             }
@@ -428,9 +420,9 @@ final class FreeModelRouter {
                 default:
                     break
                 }
-                // markEmitted hanya untuk watchdog TTFT, BUKAN sinyal
-                // sukses (A6): reasoning/usage tidak mencatat sukses.
-                _ = flag.markEmitted()
+                // Ronde 30 (C6): event tak bermakna (reasoning/usage/
+                // kosong) diteruskan ke UI tetapi TIDAK menghentikan
+                // watchdog TTFT; hanya markMeaningful di atas yang bisa.
                 onEvent(ev)
             }
         }
@@ -438,7 +430,7 @@ final class FreeModelRouter {
         let watchdogTask = Task {
             let ns = UInt64(max(ttftTimeoutSeconds, 3) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
-            if !Task.isCancelled && flag.markTimedOutIfNotEmitted() {
+            if !Task.isCancelled && flag.markTimedOutIfNotMeaningful() {
                 streamTask.cancel()
             }
         }

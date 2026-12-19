@@ -146,17 +146,64 @@ enum KeychainVaultHelper {
         return (vault: vault, lockedCount: lockedCount)
     }
 
+    /// Ronde 30 (B5): restore vault atomik-sebisa-mungkin. Snapshot
+    /// nilai lama tiap account yang akan ditimpa; satu save gagal
+    /// (atau Keychain terkunci) -> account yang sudah tertimpa
+    /// di-rollback ke nilai lama (dihapus bila sebelumnya tidak ada)
+    /// dan daftar gagal dikembalikan sebagai failedAccounts.
+    /// restored = jumlah yang benar-benar tertanam sesudah rollback.
     @discardableResult
-    static func restoreSecretsFromVault(_ map: [String: String]) -> Int {
-        var restored = 0
+    static func restoreSecretsFromVaultReporting(_ map: [String: String])
+        -> (restored: Int, failedAccounts: [String]) {
         // Ronde 19: allowlist account ekspor sah saja (lihat KeychainStore).
-        for (account, secret) in map
-        where KeychainStore.isRestoreAllowedAccount(account) && !secret.isEmpty {
-            if KeychainStore.save(secret, account: account) {
-                restored += 1
+        let entries = map
+            .filter { KeychainStore.isRestoreAllowedAccount($0.key) && !$0.value.isEmpty }
+            .sorted { $0.key < $1.key }
+        var oldValues: [String: String?] = [:]
+        var failedAccounts: [String] = []
+        for (account, _) in entries {
+            switch KeychainStore.loadStatus(account: account) {
+            case .ok(let v): oldValues[account] = v
+            case .notFound: oldValues[account] = .some(nil)
+            case .temporarilyUnavailable:
+                // Terkunci: jangan timpa membabi buta tanpa snapshot.
+                failedAccounts.append(account)
             }
         }
-        return restored
+        var overwritten: [String] = []
+        if failedAccounts.isEmpty {
+            for (account, secret) in entries {
+                if KeychainStore.save(secret, account: account) {
+                    overwritten.append(account)
+                } else {
+                    failedAccounts.append(account)
+                    break
+                }
+            }
+        }
+        guard failedAccounts.isEmpty else {
+            // Rollback account yang sudah tertimpa ke nilai lama.
+            for account in overwritten {
+                let rolledBack: Bool
+                if let old = oldValues[account] ?? nil {
+                    rolledBack = KeychainStore.save(old, account: account)
+                } else {
+                    KeychainStore.delete(account: account)
+                    rolledBack = true
+                }
+                if !rolledBack { failedAccounts.append(account) }
+            }
+            NSLog("KeychainVaultHelper: restore vault gagal, %d account gagal, %d di-rollback",
+                  failedAccounts.count, overwritten.count)
+            return (restored: 0, failedAccounts: failedAccounts)
+        }
+        return (restored: overwritten.count, failedAccounts: [])
+    }
+
+    /// Wrapper signature lama (pemanggil lama tidak berubah).
+    @discardableResult
+    static func restoreSecretsFromVault(_ map: [String: String]) -> Int {
+        restoreSecretsFromVaultReporting(map).restored
     }
 }
 
@@ -235,7 +282,10 @@ enum PCCommandPolicyGate {
     /// $(...)/backtick) = hard-block PC_EXEC_FORBIDDEN_TARGET,
     /// bukan sekadar warning.
     static func pcExecForbiddenTarget(inCanonical cmd: String) -> Bool {
-        let sensitive = #"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])|<HOME>/\.config/(?:bays-daemon|gcloud)(?:/|\s|$|[;&|)`])|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])"#
+        // Ronde 30 (B2): tambah .env*/.netrc/.npmrc/.pypirc/.envrc,
+        // credentials*, .config/gcloud, .config/gh (relatif maupun
+        // <HOME>). .env.example/.sample/.template dikecualikan.
+        let sensitive = #"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])|<HOME>/\.config/(?:bays-daemon|gcloud|gh)(?:/|\s|$|[;&|)`])|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])|\.config/(?:gcloud|gh)(?:/|\s|$|[;&|)`])|(?:^|[\s=:(/])\.(?:netrc|npmrc|pypirc|envrc)(?:\s|$|[;&|)`])|(?:^|[\s=:(/])credentials[a-z0-9._-]*(?:\s|$|[;&|)`])|\.env(?!\.(?:example|sample|template)\b)(?:\.[a-z0-9_-]+)?(?:\s|$|[;&|)`])"#
         if cmd.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
@@ -268,6 +318,59 @@ enum PCCommandPolicyGate {
         return false
     }
 
+    /// Ronde 30 (B2): dump environment hanya di posisi perintah
+    /// (env/printenv/set/export tanpa perintah lanjutan, atau
+    /// /proc/*/environ). "environment" sebagai argumen biasa aman;
+    /// `env VAR=x perintah` dan `set -o pipefail` tetap sah.
+    static func pcExecEnvDump(inCanonical cmd: String) -> Bool {
+        if cmd.range(of: #"/proc/(?:self|\d+|\*)/environ\b"#,
+                     options: .regularExpression) != nil {
+            return true
+        }
+        var normalized = cmd
+        for sep in ["$(", "`", "(", ")", "\n"] {
+            normalized = normalized.replacingOccurrences(of: sep, with: ";")
+        }
+        for segment in normalized.split(whereSeparator: { ";|&".contains($0) }) {
+            var tokens = segment
+                .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map(String.init)
+            // Lewati assignment + wrapper (sudo/command/exec/xargs/dll)
+            // dan flag-nya agar perintah sebenarnya yang dinilai.
+            while let first = tokens.first {
+                let base = (first as NSString).lastPathComponent.lowercased()
+                let isAssignment = first.range(
+                    of: #"^[A-Za-z_][A-Za-z0-9_]*="#,
+                    options: .regularExpression) != nil
+                if isAssignment || first.hasPrefix("-")
+                    || ["sudo", "command", "builtin", "exec", "nohup",
+                        "time", "xargs"].contains(base) {
+                    tokens.removeFirst()
+                } else { break }
+            }
+            guard let head = tokens.first else { continue }
+            let base = (head as NSString).lastPathComponent.lowercased()
+            let rest = Array(tokens.dropFirst())
+            switch base {
+            case "printenv":
+                return true
+            case "env":
+                let commandToken = rest.first {
+                    !$0.hasPrefix("-") && !$0.contains("=")
+                }
+                guard let commandToken else { return true }
+                let inner = (commandToken as NSString)
+                    .lastPathComponent.lowercased()
+                if inner == "printenv" || inner == "env" { return true }
+            case "set", "export":
+                if rest.isEmpty || rest.contains("-p") { return true }
+            default:
+                break
+            }
+        }
+        return false
+    }
+
     static func evaluateAgentCall(toolName: String, argumentsJSON: String) -> PolicyAssessment {
         guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
             return PolicyAssessment(allowed: false, blockReason: "Argumen JSON tidak valid.", riskWarnings: [])
@@ -280,6 +383,13 @@ enum PCCommandPolicyGate {
             }
             // Ronde 29 (C8): nilai salinan terkanonik, bukan mentah.
             let canonical = canonicalizePCExecCommand(cmd)
+            // Ronde 30 (B2): dump environment ditolak berkode tetap.
+            if pcExecEnvDump(inCanonical: canonical) {
+                return PolicyAssessment(
+                    allowed: false,
+                    blockReason: "ENV_DUMP_FORBIDDEN: perintah dump environment (env/printenv/set/export atau /proc/*/environ) diblokir keras oleh Policy Gate.",
+                    riskWarnings: [])
+            }
             if pcExecForbiddenTarget(inCanonical: canonical) {
                 return PolicyAssessment(
                     allowed: false,
@@ -304,7 +414,20 @@ enum PCCommandPolicyGate {
             let op = (args["op"] as? String ?? "").lowercased()
             let path = (args["path"] as? String ?? "")
             let lowerPath = canonicalizePCExecCommand(path).lowercased()
-            if lowerPath.contains("bays-daemon/config.json")
+            // Ronde 30 (B2): target kredensial yang sama seperti exec.
+            let components = lowerPath.split(separator: "/").map(String.init)
+            let forbiddenFile = components.contains {
+                    ($0.hasPrefix(".env")
+                        && ![".env.example", ".env.sample", ".env.template"].contains($0))
+                    || [".netrc", ".npmrc", ".pypirc", ".envrc"].contains($0)
+                    || $0.hasPrefix("credentials")
+                }
+                || lowerPath.contains("/.config/gcloud")
+                || lowerPath.contains("/.config/gh")
+                || lowerPath.hasPrefix(".config/gcloud")
+                || lowerPath.hasPrefix(".config/gh")
+            if forbiddenFile
+                || lowerPath.contains("bays-daemon/config.json")
                 || lowerPath.contains("<home>/.ssh")
                 || lowerPath.contains("<home>/.aws")
                 || lowerPath.contains("<home>/.gnupg")

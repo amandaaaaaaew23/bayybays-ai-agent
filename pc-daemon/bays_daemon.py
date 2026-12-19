@@ -382,12 +382,41 @@ AGENT_BLOCKED_COMMAND_PATTERNS = [
     ".ssh/authorized_keys",
 ]
 
+# Ronde 30 (C2): prefix terproteksi file agent disamakan dengan exec
+# (sebelumnya hanya .ssh/bays-daemon/shadow/sudoers, jadi agent bisa
+# membaca .aws/.gnupg/dll lewat op file). Dipakai bersama oleh policy
+# exec (cwd) dan policy file.
+_HOME = Path.home()
 AGENT_PROTECTED_PATH_PREFIXES = [
-    str((Path.home() / ".config" / "bays-daemon").resolve()),
-    str((Path.home() / ".ssh").resolve()),
+    str((_HOME / ".config" / "bays-daemon").resolve()),
+    str((_HOME / ".ssh").resolve()),
+    str((_HOME / ".aws").resolve()),
+    str((_HOME / ".gnupg").resolve()),
+    str((_HOME / ".kube").resolve()),
+    str((_HOME / ".docker").resolve()),
+    str((_HOME / ".azure").resolve()),
+    str((_HOME / ".config" / "gcloud").resolve()),
+    str((_HOME / ".config" / "systemd").resolve()),
+    str((_HOME / ".bashrc").resolve()),
+    str((_HOME / ".profile").resolve()),
+    str((_HOME / ".zshrc").resolve()),
+    str((_HOME / ".env").resolve()),
+    str((_HOME / ".netrc").resolve()),
+    str((_HOME / "credentials").resolve()),
     "/etc/shadow",
     "/etc/sudoers",
 ]
+# Nama file sensitif di mana pun (mis. project/.env) juga tertutup
+# untuk op file agent.
+AGENT_PROTECTED_FILE_NAMES = {
+    ".env", ".netrc", "credentials", ".bashrc", ".profile", ".zshrc",
+}
+
+
+def normalize_origin(raw) -> str:
+    """Ronde 30 (C2): normalisasi origin strip+lower di semua jalur
+    (sebelumnya hanya lower, jadi ' agent ' lolos sebagai user)."""
+    return str(raw).strip().lower()
 
 
 def canonicalize_pc_exec_command(raw: str) -> str:
@@ -446,7 +475,7 @@ def pc_exec_forbidden_target(canonical: str) -> bool:
 
 
 def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | None:
-    if str(origin).lower() != "agent":
+    if normalize_origin(origin) != "agent":
         return None
     canonical = canonicalize_pc_exec_command(command)
     if pc_exec_forbidden_target(canonical):
@@ -467,15 +496,92 @@ def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | Non
 
 
 def check_agent_file_policy(op: str, target: Path, origin: str) -> str | None:
-    if str(origin).lower() != "agent":
+    if normalize_origin(origin) != "agent":
         return None
     t_str = str(target)
+    if target.name.lower() in AGENT_PROTECTED_FILE_NAMES:
+        return f"Ditolak oleh Policy Engine Daemon: file '{target.name}' terlindungi dari akses otomatis agent."
     for pref in AGENT_PROTECTED_PATH_PREFIXES:
         if t_str == pref or t_str.startswith(pref + "/"):
             return f"Ditolak oleh Policy Engine Daemon: path '{t_str}' terlindungi dari akses otomatis agent."
     if op in ("write", "delete", "upload") and t_str.startswith("/etc"):
         return "Ditolak oleh Policy Engine Daemon: agent tidak diizinkan memodifikasi /etc."
     return None
+
+
+def run_capped(cmd: list, timeout_sec: float, max_bytes: int = 131072,
+               cwd: str | None = None, env: dict | None = None) -> dict:
+    """Ronde 30 (C3): jalankan subprocess dengan output streaming
+    ber-cap. stdout/stderr dibaca per chunk di thread terpisah dan
+    hanya disimpan sampai max_bytes per stream; process group
+    dibunuh begitu cap atau timeout tercapai, jadi output raksasa
+    tidak pernah ditampung utuh di RAM (capture_output lama).
+    Hasil: {returncode, stdout: bytes, stderr: bytes, truncated,
+    timed_out}. returncode 124 bila timeout."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    bufs: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    totals = {"stdout": 0, "stderr": 0}
+    cap_hit = threading.Event()
+
+    def reader(stream, key: str) -> None:
+        try:
+            while True:
+                chunk = stream.read1(8192) if hasattr(stream, "read1") else stream.read(8192)
+                if not chunk:
+                    break
+                totals[key] += len(chunk)
+                room = max_bytes - len(bufs[key])
+                if room > 0:
+                    bufs[key].extend(chunk[:room])
+                if totals[key] > max_bytes:
+                    cap_hit.set()
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    timed_out = False
+    while proc.poll() is None:
+        if cap_hit.is_set():
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
+        time.sleep(0.02)
+    if proc.poll() is None:
+        # Cap/timeout: bunuh seluruh process group agar anak proses
+        # tidak terus menulis / menggantung.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        returncode = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        returncode = proc.poll() if proc.poll() is not None else -9
+    for t in threads:
+        t.join(timeout=2)
+    if timed_out:
+        returncode = 124
+    return {
+        "returncode": returncode,
+        "stdout": bytes(bufs["stdout"]),
+        "stderr": bytes(bufs["stderr"]),
+        "truncated": totals["stdout"] > max_bytes or totals["stderr"] > max_bytes,
+        "timed_out": timed_out,
+    }
 
 
 def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_bytes: int = 131072, origin: str = "user") -> dict:
@@ -486,27 +592,25 @@ def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_byt
     if not os.path.isdir(work_dir):
         work_dir = str(Path.home())
     try:
-        proc = subprocess.run(
+        # Ronde 30 (C3): streaming ber-cap, bukan capture_output utuh.
+        res = run_capped(
             ["/bin/bash", "-lc", command],
+            timeout_sec=max(2, min(timeout_sec, 300)),
+            max_bytes=max_bytes,
             cwd=work_dir,
-            capture_output=True,
-            timeout=max(2, min(timeout_sec, 300)),
         )
-        out_b = proc.stdout or b""
-        err_b = proc.stderr or b""
-        truncated = (len(out_b) > max_bytes) or (len(err_b) > max_bytes)
+        if res["timed_out"]:
+            return {
+                "exitCode": 124,
+                "stdout": res["stdout"].decode("utf-8", errors="replace"),
+                "stderr": f"Timeout melewati {timeout_sec} detik.",
+                "truncated": res["truncated"],
+            }
         return {
-            "exitCode": proc.returncode,
-            "stdout": out_b[:max_bytes].decode("utf-8", errors="replace"),
-            "stderr": err_b[:max_bytes].decode("utf-8", errors="replace"),
-            "truncated": truncated,
-        }
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "exitCode": 124,
-            "stdout": (exc.stdout or b"")[:max_bytes].decode("utf-8", errors="replace"),
-            "stderr": f"Timeout melewati {timeout_sec} detik.",
-            "truncated": False,
+            "exitCode": res["returncode"],
+            "stdout": res["stdout"].decode("utf-8", errors="replace"),
+            "stderr": res["stderr"].decode("utf-8", errors="replace"),
+            "truncated": res["truncated"],
         }
     except Exception as exc:
         return {"exitCode": -1, "stdout": "", "stderr": str(exc), "truncated": False}
@@ -522,8 +626,13 @@ def resolve_user_path(raw_path: str) -> Path:
 
 
 def handle_files_op(body: dict) -> tuple[int, dict]:
-    op = str(body.get("op", "list")).lower()
-    origin = str(body.get("origin", "user")).lower()
+    op = str(body.get("op", "list")).strip().lower()
+    # Ronde 30 (C2): origin wajib eksplisit untuk semua op file;
+    # tanpa origin tidak bisa dibedakan agent vs user, jadi ditolak
+    # (sebelumnya default "user" sehingga agent lolos policy).
+    if "origin" not in body or not normalize_origin(body.get("origin", "")):
+        return 400, {"error": "ORIGIN_REQUIRED: origin wajib eksplisit untuk operasi file."}
+    origin = normalize_origin(body.get("origin"))
     target = resolve_user_path(str(body.get("path", "")))
     policy_err = check_agent_file_policy(op, target, origin)
     if policy_err:
@@ -762,6 +871,16 @@ def create_vm(body: dict) -> tuple[int, dict]:
     name = "".join(c for c in str(body.get("name", "bays-vm")) if c.isalnum() or c in "-_")[:40] or "bays-vm"
     template = str(body.get("template", "ubuntu")).lower()
     custom_img = str(body.get("customImage", "")).strip()
+    # Ronde 30 (C4): customImage masuk sebagai argumen posisi ke
+    # incus/docker; nilai berawalan "-" adalah injeksi flag.
+    # Validasi referensi image (registry/path:tag@digest) fail-closed.
+    if custom_img and (
+        custom_img.startswith("-")
+        or len(custom_img) > 255
+        or ".." in custom_img
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-/:@]*", custom_img)
+    ):
+        return 400, {"error": "INVALID_IMAGE_REF: referensi image kustom tidak valid."}
     cpus = max(1, min(int(body.get("cpus", 2)), 16))
     ram_mb = max(256, min(int(body.get("ramMB", 2048)), 65536))
     net_mode = str(body.get("networkMode", "bridge")).lower()
@@ -888,18 +1007,22 @@ def run_ephemeral_sandbox(body: dict) -> tuple[int, dict]:
         if airgap:
             cmd += ["--network", "none"]
         cmd += [img, "sh", "-lc", command]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-            return 200, {
-                "engineUsed": "docker",
-                "exitCode": proc.returncode,
-                "stdout": proc.stdout[:32000],
-                "stderr": proc.stderr[:16000],
-                "destroyed": True,
-            }
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "rm", "-f", box_name], capture_output=True)
-            return 200, {"engineUsed": "docker", "exitCode": 124, "stdout": "", "stderr": "Sandbox timeout.", "destroyed": True}
+        # Ronde 30 (C3): run_capped streaming ber-cap (stdout 32K /
+        # stderr 16K seperti format lama; cap gabungan per stream
+        # 32000 lalu dipotong per field saat dikembalikan).
+        res = run_capped(cmd, timeout_sec=timeout_sec, max_bytes=32000)
+        if res["timed_out"]:
+            subprocess.run(["docker", "rm", "-f", box_name], capture_output=True, timeout=15)
+            return 200, {"engineUsed": "docker", "exitCode": 124,
+                         "stdout": res["stdout"].decode("utf-8", errors="replace")[:32000],
+                         "stderr": "Sandbox timeout.", "destroyed": True}
+        return 200, {
+            "engineUsed": "docker",
+            "exitCode": res["returncode"],
+            "stdout": res["stdout"].decode("utf-8", errors="replace")[:32000],
+            "stderr": res["stderr"].decode("utf-8", errors="replace")[:16000],
+            "destroyed": True,
+        }
 
     if shutil.which("incus"):
         img = INCUS_TEMPLATE_IMAGES.get(template, "images:alpine/3.20")
@@ -912,16 +1035,17 @@ def run_ephemeral_sandbox(body: dict) -> tuple[int, dict]:
             if lr.returncode != 0:
                 return 500, {"error": lr.stderr.strip()}
             time.sleep(1.2)
-            er = subprocess.run(["incus", "exec", box_name, "--", "sh", "-lc", command], capture_output=True, text=True, timeout=timeout_sec)
+            er = run_capped(["incus", "exec", box_name, "--", "sh", "-lc", command],
+                            timeout_sec=timeout_sec, max_bytes=32000)
             return 200, {
                 "engineUsed": "incus-lxc",
-                "exitCode": er.returncode,
-                "stdout": er.stdout[:32000],
-                "stderr": er.stderr[:16000],
+                "exitCode": er["returncode"],
+                "stdout": er["stdout"].decode("utf-8", errors="replace")[:32000],
+                "stderr": er["stderr"].decode("utf-8", errors="replace")[:16000],
                 "destroyed": True,
             }
         finally:
-            dr = subprocess.run(["incus", "delete", "-f", box_name], capture_output=True)
+            dr = subprocess.run(["incus", "delete", "-f", box_name], capture_output=True, timeout=25)
             destroyed = (dr.returncode == 0)
 
     return 400, {"error": "Docker maupun Incus belum terpasang untuk sandbox sekali pakai."}
@@ -976,12 +1100,17 @@ def start_ollama_pull(model_name: str) -> str:
         global OLLAMA_PULL_STATUS
         with PULL_STATUS_LOCK:
             OLLAMA_PULL_STATUS = f"Menarik {clean}…"
-        res = subprocess.run(["ollama", "pull", clean], capture_output=True, text=True)
+        # Ronde 30 (C3): pull diberi timeout 1 jam + output ber-cap
+        # (sebelumnya tanpa timeout dan ditampung utuh di RAM).
+        res = run_capped(["ollama", "pull", clean], timeout_sec=3600, max_bytes=65536)
         with PULL_STATUS_LOCK:
-            if res.returncode == 0:
+            if res["timed_out"]:
+                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: timeout 3600 detik."
+            elif res["returncode"] == 0:
                 OLLAMA_PULL_STATUS = f"Selesai menarik {clean} ({now_iso()})"
             else:
-                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: {(res.stderr or res.stdout)[:140]}"
+                err_text = (res["stderr"] or res["stdout"]).decode("utf-8", errors="replace")
+                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: {err_text[:140]}"
 
     threading.Thread(target=worker, daemon=True).start()
     return f"Proses pull '{clean}' berjalan di background PC."
@@ -1483,6 +1612,14 @@ def run_websocket_pty(sock: socket.socket, cols: int, rows: int, target: str) ->
 
 class BaysDaemonHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Ronde 30 (C5): timeout socket handler 30 detik (anti slowloris
+    # saat baca header/body). Ini timeout per operasi recv/send,
+    # bukan deadline total handler: exec/jobs/proxy streaming yang
+    # lama tidak terputus selama tidak ada operasi socket yang
+    # menggantung >30 detik. PTY WebSocket dikecualikan eksplisit
+    # di bawah (settimeout(None)) agar sesi terminal idle sah tidak
+    # diputus; frame WS tetap dibatasi 2 MB oleh ws_recv_frame.
+    timeout = 30
     auth_token = ""
 
     def log_message(self, fmt, *args):
@@ -1505,13 +1642,41 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _read_body_capped(self, clen: int, deadline_sec: float = 30.0) -> bytes:
+        """Baca body persis clen byte dengan deadline total (anti
+        slowloris drip): timeout socket disesuaikan sisa deadline
+        sebelum tiap chunk, lalu dipulihkan ke 30 detik."""
+        deadline = time.monotonic() + deadline_sec
+        chunks: list[bytes] = []
+        remaining = clen
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("Deadline baca body terlampaui.")
+                self.connection.settimeout(max(0.1, min(30.0, left)))
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(30)
+            except OSError:
+                pass
+        return b"".join(chunks)
+
     def read_json_body(self, max_len: int = 16 * 1024 * 1024) -> dict:
-        clen = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            raise ValueError("Content-Length tidak valid.")
         if clen <= 0:
             return {}
         if clen > max_len:
             raise ValueError("Payload terlalu besar.")
-        raw = self.rfile.read(clen)
+        raw = self._read_body_capped(clen)
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
@@ -1543,6 +1708,12 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             rows = int((qs.get("rows") or ["28"])[0])
             target = (qs.get("target") or [""])[0]
             self.close_connection = True
+            # Ronde 30 (C5): PTY aktif dikecualikan dari timeout
+            # handler 30 detik; tanpa ini terminal idle >30 detik
+            # terputus. Idle-timeout WS tidak dipasang karena recv
+            # yang timeout juga akan memutus sesi yang sedang
+            # menerima output PTY tetapi tidak mengetik.
+            self.connection.settimeout(None)
             run_websocket_pty(self.connection, cols=cols, rows=rows, target=target)
             return
 
@@ -1638,7 +1809,7 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             cmd = str(body.get("command", ""))
             cwd = str(body.get("cwd", ""))
             tsec = int(body.get("timeoutSec", 30))
-            orig = str(body.get("origin", "user"))
+            orig = normalize_origin(body.get("origin", "user"))
             self.send_json(200, run_bash_command(cmd, cwd=cwd, timeout_sec=tsec, origin=orig))
             return
 
@@ -1810,8 +1981,23 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"jobs": list_jobs_from_db()})
 
     def proxy_ollama_chat_completions(self) -> None:
-        clen = int(self.headers.get("Content-Length", "0") or "0")
-        raw_req = self.rfile.read(clen) if clen > 0 else b"{}"
+        # Ronde 30 (C5): body proxy Ollama di-cap sama seperti
+        # read_json_body (16 MB) + deadline baca body.
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            clen = -1
+        if clen < 0:
+            self.send_json(400, {"error": "Content-Length tidak valid."})
+            return
+        if clen > 16 * 1024 * 1024:
+            self.send_json(413, {"error": "PROXY_BODY_TOO_LARGE: body proxy melebihi 16 MB."})
+            return
+        try:
+            raw_req = self._read_body_capped(clen) if clen > 0 else b"{}"
+        except (TimeoutError, OSError) as exc:
+            self.send_json(408, {"error": f"Baca body proxy gagal: {exc}"})
+            return
         req = urllib.request.Request(
             "http://127.0.0.1:11434/v1/chat/completions",
             data=raw_req,

@@ -976,18 +976,39 @@ final class MiniShellEngine {
                 let recursive = args.contains { $0.hasPrefix("-") && $0.contains("r") }
                 let nonFlags = args.filter { !$0.hasPrefix("-") }
                 guard let pattern = nonFlags.first else { return ("grep: butuh pola pencarian", true) }
+                // Ronde 30 (C8): grep sinkron di MainActor — pola
+                // katastrofik (nested quantifier mis. (a+)+) ditolak,
+                // baris yang dimatch dibatasi 4096 char, dan ada
+                // deadline total yang dicek antar baris/file agar UI
+                // tidak membeku. Satu match per baris tetap terbatas
+                // oleh cap baris + penolakan pola di atas.
+                let nestedQuantifier = try? NSRegularExpression(
+                    pattern: #"\([^)]*[+*][^)]*\)\s*(?:[+*]|\{\d)"#)
+                let patternRange = NSRange(pattern.startIndex..<pattern.endIndex, in: pattern)
+                if pattern.count > 512
+                    || nestedQuantifier?.firstMatch(in: pattern, range: patternRange) != nil {
+                    return ("GREP_PATTERN_TOO_COMPLEX: pola grep terlalu kompleks (nested quantifier / terlalu panjang). Sederhanakan pola.", true)
+                }
                 let regexOpts: NSRegularExpression.Options = ignoreCase ? [.caseInsensitive] : []
                 let regex = try NSRegularExpression(pattern: pattern, options: regexOpts)
+                let grepDeadline = Date().addingTimeInterval(5)
+                var grepTimedOut = false
 
                 func matchLines(in text: String, prefix: String = "") -> [String] {
                     let clean = Self.stripANSI(text)
                     var hits: [String] = []
                     for (idx, line) in clean.components(separatedBy: "\n").enumerated() {
-                        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-                        if regex.firstMatch(in: line, range: range) != nil {
+                        if idx % 256 == 0, Date() > grepDeadline {
+                            grepTimedOut = true
+                            break
+                        }
+                        let clipped = line.count > 4096 ? String(line.prefix(4096)) : line
+                        let range = NSRange(clipped.startIndex..<clipped.endIndex, in: clipped)
+                        if regex.firstMatch(in: clipped, range: range) != nil {
                             let ln = showLineNum ? "\(idx + 1):" : ""
                             let pf = prefix.isEmpty ? "" : "\(prefix):"
-                            hits.append("\(pf)\(ln)\(line)")
+                            let suffix = clipped.count < line.count ? "…[baris dipotong 4096 char]" : ""
+                            hits.append("\(pf)\(ln)\(clipped)\(suffix)")
                         }
                     }
                     return hits
@@ -995,7 +1016,8 @@ final class MiniShellEngine {
 
                 let paths = Array(nonFlags.dropFirst())
                 if paths.isEmpty {
-                    let hits = matchLines(in: stdin ?? "")
+                    var hits = matchLines(in: stdin ?? "")
+                    if grepTimedOut { hits.append("[...grep berhenti: deadline 5 detik...]") }
                     return (Self.cappedOutput(hits.joined(separator: "\n")), false)
                 }
                 var allHits: [String] = []
@@ -1003,7 +1025,8 @@ final class MiniShellEngine {
                 var truncated = false
                 var filesScanned = 0
                 for p in paths {
-                    if truncated { break }
+                    if truncated || grepTimedOut { break }
+                    if Date() > grepDeadline { grepTimedOut = true; break }
                     let url = try WorkspaceFS.resolveSafeURL(p, cwd: cwd)
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
@@ -1058,6 +1081,7 @@ final class MiniShellEngine {
                 }
                 var out = allHits.joined(separator: "\n")
                 if truncated { out += "\n[...output dipotong pada \(Self.maxOutputBytes / 1024)KB...]" }
+                if grepTimedOut { out += "\n[...grep berhenti: deadline 5 detik...]" }
                 return (out, false)
 
             case "find":

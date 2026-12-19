@@ -151,8 +151,12 @@ enum PersistenceStore {
         return nil
     }
 
-    /// Penulisan atomik berproteksi enkripsi perangkat iOS + opsional file cadangan .bak.
-    nonisolated static func writeProtectedAtomic(_ data: Data, to url: URL, keepBackup: Bool = false) {
+    /// Ronde 30 (B8): jalur simpan yang melaporkan hasil. Gagal =
+    /// false + NSLog terang; TIDAK ada fallback tulis tanpa proteksi
+    /// (downgrade diam-diam dilarang untuk file state).
+    @discardableResult
+    nonisolated static func saveDataReporting(_ data: Data, to url: URL,
+                                              keepBackup: Bool = false) -> Bool {
         let fm = FileManager.default
         if keepBackup, fm.fileExists(atPath: url.path),
            let prevSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
@@ -168,9 +172,18 @@ enum PersistenceStore {
         }
         do {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
         } catch {
-            try? data.write(to: url, options: .atomic)
+            NSLog("PersistenceStore.saveDataReporting gagal %@ : %@",
+                  url.lastPathComponent, String(describing: error))
+            return false
         }
+    }
+
+    /// Wrapper signature lama; semua pemanggil lama ikut jalur
+    /// saveDataReporting (tanpa fallback downgrade proteksi).
+    nonisolated static func writeProtectedAtomic(_ data: Data, to url: URL, keepBackup: Bool = false) {
+        saveDataReporting(data, to: url, keepBackup: keepBackup)
     }
 
     static func saveChatAttachmentImage(_ jpegData: Data) -> (fileName: String, width: Int, height: Int) {
@@ -242,7 +255,11 @@ enum PersistenceStore {
     static func saveSettings(_ settings: AppSettings) {
         let url = root.appendingPathComponent("settings.json")
         if let data = try? encoder.encode(settings) {
-            writeProtectedAtomic(data, to: url, keepBackup: true)
+            if !saveDataReporting(data, to: url, keepBackup: true) {
+                NSLog("PersistenceStore: saveSettings gagal tertulis")
+            }
+        } else {
+            NSLog("PersistenceStore: saveSettings gagal encode")
         }
     }
 
@@ -282,7 +299,11 @@ enum PersistenceStore {
         let slimmed = externalizeChatImages(chat)
         let url = chatsDir.appendingPathComponent("\(slimmed.id.uuidString).json")
         if let data = try? encoder.encode(slimmed) {
-            writeProtectedAtomic(data, to: url)
+            if !saveDataReporting(data, to: url) {
+                NSLog("PersistenceStore: saveChat gagal tertulis")
+            }
+        } else {
+            NSLog("PersistenceStore: saveChat gagal encode")
         }
     }
 
@@ -300,17 +321,13 @@ enum PersistenceStore {
         guard data.count <= DiskGuard.mediaMaxBytes,
               DiskGuard.hasFree(neededBytes: Int64(data.count)) else { return nil }
         let url = root.appendingPathComponent(fileName)
-        do {
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // Ronde 30 (B8): tanpa fallback downgrade proteksi; gagal
+        // terang (nil + NSLog), pemanggil sudah menangani nil.
+        if saveDataReporting(data, to: url) {
             return fileName
-        } catch {
-            do {
-                try data.write(to: url, options: .atomic)
-                return fileName
-            } catch {
-                return nil
-            }
         }
+        NSLog("PersistenceStore: saveMediaImage gagal tertulis")
+        return nil
     }
 
     static func loadMediaImage(fileName: String) -> UIImage? {
@@ -373,7 +390,11 @@ enum PersistenceStore {
     static func saveMemoriesV3(_ items: [MemoryItem]) {
         let url = root.appendingPathComponent("memories_v3.json")
         if let data = try? encoder.encode(items) {
-            writeProtectedAtomic(data, to: url, keepBackup: true)
+            if !saveDataReporting(data, to: url, keepBackup: true) {
+                NSLog("PersistenceStore: saveMemoriesV3 gagal tertulis")
+            }
+        } else {
+            NSLog("PersistenceStore: saveMemoriesV3 gagal encode")
         }
     }
 

@@ -250,7 +250,17 @@ final class PCRemoteService {
         return obj["message"] as? String ?? "Dihapus."
     }
 
-    func uploadSmallFile(pc: PCProfile, targetPath: String, data: Data) async throws -> String {
+    // Ronde 30 (C2): origin wajib eksplisit di kabel (daemon menolak
+    // op file tanpa origin: ORIGIN_REQUIRED). Default "user" menjaga
+    // pemanggil UI lama; jalur agent wajib meneruskan origin: "agent"
+    // agar policy file daemon berlaku, bukan lolos sebagai user.
+    func uploadSmallFile(pc: PCProfile, targetPath: String, data: Data,
+                         origin: String = "user") async throws -> String {
+        let cleanOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanOrigin.isEmpty else {
+            throw NSError(domain: "pc", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "ORIGIN_REQUIRED: origin upload wajib eksplisit."])
+        }
         guard data.count <= 8 * 1024 * 1024 else {
             throw NSError(domain: "pc", code: 413,
                           userInfo: [NSLocalizedDescriptionKey: "Ukuran upload cepat maksimal 8 MB."])
@@ -263,18 +273,25 @@ final class PCRemoteService {
                 "op": "upload",
                 "path": targetPath,
                 "base64": data.base64EncodedString(),
+                "origin": cleanOrigin,
             ],
             timeout: 45
         )
         return obj["message"] as? String ?? "Terunggah."
     }
 
-    func downloadSmallFile(pc: PCProfile, path: String) async throws -> (String, Data) {
+    func downloadSmallFile(pc: PCProfile, path: String,
+                           origin: String = "user") async throws -> (String, Data) {
+        let cleanOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanOrigin.isEmpty else {
+            throw NSError(domain: "pc", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "ORIGIN_REQUIRED: origin download wajib eksplisit."])
+        }
         let obj = try await sendJSON(
             pc: pc,
             path: "/files",
             method: "POST",
-            body: ["op": "download", "path": path],
+            body: ["op": "download", "path": path, "origin": cleanOrigin],
             timeout: 45
         )
         let name = obj["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent

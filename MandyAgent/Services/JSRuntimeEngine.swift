@@ -289,8 +289,15 @@ final class JSRuntimeEngine {
         let cleanCode = JSToolSanitizer.sanitize(code)
         let scriptToRun: String
         if let argsRaw = argumentsJSON {
-            let trimmed = argsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeArgs = trimmed.isEmpty ? "{}" : trimmed
+            // Ronde 30 (C1): argumentsJSON TIDAK pernah diinterpolasi
+            // mentah sebagai kode JS (injeksi keluar kurung ke bridge
+            // fs/http). Parse di Swift, wajib object, lalu re-serialize
+            // kanonik; yang masuk script hanya JSON hasil serializer.
+            guard let safeArgs = canonicalArgumentsJSON(argsRaw) else {
+                return JSEvalResult(
+                    output: "Error: argumen tool JS harus JSON object yang valid.",
+                    logs: collector.logs, isError: true)
+            }
             // Bila kode mengembalikan fungsi (export default/module.exports),
             // panggil fungsi itu dengan args agar output wajib kembali.
             scriptToRun = """
@@ -319,6 +326,27 @@ final class JSRuntimeEngine {
                 logs: formatted.logs, isError: true)
         }
         return formatted
+    }
+
+    /// Ronde 30 (C1): parse + re-serialize kanonik argumen tool JS.
+    /// Kosong = object kosong; bukan object / JSON rusak = nil (error,
+    /// script tidak dijalankan). Kunci terurut agar hasil deterministik.
+    private static func canonicalArgumentsJSON(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "{}" }
+        guard trimmed.utf8.count <= 1_048_576,
+              // ronde30: parse lewat CappedJSON (invarian ronde17:
+              // parse JSON mentah hanya di JSONDepthGuard, kedalaman
+              // argumen ikut ter-cap).
+              let obj = try? CappedJSON.parseObject(with: Data(trimmed.utf8)),
+              let dict = obj as? [String: Any],
+              JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: dict, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
     }
 
     private static func formatOutput(value: JSValue?, exception: String?, logs: [String], limit: Int) -> JSEvalResult {

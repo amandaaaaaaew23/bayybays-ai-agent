@@ -368,10 +368,12 @@ enum PayloadBuilder {
                 supportsVision: supportsVision, forceDisableTools: forceDisableTools)
         case .anthropic:
             body = anthropicBody(settings: settings, profile: profile, systemPrompt: systemPrompt,
-                                 messages: messages, activeSkills: activeSkills)
+                                 messages: messages, activeSkills: activeSkills,
+                                 forceDisableTools: forceDisableTools)
         case .gemini:
             body = geminiBody(settings: settings, profile: profile, systemPrompt: systemPrompt,
-                              messages: messages, activeSkills: activeSkills)
+                              messages: messages, activeSkills: activeSkills,
+                              forceDisableTools: forceDisableTools)
         }
         if !isFreeGateway {
             let (extra, extraError) = ModelEndpointPolicy.validatedExtraBody(settings.extraBodyJSON)
@@ -583,7 +585,10 @@ enum PayloadBuilder {
 
     private static func anthropicBody(settings: AppSettings, profile: ProviderProfile,
                                       systemPrompt: String, messages: [Message],
-                                      activeSkills: [AgentSkill]) -> [String: Any] {
+                                      activeSkills: [AgentSkill],
+                                      forceDisableTools: Bool = false) -> [String: Any] {
+        // ronde30-force-disable-tools: flag diteruskan dari buildRequest;
+        // blok tools/tool_choice di bawah dilewati bila aktif.
         var rawMsgs: [[String: Any]] = []
         var pendingToolResults: [[String: Any]] = []
         func flushToolResults() {
@@ -683,7 +688,8 @@ enum PayloadBuilder {
         }
         let stops = settings.stopSequences.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
         if !stops.isEmpty { body["stop_sequences"] = stops }
-        let tools = enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
+        let tools = forceDisableTools ? [] :
+            enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
         if !tools.isEmpty {
             body["tools"] = tools.map { t in
                 ["name": t.name, "description": t.description,
@@ -712,7 +718,10 @@ enum PayloadBuilder {
 
     private static func geminiBody(settings: AppSettings, profile: ProviderProfile,
                                    systemPrompt: String, messages: [Message],
-                                   activeSkills: [AgentSkill]) -> [String: Any] {
+                                   activeSkills: [AgentSkill],
+                                   forceDisableTools: Bool = false) -> [String: Any] {
+        // ronde30-force-disable-tools: flag diteruskan dari buildRequest;
+        // blok tools/toolConfig di bawah dilewati bila aktif.
         var providerIDByCallID: [String: String] = [:]
         for m in messages where m.role == .assistant {
             for tc in m.toolCalls {
@@ -855,7 +864,8 @@ enum PayloadBuilder {
             "systemInstruction": ["parts": [["text": systemPrompt]]],
             "generationConfig": gen,
         ]
-        let tools = enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
+        let tools = forceDisableTools ? [] :
+            enabledTools(settings: settings, activeSkills: activeSkills, focusText: focusText(messages))
         if !tools.isEmpty {
             body["tools"] = [[
                 "functionDeclarations": tools.map { t in

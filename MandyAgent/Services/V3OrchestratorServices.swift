@@ -102,9 +102,16 @@ final class NetworkSyncService {
 
     static func encryptAESGCM(plainData: Data, passphrase: String) throws -> Data {
         var saltBytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes)
+        // ronde30: RNG fail-closed — salt nol bila SecRandom gagal
+        // membuat kunci terprediksi; semua pemanggil lain sudah guard.
+        guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
+            throw NSError(domain: "crypto", code: 3, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat salt acak untuk enkripsi cadangan."])
+        }
         let salt = Data(saltBytes)
-        let iterations = 25_000
+        // ronde30: 25_000 terlalu lemah untuk PBKDF2-HMAC-SHA256.
+        // Iterasi tersimpan di wrapper dan dekripsi membacanya dari
+        // file (cap 300_000), jadi file lama tetap terbaca.
+        let iterations = 210_000
         let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: iterations)
         let sealed = try AES.GCM.seal(plainData, using: symKey)
         guard let combined = sealed.combined else {

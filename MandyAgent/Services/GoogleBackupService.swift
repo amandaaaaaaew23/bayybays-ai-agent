@@ -122,6 +122,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     // MARK: - Login OAuth PKCE
 
     func login() async {
+        // Ronde 30 (B4): login ganda saat busy ditolak terang.
+        guard !isBusy else {
+            setStatus("AUTH_BUSY: operasi Google lain sedang berjalan, login ditolak. Tunggu selesai lalu coba lagi.")
+            return
+        }
         // Ronde 27: Keychain terkunci -> jangan mulai OAuth; login ulang
         // bisa menimpa refresh token lama yang sebenarnya masih sah.
         guard !isKeychainLocked else {
@@ -240,11 +245,29 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             session.presentationContextProvider = self
             session.prefersEphemeralWebBrowserSession = false
             authSession = session
-            session.start()
+            // Ronde 30 (B4): start() false = callback tidak akan datang;
+            // resume-throw agar continuation tidak menggantung.
+            if !session.start() {
+                authSession = nil
+                cont.resume(throwing: NSError(domain: "bays.google", code: 29, userInfo: [
+                    NSLocalizedDescriptionKey: "AUTH_SESSION_START_FAILED: sesi login tidak bisa dimulai, coba lagi"]))
+            }
         }
     }
 
     func logout() {
+        // Ronde 30 (B4): logout saat busy ditolak; sesi auth dibatalkan
+        // dan snapshot restore beku dibersihkan agar tidak dieksekusi
+        // sesudah logout.
+        frozenRestoreSnapshot = nil
+        pendingRestore = false
+        showRestoreConfirmation = false
+        guard !isBusy else {
+            authSession?.cancel()
+            authSession = nil
+            setStatus("AUTH_BUSY: operasi Google sedang berjalan, logout ditolak. Tunggu selesai lalu coba lagi.")
+            return
+        }
         KeychainStore.delete(account: "google-refresh-token")
         KeychainStore.delete(account: "google-access-token")
         profileName = ""; profileEmail = ""; profilePictureURL = ""
@@ -672,6 +695,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     private static let redactedSentinel = "__BAYS_REDACTED_V1__"
+    /// Ronde 30 (B1): alasan redaksi konten berlabel Secret.
+    private static let secretContentRedactedMarker = "SECRET_CONTENT_REDACTED"
     private static let redactedNumberSentinel = "__BAYS_REDACTED_V1_NUM__"
     private static let jsonByteLimit = 2_097_152
     private static let textByteLimit = 1_048_576
@@ -691,6 +716,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         ("jwt", #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}"#),
         ("bearer", #"(?i)authorization\s*:\s*bearer\s+[A-Za-z0-9._-]{16,}"#),
         ("env_assignment", #"\b[A-Z0-9_]*(?:API_KEY|CLIENT_SECRET|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|SECRET_KEY)\s*=\s*[^\s\"']{12,}"#),
+        // Ronde 30 (B1): assignment password lowercase (password=...,
+        // "password": "...") yang lolos pola env uppercase di atas.
+        ("password_assignment", #"(?i)\b(?:password|passwd|pwd)\"?\s*[:=]\s*[\"']?[^\s\"']{4,}"#),
     ]
 
     private static func secretRule(in text: String) -> String? {
@@ -707,7 +735,36 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 return rule
             }
         }
+        // Ronde 30 (B1): seed phrase 12/24 kata lowercase berurutan.
+        if containsSeedPhrase(text) { return "seed_phrase" }
         return nil
+    }
+
+    /// Ronde 30 (B1): deteksi sederhana seed phrase — run >=12 kata
+    /// lowercase ASCII 3-8 huruf berurutan, jendela 12 kata semua
+    /// berbeda (kalimat biasa hampir selalu mengulang kata fungsi).
+    private static func containsSeedPhrase(_ text: String) -> Bool {
+        guard text.count >= 47 else { return false }
+        let words = text.split(whereSeparator: {
+            $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "\r"
+        })
+        guard words.count >= 12 else { return false }
+        var run: [String] = []
+        for raw in words {
+            let w = String(raw).trimmingCharacters(
+                in: CharacterSet(charactersIn: "\"'`,;:()[]{}"))
+            let isWord = (3...8).contains(w.count)
+                && w.allSatisfy { $0.isASCII && $0.isLetter && $0.isLowercase }
+            if isWord {
+                run.append(w)
+                if run.count >= 12, Set(run.suffix(12)).count == 12 {
+                    return true
+                }
+            } else {
+                run.removeAll()
+            }
+        }
+        return false
     }
 
     private static func isSensitiveJSONKey(_ key: String) -> Bool {
@@ -756,9 +813,23 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private static func redactJSONValue(_ value: Any, sensitive: Bool) -> Any {
         if let dict = value as? [String: Any] {
+            // Ronde 30 (B1): sibling sensitivity/privacyLevel == "secret"
+            // (MemoryItem.sensitivity, Chat.privacyLevel) merambat ke
+            // seluruh dict fail-closed; field labelnya sendiri
+            // dipertahankan agar restore tidak menurunkan level diam-diam.
+            let secretSibling = ["sensitivity", "privacyLevel"].contains {
+                (dict[$0] as? String)?.lowercased() == "secret"
+            }
+            if secretSibling {
+                NSLog("GoogleBackupService: %@ konten berlabel Secret diredaksi sebelum upload",
+                      Self.secretContentRedactedMarker)
+            }
             var out: [String: Any] = [:]
             for (k, v) in dict {
-                out[k] = redactJSONValue(v, sensitive: sensitive || isSensitiveJSONKey(k))
+                let force = secretSibling
+                    && k != "sensitivity" && k != "privacyLevel"
+                out[k] = redactJSONValue(
+                    v, sensitive: sensitive || force || isSensitiveJSONKey(k))
             }
             return out
         }
@@ -778,6 +849,22 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return value
     }
 
+    /// Ronde 30 (B3): identitas stabil elemen array dict untuk merge
+    /// sentinel (id/keychainAccount/name), nil bila tidak ada.
+    private static func mergeIdentityKey(_ value: Any) -> String? {
+        guard let dict = value as? [String: Any] else { return nil }
+        for field in ["id", "keychainAccount", "name"] {
+            if let s = dict[field] as? String, !s.isEmpty {
+                return "\(field):\(s)"
+            }
+            if let n = dict[field] as? NSNumber,
+               CFGetTypeID(n) != CFBooleanGetTypeID() {
+                return "\(field):\(n.stringValue)"
+            }
+        }
+        return nil
+    }
+
     /// Gabung sentinel remote dengan nilai lokal; sentinel sisa dibersihkan
     /// jadi kosong/0 agar tidak pernah tertulis ke disk. Mengembalikan
     /// (nilai, jumlah field yang dikosongkan).
@@ -793,10 +880,35 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
         if let arr = remote as? [Any] {
             let localArr = local as? [Any]
+            // Ronde 30 (B3): dict beridentitas dicocokkan via
+            // mergeIdentityKey, bukan indeks (urutan berubah tidak
+            // menukar pemilik kredensial). Identitas lokal duplikat =
+            // ambigu, diperlakukan tanpa match (fail-closed).
+            var localByIdentity: [String: Any] = [:]
+            var duplicateIdentities = Set<String>()
+            for item in localArr ?? [] {
+                guard let key = mergeIdentityKey(item) else { continue }
+                if localByIdentity[key] != nil {
+                    duplicateIdentities.insert(key)
+                } else {
+                    localByIdentity[key] = item
+                }
+            }
             var out: [Any] = []; var cleared = 0
             for (i, v) in arr.enumerated() {
-                let localItem = (localArr != nil && localArr!.count == arr.count)
-                    ? localArr![i] : nil
+                let localItem: Any?
+                if let key = mergeIdentityKey(v) {
+                    localItem = duplicateIdentities.contains(key)
+                        ? nil : localByIdentity[key]
+                } else if v is [String: Any] || v is [Any] {
+                    // Dict/array tanpa identitas: sentinel dikosongkan.
+                    localItem = nil
+                } else {
+                    // Primitif tanpa identitas: per-indeks hanya bila
+                    // jumlah elemen sama persis.
+                    localItem = (localArr != nil && localArr!.count == arr.count)
+                        ? localArr![i] : nil
+                }
                 let (merged, n) = mergeRedactedJSON(remote: v, local: localItem)
                 out.append(merged); cleared += n
             }

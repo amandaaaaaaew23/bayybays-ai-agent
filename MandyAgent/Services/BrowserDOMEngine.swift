@@ -116,6 +116,27 @@ extension BrowserTabController {
 // MARK: - Mesin DOM Terstruktur v2 (Ref Stabil e1..eN, Revisi r1..rN, Strict Actionability, Auto-Diff, Blocker Detector)
 
 enum BrowserDOMEngine {
+    /// Ronde 30 A3: argumen tool numerik dijepit di domain Double
+    /// sebelum konversi Int; NaN/inf/absen memakai default. Int(1e30)
+    /// langsung adalah crash, bukan clamp.
+    static func clampedToolInt(_ value: Double?, default fallback: Int,
+                               min lo: Int = -1_000_000,
+                               max hi: Int = 1_000_000) -> Int {
+        guard let value, value.isFinite else { return fallback }
+        return Int(min(max(value, Double(lo)), Double(hi)))
+    }
+
+    /// Ronde 30 A1: blocker fail-closed. Field absen/bukan string
+    /// dikenal (timeout/error JS) BUKAN "none"; mutasi tidak boleh
+    /// jalan atas bukti yang tidak terbaca.
+    static func normalizedBlocker(_ raw: Any?) -> String {
+        guard let s = raw as? String,
+              ["none", "AUTH_REQUIRED", "AUTH_WALL",
+               "CAPTCHA_OR_BOT_WALL"].contains(s)
+        else { return "BLOCKED_UNKNOWN" }
+        return s
+    }
+
     /// Library JS deterministik yang dipasang idempoten di `WKContentWorld.defaultClient`.
     static let bootstrapLibraryJS: String = #"""
     if (!window.__baysDOM) {
@@ -2034,12 +2055,20 @@ extension BrowserSessionStore {
         if ["browser_click", "browser_type", "browser_fill_form", "browser_select"].contains(name) {
             let gateJS = "\(BrowserDOMEngine.bootstrapLibraryJS)\nreturn JSON.stringify({blocker: window.__baysDOM.detectBlockers()});"
             let gateRaw = await tab.callAgentDOMAsyncJS(body: gateJS, timeoutSeconds: 6)
-            let gateBlocker = (BrowserDOMEngine.parseEnvelopeJSON(gateRaw)["blocker"] as? String) ?? "none"
+            // Ronde 30 A1: gate fail-closed; blocker tak terbaca =
+            // BLOCKED_UNKNOWN, bukan izin mutasi.
+            let gateBlocker = BrowserDOMEngine.normalizedBlocker(
+                BrowserDOMEngine.parseEnvelopeJSON(gateRaw)["blocker"])
             if gateBlocker != "none" {
                 requestTakeoverForBlocker(reason: gateBlocker == "CAPTCHA_OR_BOT_WALL"
-                    ? "Butuh Anda: Verifikasi CAPTCHA / Bot Wall" : "Butuh Anda: Login / Password")
+                    ? "Butuh Anda: Verifikasi CAPTCHA / Bot Wall"
+                    : gateBlocker == "BLOCKED_UNKNOWN"
+                        ? "Butuh Anda: Verifikasi halaman (status blocker tidak terbaca)"
+                        : "Butuh Anda: Login / Password")
                 recordAgentLog(tool: name, summary: "Ditolak gate blocker \(gateBlocker) sebelum mutasi DOM", succeeded: false)
-                return ("ACTION_RESULT:\n  tool: \(name)\n  ok: false\n  submitted: false\n  error_code: BLOCKED_AUTH_OR_CAPTCHA\n  blocker: \(gateBlocker)\n  retry_policy: takeover_only", true)
+                let gateCode = gateBlocker == "BLOCKED_UNKNOWN"
+                    ? "BLOCKED_UNKNOWN" : "BLOCKED_AUTH_OR_CAPTCHA"
+                return ("ACTION_RESULT:\n  tool: \(name)\n  ok: false\n  submitted: false\n  error_code: \(gateCode)\n  blocker: \(gateBlocker)\n  retry_policy: takeover_only", true)
             }
             if controlMode == .userTakeover {
                 return ("AGENT_CONTROL_REVOKED: user mengambil alih saat gate blocker berjalan; aksi dibatalkan. submitted: false", true)
@@ -2059,7 +2088,7 @@ extension BrowserSessionStore {
                 return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
             }
             let openNew = (args["new_tab"] as? Bool) ?? false
-            let waitMs = Int((args["wait_ms"] as? NSNumber)?.doubleValue ?? 8500)
+            let waitMs = BrowserDOMEngine.clampedToolInt((args["wait_ms"] as? NSNumber)?.doubleValue, default: 8500, min: 0, max: 120_000)
             if (args["show_browser"] as? Bool) == true {
                 onRequestPresentBrowser?()
             }
@@ -2089,7 +2118,7 @@ extension BrowserSessionStore {
         case "browser_read_dom", "browser_snapshot":
             let mode = (args["mode"] as? String ?? "interactive").lowercased()
             let scopeRef = (args["scope_ref"] as? String) ?? (args["selector"] as? String) ?? ""
-            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 12000), 600), 16_000)
+            let maxChars = BrowserDOMEngine.clampedToolInt((args["max_chars"] as? NSNumber)?.doubleValue, default: 12000, min: 600, max: 16_000)
             currentAgentActionLabel = "Membaca snapshot halaman (\(mode))…"
             await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 4000, settleQuietMs: 220)
             let (out, isErr) = await captureStructuredDOMSnapshot(on: tab, mode: mode, scopeRef: scopeRef, maxChars: maxChars)
@@ -2230,7 +2259,7 @@ extension BrowserSessionStore {
         case "browser_find":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let role = args["role"] as? String ?? ""
-            let maxRes = Int((args["max_results"] as? NSNumber)?.doubleValue ?? 12)
+            let maxRes = BrowserDOMEngine.clampedToolInt((args["max_results"] as? NSNumber)?.doubleValue, default: 12, min: 1, max: 100)
             guard !query.isEmpty else {
                 return ("Parameter 'query' wajib diisi.", true)
             }
@@ -2270,7 +2299,7 @@ extension BrowserSessionStore {
                 "selector": selector,
                 "text": textTarget
             ]
-            if let n = idxVal as? NSNumber { specDict["index"] = n.intValue }
+            if let n = idxVal as? NSNumber { specDict["index"] = BrowserDOMEngine.clampedToolInt(n.doubleValue, default: 0, min: 0, max: 10_000) }
             if let xn = xVal as? NSNumber, let yn = yVal as? NSNumber {
                 specDict["x"] = xn.doubleValue
                 specDict["y"] = yn.doubleValue
@@ -2318,7 +2347,7 @@ extension BrowserSessionStore {
                 "submit": shouldSubmit,
                 "clear": shouldClear
             ]
-            if let idxN = args["index"] as? NSNumber { specDict["index"] = idxN.intValue }
+            if let idxN = args["index"] as? NSNumber { specDict["index"] = BrowserDOMEngine.clampedToolInt(idxN.doubleValue, default: 0, min: 0, max: 10_000) }
 
             let js = """
             \(BrowserDOMEngine.bootstrapLibraryJS)
@@ -2506,7 +2535,7 @@ extension BrowserSessionStore {
 
         case "browser_scroll":
             let direction = (args["direction"] as? String ?? "down").lowercased()
-            let amount = (args["amount"] as? NSNumber)?.intValue ?? 0
+            let amount = BrowserDOMEngine.clampedToolInt((args["amount"] as? NSNumber)?.doubleValue, default: 0, min: -100_000, max: 100_000)
             let ref = (args["ref"] as? String) ?? (args["container_ref"] as? String) ?? ""
             currentAgentActionLabel = "Menggulir halaman (\(direction))…"
             let specDict: [String: Any] = [
@@ -2660,7 +2689,7 @@ extension BrowserSessionStore {
             let baselineUserCount = (probe["userCount"] as? NSNumber)?.intValue ?? 0
             let baselineTurnCount = (probe["turnCount"] as? NSNumber)?.intValue ?? baselineUserCount
             let baselineAssistantCount = (probe["assistantCount"] as? NSNumber)?.intValue ?? 0
-            var blockerNow = probe["blocker"] as? String ?? "none"
+            var blockerNow = BrowserDOMEngine.normalizedBlocker(probe["blocker"])
             let inputVisible = probe["inputVisible"] as? Bool ?? false
             decisions.append("observasi: url=\(tab.urlString) input_chat_terlihat=\(inputVisible) blocker=\(blockerNow) sinyal=[\(probe["signals"] as? String ?? "")] user_bubbles=\(baselineUserCount)")
 
@@ -2690,12 +2719,15 @@ extension BrowserSessionStore {
                 _ = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 3000)
                 _ = await executeRefBrowserAction(name: "browser_scroll", args: ["direction": "top"])
                 probe = await chatProbe()
-                blockerNow = probe["blocker"] as? String ?? "none"
+                blockerNow = BrowserDOMEngine.normalizedBlocker(probe["blocker"])
                 let inputNow = probe["inputVisible"] as? Bool ?? false
                 decisions.append("observasi ulang: blocker=\(blockerNow) input_chat_terlihat=\(inputNow) sinyal=[\(probe["signals"] as? String ?? "")]")
                 if blockerNow != "none" {
                     requestTakeoverForBlocker(reason: blockerNow == "AUTH_REQUIRED"
-                        ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
+                        ? "Butuh Anda: Login / Password"
+                        : blockerNow == "BLOCKED_UNKNOWN"
+                            ? "Butuh Anda: Verifikasi halaman (status blocker tidak terbaca)"
+                            : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
                     let report = """
                     ACTION_RESULT:
                       tool: browser_chat_turn

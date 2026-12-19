@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 
 // CoreV3 — Backend browser deterministik di atas BrowserDOMEngine/WKWebView.
 // Lapisan ini TIDAK menyentuh WebKit: ia menjaga invarian yang selama ini
@@ -207,12 +208,50 @@ enum V3SubmitState: String, Codable {
 struct V3SubmitEntry: Codable, Equatable, Identifiable {
     var id: String                  // kunci idempoten: hash target+isi
     var targetURL: String           // expectedTargetURL: tujuan yang dijanjikan
-    var contentDigest: String
+    // Ronde 30 A6: hanya hash isi yang disimpan, bukan prefix
+    // plaintext. contentDigest lama hanya untuk decode jurnal lama
+    // dan tidak pernah ditulis lagi (lihat Codable di bawah).
+    var contentHash: String = ""
+    var contentDigest: String = ""
     var state: V3SubmitState
     var attempts: Int = 0
     var observedURL: String? = nil
     var note: String = ""
     var updatedAt: Date = Date()
+}
+
+extension V3SubmitEntry {
+    private enum CodingKeys: String, CodingKey {
+        case id, targetURL, contentHash, contentDigest, state,
+             attempts, observedURL, note, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        targetURL = try c.decode(String.self, forKey: .targetURL)
+        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        // Decode saja untuk kompatibilitas jurnal lama; tidak ditulis.
+        contentDigest = try c.decodeIfPresent(String.self, forKey: .contentDigest) ?? ""
+        state = try c.decode(V3SubmitState.self, forKey: .state)
+        attempts = try c.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+        observedURL = try c.decodeIfPresent(String.self, forKey: .observedURL)
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(targetURL, forKey: .targetURL)
+        try c.encode(contentHash, forKey: .contentHash)
+        // contentDigest sengaja tidak di-encode: plaintext lama mati di sini.
+        try c.encode(state, forKey: .state)
+        try c.encode(attempts, forKey: .attempts)
+        try c.encodeIfPresent(observedURL, forKey: .observedURL)
+        try c.encode(note, forKey: .note)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
 }
 
 /// Jurnal persisten kiriman browser (chat/post/form). Invarian:
@@ -253,11 +292,17 @@ final class V3SubmitJournal: ObservableObject {
             }
         }
         var entry = V3SubmitEntry(id: key, targetURL: targetURL,
-                                  contentDigest: String(content.prefix(120)),
+                                  contentHash: Self.contentHash(of: content),
                                   state: .reserved)
         entry.attempts = 1
         upsert(entry)
         return .reserved(entry)
+    }
+
+    /// SHA256 hex isi kiriman; plaintext tidak masuk jurnal.
+    static func contentHash(of content: String) -> String {
+        SHA256.hash(data: Data(content.utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     func markSubmitted(id: String) { mutate(id) { $0.state = .submitted } }
@@ -274,6 +319,15 @@ final class V3SubmitJournal: ObservableObject {
     func verify(id: String, observedURL: String, pageText: String,
                 sentContent: String) -> Bool {
         guard let entry = entries.first(where: { $0.id == id }) else { return false }
+        // Ronde 30 A6: verify hanya sah dari submitted/unknown.
+        // reserved belum dieksekusi, rejected terminal, verified
+        // sudah final: ketiganya tidak boleh diluluskan verify.
+        guard entry.state == .submitted || entry.state == .unknown else {
+            mutate(id) {
+                $0.note = "VERIFY_STATE_FORBIDDEN: state=\(entry.state.rawValue)"
+            }
+            return false
+        }
         let urlOK = BrowserBackendEngine.urlMatches(expected: entry.targetURL,
                                                     observed: observedURL)
         let needle = sentContent
@@ -281,7 +335,12 @@ final class V3SubmitJournal: ObservableObject {
             .filter { $0.count >= 4 }.prefix(6).joined(separator: " ")
         let contentOK = !needle.isEmpty
             && pageText.lowercased().contains(needle.lowercased())
-        let ok = urlOK && (contentOK || entry.state == .submitted)
+        // Target root generik (path kosong/"/") cocok URL-nya di
+        // halaman mana pun di host itu, jadi bukan bukti kiriman:
+        // wajib contentOK walau state submitted.
+        let targetPath = URL(string: entry.targetURL)?.path ?? ""
+        let genericRoot = targetPath.isEmpty || targetPath == "/"
+        let ok = urlOK && (contentOK || (entry.state == .submitted && !genericRoot))
         mutate(id) {
             $0.observedURL = observedURL
             $0.state = ok ? .verified : .unknown
@@ -308,7 +367,9 @@ final class V3SubmitJournal: ObservableObject {
         guard let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.smallJSONMaxBytes),
               let decoded = try? CappedJSON.decode([V3SubmitEntry].self, from: data)
         else { return }
-        entries = decoded
+        // Jurnal lama bisa membawa prefix plaintext di contentDigest:
+        // buang saat load agar tidak pernah tersimpan ulang.
+        entries = decoded.map { var e = $0; e.contentDigest = ""; return e }
     }
     private func save() {
         if let data = try? JSONEncoder().encode(entries) {

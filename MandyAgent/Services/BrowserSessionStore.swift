@@ -527,25 +527,27 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         }
     }
 
+    /// Ronde 30 A7: kegagalan/timeout capture = nil. Snapshot lama
+    /// tetap di snapshotImage untuk thumbnail UI, tetapi tidak
+    /// pernah dikembalikan sebagai bukti tangkapan baru.
     func captureSnapshot(width: CGFloat = 280) async -> UIImage? {
-        guard let wv = webViewInstance else { return snapshotImage }
+        guard let wv = webViewInstance else { return nil }
         // Ronde 17 (Carbon): clamp lebar 64...1024pt, rect dibatasi
         // maks 2048x2048pt dari bounds (layout off-screen bisa setinggi
         // dokumen penuh; Jetsam terjadi di proses WebContent sebelum
-        // hasil sempat ditolak), bounds belum layout = pakai snapshot lama.
+        // hasil sempat ditolak), bounds belum layout = nil (A7).
         let b = wv.bounds
-        guard b.width >= 1, b.height >= 1 else { return snapshotImage }
+        guard b.width >= 1, b.height >= 1 else { return nil }
         let cfg = WKSnapshotConfiguration()
         cfg.snapshotWidth = NSNumber(value: Double(min(max(width, 64), 1_024)))
         cfg.rect = CGRect(x: b.origin.x, y: b.origin.y,
                           width: min(b.width, 2_048), height: min(b.height, 2_048))
         cfg.afterScreenUpdates = false
-        let existingSnap = snapshotImage
         return await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
             let box = OnceContinuationBox(cont)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                box.resumeOnce(with: existingSnap)
+                box.resumeOnce(with: nil)
             }
             wv.takeSnapshot(with: cfg) { [weak self] img, _ in
                 // Validasi piksel nyata: <=3072x4096 dan area <=12MP;
@@ -556,7 +558,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                     self?.snapshotImage = img
                     box.resumeOnce(with: img)
                 } else {
-                    box.resumeOnce(with: existingSnap)
+                    box.resumeOnce(with: nil)
                 }
             }
         }
@@ -2176,10 +2178,18 @@ final class BrowserSessionStore {
                 req.httpBody = Data(body.utf8)
             }
             do {
-                // Redirect privat diblokir CappedNetwork; cap respons
+                // Ronde 30 A2: redirect GM XHR tidak diikuti sama
+                // sekali (maxRedirectHops 0). Mengikuti hop dulu baru
+                // menolak final URL berarti host di luar @connect
+                // sudah menerima body/header custom. Cap respons
                 // 512KB (lebih ketat dari keputusan Carbon 2MB).
                 let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes,
-                    blockPrivateRedirects: true, maxRedirectHops: 3)
+                    blockPrivateRedirects: true, maxRedirectHops: 0)
+                if let code = (resp as? HTTPURLResponse)?.statusCode,
+                   [301, 302, 303, 307, 308].contains(code) {
+                    reply.resolve(value: nil, error: "GM_XHR_REDIRECT_BLOCKED: redirect \(code) tidak diikuti untuk GM_xmlhttpRequest.")
+                    return
+                }
                 if let final = resp.url,
                    !UserscriptSecurityPolicy.isPublicHTTPURL(final)
                     || UserscriptSecurityPolicy.gmXHRBlockCode(
@@ -2921,7 +2931,7 @@ final class BrowserSessionStore {
             guard let img = await tab.captureSnapshot(width: 780),
                   let jpeg = img.jpegData(compressionQuality: 0.78) else {
                 recordAgentLog(tool: name, summary: "Gagal snapshot tab", succeeded: false)
-                return ("Gagal mengambil tangkapan layar tab browser.", true)
+                return ("SCREENSHOT_STALE: tangkapan layar baru gagal/timeout; gambar lama tidak disajikan sebagai bukti sukses.", true)
             }
             if let stored = MediaVaultHelper.storeLRUScreenshot(rawData: jpeg, prefix: "browser_snap") {
                 recordAgentLog(tool: name, summary: "Snapshot \(stored.kbSize) KB -> \(stored.aliasName)", succeeded: true)
@@ -2952,19 +2962,17 @@ final class BrowserSessionStore {
                 return ("Tab baru aktif: id=\(created.id.uuidString) | \(created.title) | \(created.urlString)\n\n\(snap)", false)
             case "switch":
                 let tid = args["tab_id"] as? String ?? ""
-                guard let found = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(tid.lowercased()) }) else {
-                    return ("Tab dengan ID '\(tid)' tidak ditemukan.", true)
-                }
+                let (foundTab, tabErr) = resolveTabIDPrefix(tid)
+                guard let found = foundTab else { return (tabErr ?? "Tab tidak ditemukan.", true) }
                 selectTab(found.id)
                 await found.waitForPageReadyAndSettled(navigationTimeoutMs: 3000, settleQuietMs: 200)
                 let (snap, _) = await captureStructuredDOMSnapshot(on: found, mode: "interactive", maxChars: 6500)
                 recordAgentLog(tool: name, summary: "Pindah ke tab \(found.title)", succeeded: true)
                 return ("Berpindah ke tab: id=\(found.id.uuidString) | \(found.title) | \(found.urlString)\n\n\(snap)", false)
             case "close":
-                let tid = args["tab_id"] as? String ?? activeTab.id.uuidString
-                guard let found = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(tid.lowercased()) }) else {
-                    return ("Tab dengan ID '\(tid)' tidak ditemukan.", true)
-                }
+                let tid = args["tab_id"] as? String ?? ""
+                let (foundTab, tabErr) = resolveTabIDPrefix(tid)
+                guard let found = foundTab else { return (tabErr ?? "Tab tidak ditemukan.", true) }
                 let closedTitle = found.title
                 closeTab(found.id)
                 recordAgentLog(tool: name, summary: "Tutup tab \(closedTitle)", succeeded: true)
@@ -2982,6 +2990,24 @@ final class BrowserSessionStore {
         default:
             return ("Tool browser tidak dikenal: \(name)", true)
         }
+    }
+
+    /// Ronde 30 A8: switch/close wajib tab_id eksplisit. Prefix
+    /// kosong/pendek dulu mengenai tab pertama ("" adalah prefix
+    /// semua UUID); prefix ambigu tidak boleh menebak.
+    func resolveTabIDPrefix(_ tid: String) -> (BrowserTabController?, String?) {
+        let needle = tid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard needle.count >= 4 else {
+            return (nil, "TAB_ID_REQUIRED: tab_id wajib diisi (min 4 karakter prefix UUID tab).")
+        }
+        let matches = tabs.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
+        if matches.count > 1 {
+            return (nil, "TAB_ID_AMBIGUOUS: prefix '\(tid)' cocok ke \(matches.count) tab; pakai tab_id lebih panjang.")
+        }
+        guard let found = matches.first else {
+            return (nil, "Tab dengan ID '\(tid)' tidak ditemukan.")
+        }
+        return (found, nil)
     }
 
     func resolveTargetTab(_ tabIDPrefix: String?) -> BrowserTabController {
