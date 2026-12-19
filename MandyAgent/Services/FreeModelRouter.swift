@@ -264,12 +264,6 @@ final class FreeModelRouter {
                             activeSkills: activeSkills,
                             forceDisableTools: disableTools,
                             ttftTimeoutSeconds: 15,
-                            onFirstEvent: {
-                                let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-                                Task { @MainActor in
-                                    self.recordSuccess(for: candidate, latencyMs: ms)
-                                }
-                            },
                             onEvent: { ev in
                                 continuation.yield(ev)
                             },
@@ -277,8 +271,23 @@ final class FreeModelRouter {
                             onRawStreamLine: onRawStreamLine
                         )
 
+                        // Ronde 28 (A6): cancel user menghentikan
+                        // fallback; tidak ada kandidat berikutnya.
+                        if Task.isCancelled {
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        }
                         switch result {
                         case .completed:
+                            // A6: recordSuccess HANYA sesudah output
+                            // bermakna (teks/tool valid) + selesai
+                            // normal. Reasoning/usage kosong dan event
+                            // pertama apa pun tidak dihitung sukses.
+                            // Jawaban pendek valid tetap sukses.
+                            let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                            await MainActor.run {
+                                self.recordSuccess(for: candidate, latencyMs: ms)
+                            }
                             continuation.finish()
                             return
                         case .cancelled:
@@ -331,7 +340,6 @@ final class FreeModelRouter {
         activeSkills: [AgentSkill],
         forceDisableTools: Bool,
         ttftTimeoutSeconds: Double,
-        onFirstEvent: @escaping @Sendable () -> Void,
         onEvent: @escaping (StreamEvent) -> Void,
         onDebugPayload: @escaping (String) -> Void,
         onRawStreamLine: ((String) -> Void)?
@@ -420,9 +428,9 @@ final class FreeModelRouter {
                 default:
                     break
                 }
-                if flag.markEmitted() {
-                    onFirstEvent()
-                }
+                // markEmitted hanya untuk watchdog TTFT, BUKAN sinyal
+                // sukses (A6): reasoning/usage tidak mencatat sukses.
+                _ = flag.markEmitted()
                 onEvent(ev)
             }
         }
@@ -438,7 +446,17 @@ final class FreeModelRouter {
         defer { watchdogTask.cancel() }
 
         do {
-            try await streamTask.value
+            // Ronde 28 (A6): cancel user diteruskan ke streamTask
+            // unstructured di dalam; tanpa ini stream jalan terus dan
+            // fallback bisa lanjut sesudah user menekan Stop.
+            try await withTaskCancellationHandler {
+                try await streamTask.value
+            } onCancel: {
+                streamTask.cancel()
+            }
+            if Task.isCancelled && !flag.timedOut {
+                return .cancelled
+            }
             if !flag.meaningful {
                 let sebab = flag.invalidToolCall
                     ? "tool call tidak valid (nama kosong / argumen bukan JSON object)"
@@ -460,6 +478,11 @@ final class FreeModelRouter {
                 return .failedBeforeFirstToken(
                     LLMError(message: "Timeout TTFT \(Int(ttftTimeoutSeconds)) detik pada \(candidate.shortName).", statusCode: 408)
                 )
+            }
+            // Error non-CancellationError akibat cancel user (mis.
+            // URLError.cancelled) tetap cancelled, bukan fallback.
+            if Task.isCancelled {
+                return .cancelled
             }
             // Event usage/reasoning/kosong bukan token nyata: 502/429/5xx
             // sesudahnya tetap wajib fallback ke kandidat berikutnya.

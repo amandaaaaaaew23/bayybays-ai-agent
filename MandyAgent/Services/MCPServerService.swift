@@ -125,7 +125,7 @@ final class MCPServerService {
             return old
         }
         tokenEpoch &+= 1
-        resolvePendingApproval(false)
+        cancelCurrentApproval()
         return hex
     }
 
@@ -178,7 +178,7 @@ final class MCPServerService {
     func handleSceneDidEnterBackground() {
         isBackgroundSuspended = true
         listenerGeneration &+= 1
-        resolvePendingApproval(false)
+        cancelCurrentApproval()
         if isListening {
             ConnectorSecurityPolicy.activeMCPServerPort = nil
             listener?.cancel()
@@ -214,7 +214,7 @@ final class MCPServerService {
     }
 
     private func cancelAllApprovals() {
-        resolvePendingApproval(false)
+        cancelCurrentApproval()
         let waiters = approvalWaiters
         approvalWaiters.removeAll()
         for waiter in waiters { waiter.continuation.resume(returning: false) }
@@ -227,7 +227,7 @@ final class MCPServerService {
         approvalWaiters.removeAll { $0.connectionId == connectionId }
         for waiter in dropped { waiter.continuation.resume(returning: false) }
         if pendingApprovalConnectionId == connectionId {
-            resolvePendingApproval(false)
+            cancelCurrentApproval()
         }
     }
 
@@ -1115,14 +1115,19 @@ final class MCPServerService {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 if !Task.isCancelled {
-                    self?.resolvePendingApproval(false)
+                    // Ronde 28 B4: timeout hanya menolak request-nya
+                    // sendiri, tidak menyentuh pengganti yang lebih baru.
+                    self?.resolvePendingApproval(false, requestID: item.id)
                 }
             }
         }
         return (approved, approved ? "user_approved" : "user_denied_or_timeout")
     }
 
-    func resolvePendingApproval(_ approved: Bool) {
+    /// Ronde 28 B4: persetujuan hanya sah untuk request yang dirender
+    /// sheet; id tidak cocok dengan pending saat ini = diabaikan.
+    func resolvePendingApproval(_ approved: Bool, requestID: UUID) {
+        guard pendingApproval?.id == requestID else { return }
         approvalTimerTask?.cancel()
         approvalTimerTask = nil
         pendingApproval = nil
@@ -1130,6 +1135,21 @@ final class MCPServerService {
             approvalContinuation = nil
             cont.resume(returning: approved)
         }
+    }
+
+    /// Pembatalan internal (panic/background/rotasi/disconnect): menolak
+    /// pending yang ada SAAT pemanggilan, terikat id-nya.
+    private func cancelCurrentApproval() {
+        guard let current = pendingApproval else {
+            approvalTimerTask?.cancel()
+            approvalTimerTask = nil
+            if let cont = approvalContinuation {
+                approvalContinuation = nil
+                cont.resume(returning: false)
+            }
+            return
+        }
+        resolvePendingApproval(false, requestID: current.id)
     }
 
     func clearAuditLogs() {

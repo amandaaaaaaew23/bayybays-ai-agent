@@ -155,6 +155,34 @@ extension LocalTools {
         try await mcpCallInternal(args: args, context: context, allowReinit: true)
     }
 
+    /// Ronde 28 B6: hasil mcpCall terstruktur ok:false (error HTTP/
+    /// JSON-RPC/isError/ambiguous) wajib dilaporkan isError oleh caller.
+    static func mcpResultIsError(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let obj = try? CappedJSON.parseObject(with: Data(trimmed.utf8)) as? [String: Any]
+        else { return false }
+        if (obj["ok"] as? Bool) == false { return true }
+        if (obj["mcpToolError"] as? Bool) == true { return true }
+        if (obj["outcomeAmbiguous"] as? Bool) == true { return true }
+        return false
+    }
+
+    private static func mcpErrorJSON(method: String, code: String,
+                                     detail: String, status: Int? = nil) -> String {
+        var obj: [String: Any] = [
+            "ok": false,
+            "errorCode": code,
+            "retrySafe": false,
+            "method": method,
+            // Pesan server teredaksi + dicap sebelum ke model/log.
+            "detail": String(PrivacyGate.redactForDiagnosticExport(detail).prefix(500)),
+        ]
+        if let status { obj["httpStatus"] = status }
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private static func mcpAmbiguousJSON(method: String, detail: String) -> String {
         let obj: [String: Any] = [
             "ok": false,
@@ -272,9 +300,10 @@ extension LocalTools {
                            "capabilities": [String: Any](),
                            "clientInfo": ["name": "bays.Ai-iOS", "version": "3.0.0"]],
             ]
-            if let (_, initStatus, initHeaders) = try? await mcpRawSend(
+            if let (initBody, initStatus, initHeaders) = try? await mcpRawSend(
                 args: args, context: context, rpcObject: initObj, sessionId: nil),
-               initStatus < 400 {
+               initStatus < 400,
+               extractJSONRPCObject(body: initBody, requestId: initId)?["error"] == nil {
                 let sid = initHeaders["mcp-session-id"] ?? ""
                 mcpSessions.store(sid, for: sessionKey, fingerprint: sessionFingerprint)
                 _ = try? await mcpRawSend(
@@ -317,24 +346,53 @@ extension LocalTools {
             }
             return try await mcpCallInternal(args: args, context: context, allowReinit: false)
         }
-        if [502, 503, 504].contains(status), method == "tools/call" {
+        // Ronde 28 B6: 5xx sesudah tools/call = hasil tak diketahui
+        // (mutasi mungkin sudah jalan) -> ambiguous, bukan sukses/gagal pasti.
+        if status >= 500, method == "tools/call" {
             return mcpAmbiguousJSON(method: method, detail: "HTTP \(status) sesudah tools/call terkirim.")
         }
 
-        if let obj = extractJSONRPCObject(body: body, requestId: requestId) {
-            if let result = obj["result"] as? [String: Any],
-               (result["isError"] as? Bool) == true {
-                let structured: [String: Any] = [
-                    "ok": false, "mcpToolError": true, "retrySafe": false,
-                    "result": result,
-                ]
-                let data = (try? JSONSerialization.data(withJSONObject: structured)) ?? Data("{}".utf8)
-                return String(decoding: data, as: UTF8.self)
-            }
-            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data(body.utf8)
-            return "[\(connectorName)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+        let obj = extractJSONRPCObject(body: body, requestId: requestId)
+        // HTTP >=400 selalu error (4xx = penolakan pasti; 5xx non-tools/call
+        // juga error), pesan server teredaksi.
+        if status >= 400 {
+            let serverMsg = (obj?["error"] as? [String: Any])?["message"] as? String
+            return mcpErrorJSON(method: method, code: "MCP_HTTP_ERROR",
+                                detail: serverMsg ?? String(body.prefix(500)),
+                                status: status)
         }
-        return "[\(connectorName)] HTTP \(status)\n\n\(body)"
+        // Notifikasi tanpa id: 2xx tanpa body hasil adalah sukses sah.
+        if isNotification {
+            return "[\(connectorName)] HTTP \(status)\n\n\(body)"
+        }
+        guard let obj else {
+            return mcpErrorJSON(method: method, code: "MCP_RESULT_MISSING",
+                                detail: "Respons MCP bukan JSON-RPC ber-id cocok: \(String(body.prefix(300)))",
+                                status: status)
+        }
+        if let rpcErrorRaw = obj["error"], !(rpcErrorRaw is NSNull) {
+            let rpcError = rpcErrorRaw as? [String: Any]
+            let msg = rpcError?["message"] as? String ?? "JSON-RPC error: \(rpcErrorRaw)"
+            let codeText = rpcError?["code"].map { " (kode \($0))" } ?? ""
+            return mcpErrorJSON(method: method, code: "MCP_JSONRPC_ERROR",
+                                detail: msg + codeText, status: status)
+        }
+        guard let result = obj["result"] else {
+            return mcpErrorJSON(method: method, code: "MCP_RESULT_MISSING",
+                                detail: "Respons JSON-RPC MCP tanpa result maupun error.",
+                                status: status)
+        }
+        if let resultDict = result as? [String: Any],
+           (resultDict["isError"] as? Bool) == true {
+            let structured: [String: Any] = [
+                "ok": false, "mcpToolError": true, "retrySafe": false,
+                "result": resultDict,
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: structured)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data(body.utf8)
+        return "[\(connectorName)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
     }
 
     static func webSearch(query: String, context: ToolContext) async throws -> String {

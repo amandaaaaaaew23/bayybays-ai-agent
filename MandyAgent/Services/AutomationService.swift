@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 import UserNotifications
 
 extension Notification.Name {
@@ -13,6 +14,33 @@ final class AutomationService {
     var runningRuleIDs: Set<UUID> = []
     private var tickerTask: Task<Void, Never>?
     private var didRunOnLaunchThisSession = false
+    /// Ronde 28 (C4): rule onLaunch yang sudah sukses sesi ini; retry
+    /// sesudah gagal tidak menjalankan ulang yang sudah sukses.
+    private var completedLaunchRuleIDs: Set<UUID> = []
+    /// Ronde 28 (C4): percobaan terakhir + jadwal retry per rule,
+    /// terpisah dari `lastRunAt` (yang hanya dicap sesudah sukses).
+    /// In-memory saja: restart app = percobaan baru, daily yang gagal
+    /// tetap due hari itu karena lastRunAt belum tercap.
+    private var lastAttemptAt: [UUID: Date] = [:]
+    private var nextRetryAt: [UUID: Date] = [:]
+    private var failureCounts: [UUID: Int] = [:]
+    private var foregroundObservers: [NSObjectProtocol] = []
+
+    init() {
+        // Ronde 28 (C4): onLaunch yang tertunda cold-launch background
+        // dijalankan saat foreground pertama + protected data tersedia.
+        let nc = NotificationCenter.default
+        for name in [UIApplication.didBecomeActiveNotification,
+                     UIApplication.protectedDataDidBecomeAvailableNotification] {
+            foregroundObservers.append(nc.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSceneBecameActive()
+                }
+            })
+        }
+    }
 
     /// Callback dari AppStore untuk menjalankan rule: (AutomationRule) -> String ringkasan hasil
     var executeRuleHandler: ((AutomationRule) async -> String)?
@@ -22,16 +50,18 @@ final class AutomationService {
     var rulesProvider: (() -> [AutomationRule])?
 
     func startForegroundScheduler() {
+        // Ronde 28 (C4): dipanggil dari init AppStore, termasuk cold
+        // launch background — onLaunch TIDAK jalan di sini kecuali
+        // scene sudah .active + protected data tersedia.
+        handleSceneBecameActive()
         guard tickerTask == nil else { return }
         tickerTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.didRunOnLaunchThisSession {
-                self.didRunOnLaunchThisSession = true
-                await self.checkAndRunLaunchRules()
-            }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000) // Cek tiap 30 detik saat aktif
                 if Task.isCancelled { break }
+                // Retry onLaunch gagal (backoff) + rule terjadwal.
+                self.handleSceneBecameActive()
                 await self.tickScheduledRules()
             }
         }
@@ -42,11 +72,41 @@ final class AutomationService {
         tickerTask = nil
     }
 
-    private func checkAndRunLaunchRules() async {
-        let rules = (rulesProvider?() ?? []).filter { $0.enabled && $0.triggerKind == "onLaunch" }
-        for rule in rules {
-            await runNow(rule)
+    /// Ronde 28 (C4): gerbang onLaunch — hanya saat scene .active DAN
+    /// protected data tersedia (Keychain terbaca); selain itu ditunda
+    /// sampai foreground pertama. Jalan sekali per sesi; rule yang
+    /// gagal boleh retry sesudah backoff, yang sukses tidak diulang.
+    func handleSceneBecameActive() {
+        guard !didRunOnLaunchThisSession,
+              UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable else { return }
+        Task { @MainActor [weak self] in
+            await self?.checkAndRunLaunchRules()
         }
+    }
+
+    private func checkAndRunLaunchRules() async {
+        guard !didRunOnLaunchThisSession,
+              UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable else { return }
+        let rules = (rulesProvider?() ?? []).filter {
+            $0.enabled && $0.triggerKind == "onLaunch"
+                && !completedLaunchRuleIDs.contains($0.id)
+        }
+        var allSucceeded = true
+        for rule in rules {
+            if runningRuleIDs.contains(rule.id) { allSucceeded = false; continue }
+            let outcome = await runRule(rule, respectBackoff: true, now: Date())
+            if outcome.succeeded {
+                completedLaunchRuleIDs.insert(rule.id)
+            } else {
+                allSucceeded = false
+            }
+        }
+        // Semua sukses (atau tidak ada rule): onLaunch selesai sesi ini.
+        // Ada yang gagal: tetap pending, retry lewat ticker/observer
+        // sesudah backoff per rule.
+        if allSucceeded { didRunOnLaunchThisSession = true }
     }
 
     /// Predikat daily catch-up tepat-sekali (ronde 7): jalan bila jam
@@ -84,15 +144,18 @@ final class AutomationService {
                 let minInterval = TimeInterval(max(rule.intervalMinutes, 1) * 60)
                 if let last = rule.lastRunAt {
                     if now.timeIntervalSince(last) >= minInterval {
-                        await runNow(rule)
+                        _ = await runRule(rule, respectBackoff: true, now: now)
                     }
                 } else {
-                    await runNow(rule)
+                    _ = await runRule(rule, respectBackoff: true, now: now)
                 }
 
             case "daily":
+                // lastRunAt hanya tercap sesudah sukses (ronde 28), jadi
+                // daily yang gagal tetap due hari itu; backoff menahan
+                // retry agar tidak menghantam tiap tick 30 detik.
                 if Self.shouldRunDaily(rule, now: now) {
-                    await runNow(rule)
+                    _ = await runRule(rule, respectBackoff: true, now: now)
                 }
 
             default:
@@ -101,27 +164,66 @@ final class AutomationService {
         }
     }
 
+    /// Jalan manual dari UI: bypass backoff (keputusan eksplisit user).
     @discardableResult
     func runNow(_ rule: AutomationRule) async -> String {
+        await runRule(rule, respectBackoff: false, now: Date()).text
+    }
+
+    /// Ronde 28 (C4): `lastRunAt` HANYA dicap sesudah sukses — claim-
+    /// before-await ronde 7 dibuang; anti-dobel dalam proses dijaga
+    /// `runningRuleIDs` (ticker + BG wake berbagi instance yang sama).
+    /// Gagal: `lastAttemptAt` terpisah + retry backoff >= 60 detik
+    /// (60, 120, 240, ... maks 900), daily tidak hilang hari itu.
+    /// Sinyal gagal dari handler String: handler belum siap, hasil
+    /// kosong, AUTOMATION_BLOCKED, prompt kosong, AppStore tidak
+    /// tersedia, dan dilewati wakeGate (belum tereksekusi). Output
+    /// shell/JS/LLM lain dianggap sukses — handler tidak membawa
+    /// flag error terstruktur.
+    private func runRule(_ rule: AutomationRule, respectBackoff: Bool,
+                         now: Date) async -> (text: String, succeeded: Bool) {
         guard !runningRuleIDs.contains(rule.id) else {
-            return "Automation '\(rule.name)' sedang berjalan."
+            return ("Automation '\(rule.name)' sedang berjalan.", false)
+        }
+        if respectBackoff, let retryAt = nextRetryAt[rule.id], now < retryAt {
+            return ("Automation '\(rule.name)' menunggu retry sesudah gagal.", false)
         }
         runningRuleIDs.insert(rule.id)
         defer { runningRuleIDs.remove(rule.id) }
-        // Claim-before-await (ronde 7): cap lastRunAt sebelum kerja async
-        // agar ticker foreground dan BG wake yang balapan tidak menjalankan
-        // rule yang sama dua kali; ringkasan final menimpa cap ini.
-        updateRuleStateHandler?(rule.id, Date(), "Berjalan…")
+        lastAttemptAt[rule.id] = now
 
-        let resultText = await (executeRuleHandler?(rule) ?? "Handler automation belum siap.")
-        let summary = String(resultText.replacingOccurrences(of: "\n", with: " ").prefix(220))
-        let finishedAt = Date()
-        updateRuleStateHandler?(rule.id, finishedAt, summary)
-
-        if rule.notifyOnFinish {
-            await sendLocalNotification(title: "Automation: \(rule.name)", body: summary)
+        let resultText: String
+        var succeeded = true
+        if let handler = executeRuleHandler {
+            resultText = await handler(rule)
+            let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty
+                || trimmed.hasPrefix("AUTOMATION_BLOCKED")
+                || trimmed.hasPrefix("Dilewati wakeGate:")
+                || trimmed == "Prompt automation kosong."
+                || trimmed == "AppStore tidak tersedia." {
+                succeeded = false
+            }
+        } else {
+            resultText = "Handler automation belum siap."
+            succeeded = false
         }
-        return resultText
+        let summary = String(resultText.replacingOccurrences(of: "\n", with: " ").prefix(220))
+
+        if succeeded {
+            failureCounts[rule.id] = nil
+            nextRetryAt[rule.id] = nil
+            updateRuleStateHandler?(rule.id, Date(), summary)
+            if rule.notifyOnFinish {
+                await sendLocalNotification(title: "Automation: \(rule.name)", body: summary)
+            }
+        } else {
+            let failures = (failureCounts[rule.id] ?? 0) + 1
+            failureCounts[rule.id] = failures
+            let backoff = min(60.0 * pow(2.0, Double(min(failures - 1, 4))), 900.0)
+            nextRetryAt[rule.id] = Date().addingTimeInterval(backoff)
+        }
+        return (resultText, succeeded)
     }
 
     /// Ronde 20 (Carbon): judul satu baris maks 120B, body maks

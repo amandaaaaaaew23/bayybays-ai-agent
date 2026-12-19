@@ -108,17 +108,31 @@ enum MediaVaultHelper {
 
 // MARK: - 3. Ekspor/Impor Keychain Vault (Hanya untuk Backup Terenkripsi AES-256-GCM PBKDF2)
 
+/// Alias nama file agar pemanggil di AppStore
+/// (`SecurityAndMediaVault.collectSecretsForEncryptedVault`) terhubung.
+typealias SecurityAndMediaVault = KeychainVaultHelper
+
 enum KeychainVaultHelper {
-    static func collectSecretsForEncryptedVault(settings: AppSettings) -> [String: String] {
+    /// Ronde 28 (C1): return tuple berlabel agar pemanggil (AppStore)
+    /// bisa fail-closed: `lockedCount > 0` = vault TIDAK lengkap dan
+    /// backup wajib throw, bukan diam-diam parsial. `.notFound` sah
+    /// diabaikan (secret memang tidak ada); `.temporarilyUnavailable`
+    /// dan error Keychain lain dihitung terkunci.
+    static func collectSecretsForEncryptedVault(settings: AppSettings)
+        -> (vault: [String: String], lockedCount: Int) {
         var vault: [String: String] = [:]
-        // Ronde 27: hanya nilai .ok non-kosong yang diekspor. Terkunci
-        // sementara dilewati + dicatat, TIDAK diekspor sebagai kosong
-        // seolah secret hilang (backup tidak mengklaim lengkap).
         var lockedCount = 0
+        var seenAccounts = Set<String>()
         func collect(_ account: String) {
-            let status = KeychainStore.loadStatus(account: account)
-            if status.isTemporarilyUnavailable { lockedCount += 1; return }
-            if let v = status.value, !v.isEmpty { vault[account] = v }
+            guard seenAccounts.insert(account).inserted else { return }
+            switch KeychainStore.loadStatus(account: account) {
+            case .ok(let v):
+                if !v.isEmpty { vault[account] = v }
+            case .notFound:
+                break
+            case .temporarilyUnavailable:
+                lockedCount += 1
+            }
         }
         for p in settings.profiles { collect(p.keychainAccount) }
         for c in settings.connectors { collect(c.keychainAccount) }
@@ -127,9 +141,9 @@ enum KeychainVaultHelper {
             collect(extraAccount)
         }
         if lockedCount > 0 {
-            NSLog("KeychainVaultHelper: %d secret terkunci sementara, dilewati dari ekspor vault", lockedCount)
+            NSLog("KeychainVaultHelper: %d secret terkunci sementara, vault tidak lengkap", lockedCount)
         }
-        return vault
+        return (vault: vault, lockedCount: lockedCount)
     }
 
     @discardableResult

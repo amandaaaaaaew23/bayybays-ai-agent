@@ -825,6 +825,8 @@ struct OneClickConnectorSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var token = ""
+    /// Token hasil load terakhir; draft utuh bila token == loadedToken.
+    @State private var loadedToken = ""
     // Ronde 27: token existing terkunci sementara -> field dikunci dan
     // saveAndTest berhenti, tidak menimpa/menghapus token.
     @State private var tokenTemporarilyUnavailable = false
@@ -886,9 +888,23 @@ struct OneClickConnectorSetupSheet: View {
                     let tokenStatus = KeychainStore.loadStatus(
                         account: existing.keychainAccount)
                     tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
-                    token = tokenStatus.value ?? ""
+                    loadedToken = tokenStatus.value ?? ""
+                    token = loadedToken
                     extraTarget = existing.defaultTarget
                 }
+            }
+            // Ronde 28 (C5): reload token sesudah unlock, hanya bila
+            // draft belum disentuh user (token == loadedToken).
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                guard tokenTemporarilyUnavailable, token == loadedToken,
+                      let existing = store.settings.connectors.first(
+                          where: { $0.servicePreset == presetKey }) else { return }
+                let tokenStatus = KeychainStore.loadStatus(
+                    account: existing.keychainAccount)
+                tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+                loadedToken = tokenStatus.value ?? ""
+                token = loadedToken
             }
         }
     }
@@ -1603,15 +1619,19 @@ struct SyncBackupView: View {
     }
 
     private func buildExportPayload() throws -> Data {
+        // Ronde 28 (C1): makeFullBackupBundle throw bila secret Keychain
+        // terkunci (BACKUP_KEYCHAIN_LOCKED) — error diteruskan apa
+        // adanya ke statusMsg pemanggil, backup parsial tidak pernah
+        // diklaim "lengkap". Passphrase dicek sebelum secret dikumpulkan.
+        if encryptBackup, passphrase.isEmpty {
+            throw NSError(domain: "backup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Isi passphrase untuk enkripsi AES-GCM."])
+        }
         let withVault = encryptBackup && includeKeychainSecrets
-        let bundle = store.makeFullBackupBundle(includeKeychainSecrets: withVault)
+        let bundle = try store.makeFullBackupBundle(includeKeychainSecrets: withVault)
         guard let plain = PersistenceStore.exportFullBundle(bundle) else {
             throw NSError(domain: "backup", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gagal merakit JSON backup."])
         }
         if encryptBackup {
-            guard !passphrase.isEmpty else {
-                throw NSError(domain: "backup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Isi passphrase untuk enkripsi AES-GCM."])
-            }
             return try NetworkSyncService.encryptAESGCM(plainData: plain, passphrase: passphrase)
         }
         return plain

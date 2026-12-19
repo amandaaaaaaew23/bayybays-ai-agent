@@ -936,7 +936,7 @@ enum LLMClient {
 
     private static let filteredFinishReasons: Set<String> = [
         "CONTENT_FILTER", "SAFETY", "RECITATION", "PROHIBITED_CONTENT",
-        "BLOCKLIST", "MALFORMED_FUNCTION_CALL", "REFUSAL",
+        "PROHIBITED", "BLOCKLIST", "MALFORMED_FUNCTION_CALL", "REFUSAL",
     ]
     private static let truncatedFinishReasons: Set<String> = [
         "LENGTH", "MAX_TOKENS", "MAX_OUTPUT_TOKENS",
@@ -951,6 +951,17 @@ enum LLMClient {
     private static func throwIfFiltered(reason: String?) throws {
         if let reason, filteredFinishReasons.contains(reason) {
             throw LLMError(message: "SSE_CONTENT_FILTERED: respons dihentikan filter provider (\(reason)); tool call tidak dieksekusi.")
+        }
+    }
+
+    /// Ronde 28 (A3): kebijakan terminal BERSAMA streaming + single.
+    /// Filter = throw; length/max_tokens bersama tool call = throw
+    /// (tool belum utuh). Nol tool dieksekusi pada kedua kasus.
+    private static func throwIfTerminalPolicy(reason: String?,
+                                              hasToolCalls: Bool) throws {
+        try throwIfFiltered(reason: reason)
+        if let reason, truncatedFinishReasons.contains(reason), hasToolCalls {
+            throw LLMError(message: "SSE_TRUNCATED_TOOL_CALL: respons terpotong batas token (\(reason)) saat tool call belum utuh; tool call tidak dieksekusi.")
         }
     }
 
@@ -1016,6 +1027,9 @@ enum LLMClient {
         // Sinyal selesai terminal: OpenAI [DONE]/finish_reason non-nil,
         // Anthropic message_stop, Gemini finishReason terminal.
         var sawTerminalSignal = false
+        // Ronde 28 (A3): sesudah chunk terminal, delta teks/reasoning/
+        // tool chunk berikutnya diabaikan; usage tetap dicatat.
+        var terminalContentClosed = false
         var truncated = false
         var sawMeaningfulText = false
         func noteYieldedText(_ events: [StreamEvent]) {
@@ -1048,6 +1062,29 @@ enum LLMClient {
             if payload == "[DONE]" {
                 if kind == .openAI { sawTerminalSignal = true }
                 break
+            }
+            // A3: chunk sesudah terminal hanya boleh menyumbang usage
+            // (dan message_stop Anthropic); delta apa pun diabaikan,
+            // termasuk chunk rusak/error sesudah terminal.
+            if terminalContentClosed {
+                if let data = payload.data(using: .utf8),
+                   let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
+                    if let u = Self.parseUsage(obj: obj, kind: kind) {
+                        if kind == .anthropic, var prev = collectedUsage {
+                            if u.inputTokens > 0 { prev.inputTokens = u.inputTokens }
+                            if u.outputTokens > 0 { prev.outputTokens = u.outputTokens }
+                            prev.totalTokens = min(prev.inputTokens + prev.outputTokens, 4_000_000)
+                            collectedUsage = prev
+                        } else {
+                            collectedUsage = u
+                        }
+                    }
+                    if kind == .anthropic,
+                       (obj["type"] as? String ?? currentEvent) == "message_stop" {
+                        sawTerminalSignal = true
+                    }
+                }
+                continue
             }
             // Ronde 27: chunk data non-kosong yang gagal parse adalah
             // stream rusak, bukan chunk yang boleh dibuang diam-diam.
@@ -1083,6 +1120,9 @@ enum LLMClient {
                 try Self.throwIfFiltered(reason: finish)
                 if let finish {
                     sawTerminalSignal = true
+                    // Delta chunk terminal ini tetap diproses; chunk
+                    // sesudahnya hanya usage (A3).
+                    terminalContentClosed = true
                     if Self.truncatedFinishReasons.contains(finish) { truncated = true }
                 }
                 // Chunk usage-only / finish-only tanpa delta tetap sah;
@@ -1167,12 +1207,18 @@ enum LLMClient {
                     let stop = Self.normalizedReason(
                         (obj["delta"] as? [String: Any])?["stop_reason"] as? String)
                     try Self.throwIfFiltered(reason: stop)
-                    if let stop, Self.truncatedFinishReasons.contains(stop) {
-                        truncated = true
+                    if let stop {
+                        if Self.truncatedFinishReasons.contains(stop) {
+                            truncated = true
+                        }
+                        // A3: konten sesudah stop_reason diabaikan,
+                        // tetapi message_stop tetap wajib (sawTerminal
+                        // hanya dari message_stop/[DONE] jalur ini).
+                        terminalContentClosed = true
                     }
-                    // Bukan terminal: tetap wajib menunggu message_stop.
                 case "message_stop":
                     sawTerminalSignal = true
+                    terminalContentClosed = true
                 case "content_block_start":
                     let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                     if let block = obj["content_block"] as? [String: Any] {
@@ -1287,6 +1333,7 @@ enum LLMClient {
                 try Self.throwIfFiltered(reason: finish)
                 if let finish, finish != "FINISH_REASON_UNSPECIFIED" {
                     sawTerminalSignal = true
+                    terminalContentClosed = true
                     if Self.truncatedFinishReasons.contains(finish) { truncated = true }
                 }
                 guard let content = candidate?["content"] as? [String: Any],
@@ -1358,8 +1405,9 @@ enum LLMClient {
         guard sawTerminalSignal else {
             throw LLMError(message: "SSE_UNEXPECTED_EOF: stream berakhir tanpa sinyal selesai provider; tool call tidak dieksekusi.")
         }
-        if truncated && !toolSlots.isEmpty {
-            throw LLMError(message: "SSE_TRUNCATED_TOOL_CALL: respons terpotong batas token saat tool call belum utuh; tool call tidak dieksekusi.")
+        if truncated {
+            try Self.throwIfTerminalPolicy(reason: "LENGTH",
+                                           hasToolCalls: !toolSlots.isEmpty)
         }
         // Validasi semua tool-call dulu; satu rusak = tidak ada yang di-flush.
         let validatedCalls = try Self.validatedToolCalls(toolSlots)
@@ -1445,6 +1493,190 @@ enum LLMClient {
         guard let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons bukan JSON valid.")
         }
+        if let err = obj["error"] as? [String: Any] {
+            throw LLMError(message: "Error dari provider: \(err["message"] as? String ?? "\(err)")",
+                           statusCode: (err["code"] as? NSNumber)?.intValue)
+        }
+        if let errText = obj["error"] as? String, !errText.isEmpty {
+            throw LLMError(message: "Error dari provider: \(errText)")
+        }
+
+        // Ronde 28 (A3): finish/stop reason dibaca dan kebijakan
+        // terminal bersama ditegakkan SEBELUM yield teks/tool/usage
+        // apa pun. Filter atau length/max_tokens+tool = throw, nol
+        // tool dieksekusi. Respons normal + tool tetap jalan.
+        var toolSlots: [ToolSlot] = []
+        var textEvents: [StreamEvent] = []
+        switch kind {
+        case .openAI:
+            let choice = (obj["choices"] as? [[String: Any]])?.first
+            let finish = Self.normalizedReason(choice?["finish_reason"] as? String)
+            let msg = choice?["message"] as? [String: Any]
+            if let refusal = msg?["refusal"] as? String, !refusal.isEmpty {
+                throw LLMError(message: "SSE_CONTENT_FILTERED: provider menolak permintaan (refusal); tool call tidak dieksekusi.")
+            }
+            let rawCalls = (msg?["tool_calls"] as? [[String: Any]]) ?? []
+            try Self.throwIfTerminalPolicy(reason: finish,
+                                           hasToolCalls: !rawCalls.isEmpty)
+            for key in ["reasoning_content", "reasoning"] {
+                if let r = msg?[key] as? String, !r.isEmpty {
+                    textEvents.append(.reasoning(r))
+                    break
+                }
+            }
+            if let text = msg?["content"] as? String, !text.isEmpty {
+                var filter = ThinkTagStreamFilter()
+                textEvents.append(contentsOf: filter.feed(text) + filter.flush())
+            }
+            for (idx, call) in rawCalls.enumerated() {
+                let fn = call["function"] as? [String: Any]
+                let rawArgs = (fn?["arguments"] as? String) ?? ""
+                let providerID = (call["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                if let providerID,
+                   toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
+                    throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
+                }
+                toolSlots.append(ToolSlot(
+                    index: idx,
+                    record: ToolCallRecord(
+                        id: providerID ?? UUID().uuidString,
+                        name: fn?["name"] as? String ?? "",
+                        argumentsJSON: rawArgs),
+                    explicitID: providerID != nil))
+            }
+        case .anthropic:
+            let stop = Self.normalizedReason(obj["stop_reason"] as? String)
+            let blocks = (obj["content"] as? [[String: Any]]) ?? []
+            let hasTools = blocks.contains { ($0["type"] as? String) == "tool_use" }
+            try Self.throwIfTerminalPolicy(reason: stop, hasToolCalls: hasTools)
+            for block in blocks {
+                switch block["type"] as? String {
+                case "text":
+                    if let t = block["text"] as? String, !t.isEmpty {
+                        textEvents.append(.text(t))
+                    }
+                case "thinking":
+                    let t = block["thinking"] as? String ?? ""
+                    let sig = block["signature"] as? String ?? ""
+                    if !t.isEmpty { textEvents.append(.reasoning(t)) }
+                    if !sig.isEmpty {
+                        textEvents.append(.thinkingBlock(
+                            ThinkingBlock(type: "thinking", thinking: t, signature: sig)))
+                    }
+                case "redacted_thinking":
+                    if let d = block["data"] as? String, !d.isEmpty {
+                        textEvents.append(.thinkingBlock(
+                            ThinkingBlock(type: "redacted_thinking", data: d)))
+                    }
+                case "tool_use":
+                    var argsInvalid = false
+                    let argsJSON: String
+                    if let rawInput = block["input"] {
+                        if let input = rawInput as? [String: Any],
+                           let d = try? JSONSerialization.data(withJSONObject: input) {
+                            argsJSON = String(decoding: d, as: UTF8.self)
+                        } else {
+                            argsInvalid = true
+                            argsJSON = ""
+                        }
+                    } else {
+                        argsJSON = "{}"
+                    }
+                    let providerID = (block["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    if let providerID,
+                       toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
+                        throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
+                    }
+                    toolSlots.append(ToolSlot(
+                        index: toolSlots.count,
+                        record: ToolCallRecord(
+                            id: providerID ?? UUID().uuidString,
+                            name: block["name"] as? String ?? "",
+                            argumentsJSON: argsJSON),
+                        explicitID: providerID != nil,
+                        argsInvalid: argsInvalid))
+                default: break
+                }
+            }
+        case .gemini:
+            if let feedback = obj["promptFeedback"] as? [String: Any],
+               let block = Self.normalizedReason(feedback["blockReason"] as? String),
+               block != "BLOCK_REASON_UNSPECIFIED" {
+                throw LLMError(message: "SSE_CONTENT_FILTERED: prompt diblokir filter provider (\(block)); tool call tidak dieksekusi.")
+            }
+            let candidate = (obj["candidates"] as? [[String: Any]])?.first
+            let finish = Self.normalizedReason(candidate?["finishReason"] as? String)
+            let parts = (candidate?["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+            let hasTools = parts.contains { $0["functionCall"] != nil }
+            try Self.throwIfTerminalPolicy(
+                reason: finish == "FINISH_REASON_UNSPECIFIED" ? nil : finish,
+                hasToolCalls: hasTools)
+            var pendingGeminiSig: String?
+            for part in parts {
+                let partSig = part["thoughtSignature"] as? String
+                if let t = part["text"] as? String, !t.isEmpty {
+                    if (part["thought"] as? Bool) == true {
+                        textEvents.append(.reasoning(t))
+                        if let sig = partSig, !sig.isEmpty { pendingGeminiSig = sig }
+                    } else {
+                        textEvents.append(.text(t))
+                        if let sig = partSig ?? pendingGeminiSig, !sig.isEmpty {
+                            textEvents.append(.thoughtSignature(sig))
+                            pendingGeminiSig = nil
+                        }
+                    }
+                } else if part["functionCall"] == nil, let sig = partSig, !sig.isEmpty {
+                    if (part["thought"] as? Bool) == true {
+                        pendingGeminiSig = sig
+                    } else {
+                        textEvents.append(.thoughtSignature(sig))
+                        pendingGeminiSig = nil
+                    }
+                }
+                if let fc = part["functionCall"] as? [String: Any] {
+                    var argsInvalid = false
+                    let argsJSON: String
+                    if let rawArgs = fc["args"] {
+                        if let args = rawArgs as? [String: Any],
+                           let d = try? JSONSerialization.data(withJSONObject: args) {
+                            argsJSON = String(decoding: d, as: UTF8.self)
+                        } else {
+                            argsInvalid = true
+                            argsJSON = ""
+                        }
+                    } else {
+                        argsJSON = "{}"
+                    }
+                    let rawID = fc["id"] as? String
+                    let providerID = (rawID?.isEmpty == false) ? rawID : nil
+                    if let providerID,
+                       toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
+                        throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
+                    }
+                    let effectiveSig = partSig ?? pendingGeminiSig
+                    pendingGeminiSig = nil
+                    toolSlots.append(ToolSlot(
+                        index: toolSlots.count,
+                        record: ToolCallRecord(
+                            id: providerID ?? "gemini_\(UUID().uuidString.prefix(8))",
+                            name: fc["name"] as? String ?? "",
+                            argumentsJSON: argsJSON,
+                            providerCallID: providerID,
+                            thoughtSignature: effectiveSig),
+                        explicitID: providerID != nil,
+                        argsInvalid: argsInvalid))
+                }
+            }
+        }
+
+        // Semua tool divalidasi dulu; satu rusak = tidak ada yield.
+        let validatedCalls = try Self.validatedToolCalls(toolSlots)
+        for ev in textEvents {
+            continuation.yield(ev)
+        }
+        for rec in validatedCalls {
+            continuation.yield(.toolCall(rec))
+        }
         if let usage = Self.parseUsage(obj: obj, kind: kind), !usage.isEmpty {
             continuation.yield(.usage(usage))
             await ModelUsageStore.shared.recordSuccess(
@@ -1454,97 +1686,6 @@ enum LLMClient {
             await ModelUsageStore.shared.recordSuccess(
                 provider: profile.name, model: profile.model, usage: nil,
                 limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
-        }
-        switch kind {
-        case .openAI:
-            let msg = (obj["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
-            for key in ["reasoning_content", "reasoning"] {
-                if let r = msg?[key] as? String, !r.isEmpty {
-                    continuation.yield(.reasoning(r))
-                    break
-                }
-            }
-            if let text = msg?["content"] as? String, !text.isEmpty {
-                var filter = ThinkTagStreamFilter()
-                for ev in filter.feed(text) + filter.flush() {
-                    continuation.yield(ev)
-                }
-            }
-            for call in (msg?["tool_calls"] as? [[String: Any]]) ?? [] {
-                let fn = call["function"] as? [String: Any]
-                let rawArgs = (fn?["arguments"] as? String) ?? ""
-                let cleanArgs = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rawArgs
-                continuation.yield(.toolCall(ToolCallRecord(
-                    id: call["id"] as? String ?? UUID().uuidString,
-                    name: fn?["name"] as? String ?? "",
-                    argumentsJSON: cleanArgs)))
-            }
-        case .anthropic:
-            for block in (obj["content"] as? [[String: Any]]) ?? [] {
-                switch block["type"] as? String {
-                case "text":
-                    if let t = block["text"] as? String, !t.isEmpty { continuation.yield(.text(t)) }
-                case "thinking":
-                    let t = block["thinking"] as? String ?? ""
-                    let sig = block["signature"] as? String ?? ""
-                    if !t.isEmpty { continuation.yield(.reasoning(t)) }
-                    if !sig.isEmpty {
-                        continuation.yield(.thinkingBlock(ThinkingBlock(type: "thinking", thinking: t, signature: sig)))
-                    }
-                case "redacted_thinking":
-                    if let d = block["data"] as? String, !d.isEmpty {
-                        continuation.yield(.thinkingBlock(ThinkingBlock(type: "redacted_thinking", data: d)))
-                    }
-                case "tool_use":
-                    let input = block["input"] as? [String: Any] ?? [:]
-                    let d = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
-                    continuation.yield(.toolCall(ToolCallRecord(
-                        id: block["id"] as? String ?? UUID().uuidString,
-                        name: block["name"] as? String ?? "",
-                        argumentsJSON: String(decoding: d, as: UTF8.self))))
-                default: break
-                }
-            }
-        case .gemini:
-            let parts = ((obj["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
-            var pendingGeminiSig: String?
-            for part in parts {
-                let partSig = part["thoughtSignature"] as? String
-                if let t = part["text"] as? String, !t.isEmpty {
-                    if (part["thought"] as? Bool) == true {
-                        continuation.yield(.reasoning(t))
-                        if let sig = partSig, !sig.isEmpty { pendingGeminiSig = sig }
-                    } else {
-                        continuation.yield(.text(t))
-                        if let sig = partSig ?? pendingGeminiSig, !sig.isEmpty {
-                            continuation.yield(.thoughtSignature(sig))
-                            pendingGeminiSig = nil
-                        }
-                    }
-                } else if part["functionCall"] == nil, let sig = partSig, !sig.isEmpty {
-                    if (part["thought"] as? Bool) == true {
-                        pendingGeminiSig = sig
-                    } else {
-                        continuation.yield(.thoughtSignature(sig))
-                        pendingGeminiSig = nil
-                    }
-                }
-                if let fc = part["functionCall"] as? [String: Any] {
-                    let args = fc["args"] as? [String: Any] ?? [:]
-                    let d = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
-                    let rawID = fc["id"] as? String
-                    let providerID = (rawID?.isEmpty == false) ? rawID : nil
-                    let callID = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
-                    let effectiveSig = partSig ?? pendingGeminiSig
-                    pendingGeminiSig = nil
-                    continuation.yield(.toolCall(ToolCallRecord(
-                        id: callID,
-                        name: fc["name"] as? String ?? "",
-                        argumentsJSON: String(decoding: d, as: UTF8.self),
-                        providerCallID: providerID,
-                        thoughtSignature: effectiveSig)))
-                }
-            }
         }
     }
 

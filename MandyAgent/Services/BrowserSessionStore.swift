@@ -65,6 +65,8 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
         let name = message.name
+        // Ronde 28 B1: world asal pesan diverifikasi native per script.
+        let worldName = message.world.name
         let isMainFrame = message.frameInfo.isMainFrame
         let secOrigin = message.frameInfo.securityOrigin
         let proto = secOrigin.`protocol`.lowercased()
@@ -111,6 +113,7 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
             }
             await s.handleScriptBridgeMessage(
                 channel: name,
+                worldName: worldName,
                 payloadData: payloadData,
                 isMainFrame: isMainFrame,
                 verifiedOrigin: verifiedOrigin,
@@ -288,6 +291,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 
     // Menu command GM_registerMenuCommand aktif pada halaman saat ini
     var gmMenuCommands: [BrowserGMMenuCommand] = []
+    /// Ronde 28 B1: nama WKContentWorld per userscript yang handler-nya
+    /// terpasang di tab ini; dibersihkan per world saat rebuild/suspend.
+    var installedUserscriptWorldNames: Set<String> = []
 
     weak var owner: BrowserSessionStore?
     private(set) var webViewInstance: WKWebView?
@@ -368,6 +374,11 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         wv.stopLoading()
         wv.pauseAllMediaPlayback(completionHandler: nil)
         let ucc = wv.configuration.userContentController
+        // Ronde 28 B1: lepas handler tiap world userscript secara eksplisit.
+        for worldName in installedUserscriptWorldNames {
+            ucc.removeAllScriptMessageHandlers(from: WKContentWorld.world(name: worldName))
+        }
+        installedUserscriptWorldNames = []
         ucc.removeAllScriptMessageHandlers()
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
@@ -408,6 +419,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func rebuildInjectedScripts() {
         guard let wv = webViewInstance, let owner else { return }
         let ucc = wv.configuration.userContentController
+        // Ronde 28 B1: world script lama (nonaktif/terhapus/berubah)
+        // dilepas per world sebelum injeksi ulang.
+        for worldName in installedUserscriptWorldNames {
+            ucc.removeAllScriptMessageHandlers(from: WKContentWorld.world(name: worldName))
+        }
+        installedUserscriptWorldNames = []
         ucc.removeAllScriptMessageHandlers()
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
@@ -701,7 +718,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         wv.evaluateJavaScript(
             "window.dispatchEvent(new CustomEvent('__bays_gm_cmd', { detail: \(idJSON) }));",
             in: nil,
-            in: BrowserSessionStore.userscriptContentWorld,
+            in: BrowserSessionStore.userscriptWorld(scriptID: cmd.scriptID),
             completionHandler: nil
         )
     }
@@ -753,17 +770,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         preferences.allowsContentJavaScript = owner?.javaScriptEnabled ?? true
 
         if let url = navigationAction.request.url {
-            let pathLower = url.path.lowercased()
-            // Auto-deteksi instalasi Userscript .user.js seperti Tampermonkey / Mises
-            if pathLower.hasSuffix(".user.js") && navigationAction.navigationType == .linkActivated {
-                decisionHandler(.cancel, preferences)
-                Task { @MainActor [weak self] in
-                    await self?.owner?.fetchAndPromptInstallUserscript(from: url)
-                }
-                return
-            }
             // Ronde8 B1: kebijakan navigasi di SEMUA jalur (redirect/link/
             // window.open/form), bukan hanya pintu masuk tool agent.
+            // Ronde 28 B2: cek scheme + host privat SEBELUM deteksi
+            // .user.js; jalur instal tidak lagi melewati SSRF guard.
             let scheme = (url.scheme ?? "").lowercased()
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
             if isMainFrame && !["http", "https", "about", "blob"].contains(scheme) {
@@ -779,6 +789,21 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                     summary: "Navigasi ke host lokal/privat \(host) dibatalkan (SSRF guard ronde8)",
                     succeeded: false)
                 decisionHandler(.cancel, preferences)
+                return
+            }
+            // Auto-deteksi instalasi Userscript .user.js seperti Tampermonkey / Mises.
+            // Hanya https publik tanpa userinfo; selain itu dibatalkan,
+            // tidak jatuh ke navigasi/unduhan biasa.
+            let pathLower = url.path.lowercased()
+            if pathLower.hasSuffix(".user.js") && navigationAction.navigationType == .linkActivated {
+                decisionHandler(.cancel, preferences)
+                if UserscriptSecurityPolicy.isPublicHTTPSURL(url) {
+                    Task { @MainActor [weak self] in
+                        await self?.owner?.fetchAndPromptInstallUserscript(from: url)
+                    }
+                } else {
+                    owner?.jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: .user.js hanya boleh diunduh dari https publik (bukan http/file/LAN/loopback/userinfo)."
+                }
                 return
             }
             if navigationAction.shouldPerformDownload {
@@ -967,8 +992,16 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 @Observable
 @MainActor
 final class BrowserSessionStore {
-    /// World terisolasi khusus Userscript (terpisah dari skrip halaman `.page` & bridge Web3 Wallet).
-    static let userscriptContentWorld = WKContentWorld.world(name: "baysUserscriptWorld")
+    /// Ronde 28 B1: satu WKContentWorld per userscript, supaya token GM
+    /// script A tidak terlihat/tercuri script B (sebelumnya satu world
+    /// bersama). Nama world diverifikasi native pada tiap pesan baysGM.
+    static func userscriptWorldName(scriptID: String) -> String {
+        "bays.us.\(scriptID)"
+    }
+
+    static func userscriptWorld(scriptID: String) -> WKContentWorld {
+        WKContentWorld.world(name: userscriptWorldName(scriptID: scriptID))
+    }
 
     var tabs: [BrowserTabController] = []
     var activeTabID: UUID?
@@ -1006,6 +1039,9 @@ final class BrowserSessionStore {
 
     // Userscript installer & JS alert
     var pendingUserscriptInstall: BrowserUserscript? = nil
+    /// Ronde 28 B5: asal kandidat pending (URL unduhan / file lokal),
+    /// ditampilkan di sheet konsen; nil = tidak tercatat.
+    var pendingUserscriptInstallSource: String? = nil
     var jsAlertMessage: String? = nil
 
     // Web3 approval sheet & per-session bridge nonce
@@ -1364,8 +1400,8 @@ final class BrowserSessionStore {
         ))
 
         let bridge = WeakScriptReplyBridge(session: self, tab: tab)
-        // Isolasi bridge & skrip Userscript di WKContentWorld terpisah dari skrip halaman & Web3 Wallet
-        ucc.addScriptMessageHandler(bridge, contentWorld: Self.userscriptContentWorld, name: "baysGM")
+        // Ronde 28 B1: handler baysGM dipasang per world script di bawah,
+        // bukan satu world bersama.
 
         // Matikan total wallet injector & bridge saat Browser Agent sedang bekerja
         if walletConfig.enabled && controlMode != .agentWorking {
@@ -1379,8 +1415,10 @@ final class BrowserSessionStore {
             ))
         }
 
+        tab.installedUserscriptWorldNames = []
         if userscriptsEnabled {
-            for script in userscripts where script.enabled {
+            // Ronde 28 B1: cap 24 script aktif per tab (selaras maxScripts).
+            for script in userscripts.filter(\.enabled).prefix(UserscriptSecurityPolicy.maxScripts) {
                 // Ronde 26: token stabil per (tab,script) selama tab hidup;
                 // rebuild tidak mematikan GM di halaman yang sudah hidup.
                 let gmKey = "\(tab.id.uuidString)|\(script.id)"
@@ -1388,11 +1426,14 @@ final class BrowserSessionStore {
                 gmTokens[gmKey] = token
                 let wrapped = buildWrappedUserscript(script, gmToken: token)
                 let time: WKUserScriptInjectionTime = (script.runAt == "document-start") ? .atDocumentStart : .atDocumentEnd
+                let world = Self.userscriptWorld(scriptID: script.id)
+                ucc.addScriptMessageHandler(bridge, contentWorld: world, name: "baysGM")
+                tab.installedUserscriptWorldNames.insert(Self.userscriptWorldName(scriptID: script.id))
                 ucc.addUserScript(WKUserScript(
                     source: wrapped,
                     injectionTime: time,
                     forMainFrameOnly: true,
-                    in: Self.userscriptContentWorld
+                    in: world
                 ))
             }
         }
@@ -1591,11 +1632,20 @@ final class BrowserSessionStore {
           if (__excludes.some(__patternMatches)) return;
           if (!__matches.some(__patternMatches)) return;
 
-          const __cache = Object.assign({}, \(storeJSON));
+          const __cache = Object.create(null);
+          const __storeSeed = \(storeJSON);
+          for (const __k in __storeSeed) { __cache[__k] = __storeSeed[__k]; }
           const __bridgePost = function(payload) {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.baysGM) {
-              return window.webkit.messageHandlers.baysGM.postMessage(
-                Object.assign({ scriptId: __scriptID, scriptName: __scriptName, gmToken: __gmToken }, payload));
+              const msg = Object.create(null);
+              for (const k in payload) {
+                if (k === 'scriptId' || k === 'scriptName' || k === 'gmToken') continue;
+                msg[k] = payload[k];
+              }
+              msg.scriptId = __scriptID;
+              msg.scriptName = __scriptName;
+              msg.gmToken = __gmToken;
+              return window.webkit.messageHandlers.baysGM.postMessage(msg);
             }
             return Promise.reject(new Error('GM bridge unavailable'));
           };
@@ -1639,7 +1689,7 @@ final class BrowserSessionStore {
             __bridgePost({ op: 'notify', title: String(title || __scriptName), text: msg }).catch(function(){});
           }
           let __cmdSeq = 0;
-          const __cmdCallbacks = {};
+          const __cmdCallbacks = Object.create(null);
           window.addEventListener('__bays_gm_cmd', function(e) {
             const fn = __cmdCallbacks[e.detail];
             if (typeof fn === 'function') { try { fn(); } catch (err) { console.error(err); } }
@@ -1807,6 +1857,7 @@ final class BrowserSessionStore {
 
     fileprivate func handleScriptBridgeMessage(
         channel: String,
+        worldName: String,
         payloadData: Data?,
         isMainFrame: Bool,
         verifiedOrigin: String,
@@ -1827,7 +1878,8 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "Userscript dinonaktifkan atau bukan main frame.")
                 return
             }
-            await handleGMMessage(dict, tab: tab, verifiedOrigin: verifiedOrigin, reply: reply)
+            await handleGMMessage(dict, tab: tab, verifiedOrigin: verifiedOrigin,
+                                  worldName: worldName, reply: reply)
         } else if channel == "baysWeb3" {
             await handleWeb3Message(
                 dict,
@@ -1853,24 +1905,27 @@ final class BrowserSessionStore {
     /// terdaftar+enabled + URL tab cocok @match/@exclude + origin
     /// terverifikasi sama host/skema dengan URL tab.
     private func handleGMMessage(_ dict: [String: Any], tab: BrowserTabController,
-                                 verifiedOrigin: String, reply: ScriptReplyBox) async {
+                                 verifiedOrigin: String, worldName: String,
+                                 reply: ScriptReplyBox) async {
         let scriptID = dict["scriptId"] as? String ?? ""
         let op = dict["op"] as? String ?? ""
-        guard let script = userscripts.first(where: { $0.id == scriptID && $0.enabled }),
+        // Ronde 28 B1: pesan wajib datang dari world milik script itu
+        // sendiri + token constant-time; script lain tidak bisa memakai
+        // token/id korban walau tahu nilainya dari world-nya sendiri.
+        guard worldName == Self.userscriptWorldName(scriptID: scriptID),
+              let script = userscripts.first(where: { $0.id == scriptID && $0.enabled }),
               let expected = gmTokens["\(tab.id.uuidString)|\(scriptID)"],
-              let token = dict["gmToken"] as? String, token == expected,
+              let token = dict["gmToken"] as? String,
+              UserscriptSecurityPolicy.constantTimeEquals(token, expected),
               let tabURL = URL(string: tab.urlString),
               UserscriptSecurityPolicy.scriptMatches(script, url: tabURL) else {
             reply.resolve(value: nil, error: "GM_UNAUTHORIZED: token/script/origin tidak sah.")
             return
         }
+        // Ronde 28 B3: origin frame = URL tab persis (skema+host+port efektif).
         let originOK: Bool = {
-            guard let o = URL(string: verifiedOrigin),
-                  let oScheme = o.scheme?.lowercased(),
-                  let oHost = o.host?.lowercased(),
-                  let tScheme = tabURL.scheme?.lowercased(),
-                  let tHost = tabURL.host?.lowercased() else { return false }
-            return oScheme == tScheme && oHost == tHost
+            guard let o = URL(string: verifiedOrigin) else { return false }
+            return UserscriptSecurityPolicy.isSameOrigin(o, tabURL)
         }()
         guard originOK else {
             reply.resolve(value: nil, error: "GM_ORIGIN_MISMATCH: origin frame tidak cocok URL tab.")
@@ -1989,10 +2044,11 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "GM_TAB_URL_BLOCKED: URL GM_xmlhttpRequest wajib http/https publik.")
                 return
             }
-            let sameOriginHost = tabURL.host?.lowercased()
-            guard UserscriptSecurityPolicy.connectAllows(
-                script.connectDomains, host: host, sameOriginHost: sameOriginHost) else {
-                reply.resolve(value: nil, error: "Domain '\(host)' tidak ada di daftar @connect Userscript '\(script.name)'.")
+            // Ronde 28 B3: same-origin persis / @connect eksplisit /
+            // downgrade https->http ditolak / port nonstandar terbatas.
+            if let blockCode = UserscriptSecurityPolicy.gmXHRBlockCode(
+                domains: script.connectDomains, target: url, tab: tabURL) {
+                reply.resolve(value: nil, error: "\(blockCode): GM_xmlhttpRequest ke '\(host)' ditolak untuk Userscript '\(script.name)'.")
                 return
             }
             var req = URLRequest(url: url)
@@ -2019,9 +2075,8 @@ final class BrowserSessionStore {
                     blockPrivateRedirects: true, maxRedirectHops: 3)
                 if let final = resp.url,
                    !UserscriptSecurityPolicy.isPublicHTTPURL(final)
-                    || !UserscriptSecurityPolicy.connectAllows(
-                        script.connectDomains, host: final.host ?? "",
-                        sameOriginHost: sameOriginHost) {
+                    || UserscriptSecurityPolicy.gmXHRBlockCode(
+                        domains: script.connectDomains, target: final, tab: tabURL) != nil {
                     reply.resolve(value: nil, error: "GM_ORIGIN_MISMATCH: redirect keluar @connect/host publik.")
                     return
                 }
@@ -2350,7 +2405,10 @@ final class BrowserSessionStore {
         }
     }
 
-    func resolveWeb3Request(approved: Bool) {
+    /// Ronde 28 B4: hanya request yang dirender sheet (id cocok) yang
+    /// bisa diselesaikan; id basi/pengganti diabaikan.
+    func resolveWeb3Request(id: UUID, approved: Bool) {
+        guard pendingWeb3Request?.id == id else { return }
         let cont = pendingWeb3Continuation
         pendingWeb3Continuation = nil
         pendingWeb3Request = nil
@@ -2360,12 +2418,23 @@ final class BrowserSessionStore {
     // MARK: - Userscript CRUD & Installer dari URL / File
 
     func fetchAndPromptInstallUserscript(from url: URL) async {
+        // Ronde 28 B2: validasi URL awal sebelum request apa pun dibuat:
+        // https publik saja (tolak file/http/LAN/loopback/userinfo).
+        guard UserscriptSecurityPolicy.isPublicHTTPSURL(url) else {
+            jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: .user.js hanya boleh diunduh dari https publik (bukan http/file/LAN/loopback/userinfo)."
+            return
+        }
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
             // Ronde 26: unduh .user.js selalu blokir redirect privat.
-            let (data, _) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.userscriptMaxBytes,
+            let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.userscriptMaxBytes,
                 blockPrivateRedirects: true, maxRedirectHops: 3)
+            // Ronde 28 B2: URL akhir sesudah redirect juga wajib https publik.
+            if let final = resp.url, !UserscriptSecurityPolicy.isPublicHTTPSURL(final) {
+                jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: redirect .user.js keluar dari https publik."
+                return
+            }
             let code = String(decoding: data, as: UTF8.self)
             guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             let parsed = BrowserUserscript.parseFromUserJS(
@@ -2373,20 +2442,36 @@ final class BrowserSessionStore {
                 fallbackName: url.deletingPathExtension().lastPathComponent
             )
             if let err = UserscriptSecurityPolicy.validateInstall(
-                parsed, existingCount: userscripts.count, isUpdate: false) {
+                parsed, existingCount: userscripts.count,
+                isUpdate: existingUserscript(matching: parsed) != nil) {
                 jsAlertMessage = "\(err): userscript dari URL ditolak."
                 return
             }
+            pendingUserscriptInstallSource = url.absoluteString
             pendingUserscriptInstall = parsed
         } catch {
             jsAlertMessage = "Gagal mengunduh Userscript: \(error.localizedDescription)"
         }
     }
 
+    /// Script non-builtin yang akan digantikan kandidat (id sama, atau
+    /// nama+namespace sama); dipakai sheet konsen + install.
+    func existingUserscript(matching candidate: BrowserUserscript) -> BrowserUserscript? {
+        userscripts.first {
+            !$0.isBuiltIn && ($0.id == candidate.id
+                || ($0.name.lowercased() == candidate.name.lowercased()
+                    && $0.namespace.lowercased() == candidate.namespace.lowercased()))
+        }
+    }
+
     /// Ronde 25: builtin tidak bisa ditimpa (id/nama+namespace), cap 24,
-    /// @match wajib; update mempertahankan enabled pilihan user.
+    /// @match wajib. Ronde 28 B5: update yang mengubah code/@match/
+    /// @exclude/@connect dipasang NONAKTIF kecuali konsen eksplisit baru
+    /// (checkbox sheet) diberikan; update tanpa perubahan mempertahankan
+    /// enabled pilihan user.
     @discardableResult
-    func installOrUpdateUserscript(_ script: BrowserUserscript) -> String? {
+    func installOrUpdateUserscript(_ script: BrowserUserscript,
+                                   explicitEnableConsent: Bool = false) -> String? {
         var candidate = script
         candidate.isBuiltIn = false
         let existingIdx = userscripts.firstIndex {
@@ -2401,8 +2486,13 @@ final class BrowserSessionStore {
             return err
         }
         if let idx = existingIdx {
-            candidate.id = userscripts[idx].id
-            candidate.enabled = userscripts[idx].enabled
+            let old = userscripts[idx]
+            candidate.id = old.id
+            let changed = candidate.code != old.code
+                || candidate.matches != old.matches
+                || candidate.excludes != old.excludes
+                || candidate.connectDomains != old.connectDomains
+            candidate.enabled = changed ? explicitEnableConsent : old.enabled
             userscripts[idx] = candidate
         } else {
             userscripts.insert(candidate, at: 0)

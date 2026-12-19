@@ -153,6 +153,77 @@ enum UserscriptSecurityPolicy {
         return false
     }
 
+    // MARK: - Ronde 28 B3: origin persis + aturan GM XHR
+
+    /// Port efektif: eksplisit, atau default skema (https 443/http 80).
+    /// :443 eksplisit pada https == tanpa port.
+    static func effectivePort(_ url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    /// Same-origin persis: skema + host + port efektif sama.
+    static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
+        guard let aScheme = a.scheme?.lowercased(),
+              let bScheme = b.scheme?.lowercased(), aScheme == bScheme,
+              let aHost = a.host?.lowercased(), !aHost.isEmpty,
+              let bHost = b.host?.lowercased(), aHost == bHost,
+              let aPort = effectivePort(a), let bPort = effectivePort(b)
+        else { return false }
+        return aPort == bPort
+    }
+
+    /// @connect eksplisit menyebut host ini (bukan "*", bukan "self").
+    static func explicitConnectAllows(_ domains: [String], host: String) -> Bool {
+        let h = host.lowercased()
+        for raw in domains {
+            guard let d = normalizedConnect(raw), d != "*", d != "self" else { continue }
+            if h == d || h.hasSuffix("." + d) { return true }
+        }
+        return false
+    }
+
+    /// Keputusan GM_xmlhttpRequest. nil = boleh; selain itu kode error.
+    /// Target diasumsikan sudah lolos isPublicHTTPURL di pemanggil.
+    /// - Tab https -> target http = downgrade, selalu ditolak.
+    /// - Same-origin persis (skema+host+port efektif) boleh.
+    /// - Host @connect eksplisit boleh, termasuk port nonstandar.
+    /// - @connect "*" hanya port standar skemanya.
+    /// - Selain itu (termasuk host sama beda skema/port tanpa @connect
+    ///   eksplisit, dan "self" lintas origin) ditolak.
+    static func gmXHRBlockCode(domains: [String], target: URL, tab: URL) -> String? {
+        let tabScheme = tab.scheme?.lowercased() ?? ""
+        let targetScheme = target.scheme?.lowercased() ?? ""
+        if tabScheme == "https" && targetScheme == "http" {
+            return "GM_INSECURE_DOWNGRADE_BLOCKED"
+        }
+        if isSameOrigin(target, tab) { return nil }
+        guard let host = target.host?.lowercased(), !host.isEmpty,
+              let port = effectivePort(target) else {
+            return "GM_CONNECT_NOT_ALLOWED"
+        }
+        if explicitConnectAllows(domains, host: host) { return nil }
+        let standardPort = targetScheme == "https" ? 443 : 80
+        let hasWildcard = domains.contains { normalizedConnect($0) == "*" }
+        if hasWildcard {
+            return port == standardPort ? nil : "GM_NONSTANDARD_PORT_BLOCKED"
+        }
+        return "GM_CONNECT_NOT_ALLOWED"
+    }
+
+    /// Perbandingan token constant-time (panjang beda = false).
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8), bBytes = Array(b.utf8)
+        guard aBytes.count == bBytes.count, !aBytes.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<aBytes.count { diff |= aBytes[i] ^ bBytes[i] }
+        return diff == 0
+    }
+
     /// URL publik http/https tanpa userinfo; host wajib publicInternet
     /// (loopback/LAN/Tailscale/reserved/obfuscated diblokir classifier).
     static func isPublicHTTPURL(_ url: URL, maxBytes: Int = 2_048) -> Bool {
@@ -162,6 +233,13 @@ enum UserscriptSecurityPolicy {
               url.user == nil, url.password == nil,
               let host = url.host, !host.isEmpty else { return false }
         return ModelEndpointPolicy.classifyHost(host) == .publicInternet
+    }
+
+    /// Ronde 28 B2: unduhan .user.js hanya https publik (tanpa
+    /// userinfo, cap panjang, host publicInternet). http/file/LAN/
+    /// loopback ditolak sebelum request dibuat.
+    static func isPublicHTTPSURL(_ url: URL, maxBytes: Int = 2_048) -> Bool {
+        url.scheme?.lowercased() == "https" && isPublicHTTPURL(url, maxBytes: maxBytes)
     }
 
     // MARK: - Sanitasi script + builtin kanonik

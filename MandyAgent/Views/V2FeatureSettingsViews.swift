@@ -1443,7 +1443,7 @@ struct MCPApprovalSheet: View {
 
     private var denyButton: some View {
         Button(role: .destructive) {
-            store.mcpServer.resolvePendingApproval(false)
+            store.mcpServer.resolvePendingApproval(false, requestID: approval.id)
         } label: {
             Text("Tolak")
                 .fontWeight(.bold)
@@ -1454,7 +1454,7 @@ struct MCPApprovalSheet: View {
 
     private var allowButton: some View {
         Button {
-            store.mcpServer.resolvePendingApproval(true)
+            store.mcpServer.resolvePendingApproval(true, requestID: approval.id)
         } label: {
             Text("Izinkan Sekali")
                 .fontWeight(.bold)

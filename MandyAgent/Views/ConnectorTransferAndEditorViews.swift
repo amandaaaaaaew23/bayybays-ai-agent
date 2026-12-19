@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // Ronde 23: editor draft (tulis hanya saat Simpan eksplisit, bukan tiap
@@ -188,6 +189,19 @@ struct ConnectorEditorView: View {
                   let current = store.settings.connectors.first(
                       where: { $0.id == connectorID }) else { return }
             draft = current
+            let tokenStatus = KeychainStore.loadStatus(account: current.keychainAccount)
+            tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+            savedToken = tokenStatus.value ?? ""
+            tokenDraft = savedToken
+        }
+        // Ronde 28 (C5): reload token sesudah unlock, hanya bila draft
+        // token belum disentuh user (tokenDraft == savedToken); field
+        // non-secret lain tidak diubah.
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            guard tokenTemporarilyUnavailable, tokenDraft == savedToken,
+                  let current = store.settings.connectors.first(
+                      where: { $0.id == connectorID }) else { return }
             let tokenStatus = KeychainStore.loadStatus(account: current.keychainAccount)
             tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
             savedToken = tokenStatus.value ?? ""

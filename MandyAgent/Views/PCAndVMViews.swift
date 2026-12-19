@@ -361,6 +361,13 @@ struct PCProfileEditorSheet: View {
     @State private var allowAgentTools = true
     @State private var token = ""
     @State private var showToken = false
+    // Ronde 28 (C5): token pairing terkunci sementara -> field token
+    // nonaktif dan Simpan TIDAK menulis token (kosong dari load gagal
+    // bukan hapus token); host/port non-secret tetap bisa disimpan.
+    // Hapus token hanya lewat tombol eksplisit saat Keychain terbaca.
+    @State private var tokenTemporarilyUnavailable = false
+    @State private var savedToken = ""
+    @State private var pendingTokenDeletion = false
 
     var body: some View {
         Form {
@@ -384,6 +391,30 @@ struct PCProfileEditorSheet: View {
                     Button { showToken.toggle() } label: {
                         Image(systemName: showToken ? "eye.slash" : "eye")
                     }
+                    .disabled(tokenTemporarilyUnavailable)
+                }
+                .disabled(tokenTemporarilyUnavailable)
+                .onChange(of: token) { _, newValue in
+                    if !newValue.isEmpty { pendingTokenDeletion = false }
+                }
+                if tokenTemporarilyUnavailable {
+                    Text("Keychain terkunci sementara — token pairing tidak ditampilkan dan tidak akan diubah saat Simpan. Buka kunci perangkat; token dimuat ulang otomatis.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if pendingTokenDeletion {
+                    Text("Token pairing akan dihapus saat Simpan ditekan.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if token.isEmpty, !savedToken.isEmpty {
+                    Text("Token kosong tidak menghapus token lama. Gunakan tombol Hapus token pairing bila memang ingin menghapus.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if existing != nil, !savedToken.isEmpty, !pendingTokenDeletion {
+                    Button(role: .destructive) {
+                        pendingTokenDeletion = true
+                        token = ""
+                    } label: {
+                        Label("Hapus token pairing", systemImage: "key.slash")
+                    }
+                    .disabled(tokenTemporarilyUnavailable)
                 }
                 Toggle("Izinkan Agent memanggil tool pc_* & vm_* (tetap wajib konfirmasi)", isOn: $allowAgentTools)
             }
@@ -399,6 +430,9 @@ struct PCProfileEditorSheet: View {
                     } label: {
                         Label("Hapus PC ini", systemImage: "trash")
                     }
+                    // Terkunci: delete Keychain bisa gagal diam-diam dan
+                    // token jadi yatim; tunda sampai terbaca.
+                    .disabled(tokenTemporarilyUnavailable)
                 }
             }
         }
@@ -420,7 +454,16 @@ struct PCProfileEditorSheet: View {
                         useTLS: useTLS,
                         allowAgentTools: allowAgentTools
                     )
-                    store.pcService.saveToken(token, for: profile)
+                    // Ronde 28 (C5): terkunci = token tidak disentuh
+                    // sama sekali. Kosong tanpa tombol eksplisit =
+                    // token lama dipertahankan, bukan dihapus.
+                    if !tokenTemporarilyUnavailable {
+                        if pendingTokenDeletion {
+                            KeychainStore.delete(account: profile.keychainAccount)
+                        } else if !token.isEmpty, token != savedToken {
+                            store.pcService.saveToken(token, for: profile)
+                        }
+                    }
                     if let idx = store.settings.pcProfiles.firstIndex(where: { $0.id == profile.id }) {
                         store.settings.pcProfiles[idx] = profile
                     } else {
@@ -443,9 +486,25 @@ struct PCProfileEditorSheet: View {
                 port = existing.port
                 useTLS = existing.useTLS
                 allowAgentTools = existing.allowAgentTools
-                token = store.pcService.token(for: existing)
+                reloadTokenFromKeychain()
             }
         }
+        // Reload token sesudah unlock, hanya bila draft belum disentuh.
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if tokenTemporarilyUnavailable, token == savedToken {
+                reloadTokenFromKeychain()
+            }
+        }
+    }
+
+    private func reloadTokenFromKeychain() {
+        guard let existing else { return }
+        let tokenStatus = KeychainStore.loadStatus(account: existing.keychainAccount)
+        tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+        savedToken = tokenStatus.value ?? ""
+        token = savedToken
+        pendingTokenDeletion = false
     }
 }
 

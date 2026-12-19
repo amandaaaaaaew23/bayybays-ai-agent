@@ -47,6 +47,17 @@ final class AppStore {
     var pendingSecretWarningText: String?
     var pendingSecretWarningAttachments: [Attachment] = []
     var detectedSecretsInDraft: [String] = []
+    /// Ronde 28 (A4): pintu asal peringatan secret, agar konfirmasi
+    /// melanjutkan aksi yang sama (bukan selalu send baru/duplikat).
+    private var pendingSecretWarningChatID: UUID?
+    private var pendingSecretWarningAction: PendingSecretWarningAction = .send
+
+    private enum PendingSecretWarningAction {
+        case send
+        case steering(chatID: UUID)
+        case regenerate(chatID: UUID)
+        case edit(chatID: UUID, messageID: UUID)
+    }
     var deepLinkJobID: String? = nil
 
     // Poles UX: Draft per chat, Fokus Composer, Error Manusiawi, Toast & Undo Hapus
@@ -134,6 +145,27 @@ final class AppStore {
         if loadedSettings.activePersonaID == nil {
             loadedSettings.activePersonaID = loadedSettings.personas.first?.id
         }
+        // Ronde 28 (C6): instalasi lama persona bawaannya ber-UUID acak.
+        // Assign UUID builtin SEKALI saja, hanya bila nama bawaan unik
+        // (ambigu/duplikat = tidak diassign, custom tidak ikut terlindungi).
+        if !UserDefaults.standard.bool(forKey: "didAssignBuiltinPersonaIDsV1") {
+            let builtinNames = [["bays", "Mandy"], ["Coder"], ["Riset"], ["Bebas"]]
+            var assignedAny = false
+            for (idx, names) in builtinNames.enumerated() {
+                let builtinID = Persona.builtinIDs[idx]
+                if loadedSettings.personas.contains(where: { $0.id == builtinID }) { continue }
+                let matches = loadedSettings.personas.indices.filter { names.contains(loadedSettings.personas[$0].name) }
+                guard matches.count == 1, let mi = matches.first else { continue }
+                let oldID = loadedSettings.personas[mi].id
+                loadedSettings.personas[mi].id = builtinID
+                if loadedSettings.activePersonaID == oldID {
+                    loadedSettings.activePersonaID = builtinID
+                }
+                assignedAny = true
+            }
+            UserDefaults.standard.set(true, forKey: "didAssignBuiltinPersonaIDsV1")
+            if assignedAny { PersistenceStore.saveSettings(loadedSettings) }
+        }
         // Ronde 27: migrasi persona default lama "Mandy" -> "bays" SATU
         // KALI saja, SEBELUM sanitasi/disambiguasi nama di bawah (agar
         // tidak lahir dua "bays": disambiguasi memberi nama unik).
@@ -141,7 +173,11 @@ final class AppStore {
         // migrasi tidak boleh dibalikkan tiap boot.
         if !UserDefaults.standard.bool(forKey: "didMigrateLegacyMandyPersonaV1") {
             var personaRenamed = false
-            for i in loadedSettings.personas.indices where loadedSettings.personas[i].name == "Mandy" {
+            // Ronde 28 (C6): hanya persona bawaan bays (UUID builtin)
+            // yang dimigrasi; persona custom bernama "Mandy" utuh.
+            for i in loadedSettings.personas.indices
+            where loadedSettings.personas[i].name == "Mandy"
+                && loadedSettings.personas[i].id == Persona.builtinIDs[0] {
                 loadedSettings.personas[i].name = "bays"
                 loadedSettings.personas[i].systemPrompt = loadedSettings.personas[i].systemPrompt
                     .replacingOccurrences(of: "Kamu adalah Mandy,", with: "Kamu adalah bays,")
@@ -370,13 +406,17 @@ final class AppStore {
             }
         }
 
-        voiceCall.askModelStreamHandler = { [weak self] userSpeech, onChunk in
+        voiceCall.askModelStreamHandler = { [weak self] userSpeech, chatID, privacyLevel, onChunk in
             guard let self else { return "AppStore tidak tersedia." }
-            return await self.streamVoiceCallReply(userSpeech: userSpeech, onChunk: onChunk)
+            return await self.streamVoiceCallReply(
+                userSpeech: userSpeech, chatID: chatID,
+                privacyLevel: privacyLevel, onChunk: onChunk)
         }
-        voiceCall.appendTurnToChatHandler = { [weak self] userText, replyText in
+        voiceCall.appendTurnToChatHandler = { [weak self] userText, replyText, chatID, privacyLevel in
             guard let self else { return }
-            self.appendVoiceExchangeToActiveChat(userText: userText, replyText: replyText)
+            self.appendVoiceExchangeToChat(
+                userText: userText, replyText: replyText,
+                chatID: chatID, privacyLevel: privacyLevel)
         }
 
         browser.onRequestPresentBrowser = { [weak self] in
@@ -1037,6 +1077,39 @@ final class AppStore {
         return pcService.onlineByPC[pc.id] == true
     }
 
+    /// Ronde 28 (A4): SATU gate peringatan secret untuk semua pintu
+    /// kirim (send, steering, regenerate, edit-resend), dicek SEBELUM
+    /// append/antre/eksekusi. Privasi dibaca dari chat target, bukan
+    /// chat yang sedang dilihat. False = peringatan tampil, aksi asal
+    /// disimpan agar konfirmasi melanjutkan aksi yang sama.
+    private func ensureSecretSendAllowed(
+        chatID: UUID, draftText: String,
+        attachments: [Attachment] = [],
+        bypassSecretWarning: Bool = false,
+        action: PendingSecretWarningAction = .send
+    ) -> Bool {
+        if bypassSecretWarning { return true }
+        let targetPrivacy = chat(for: chatID)?.privacyLevel
+            ?? (draftChat.id == chatID ? draftChat.privacyLevel : .secret)
+        guard isFreeMode && targetPrivacy != .secret else { return true }
+        let detected = PrivacyGate.detectSecrets(in: draftText)
+        guard !detected.isEmpty else { return true }
+        detectedSecretsInDraft = detected
+        pendingSecretWarningText = draftText
+        pendingSecretWarningAttachments = attachments
+        pendingSecretWarningChatID = chatID
+        pendingSecretWarningAction = action
+        return false
+    }
+
+    private func clearSecretWarningState() {
+        pendingSecretWarningText = nil
+        pendingSecretWarningAttachments = []
+        detectedSecretsInDraft = []
+        pendingSecretWarningChatID = nil
+        pendingSecretWarningAction = .send
+    }
+
     func send(text: String, attachments: [Attachment], bypassSecretWarning: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -1047,6 +1120,12 @@ final class AppStore {
             // tidak diantrekan dan tidak memulai run baru. Batal +
             // instruksi baru: sisa instruksi diantrekan tepat sekali.
             let targetID = generatingChatID ?? selectedChatID ?? activeChat.id
+            // A4: steering dicek sebelum append/antre.
+            guard ensureSecretSendAllowed(
+                chatID: targetID, draftText: trimmed,
+                attachments: attachments,
+                bypassSecretWarning: bypassSecretWarning,
+                action: .steering(chatID: targetID)) else { return }
             mutateChat(id: targetID) {
                 $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
             }
@@ -1089,21 +1168,10 @@ final class AppStore {
             return
         }
 
-        let targetPrivacy = activeChat.privacyLevel
+        let sendTargetID: UUID = (selectedChatID.flatMap { chat(for: $0)?.id }) ?? draftChat.id
+        let targetPrivacy = chat(for: sendTargetID)?.privacyLevel ?? draftChat.privacyLevel
 
-        // 1. Offline Outbox Gate: bila iPhone offline dan target bukan localhost on-device
-        let isLocalhostOnPhone = !isFreeMode && (
-            settings.activeProfile.baseURL.lowercased().contains("localhost") ||
-            settings.activeProfile.baseURL.lowercased().contains("127.0.0.1")
-        )
-        if !syncService.isOnline && !isLocalhostOnPhone {
-            syncService.enqueue(chatID: selectedChatID, text: trimmed, attachments: attachments, privacy: targetPrivacy)
-            errorBanner = "📡 Offline — pesan masuk Antrean Outbox (\(syncService.outbox.count)) dan akan terkirim otomatis saat sinyal kembali."
-            haptic()
-            return
-        }
-
-        // 2. Hard Privacy Gate untuk Mode SECRET (0% bocor ke gateway gratis!)
+        // 1. Hard Privacy Gate untuk Mode SECRET (0% bocor ke gateway gratis!)
         let routeDecision = PrivacyGate.evaluateRoute(
             chatPrivacy: targetPrivacy,
             settings: settings,
@@ -1116,23 +1184,32 @@ final class AppStore {
             return
         }
 
-        // 3. Pre-flight guard: cegah HTTP 401 mentah bila mode Custom API tapi key belum diisi
+        // 2. Pre-flight guard: cegah HTTP 401 mentah bila mode Custom API tapi key belum diisi
         if case .allowStandard = routeDecision, !isFreeMode && activeProfileNeedsKey {
             composerDraft = trimmed
             showPreFlightKeyAlert = true
             return
         }
 
-        // 4. Peringatan pola secret (sk-, ghp_, AIzaSy, private key, seed phrase 12/24 kata) sebelum kirim ke gateway gratis
+        // 3. Peringatan pola secret satu pintu (A4), sebelum antre
+        // outbox maupun append pesan.
         let goingToFree = isFreeMode && targetPrivacy != .secret
-        if goingToFree && !bypassSecretWarning {
-            let detected = PrivacyGate.detectSecrets(in: trimmed)
-            if !detected.isEmpty {
-                detectedSecretsInDraft = detected
-                pendingSecretWarningText = trimmed
-                pendingSecretWarningAttachments = attachments
-                return
-            }
+        guard ensureSecretSendAllowed(
+            chatID: sendTargetID, draftText: trimmed,
+            attachments: attachments,
+            bypassSecretWarning: bypassSecretWarning,
+            action: .send) else { return }
+
+        // 4. Offline Outbox Gate: bila iPhone offline dan target bukan localhost on-device
+        let isLocalhostOnPhone = !isFreeMode && (
+            settings.activeProfile.baseURL.lowercased().contains("localhost") ||
+            settings.activeProfile.baseURL.lowercased().contains("127.0.0.1")
+        )
+        if !syncService.isOnline && !isLocalhostOnPhone {
+            syncService.enqueue(chatID: selectedChatID, text: trimmed, attachments: attachments, privacy: targetPrivacy)
+            errorBanner = "📡 Offline — pesan masuk Antrean Outbox (\(syncService.outbox.count)) dan akan terkirim otomatis saat sinyal kembali."
+            haptic()
+            return
         }
 
         let targetID: UUID
@@ -1162,51 +1239,80 @@ final class AppStore {
     }
 
     func switchToSecretFromWarning() {
-        setCurrentChatPrivacy(.secret)
+        // A4: naikkan privasi chat TARGET peringatan, bukan chat lain
+        // yang kebetulan sedang dilihat.
+        if let targetID = pendingSecretWarningChatID {
+            if chat(for: targetID) != nil {
+                mutateChat(id: targetID) { $0.privacyLevel = .secret }
+                persistChat(id: targetID)
+            } else if draftChat.id == targetID {
+                draftChat.privacyLevel = .secret
+            }
+            haptic()
+        } else {
+            setCurrentChatPrivacy(.secret)
+        }
         if let text = pendingSecretWarningText {
             composerDraft = text
         }
-        pendingSecretWarningText = nil
-        pendingSecretWarningAttachments = []
-        detectedSecretsInDraft = []
+        clearSecretWarningState()
     }
 
     func confirmSendDespiteSecretWarning() {
         guard let text = pendingSecretWarningText else { return }
         let atts = pendingSecretWarningAttachments
-        pendingSecretWarningText = nil
-        pendingSecretWarningAttachments = []
-        detectedSecretsInDraft = []
-        send(text: text, attachments: atts, bypassSecretWarning: true)
+        let action = pendingSecretWarningAction
+        clearSecretWarningState()
+        // A4: konfirmasi melanjutkan aksi asal, bukan send duplikat.
+        switch action {
+        case .send, .steering:
+            send(text: text, attachments: atts, bypassSecretWarning: true)
+        case .regenerate(let chatID):
+            if chat(for: chatID) != nil { selectedChatID = chatID }
+            regenerateLast(bypassSecretWarning: true)
+        case .edit(let chatID, let messageID):
+            if chat(for: chatID) != nil { selectedChatID = chatID }
+            editAndResend(messageID: messageID, newText: text,
+                          bypassSecretWarning: true)
+        }
     }
 
     func cancelSecretWarning() {
         if let text = pendingSecretWarningText {
             composerDraft = text
         }
-        pendingSecretWarningText = nil
-        pendingSecretWarningAttachments = []
-        detectedSecretsInDraft = []
+        clearSecretWarningState()
     }
 
-    func regenerateLast() {
+    func regenerateLast(bypassSecretWarning: Bool = false) {
         guard !isGenerating, let targetID = selectedChatID, var current = chat(for: targetID) else { return }
         while let last = current.messages.last, last.role != .user {
             current.messages.removeLast()
         }
-        guard !current.messages.isEmpty else { return }
+        guard let lastUser = current.messages.last else { return }
+        // A4: pesan user terakhir dicek sebelum mutasi/eksekusi ulang.
+        guard ensureSecretSendAllowed(
+            chatID: targetID, draftText: lastUser.content,
+            bypassSecretWarning: bypassSecretWarning,
+            action: .regenerate(chatID: targetID)) else { return }
         let updatedMessages = current.messages
         mutateChat(id: targetID) { $0.messages = updatedMessages }
         persistChat(id: targetID)
         runAgentLoop(targetChatID: targetID)
     }
 
-    func editAndResend(messageID: UUID, newText: String) {
+    func editAndResend(messageID: UUID, newText: String,
+                       bypassSecretWarning: Bool = false) {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !trimmed.isEmpty,
               let targetID = selectedChatID,
               var current = chat(for: targetID),
               let idx = current.messages.firstIndex(where: { $0.id == messageID }) else { return }
+        // A4: teks edit dicek sebelum mutasi riwayat/eksekusi.
+        guard ensureSecretSendAllowed(
+            chatID: targetID, draftText: trimmed,
+            bypassSecretWarning: bypassSecretWarning,
+            action: .edit(chatID: targetID, messageID: messageID)) else { return }
         current.messages[idx].content = trimmed
         current.messages = Array(current.messages.prefix(idx + 1))
         let updatedMessages = current.messages
@@ -2187,11 +2293,13 @@ final class AppStore {
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
-            checkpointTrace.append(contentsOf: results.compactMap(\.toolName))
+            // Ronde 28 (A5): trace checkpoint HANYA tool sukses; tool
+            // gagal tidak dicatat selesai dan boleh diulang saat resume.
+            checkpointTrace.append(contentsOf: results.filter { !$0.isError }.compactMap(\.toolName))
             CheckpointStore.save(AgentCheckpoint(
                 chatID: targetChatID, goal: lastUserText, iteration: iteration,
-                toolTrace: checkpointTrace, lastToolName: results.last?.toolName ?? "",
-                lastToolSummary: String((results.last?.content ?? "").prefix(240)),
+                toolTrace: checkpointTrace, lastToolName: lastCommittedToolName,
+                lastToolSummary: lastCommittedToolSummary,
                 status: "running", updatedAt: Date()))
 
             accumulatedToolOutputChars += results.reduce(0) { $0 + $1.content.count }
@@ -2250,6 +2358,34 @@ final class AppStore {
     }
 
 
+    // MARK: Ronde 28 (A2) — konteks rute eksplisit
+
+    private static func privacyRank(_ level: PrivacyLevel) -> Int {
+        switch level {
+        case .publicMode: return 0
+        case .personal: return 1
+        case .secret: return 2
+        }
+    }
+
+    /// Tangkap chatID+privacyLevel target SAAT pekerjaan dijadwalkan.
+    /// Rute sub-agen/ringkas/headless hanya dari konteks ini, tidak
+    /// membaca activeChat di tengah jalan (user bisa pindah chat).
+    /// Level chat target yang naik sesudah penangkapan menang
+    /// (fail-closed); chat tak dikenal = Secret.
+    private func capturedRouteContext(
+        chatID: UUID? = nil, privacyLevel: PrivacyLevel? = nil
+    ) -> (chatID: UUID, privacyLevel: PrivacyLevel) {
+        let targetID = chatID ?? generatingChatID ?? selectedChatID ?? draftChat.id
+        let current = chat(for: targetID)?.privacyLevel
+            ?? (draftChat.id == targetID ? draftChat.privacyLevel : nil)
+        let captured = privacyLevel ?? current ?? .secret
+        let effective = current.map {
+            Self.privacyRank($0) > Self.privacyRank(captured) ? $0 : captured
+        } ?? captured
+        return (targetID, effective)
+    }
+
     // MARK: Fase A — Subagent spesialis & resume checkpoint Kanban
 
     private var checkpointResumeAttempted = false
@@ -2260,12 +2396,21 @@ final class AppStore {
               let cp = CheckpointStore.resumable(),
               chats.contains(where: { $0.id == cp.chatID }) else { return }
         checkpointResumeAttempted = true
-        CheckpointStore.clear()
         selectedChatID = cp.chatID
         selectedTab = .chat
         logActivity("Resume checkpoint Kanban: iterasi \(cp.iteration), tool terakhir \(cp.lastToolName)")
-        send(text: "[Lanjut otomatis dari checkpoint Kanban] Tugas sebelumnya terputus (app suspend). Tujuan: \(cp.goal)\nLangkah tool yang sudah selesai: \(cp.toolTrace.joined(separator: " → ")). Hasil terakhir (\(cp.lastToolName)): \(cp.lastToolSummary)\nLanjutkan dari langkah berikutnya sampai selesai, jangan ulangi langkah yang sudah terbukti selesai.",
+        send(text: "[Lanjut otomatis dari checkpoint Kanban] Tugas sebelumnya terputus (app suspend). Tujuan: \(cp.goal)\nLangkah tool yang sudah terbukti sukses: \(cp.toolTrace.joined(separator: " → ")). Hasil sukses terakhir (\(cp.lastToolName)): \(cp.lastToolSummary)\nLanjutkan dari langkah berikutnya sampai selesai, jangan ulangi langkah sukses itu; langkah yang dulu gagal boleh dicoba lagi dengan strategi yang diperbaiki.",
              attachments: [], bypassSecretWarning: true)
+        // Ronde 28 (A5): checkpoint hanya dibersihkan sesudah run
+        // resume benar-benar mulai (lolos gate send). Gagal gate /
+        // antre offline = checkpoint dipertahankan untuk percobaan
+        // berikutnya, bukan hilang diam-diam.
+        if isGenerating && generatingChatID == cp.chatID {
+            CheckpointStore.clear()
+        } else {
+            checkpointResumeAttempted = false
+            logActivity("Resume checkpoint belum mulai (gate/antre); checkpoint dipertahankan")
+        }
     }
 
     struct SpecialistOutcome {
@@ -2280,8 +2425,11 @@ final class AppStore {
     /// pernah sukses; satu putaran sintesis tanpa tool (dimatikan di level
     /// request) dipaksa sebelum menyerah FAILED. Error stream transien
     /// (429/502/503/timeout) di-retry maks 2x dengan backoff pendek.
-    func runSpecialistSubagent(args: [String: Any]) async -> (String, Bool) {
-        let outcome = await runSpecialistSubagentDetailed(args: args)
+    func runSpecialistSubagent(args: [String: Any],
+                               chatID: UUID? = nil,
+                               privacyLevel: PrivacyLevel? = nil) async -> (String, Bool) {
+        let outcome = await runSpecialistSubagentDetailed(
+            args: args, chatID: chatID, privacyLevel: privacyLevel)
         // JSON skema hanya untuk orkestrator internal. Pemanggil biasa/chat
         // menerima ringkasan manusia, bukan dump mentah.
         if let data = outcome.text.data(using: .utf8),
@@ -2292,13 +2440,19 @@ final class AppStore {
         return (IntentClassifier.cleanFinalAnswer(outcome.text), outcome.isError)
     }
 
-    func runSpecialistSubagentDetailed(args: [String: Any]) async -> SpecialistOutcome {
+    func runSpecialistSubagentDetailed(args: [String: Any],
+                                       chatID: UUID? = nil,
+                                       privacyLevel: PrivacyLevel? = nil) async -> SpecialistOutcome {
         let profile = SpecialistProfile.resolve(args["profile"] as? String ?? "")
         let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // A2: konteks rute ditangkap di pintu penjadwalan sub-agen.
+        let routeContext = capturedRouteContext(chatID: chatID, privacyLevel: privacyLevel)
         let operationID = agentTerminal.subagentStarted(name: profile.name, task: task)
         let started = Date()
         let outcome = await Self.$terminalActor.withValue("sub:\(profile.name)") {
-            await runSpecialistSubagentDetailedInternal(args: args)
+            await runSpecialistSubagentDetailedInternal(
+                args: args, chatID: routeContext.chatID,
+                privacyLevel: routeContext.privacyLevel)
         }
         agentTerminal.subagentFinished(
             operationID: operationID, name: profile.name,
@@ -2308,7 +2462,9 @@ final class AppStore {
         return outcome
     }
 
-    private func runSpecialistSubagentDetailedInternal(args: [String: Any]) async -> SpecialistOutcome {
+    private func runSpecialistSubagentDetailedInternal(
+        args: [String: Any], chatID: UUID, privacyLevel: PrivacyLevel
+    ) async -> SpecialistOutcome {
         let profile = SpecialistProfile.resolve(args["profile"] as? String ?? "")
         let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
@@ -2353,7 +2509,10 @@ final class AppStore {
                                trace: isErr ? [] : [tool],
                                failedTrace: isErr ? [tool] : [], isError: isErr)
         }
-        let chatPrivacy = activeChat.privacyLevel
+        // A2: rute hanya dari konteks tertangkap; level target yang
+        // naik ke Secret sesudahnya tetap fail-closed via helper.
+        let chatPrivacy = capturedRouteContext(
+            chatID: chatID, privacyLevel: privacyLevel).privacyLevel
         let routeDecision = PrivacyGate.evaluateRoute(
             chatPrivacy: chatPrivacy, settings: settings, pcHasOnlineOllama: pcHasOnlineOllama)
         if case .blockedSecret(let reason) = routeDecision {
@@ -2365,13 +2524,17 @@ final class AppStore {
             || task.hasPrefix("[PERBAIKAN SKEMA")
         var workerSettings = settings
         let allNames = LocalTools.allAvailableSpecs(settings: settings).map(\.name)
+        // Ronde 28 (A1): app_control hard-deny untuk sub-agen, apa pun
+        // profilnya (termasuk security); tidak ditawarkan ke model dan
+        // ditolak eksplisit di loop bila tetap dipanggil.
+        let offeredTools = profile.allowedTools.filter { $0 != "app_control" }
         if toolsDisabled {
             workerSettings.toolsEnabled = false
             workerSettings.disabledTools = allNames
         } else {
-            workerSettings.disabledTools = allNames.filter { !profile.allowedTools.contains($0) }
+            workerSettings.disabledTools = allNames.filter { !offeredTools.contains($0) }
         }
-        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : profile.allowedTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
+        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : offeredTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
         var msgs: [Message] = [Message(role: .user, content: task)]
         var trace: [String] = []
         var failedTrace: [String] = []
@@ -2446,6 +2609,46 @@ final class AppStore {
             }
             msgs.append(Message(role: .assistant, content: stepText, toolCalls: allowedCalls))
             for tc in allowedCalls.prefix(3) {
+                // A1: app_control selalu ditolak untuk sub-agen.
+                if tc.name == "app_control" {
+                    let denied = "SUBAGENT_APP_CONTROL_FORBIDDEN: sub-agen tidak boleh menjalankan app_control; minta agent utama/user melakukannya."
+                    failedTrace.append(tc.name)
+                    evidenceParts.append("\(tc.name)(gagal): \(denied)")
+                    msgs.append(Message(role: .tool, content: denied,
+                                        toolCallID: tc.id, toolName: tc.name, isError: true))
+                    continue
+                }
+                // A1: tool wajib-konfirmasi / mutasi (saat
+                // confirmMutatingTools aktif) memakai konfirmasi user
+                // yang sama dengan loop utama, berlabel [Sub-Agen];
+                // UI tak tersedia/ditolak = fail-closed, read-only jalan.
+                let spec = LocalTools.spec(tc.name, settings: settings)
+                let mandatoryConfirm = LocalTools.requiresMandatoryConfirmation(
+                    name: tc.name, argumentsJSON: tc.argumentsJSON)
+                let lowRiskSandboxTools: Set<String> = [
+                    "file_write", "shell_exec", "js_eval", "memory",
+                    "notify", "clipboard_write",
+                ]
+                let isCustomToolCall = settings.customJSTools.contains {
+                    $0.sanitizedName == tc.name
+                }
+                let needsConfirm = mandatoryConfirm
+                    || (settings.confirmMutatingTools && spec?.isMutating == true
+                        && !lowRiskSandboxTools.contains(tc.name)
+                        && !isCustomToolCall)
+                if needsConfirm {
+                    let banner = "[Sub-Agen] \(profile.name) meminta izin: \(spec?.label ?? tc.name)"
+                        + (buildTargetBanner(for: tc).map { "\n\($0)" } ?? "")
+                    let approved = await requestToolConfirmation(tc, targetBanner: banner)
+                    if !approved {
+                        let denied = "SUBAGENT_TOOL_CONFIRMATION_DENIED: tool \(tc.name) butuh konfirmasi user dan tidak disetujui/UI tidak tersedia; tidak dijalankan."
+                        failedTrace.append(tc.name)
+                        evidenceParts.append("\(tc.name)(gagal): \(denied)")
+                        msgs.append(Message(role: .tool, content: denied,
+                                            toolCallID: tc.id, toolName: tc.name, isError: true))
+                        continue
+                    }
+                }
                 let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
                 if isErr { failedTrace.append(tc.name) } else { trace.append(tc.name) }
                 evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(220)))")
@@ -2515,6 +2718,7 @@ final class AppStore {
             task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
             browser: $0["browser"] as? Bool ?? false) }
         if let err = TaskGraphEngine.validate(nodes) { return ("TASK_GRAPH_INVALID: \(err)", true) }
+        let routeContext = capturedRouteContext()
         var report: [String] = []
         for wave in TaskGraphEngine.waves(nodes) {
             // stateless maks 2 paralel; browser wave selalu 1 (serial)
@@ -2522,7 +2726,10 @@ final class AppStore {
                 for node in wave {
                     group.addTask { [weak self] in
                         guard let self else { return "\(node.id): unavailable" }
-                        let (out, err) = await self.runSpecialistSubagent(args: ["profile": node.profile, "task": node.task])
+                        let (out, err) = await self.runSpecialistSubagent(
+                            args: ["profile": node.profile, "task": node.task],
+                            chatID: routeContext.chatID,
+                            privacyLevel: routeContext.privacyLevel)
                         return "\(node.id) \(err ? "FAILED" : "DONE"): \(String(out.prefix(800)))"
                     }
                 }
@@ -2543,6 +2750,7 @@ final class AppStore {
             task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
             browser: $0["browser"] as? Bool ?? false) }
         if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true) }
+        let routeContext = capturedRouteContext()
         var artifacts: [String: String] = [:]
         // Ronde 26: laporan per nodeID ditimpa tiap percobaan (bukan
         // append duplikat); urutan node pertama kali tampil dipertahankan.
@@ -2559,7 +2767,9 @@ final class AppStore {
                 let result = await ScopedSubagentRunner.run(node: node, dependencyArtifacts: deps) { [weak self] profile, prompt, _ in
                     guard let self else { return ("", [], true) }
                     let outcome = await self.runSpecialistSubagentDetailed(
-                        args: ["profile": profile.id, "task": prompt])
+                        args: ["profile": profile.id, "task": prompt],
+                        chatID: routeContext.chatID,
+                        privacyLevel: routeContext.privacyLevel)
                     return (outcome.text, outcome.trace, outcome.isError)
                 }
                 let ok = result.status == "SUCCEEDED"
@@ -2810,10 +3020,15 @@ final class AppStore {
 
     // MARK: - Headless Ask (untuk Terminal `agent ask` & Automation)
 
-    func quickHeadlessAsk(prompt: String) async -> String {
+    func quickHeadlessAsk(prompt: String,
+                          chatID: UUID? = nil,
+                          privacyLevel: PrivacyLevel? = nil) async -> String {
+        // Ronde 28 (A2): rute hanya dari konteks tertangkap saat
+        // dijadwalkan; activeChat tidak dibaca untuk rute ini.
+        let routeContext = capturedRouteContext(chatID: chatID, privacyLevel: privacyLevel)
         // Ronde 22: headless dari chat Secret tidak boleh jatuh ke gratis/
-        // profil tanpa izin Secret.
-        if activeChat.privacyLevel == .secret
+        // profil tanpa izin Secret (fail-closed).
+        if routeContext.privacyLevel == .secret
             && (isFreeMode || !settings.activeProfile.canHandleSecretChat) {
             return "SECRET_ROUTE_UNAVAILABLE: chat Secret tidak punya rute model berizin; permintaan headless ditahan."
         }
@@ -2828,7 +3043,7 @@ final class AppStore {
             if isFreeMode {
                 let stream = freeRouter.streamWithFallback(
                     settings: tempSettings,
-                    chatPrivacy: activeChat.privacyLevel,
+                    chatPrivacy: routeContext.privacyLevel,
                     systemPrompt: sysPrompt,
                     messages: reqMessages,
                     activeSkills: [],
@@ -3115,7 +3330,9 @@ final class AppStore {
                 if dropCount >= chat.summarizedCount + 4 {
                     let toSummarize = Array(usable.prefix(dropCount))
                     if let summary = await summarizeMessages(toSummarize, existing: chat.contextSummary,
-                                                             profile: profile, apiKey: apiKey) {
+                                                             profile: profile, apiKey: apiKey,
+                                                             chatID: targetChatID,
+                                                             privacyLevel: chat.privacyLevel) {
                         mutateChat(id: targetChatID) {
                             $0.contextSummary = summary
                             $0.summarizedCount = dropCount
@@ -3171,7 +3388,9 @@ final class AppStore {
         if adv.truncateStrategy == "summarize" && droppedTotal > 0 && droppedTotal >= chat.summarizedCount + 4 {
             let droppedMessages = Array(usable.prefix(droppedTotal))
             if let summary = await summarizeMessages(droppedMessages, existing: chat.contextSummary,
-                                                     profile: profile, apiKey: apiKey) {
+                                                     profile: profile, apiKey: apiKey,
+                                                     chatID: targetChatID,
+                                                     privacyLevel: chat.privacyLevel) {
                 mutateChat(id: targetChatID) {
                     $0.contextSummary = summary
                     $0.summarizedCount = droppedTotal
@@ -3184,7 +3403,8 @@ final class AppStore {
     }
 
     private func summarizeMessages(_ messages: [Message], existing: String?,
-                                   profile: ProviderProfile, apiKey: String) async -> String? {
+                                   profile: ProviderProfile, apiKey: String,
+                                   chatID: UUID, privacyLevel: PrivacyLevel) async -> String? {
         let lines = messages.compactMap { m -> String? in
             guard m.role == .user || m.role == .assistant else { return nil }
             let snippet = String(m.content.prefix(600)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3199,8 +3419,12 @@ final class AppStore {
         }
         prompt += String(lines.joined(separator: "\n").prefix(12_000))
 
-        let reply = await quickHeadlessAsk(prompt: prompt)
-        if reply.hasPrefix("Gagal memanggil model:") || reply == "(model tidak mengembalikan teks)" {
+        // A2: ringkasan chat target memakai privasi chat itu, bukan
+        // chat yang sedang dilihat saat ringkasan berjalan.
+        let reply = await quickHeadlessAsk(
+            prompt: prompt, chatID: chatID, privacyLevel: privacyLevel)
+        if reply.hasPrefix("Gagal memanggil model:")
+            || reply.hasPrefix("SECRET_ROUTE_UNAVAILABLE:") || reply == "(model tidak mengembalikan teks)" {
             return nil
         }
         return reply
@@ -3778,8 +4002,21 @@ final class AppStore {
 
     // MARK: Voice Call Streaming & Chat Recording
 
-    private func streamVoiceCallReply(userSpeech: String, onChunk: @escaping @MainActor (String) -> Void) async -> String {
-        let targetPrivacy = activeChat.privacyLevel
+    /// Ronde 28 (C2): sesi voice terkunci chatID+privacyLevel dari
+    /// VoiceCallEngine; activeChat/selectedChatID tidak dipakai.
+    /// Chat sesi hilang atau levelnya naik = turn batal fail-closed.
+    private func streamVoiceCallReply(
+        userSpeech: String, chatID: UUID, privacyLevel: PrivacyLevel,
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async -> String {
+        guard let sessionChat = chat(for: chatID)
+                ?? (draftChat.id == chatID ? draftChat : nil) else {
+            return "VOICE_SESSION_CHAT_UNAVAILABLE: chat sesi panggilan sudah tidak ada; giliran suara dibatalkan."
+        }
+        guard Self.privacyRank(sessionChat.privacyLevel) <= Self.privacyRank(privacyLevel) else {
+            return "VOICE_SESSION_PRIVACY_ESCALATED: level privasi chat sesi naik sejak panggilan dimulai; giliran suara dibatalkan."
+        }
+        let targetPrivacy = privacyLevel
         let routeDecision = PrivacyGate.evaluateRoute(
             chatPrivacy: targetPrivacy,
             settings: settings,
@@ -3792,9 +4029,9 @@ final class AppStore {
         var voiceSettings = settings
         voiceSettings.toolsEnabled = false
         voiceSettings.maxTokens = min(settings.maxTokens, 1024)
-        let voiceSys = assembledSystemPrompt() + "\n\n[MODE PANGGILAN SUARA]: Jawab natural seperti berbicara di telepon dalam Bahasa Indonesia yang ringkas, hangat, jelas, dan hindari blok kode panjang."
+        let voiceSys = assembledSystemPrompt(for: sessionChat) + "\n\n[MODE PANGGILAN SUARA]: Jawab natural seperti berbicara di telepon dalam Bahasa Indonesia yang ringkas, hangat, jelas, dan hindari blok kode panjang."
 
-        var historySlice = Array(activeChat.messages.filter { $0.role == .user || $0.role == .assistant }.suffix(8))
+        var historySlice = Array(sessionChat.messages.filter { $0.role == .user || $0.role == .assistant }.suffix(8))
         historySlice.append(Message(role: .user, content: userSpeech))
 
         let managed = makeManagedStream(
@@ -3826,23 +4063,39 @@ final class AppStore {
         }
     }
 
-    private func appendVoiceExchangeToActiveChat(userText: String, replyText: String) {
+    /// C2: transkrip hanya ke chat sesi terkunci; hilang/level naik
+    /// = dibuang fail-closed, tidak dialihkan ke chat aktif lain.
+    private func appendVoiceExchangeToChat(
+        userText: String, replyText: String,
+        chatID: UUID, privacyLevel: PrivacyLevel
+    ) {
         let uMsg = Message(role: .user, content: "🎙️ \(userText)")
         let aMsg = Message(role: .assistant, content: replyText, modelUsed: "🎙️ Suara · \(activeModelPillTitle)")
-        if let existingID = selectedChatID, chat(for: existingID) != nil {
-            mutateChat(id: existingID) {
+        if let existing = chat(for: chatID) {
+            guard Self.privacyRank(existing.privacyLevel) <= Self.privacyRank(privacyLevel) else {
+                logActivity("Transkrip voice dibuang: level privasi chat sesi naik")
+                return
+            }
+            mutateChat(id: chatID) {
                 $0.messages.append(uMsg)
                 $0.messages.append(aMsg)
             }
-            persistChat(id: existingID)
-        } else {
+            persistChat(id: chatID)
+        } else if draftChat.id == chatID {
+            guard Self.privacyRank(draftChat.privacyLevel) <= Self.privacyRank(privacyLevel) else {
+                logActivity("Transkrip voice dibuang: level privasi draft sesi naik")
+                return
+            }
             var created = draftChat
+            created.privacyLevel = privacyLevel
             created.messages.append(uMsg)
             created.messages.append(aMsg)
             chats.insert(created, at: 0)
             selectedChatID = created.id
             persistChat(id: created.id)
             draftChat = Chat(personaID: settings.activePersonaID, privacyLevel: settings.defaultPrivacyLevel)
+        } else {
+            logActivity("Transkrip voice dibuang: chat sesi sudah tidak ada")
         }
     }
 
@@ -3916,28 +4169,21 @@ final class AppStore {
 
     // MARK: Full App Backup & Restore (Satu File JSON + Opsi Vault Keychain Terenkripsi + Sync ke PC)
 
-    func makeFullBackupBundle(includeKeychainSecrets: Bool = false) -> FullAppBackupBundle {
+    /// Ronde 28 (C1): vault diminta tetapi ada secret Keychain
+    /// terkunci sementara = throw BACKUP_KEYCHAIN_LOCKED; bundle
+    /// yang diklaim lengkap tidak pernah dihasilkan dari vault parsial.
+    func makeFullBackupBundle(includeKeychainSecrets: Bool = false) throws -> FullAppBackupBundle {
         var vault: [String: String]? = nil
         if includeKeychainSecrets {
-            var collected: [String: String] = [:]
-            for p in settings.profiles {
-                let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
-                if !k.isEmpty { collected[p.keychainAccount] = k }
+            let collected = SecurityAndMediaVault.collectSecretsForEncryptedVault(settings: settings)
+            guard collected.lockedCount == 0 else {
+                throw NSError(
+                    domain: "bays.backup", code: 28,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "BACKUP_KEYCHAIN_LOCKED: \(collected.lockedCount) secret Keychain terkunci sementara; backup vault dibatalkan agar tidak diklaim lengkap. Buka kunci perangkat lalu coba lagi."])
             }
-            for c in settings.connectors {
-                let k = KeychainStore.loadStatus(account: c.keychainAccount).value ?? ""
-                if !k.isEmpty { collected[c.keychainAccount] = k }
-            }
-            for pc in settings.pcProfiles {
-                let k = KeychainStore.loadStatus(account: pc.keychainAccount).value ?? ""
-                if !k.isEmpty { collected[pc.keychainAccount] = k }
-            }
-            for extraAcc in ["search-api-key", "bays-web3-local-vault-seed"] {
-                let k = KeychainStore.loadStatus(account: extraAcc).value ?? ""
-                if !k.isEmpty { collected[extraAcc] = k }
-            }
-            if !collected.isEmpty {
-                vault = collected
+            if !collected.vault.isEmpty {
+                vault = collected.vault
             }
         }
         return FullAppBackupBundle(

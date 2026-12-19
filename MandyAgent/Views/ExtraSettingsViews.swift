@@ -167,14 +167,22 @@ struct BrowserSettingsView: View {
         .sheet(isPresented: $showBrowser) {
             BrowserView(initialURL: store.settings.advanced.browserHomepage)
         }
-        .onAppear {
-            let keyStatus = KeychainStore.loadStatus(account: "search-api-key")
-            searchKeyTemporarilyUnavailable = keyStatus.isTemporarilyUnavailable
-            let loaded = keyStatus.value ?? ""
-            if loaded != searchKey {
-                suppressNextSearchKeySave = true
-                searchKey = loaded
-            }
+        .onAppear { reloadSearchKeyFromKeychain() }
+        // Ronde 28 (C5): reload sesudah unlock; hanya bila sebelumnya
+        // terkunci (field nonaktif saat itu, draft belum disentuh).
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if searchKeyTemporarilyUnavailable { reloadSearchKeyFromKeychain() }
+        }
+    }
+
+    private func reloadSearchKeyFromKeychain() {
+        let keyStatus = KeychainStore.loadStatus(account: "search-api-key")
+        searchKeyTemporarilyUnavailable = keyStatus.isTemporarilyUnavailable
+        let loaded = keyStatus.value ?? ""
+        if loaded != searchKey {
+            suppressNextSearchKeySave = true
+            searchKey = loaded
         }
     }
 

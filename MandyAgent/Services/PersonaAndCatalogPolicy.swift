@@ -199,25 +199,16 @@ enum PersonaAndCatalogPolicy {
 
     // MARK: - Persona bawaan + validasi edit UI (ronde 27 klaster F)
 
-    /// Nama persis 4 persona bawaan `Persona.defaults`.
-    static let builtinPersonaNames: [String] = ["bays", "Coder", "Riset", "Bebas"]
-
-    /// Identifikasi persona bawaan untuk data existing. `Persona` tidak
-    /// punya flag isBuiltin dan UUID defaults acak tiap dibuat, jadi satu-
-    /// satunya penanda stabil yang tersedia adalah nama persis. Posisi
-    /// SENGAJA tidak dipakai: `sanitizedPersonas` memindah persona aktif
-    /// ke depan, sehingga "4 pertama" bisa menggeser persona bawaan asli
-    /// keluar posisi 4 dan perlindungannya hilang diam-diam. Nama persis
-    /// aman karena nama persona unik case-insensitive (sanitasi +
-    /// validasi edit), jadi persona custom tidak bisa memakai nama ini
-    /// selama persona bawaannya ada.
-    /// Batasan yang disadari: persona custom/impor yang persis bernama
-    /// bawaan (mis. dibuat setelah persona bawaan terhapus di versi lama)
-    /// ikut terlindungi dari hapus/rename. Itu fail-safe ke arah aman:
-    /// prompt/emoji/skill-nya tetap bisa diedit dalam cap, hanya nama
-    /// yang terkunci dan tidak bisa dihapus dari UI.
+    /// Ronde 28 (C6): identifikasi persona bawaan berbasis UUID tetap
+    /// `Persona.builtinIDs` SAJA, bukan nama persis (ronde 27). Persona
+    /// custom bernama "Mandy"/"Coder"/"bays" tidak terlindungi dan boleh
+    /// dihapus/di-rename; persona bawaan yang namanya terdisambiguasi
+    /// ("bays (2)") tetap terlindungi. Data lama ber-UUID acak dimigrasi
+    /// ke UUID tetap oleh AppStore; sesudah migrasi gate ini yang berlaku.
+    /// Prompt/emoji/skill bawaan tetap bisa diedit dalam cap
+    /// (prompt <= 8192B), hanya nama yang terkunci dan tidak bisa dihapus.
     static func isBuiltinPersona(_ persona: Persona) -> Bool {
-        builtinPersonaNames.contains(persona.name)
+        Persona.builtinIDs.contains(persona.id)
     }
 
     /// Persona bawaan tidak boleh dihapus dari UI.

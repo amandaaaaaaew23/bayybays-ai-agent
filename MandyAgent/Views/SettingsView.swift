@@ -136,6 +136,8 @@ struct ProviderEditorView: View {
     /// dikunci dan onChange TIDAK boleh menyimpan apa pun — menyimpan
     /// string kosong saat terkunci akan menghapus item key yang sah.
     @State private var keychainLocked = false
+    /// Pengisian programatik dari load/reload tidak boleh memicu save.
+    @State private var suppressNextAPIKeySave = false
     @State private var showKey = false
     @State private var fetchedModels: [String] = []
     @State private var status: String?
@@ -200,6 +202,10 @@ struct ProviderEditorView: View {
                     }
                     .disabled(keychainLocked)
                     .onChange(of: apiKey) { _, newValue in
+                        if suppressNextAPIKeySave {
+                            suppressNextAPIKeySave = false
+                            return
+                        }
                         // Terkunci: jangan simpan (terutama string kosong
                         // dari load gagal) agar item key tidak terhapus.
                         guard !keychainLocked,
@@ -207,7 +213,7 @@ struct ProviderEditorView: View {
                         else { return }
                         KeychainStore.save(newValue, account: p.keychainAccount)
                     }
-                    Text(keychainLocked ? "Keychain terkunci sementara. Buka kunci perangkat lalu kembali ke layar ini; key lama tidak diubah." :
+                    Text(keychainLocked ? "Keychain terkunci sementara. Buka kunci perangkat; key dimuat ulang otomatis di layar ini dan key lama tidak diubah." :
                             (apiKey.isEmpty ? "Belum ada key. Ollama lokal biasanya tidak butuh key." :
                             "Key tersimpan di Keychain (\(apiKey.count) karakter), tidak ikut export."))
                         .font(.caption).foregroundStyle(.secondary)
@@ -244,14 +250,27 @@ struct ProviderEditorView: View {
             }
         }
         .navigationTitle("Edit provider")
-        .onAppear {
-            if let p = store.settings.profiles.first(where: { $0.id == profileID }) {
-                let keyStatus = KeychainStore.loadStatus(account: p.keychainAccount)
-                // Set kunci DULU sebelum apiKey agar onChange yang terpicu
-                // oleh pengisian awal tidak menyimpan string kosong.
-                keychainLocked = keyStatus.isTemporarilyUnavailable
-                apiKey = keyStatus.value ?? ""
-            }
+        .onAppear { reloadAPIKeyFromKeychain() }
+        // Ronde 28 (C5): sesudah unlock, reload key tanpa harus keluar
+        // layar. Hanya bila sebelumnya terkunci — field nonaktif saat
+        // terkunci, jadi draft pasti belum disentuh user.
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if keychainLocked { reloadAPIKeyFromKeychain() }
+        }
+    }
+
+    private func reloadAPIKeyFromKeychain() {
+        guard let p = store.settings.profiles.first(where: { $0.id == profileID })
+        else { return }
+        let keyStatus = KeychainStore.loadStatus(account: p.keychainAccount)
+        // Set kunci DULU sebelum apiKey agar onChange yang terpicu
+        // oleh pengisian tidak menyimpan string kosong.
+        keychainLocked = keyStatus.isTemporarilyUnavailable
+        let loaded = keyStatus.value ?? ""
+        if loaded != apiKey {
+            suppressNextAPIKeySave = true
+            apiKey = loaded
         }
     }
 
@@ -452,6 +471,7 @@ struct PersonaEditorView: View {
                         TextField("Emoji", text: $draftEmoji)
                             .frame(width: 60).multilineTextAlignment(.center)
                         TextField("Nama", text: $draftName)
+                            .disabled(isBuiltin)
                     }
                     if isBuiltin {
                         Text("PERSONA_BUILTIN_PROTECTED: persona bawaan tidak boleh diganti nama atau dihapus. Prompt, emoji, dan skill tetap boleh diedit dalam batas.")

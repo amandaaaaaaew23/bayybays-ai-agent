@@ -30,14 +30,26 @@ final class VoiceCallEngine: NSObject {
     /// tidak bisa turun di tengah panggilan (bargeIn/ganti setting/chat
     /// tidak mengubahnya). Hanya startCall berikutnya yang menetapkan ulang.
     private(set) var sessionPrivacyLevel: PrivacyLevel = .publicMode
+    /// Ronde 28 (C2): chat asal sesi terkunci saat startCall, sama
+    /// seperti privacyLevel. Handler reply/transkrip menerima chatID +
+    /// privacyLevel ini eksplisit — AppStore tidak lagi membaca
+    /// activeChat yang bisa berpindah di tengah panggilan. Nil hanya
+    /// bila pemanggil startCall belum meneruskan chatID (fail-closed:
+    /// reply/transkrip tidak diatribusikan ke chat mana pun).
+    private(set) var sessionChatID: UUID?
+    /// Epoch sesi: naik tiap startCall/endCall. Callback (chunk
+    /// streaming, reply, transkrip) dari epoch basi diabaikan.
+    private var sessionEpoch = 0
     /// Pasangan turn (user+assistant) yang sudah disimpan ke chat, agar
     /// endCall bisa flush sisa sebelum membersihkan sesi Secret.
     private var savedTurnPairCount = 0
 
-    /// Callback ke AppStore untuk meminta jawaban model aktif secara streaming
-    var askModelStreamHandler: ((String, @escaping @MainActor (String) -> Void) async -> String)?
-    /// Callback opsional menyimpan turn suara ke thread chat aktif
-    var appendTurnToChatHandler: ((String, String) -> Void)?
+    /// Callback ke AppStore: (ucapan, chatID asal, privacyLevel sesi,
+    /// onChunk) -> jawaban streaming.
+    var askModelStreamHandler: ((String, UUID, PrivacyLevel, @escaping @MainActor (String) -> Void) async -> String)?
+    /// Callback menyimpan turn suara: (user, assistant, chatID asal,
+    /// privacyLevel sesi).
+    var appendTurnToChatHandler: ((String, String, UUID, PrivacyLevel) -> Void)?
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioEngine: AVAudioEngine?
@@ -184,16 +196,26 @@ final class VoiceCallEngine: NSObject {
 
     // MARK: - Kontrol Siklus Panggilan
 
-    func startCall(settings: AppSettings, privacyLevel: PrivacyLevel) async {
+    func startCall(settings: AppSettings, chatID: UUID? = nil,
+                   privacyLevel: PrivacyLevel) async {
         // Ronde 9: tap ganda / start saat dialog izin tampil = 1 sesi saja.
         guard !isCallActive, !isStartingCall else { return }
         isStartingCall = true
         defer { isStartingCall = false }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
-        // Ronde 27: kunci level sesi sejak awal; pemanggil wajib meneruskan
-        // level chat aktif (tanpa default agar tidak fail-open ke publik).
+        // Ronde 27+28: kunci chat asal + level privasi + epoch sesi sejak
+        // awal; pemanggil wajib meneruskan chat/level chat aktif.
+        // Sisa turn belum tersimpan dari chat asal BERBEDA tidak boleh
+        // ter-flush ke chat baru: tandai sudah diproses (dibuang
+        // atribusinya), bukan dipindah.
+        if let previousChatID = sessionChatID, previousChatID != chatID,
+           savedTurnPairCount * 2 < turns.count {
+            savedTurnPairCount = turns.count / 2
+        }
+        sessionChatID = chatID
         sessionPrivacyLevel = privacyLevel
+        sessionEpoch += 1
         if turns.isEmpty { savedTurnPairCount = 0 }
         let generation = callGeneration
 
@@ -239,6 +261,10 @@ final class VoiceCallEngine: NSObject {
     /// (bila saveTranscriptToChat), baru sisa sesi dibersihkan.
     func endCall() {
         callGeneration += 1
+        // Ronde 28 (C2): invalidasi epoch — callback reply/chunk sesi
+        // ini yang datang sesudah Akhiri diabaikan. Flush transkrip di
+        // clearSessionRemnants tetap memakai origin terkunci sesi ini.
+        sessionEpoch += 1
         interruptedPhase = nil
         guard isCallActive else {
             // Tetap hentikan sisa playback/capture yatim, tanpa release
@@ -269,11 +295,12 @@ final class VoiceCallEngine: NSObject {
     /// untuk panel transkrip, tetapi buffer PCM audio + parsial selalu dibuang.
     /// Audio panggilan hanya di memori (WAV/PCM), tidak ada file sementara.
     private func clearSessionRemnants() {
-        if currentConfig.saveTranscriptToChat {
+        if currentConfig.saveTranscriptToChat, let originChatID = sessionChatID {
             var idx = savedTurnPairCount * 2
             while idx + 1 < turns.count {
                 if turns[idx].role == .user, turns[idx + 1].role == .assistant {
-                    appendTurnToChatHandler?(turns[idx].text, turns[idx + 1].text)
+                    appendTurnToChatHandler?(turns[idx].text, turns[idx + 1].text,
+                                             originChatID, sessionPrivacyLevel)
                     savedTurnPairCount += 1
                 }
                 idx += 2
@@ -576,22 +603,36 @@ final class VoiceCallEngine: NSObject {
             self.statusText = "Berpikir…"
             self.assistantLiveText = ""
 
+            // Ronde 28 (C2): origin + epoch ditangkap untuk turn ini;
+            // chunk/reply epoch basi (Akhiri/sesi baru) diabaikan dan
+            // tidak pernah ditulis ke chat aktif yang sudah berpindah.
+            let epoch = self.sessionEpoch
+            let generation = self.callGeneration
+            let originChatID = self.sessionChatID
+            let originPrivacy = self.sessionPrivacyLevel
             let reply: String
-            if let askHandler = self.askModelStreamHandler {
-                reply = await askHandler(finalUserText) { [weak self] partial in
-                    self?.assistantLiveText = partial
+            if let askHandler = self.askModelStreamHandler, let originChatID {
+                reply = await askHandler(finalUserText, originChatID, originPrivacy) { [weak self] partial in
+                    guard let self, self.sessionEpoch == epoch,
+                          self.callGeneration == generation,
+                          self.isCallActive else { return }
+                    self.assistantLiveText = partial
                 }
+            } else if originChatID == nil {
+                reply = "VOICE_ORIGIN_CHAT_UNKNOWN: chat asal panggilan tidak diketahui; balasan tidak diminta agar tidak masuk chat yang salah."
             } else {
                 reply = "Mesin model belum terhubung."
             }
 
-            if Task.isCancelled || !self.isCallActive { return }
+            if Task.isCancelled || !self.isCallActive
+                || self.sessionEpoch != epoch { return }
             let cleanReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
             self.assistantLiveText = cleanReply
             self.turns.append(VoiceTurn(role: .assistant, text: cleanReply, modeUsed: self.currentConfig.ttsMode))
 
-            if self.currentConfig.saveTranscriptToChat {
-                self.appendTurnToChatHandler?(finalUserText, cleanReply)
+            if self.currentConfig.saveTranscriptToChat, let originChatID {
+                self.appendTurnToChatHandler?(finalUserText, cleanReply,
+                                              originChatID, originPrivacy)
                 self.savedTurnPairCount += 1
             }
 
@@ -644,18 +685,25 @@ final class VoiceCallEngine: NSObject {
                     apiKey: geminiKey,
                     voiceName: currentConfig.cloudTTSVoice)
             } else if currentConfig.ttsMode == "openAITTS",
-                      let (baseURL, openAIKey) = Self.findOpenAICompatTTSKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
+                      let tts = Self.findOpenAICompatTTSKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
                 cloudAttempted = true
                 cloudData = try await Self.synthesizeWithOpenAITTS(
                     text: String(spokenClean.prefix(1500)),
-                    baseURL: baseURL,
-                    apiKey: openAIKey,
+                    baseURL: tts.baseURL,
+                    apiKey: tts.apiKey,
+                    allowInsecureLocalHTTP: tts.allowInsecureLocalHTTP,
+                    privacyLevel: sessionPrivacyLevel,
                     voiceName: currentConfig.cloudTTSVoice)
             }
         } catch is CancellationError {
             return
         } catch {
+            // Gagal/diblokir policy: fallback on-device di bawah.
             cloudData = nil
+            let nsError = error as NSError
+            if nsError.domain == "bays.voice.tts", stillCurrent() {
+                statusText = "TTS cloud diblokir (\(nsError.localizedDescription)) — memakai suara on-device."
+            }
         }
         guard stillCurrent() else { return }
 
@@ -864,18 +912,22 @@ final class VoiceCallEngine: NSObject {
         return nil
     }
 
-    static func findOpenAICompatTTSKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> (String, String)? {
+    /// Ronde 28 (C3): ikut membawa `allowInsecureLocalHTTP` profil asal
+    /// key agar TTS OpenAI melewati ModelEndpointPolicy yang sama
+    /// dengan LLMClient, bukan POST Bearer tanpa validasi endpoint.
+    static func findOpenAICompatTTSKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode)
+        -> (baseURL: String, apiKey: String, allowInsecureLocalHTTP: Bool)? {
         let active = settings.activeProfile
         if active.kind == .openAI, secretVoiceAllowed(active, privacyLevel: privacyLevel) {
             let k = KeychainStore.loadStatus(account: active.keychainAccount).value ?? ""
             if !k.isEmpty && !active.baseURL.lowercased().contains("groq.com") && !active.baseURL.lowercased().contains("openrouter.ai") {
-                return (active.baseURL, k)
+                return (active.baseURL, k, active.allowInsecureLocalHTTP)
             }
         }
         for p in settings.profiles where p.kind == .openAI && p.baseURL.lowercased().contains("api.openai.com")
             && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
             let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
-            if !k.isEmpty { return (p.baseURL, k) }
+            if !k.isEmpty { return (p.baseURL, k, p.allowInsecureLocalHTTP) }
         }
         return nil
     }
@@ -978,7 +1030,31 @@ final class VoiceCallEngine: NSObject {
         return PCM16MonoCollector.wrapPCM16AsWAV(pcmBytes: rawAudio, sampleRate: 24000)
     }
 
-    private static func synthesizeWithOpenAITTS(text: String, baseURL: String, apiKey: String, voiceName: String) async throws -> Data? {
+    private static func synthesizeWithOpenAITTS(text: String, baseURL: String, apiKey: String,
+                                                allowInsecureLocalHTTP: Bool,
+                                                privacyLevel: PrivacyLevel,
+                                                voiceName: String) async throws -> Data? {
+        // Ronde 28 (C3): validasi endpoint yang sama dengan LLMClient
+        // sebelum Bearer + teks balasan dikirim. https api.openai.com
+        // dan http loopback (127.0.0.1/localhost) tetap jalan; http
+        // publik/reserved/userinfo ditolak; http LAN butuh opt-in profil.
+        if let code = ModelEndpointPolicy.validateBaseURL(
+            baseURL, apiKey: apiKey,
+            allowInsecureLocalHTTP: allowInsecureLocalHTTP,
+            freeCandidate: false) {
+            throw NSError(domain: "bays.voice.tts", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: code])
+        }
+        // Sesi Secret: semua http non-loopback ditolak walau opt-in LAN
+        // profil aktif — teks balasan Secret tidak keluar plaintext.
+        if privacyLevel == .secret,
+           let comps = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+           comps.scheme?.lowercased() == "http",
+           let host = comps.host,
+           ModelEndpointPolicy.classifyHost(host) != .loopback {
+            throw NSError(domain: "bays.voice.tts", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "SECRET_TTS_PLAINTEXT_BLOCKED"])
+        }
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + "/audio/speech") else { return nil }
         var req = URLRequest(url: url)

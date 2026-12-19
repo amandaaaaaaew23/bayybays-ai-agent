@@ -153,7 +153,10 @@ struct BrowserView: View {
             // Auto-prompt instalasi Userscript (.user.js) seperti Tampermonkey/Mises
             .sheet(item: Binding(
                 get: { browser.pendingUserscriptInstall },
-                set: { browser.pendingUserscriptInstall = $0 }
+                set: {
+                    browser.pendingUserscriptInstall = $0
+                    if $0 == nil { browser.pendingUserscriptInstallSource = nil }
+                }
             )) { candidate in
                 UserscriptInstallConfirmSheet(script: candidate)
                     .environment(store)
@@ -161,18 +164,23 @@ struct BrowserView: View {
             // Persetujuan Native Web3 Wallet (EIP-1193 & EIP-6963)
             .sheet(item: Binding(
                 get: { browser.pendingWeb3Request },
-                set: { if $0 == nil { browser.resolveWeb3Request(approved: false) } }
+                // Ronde 28 B4: setter tanpa id tidak menyelesaikan apa pun;
+                // penolakan lewat onDisappear terikat id request ini.
+                set: { _ in }
             )) { req in
                 Web3RequestApprovalSheet(
                     request: req,
-                    onApprove: { browser.resolveWeb3Request(approved: true) },
-                    onReject: { browser.resolveWeb3Request(approved: false) },
+                    onApprove: { browser.resolveWeb3Request(id: req.id, approved: true) },
+                    onReject: { browser.resolveWeb3Request(id: req.id, approved: false) },
                     onSwitchToMisesCloud: {
-                        browser.resolveWeb3Request(approved: false)
+                        browser.resolveWeb3Request(id: req.id, approved: false)
                         showMisesCloudOverlay = true
                     }
                 )
                 .environment(store)
+                .onDisappear {
+                    browser.resolveWeb3Request(id: req.id, approved: false)
+                }
             }
             .alert("Pesan Halaman", isPresented: Binding(
                 get: { browser.jsAlertMessage != nil },
@@ -1192,9 +1200,13 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                                     .autocapitalization(.none).autocorrectionDisabled()
                                     .keyboardType(.URL)
                                 Button("Ambil") {
-                                    if let u = URL(string: scriptURLInput.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                    let raw = scriptURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if let u = URL(string: raw),
+                                       UserscriptSecurityPolicy.isPublicHTTPSURL(u) {
                                         scriptURLInput = ""
                                         Task { await browser.fetchAndPromptInstallUserscript(from: u) }
+                                    } else {
+                                        browser.jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: URL .user.js wajib https publik (bukan http/file/LAN/loopback/userinfo)."
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1374,6 +1386,7 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                         source: code,
                         fallbackName: url.deletingPathExtension().lastPathComponent
                     )
+                    browser.pendingUserscriptInstallSource = "File lokal: \(url.lastPathComponent)"
                     browser.pendingUserscriptInstall = parsed
                 }
             }
@@ -1392,7 +1405,7 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("Pasang") {
                                     let parsed = BrowserUserscript.parseFromUserJS(source: customScriptDraft)
-                                    browser.installOrUpdateUserscript(parsed)
+                                    browser.installOrUpdateUserscript(parsed, explicitEnableConsent: true)
                                     showNewScriptEditor = false
                                 }
                                 .fontWeight(.semibold)
@@ -1413,6 +1426,20 @@ struct UserscriptInstallConfirmSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var acknowledgeWildcardRisk = false
+    @State private var enableUpdatedScript = false
+    @State private var showFullCode = false
+
+    /// Ronde 28 B5: script terpasang yang akan digantikan kandidat ini.
+    private var existingScript: BrowserUserscript? {
+        store.browser.existingUserscript(matching: script)
+    }
+
+    private var updateChangesBehavior: Bool {
+        guard let old = existingScript else { return false }
+        return script.code != old.code || script.matches != old.matches
+            || script.excludes != old.excludes
+            || script.connectDomains != old.connectDomains
+    }
 
     private var hasGlobalWildcardMatch: Bool {
         guard !script.isBuiltIn else { return false }
@@ -1444,20 +1471,83 @@ struct UserscriptInstallConfirmSheet: View {
 
                 Section("Metadata Userscript") {
                     LabeledContent("Nama", value: script.name)
+                    LabeledContent("Namespace", value: script.namespace)
                     LabeledContent("Versi", value: script.version)
                     LabeledContent("Injeksi", value: script.runAt)
-                    LabeledContent("Target Domain (@match)", value: script.matches.joined(separator: ", "))
-                    if !script.connectDomains.isEmpty {
-                        LabeledContent("Izin @connect XHR", value: script.connectDomains.joined(separator: ", "))
+                    LabeledContent("Ukuran Kode",
+                                   value: "\(script.code.utf8.count) byte · \(script.code.components(separatedBy: .newlines).count) baris")
+                    if let source = store.browser.pendingUserscriptInstallSource {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sumber").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            Text(source).font(.caption.monospaced()).lineLimit(nil)
+                                .textSelection(.enabled)
+                        }
                     }
                     if !script.summary.isEmpty {
                         Text(script.summary).font(.caption).foregroundStyle(.secondary).lineLimit(nil)
                     }
                 }
-                Section("Pratinjau Kode (\(script.code.count) chars)") {
+
+                if let old = existingScript {
+                    Section("Pembaruan Script Terpasang") {
+                        Label("Menggantikan \(old.name) v\(old.version) → v\(script.version)",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold)).lineLimit(nil)
+                        if updateChangesBehavior {
+                            Text("Kode/@match/@connect berubah dari versi terpasang. Demi keamanan versi baru dipasang dalam keadaan NONAKTIF, kecuali kamu mengizinkannya di bawah.")
+                                .font(.caption).lineLimit(nil)
+                            Toggle("Aktifkan langsung versi baru ini", isOn: $enableUpdatedScript)
+                                .font(.caption.weight(.semibold))
+                        } else {
+                            Text("Tidak ada perubahan kode/@match/@connect; status aktif saat ini dipertahankan.")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+                        }
+                    }
+                }
+
+                Section("Izin yang Diminta") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Berjalan di (@match)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                        ForEach(Array(script.matches.enumerated()), id: \.offset) { _, pattern in
+                            Text(pattern).font(.caption.monospaced()).lineLimit(nil)
+                        }
+                        if !script.excludes.isEmpty {
+                            Text("Dikecualikan (@exclude)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            ForEach(Array(script.excludes.enumerated()), id: \.offset) { _, pattern in
+                                Text(pattern).font(.caption.monospaced()).lineLimit(nil)
+                            }
+                        }
+                        Text("XHR lintas domain (@connect)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                        if script.connectDomains.isEmpty {
+                            Text("Tidak ada; hanya same-origin persis dengan halaman.")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+                        } else {
+                            ForEach(Array(script.connectDomains.enumerated()), id: \.offset) { _, domain in
+                                Text(domain).font(.caption.monospaced()).lineLimit(nil)
+                            }
+                        }
+                    }
+                }
+
+                Section("Pratinjau Kode (\(script.code.count) karakter)") {
+                    if script.code.count > 4000 {
+                        Label("Kode lebih panjang dari pratinjau: hanya 4.000 dari \(script.code.count) karakter yang ditampilkan di bawah. Bagian yang tidak terlihat bisa berisi apa saja; periksa kode penuh sebelum memasang.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .lineLimit(nil)
+                    }
                     Text(String(script.code.prefix(4000)))
                         .font(.caption2.monospaced())
                         .textSelection(.enabled)
+                    if script.code.count > 4000 {
+                        DisclosureGroup("Lihat kode penuh (teks biasa)", isExpanded: $showFullCode) {
+                            Text(script.code)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
                 }
             }
             .navigationTitle("Pasang Userscript?")
@@ -1468,10 +1558,15 @@ struct UserscriptInstallConfirmSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Pasang") {
-                        store.browser.installOrUpdateUserscript(script)
-                        store.browser.activeTab.webView.reload()
-                        store.hapticSuccess()
-                        store.showToast("Userscript '\(script.name)' terpasang", icon: "puzzlepiece.extension.fill")
+                        let err = store.browser.installOrUpdateUserscript(
+                            script, explicitEnableConsent: enableUpdatedScript)
+                        if err == nil {
+                            store.browser.activeTab.webView.reload()
+                            store.hapticSuccess()
+                            let note = (updateChangesBehavior && !enableUpdatedScript)
+                                ? " terpasang nonaktif" : " terpasang"
+                            store.showToast("Userscript '\(script.name)'\(note)", icon: "puzzlepiece.extension.fill")
+                        }
                         dismiss()
                     }
                     .fontWeight(.bold)

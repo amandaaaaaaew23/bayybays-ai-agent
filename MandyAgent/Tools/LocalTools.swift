@@ -534,7 +534,10 @@ enum LocalTools {
             case "connector_request":
                 result = try await connectorRequest(args: args, context: context)
             case "mcp_call":
-                result = try await mcpCall(args: args, context: context)
+                // Ronde 28 B6: error MCP terstruktur = isError, bukan sukses.
+                let mcpResult = try await mcpCall(args: args, context: context)
+                return (String(mcpResult.prefix(context.outputLimit)),
+                        mcpResultIsError(mcpResult))
             case "web_search":
                 result = try await webSearch(query: str("query"), context: context)
             case "browser_open":
@@ -622,7 +625,8 @@ enum LocalTools {
                             ],
                             context: context
                         )
-                        return (String(mcpOut.prefix(context.outputLimit)), false)
+                        return (String(mcpOut.prefix(context.outputLimit)),
+                                mcpResultIsError(mcpOut))
                     }
                 }
                 return ("Tool tidak dikenal: \(name)", true)

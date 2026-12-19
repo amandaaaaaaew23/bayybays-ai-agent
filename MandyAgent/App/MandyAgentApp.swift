@@ -59,12 +59,16 @@ struct MandyAgentApp: App {
                     speechRef.speak(text, language: lang, rate: rate, messageID: msgID)
                 }
                 consumePendingShortcutPrompt()
+                // Ronde 28 (C4): onLaunch automation hanya sesudah
+                // foreground pertama + protected data tersedia.
+                store.automation.handleSceneBecameActive()
                 if store.settings.advanced.sideloadReminder {
                     await store.syncSideloadReminder()
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    store.automation.handleSceneBecameActive()
                     store.mcpServer.handleSceneBecameActive()
                     consumePendingShortcutPrompt()
                     Task { await store.flushOfflineOutbox(); await store.googleBackup.checkAutoBackup(store: store) }
@@ -174,10 +178,15 @@ struct MandyAgentApp: App {
             }
             .sheet(item: Binding(
                 get: { store.mcpServer.pendingApproval },
-                set: { if $0 == nil { store.mcpServer.resolvePendingApproval(false) } }
+                set: { _ in } // penolakan swipe terikat id via onDisappear
             )) { approval in
                 MCPApprovalSheet(approval: approval)
                     .environment(store)
+                    .onDisappear {
+                        // Ronde 28 (B4): dismiss hanya menolak request
+                        // yang dirender sheet ini, bukan penggantinya.
+                        store.mcpServer.resolvePendingApproval(false, requestID: approval.id)
+                    }
             }
     }
 

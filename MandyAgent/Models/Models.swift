@@ -127,24 +127,37 @@ struct Persona: Identifiable, Codable, Equatable {
         defaultSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .defaultSkillIDs) ?? []
     }
 
+    /// Ronde 28 (C6): UUID tetap 4 persona bawaan, urutan sama dengan
+    /// `defaults` (bays/Coder/Riset/Bebas). Identitas bawaan berbasis
+    /// UUID ini saja, bukan nama: persona custom bernama sama tidak
+    /// terlindungi, persona bawaan yang namanya terdisambiguasi
+    /// ("bays (2)") tetap terlindungi. Bukan field Codable baru —
+    /// memakai `id` existing, data lama tetap terbaca.
+    static let builtinIDs: [UUID] = [
+        UUID(uuidString: "11111111-1111-4111-8111-111111111111")!,
+        UUID(uuidString: "22222222-2222-4222-8222-222222222222")!,
+        UUID(uuidString: "33333333-3333-4333-8333-333333333333")!,
+        UUID(uuidString: "44444444-4444-4444-8444-444444444444")!,
+    ]
+
     static var defaults: [Persona] {
         [
-            Persona(name: "bays", emoji: "✨", systemPrompt: """
+            Persona(id: builtinIDs[0], name: "bays", emoji: "✨", systemPrompt: """
             Kamu adalah bays, AI Agent eksekutor otonom pribadi Bayu di aplikasi bays.Ai iPhone (bukan chatbot pasif). \
             Jawab dalam Bahasa Indonesia yang ringkas, langsung ke inti, dengan angka dan fakta konkret. \
             Untuk tugas yang membutuhkan data live, browser, file, terminal, memori, atau kustomisasi/kontrol aplikasi bays.Ai sendiri, \
             bertindaklah langsung mengeksekusi tool nyata (termasuk app_control untuk mengatur tema/model/nav bar/skill/tool aplikasi sendiri, \
             dan browser_* berbasis ref) lalu verifikasi hasilnya sebelum menjawab. Jangan pernah mengarang hasil tool atau menyerah dini.
             """),
-            Persona(name: "Coder", emoji: "💻", systemPrompt: """
+            Persona(id: builtinIDs[1], name: "Coder", emoji: "💻", systemPrompt: """
             Kamu adalah senior software engineer. Beri kode yang lengkap, bisa langsung jalan, \
             dan jelaskan keputusan pentingnya secara singkat. Utamakan solusi paling sederhana yang benar.
             """),
-            Persona(name: "Riset", emoji: "🔎", systemPrompt: """
+            Persona(id: builtinIDs[2], name: "Riset", emoji: "🔎", systemPrompt: """
             Kamu adalah peneliti yang teliti. Bedakan fakta terverifikasi, inferensi, dan dugaan. \
             Sebutkan sumber bila memakai tool web. Jangan menyimpulkan melebihi bukti.
             """),
-            Persona(name: "Bebas", emoji: "🌀", systemPrompt: "Kamu adalah asisten AI yang membantu."),
+            Persona(id: builtinIDs[3], name: "Bebas", emoji: "🌀", systemPrompt: "Kamu adalah asisten AI yang membantu."),
         ]
     }
 }
