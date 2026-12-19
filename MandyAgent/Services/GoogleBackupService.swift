@@ -133,10 +133,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private func tokenRequest(_ params: [String: String]) async throws -> [String: Any] {
         var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        req.timeoutInterval = 30
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = params.map { "\($0.key)=\($0.value.urlFormEncoded)" }.joined(separator: "&").data(using: .utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "bays.google", code: 3,
@@ -161,8 +162,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     private func fetchProfile() async throws {
         let access = try await validAccessToken()
         var req = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
+        req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         profileName = json["name"] as? String ?? ""
         profileEmail = json["email"] as? String ?? ""
@@ -190,8 +192,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private func driveJSON(_ urlString: String, access: String) async throws -> [String: Any] {
         var req = URLRequest(url: URL(string: urlString)!)
+        req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw NSError(domain: "bays.google", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Drive error \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
@@ -240,6 +243,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private func createDriveFolder(name: String, parentID: String, access: String) async throws -> String {
         var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files")!)
+        req.timeoutInterval = 30
         req.httpMethod = "POST"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -247,7 +251,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
             "appProperties": ["managedBy": "bays.Ai"],
         ])
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard let id = json["id"] as? String else {
             throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
@@ -590,10 +594,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             ? "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
             : "https://www.googleapis.com/upload/drive/v3/files/\(existingID!)?uploadType=multipart"
         var req = URLRequest(url: URL(string: urlString)!)
+        req.timeoutInterval = 120
         req.httpMethod = existingID == nil ? "POST" : "PATCH"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let (respData, resp) = try await URLSession.shared.upload(for: req, from: body)
+        req.httpBody = body
+        let (respData, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes)
         guard [200, 201].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
             throw NSError(domain: "bays.google", code: 9,
                           userInfo: [NSLocalizedDescriptionKey: "Upload \(name) gagal: \(String(decoding: respData, as: UTF8.self).prefix(160))"])
@@ -602,9 +608,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private func deleteDriveItem(id: String, access: String) async -> Bool {
         var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(id)")!)
+        req.timeoutInterval = 30
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
+        guard let (_, resp) = try? await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes) else { return false }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         return code == 200 || code == 204 || code == 404
     }
@@ -898,8 +905,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 }
                 for (path, item) in accepted {
                     var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(item.id)?alt=media")!)
+                    req.timeoutInterval = 120
                     req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes)
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                         throw NSError(domain: "bays.google", code: 10,
                                       userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])

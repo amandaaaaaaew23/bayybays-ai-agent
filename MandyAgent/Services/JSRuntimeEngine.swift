@@ -479,15 +479,20 @@ final class JSRuntimeEngine {
             var respData = Data()
             var statusCode = 0
             var reqErr: Error?
-            let maxBytes = max(maxFetchKB, 32) * 1024
-
-            let task = URLSession.shared.dataTask(with: req) { data, resp, err in
-                if let data { respData = data.prefix(maxBytes) }
-                statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                reqErr = err
+            // Ronde 12: cap saat menerima (chunk), bukan prefix sesudah
+            // unduh utuh; clamp sama seperti fetch tool 8192KB.
+            let maxBytes = min(max(maxFetchKB, 32), 8192) * 1024
+            let reqCopy = req
+            let task = Task.detached(priority: .userInitiated) {
+                do {
+                    let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes)
+                    respData = data
+                    statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                } catch {
+                    reqErr = error
+                }
                 sem.signal()
             }
-            task.resume()
 
             let waitRes = sem.wait(timeout: .now() + min(remaining, 12))
             if waitRes == .timedOut {

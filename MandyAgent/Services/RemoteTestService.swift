@@ -97,6 +97,7 @@ final class RemoteTestService {
         isSocketOpen = false
         statusLabel = "Menghubungkan ke broker…"
         var req = URLRequest(url: brokerURL)
+        req.timeoutInterval = 30
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
         let delegate = RemoteSocketDelegate(
             onOpen: { [weak self] in

@@ -652,8 +652,11 @@ enum LocalTools {
     }
 
     static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int) async throws -> (Data, Int, [String: String]) {
-        let limitBytes = max(maxKB, 16) * 1024
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
+        // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
+        // bukan byte-by-byte AsyncBytes.
+        let limitBytes = min(max(maxKB, 16), 8192) * 1024
+        let (buffer, response) = try await CappedNetwork.truncatedData(for: req, maxBytes: limitBytes)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]
@@ -661,12 +664,6 @@ enum LocalTools {
             for (k, v) in http.allHeaderFields {
                 headers[String(describing: k).lowercased()] = String(describing: v)
             }
-        }
-        var buffer = Data()
-        buffer.reserveCapacity(min(limitBytes, 65_536))
-        for try await b in bytes {
-            buffer.append(b)
-            if buffer.count >= limitBytes { break }
         }
         return (buffer, status, headers)
     }

@@ -1756,10 +1756,10 @@ final class BrowserSessionStore {
                 req.httpBody = Data(body.utf8)
             }
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes)
                 let http = resp as? HTTPURLResponse
                 let status = http?.statusCode ?? 200
-                let limited = data.prefix(512 * 1024)
+                let limited = data
                 let text = String(decoding: limited, as: UTF8.self)
                 reply.resolve(value: [
                     "status": status,
@@ -1972,7 +1972,7 @@ final class BrowserSessionStore {
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: rpcBody)
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
+                let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.browserRPCMaxBytes)
                 if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let errObj = obj["error"] as? [String: Any],
                        let msg = errObj["message"] as? String {
@@ -2079,8 +2079,8 @@ final class BrowserSessionStore {
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let code = String(decoding: data.prefix(512 * 1024), as: UTF8.self)
+            let (data, _) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.userscriptMaxBytes)
+            let code = String(decoding: data, as: UTF8.self)
             guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             let parsed = BrowserUserscript.parseFromUserJS(
                 source: code,

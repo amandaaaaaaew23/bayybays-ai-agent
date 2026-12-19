@@ -100,7 +100,7 @@ final class PCRemoteService {
                   body: [String: Any]? = nil, timeout: Double = 25) async throws -> [String: Any] {
         let req = try makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
         let start = Date()
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes)
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -125,7 +125,7 @@ final class PCRemoteService {
         do {
             let req = try makeRequest(pc: pc, path: "/status", timeout: 10)
             let start = Date()
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcStatusMaxBytes)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
@@ -273,7 +273,7 @@ final class PCRemoteService {
 
     func captureScreenshot(pc: PCProfile, maxWidth: Int = 1280) async throws -> PCScreenshotResponse {
         let req = try makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         if code == 401 || code == 403 {

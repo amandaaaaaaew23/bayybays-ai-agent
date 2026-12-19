@@ -899,7 +899,12 @@ enum LLMClient {
         let limitHeaders = RateLimitHeaders.parse(httpResp)
         if !(200...299).contains(status) {
             var body = ""
-            for try await line in bytes.lines {
+            // Ronde 13: body error dibaca ber-cap truncating (baris +
+            // total 8KB) supaya status HTTP tidak tertutup cap dan
+            // baris raksasa tidak dibuffer utuh.
+            for try await line in CappedNetwork.cappedLines(
+                bytes: bytes, maxLineBytes: 8192, maxTotalBytes: 8192,
+                truncateOnCap: true) {
                 body += line + "\n"
                 if body.count > 4000 { break }
             }
@@ -921,7 +926,13 @@ enum LLMClient {
         var currentEvent = ""
         var thinkFilter = ThinkTagStreamFilter()
 
-        for try await line in bytes.lines {
+        // Ronde 13: cap per baris 2MB + total 32MB ditegakkan SEBELUM
+        // baris utuh terbentuk (jalur .lines lama membuffer baris
+        // raksasa tanpa newline ke RAM tanpa batas).
+        for try await line in CappedNetwork.cappedLines(
+            bytes: bytes,
+            maxLineBytes: CappedNetwork.llmStreamLineMaxBytes,
+            maxTotalBytes: CappedNetwork.llmStreamMaxBytes) {
             try Task.checkCancellation()
             if !line.isEmpty { onRawLine?(String(line.prefix(600))) }
             if line.hasPrefix("event:") {
@@ -1144,7 +1155,8 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
-        let (data, response) = try await URLSession.shared.data(for: req)
+        // Ronde 12: cap 16MB strict, respons raksasa tidak OOM.
+        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.llmResponseMaxBytes)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let rawText = String(decoding: data, as: UTF8.self)
@@ -1321,7 +1333,7 @@ enum LLMClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw LLMError(message: "HTTP \(status): \(String(String(decoding: data, as: UTF8.self).prefix(500)))",

@@ -793,7 +793,7 @@ final class VoiceCallEngine: NSObject {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = obj["text"] as? String else { return "" }
@@ -819,7 +819,7 @@ final class VoiceCallEngine: NSObject {
             "generationConfig": ["temperature": 0.0],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -851,7 +851,7 @@ final class VoiceCallEngine: NSObject {
             ],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -885,7 +885,7 @@ final class VoiceCallEngine: NSObject {
             "voice": chosenVoice,
             "response_format": "mp3",
         ])
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0), !data.isEmpty else { return nil }
         return data
     }
