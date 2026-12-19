@@ -588,6 +588,7 @@ struct BrowserView: View {
                 } label: {
                     Label("Tanya AI tentang Halaman Ini", systemImage: "sparkles")
                 }
+                .disabled(isAskingAgent)
 
                 Button {
                     showAgentLogsSheet = true
@@ -801,11 +802,15 @@ struct BrowserView: View {
     }
 
     private func askAgentAboutCurrentPage() async {
+        // ronde31-askagent-guard: tap ganda tidak mengirim dua kali;
+        // tab ditangkap sebelum await agar ganti tab tidak mencampur.
+        guard !isAskingAgent else { return }
         isAskingAgent = true
-        await activeTab.refreshReaderArticle()
-        let cleaned = String(activeTab.readerContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
-        let urlStr = activeTab.urlString
-        let titleStr = activeTab.title
+        let tab = activeTab
+        await tab.refreshReaderArticle()
+        let cleaned = String(tab.readerContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
+        let urlStr = tab.urlString
+        let titleStr = tab.title
         isAskingAgent = false
 
         let prompt: String

@@ -13,6 +13,8 @@ struct ComposerView: View {
     @State private var text = ""
     @State private var dictationBaseText = ""
     @State private var attachments: [Attachment] = []
+    // ronde31-attachment-chatbind: lampiran terikat chat pemiliknya.
+    @State private var attachmentsChatKey: String?
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
@@ -297,7 +299,10 @@ struct ComposerView: View {
         .padding(.horizontal, isDocked ? 0 : 12)
         .padding(.top, 4)
         .padding(.bottom, isDocked ? 0 : 4)
-        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, matching: .images)
+        // ronde31-attachment-cap: maks 10 lampiran per pesan.
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems,
+                      maxSelectionCount: max(1, 10 - attachments.count),
+                      matching: .images)
         .onChange(of: photoItems) { _, items in
             Task { await loadPhotos(items) }
         }
@@ -332,7 +337,12 @@ struct ComposerView: View {
                 }
             }
         }
-        .onChange(of: store.activeDraftKey) { _, _ in
+        .onChange(of: store.activeDraftKey) { _, newKey in
+            if attachmentsChatKey != nil && attachmentsChatKey != newKey {
+                attachments = []
+                photoItems = []
+                attachmentsChatKey = nil
+            }
             loadPersistedDraftForActiveChat()
         }
         .onChange(of: store.requestComposerFocusCounter) { _, _ in
@@ -457,12 +467,15 @@ struct ComposerView: View {
         }
         dictationBaseText = ""
         let toSend = text
-        let filesToSend = attachments
+        let filesToSend = (attachmentsChatKey == nil
+                           || attachmentsChatKey == store.activeDraftKey)
+            ? attachments : []
         isSyncingDraftFromStore = true
         text = ""
         isSyncingDraftFromStore = false
         store.updateCurrentDraftText("")
         attachments = []
+        attachmentsChatKey = nil
         photoItems = []
         focused = false
         store.send(text: toSend, attachments: filesToSend)
@@ -487,33 +500,49 @@ struct ComposerView: View {
         if didPaste { store.hapticSuccess() }
     }
 
+    /// Append hanya bila chat pemilik masih aktif dan cap belum penuh.
+    private func appendAttachment(_ att: Attachment, for chatKey: String) {
+        guard store.activeDraftKey == chatKey, attachments.count < 10 else { return }
+        attachmentsChatKey = chatKey
+        attachments.append(att)
+    }
+
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
-        for item in items {
+        let chatKey = store.activeDraftKey
+        for item in items.prefix(max(0, 10 - attachments.count)) {
+            guard store.activeDraftKey == chatKey else { break }
             guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
             if let jpegData = await Self.resizeToJPEGDataInBackground(data, maxDimension: 1568) {
+                guard store.activeDraftKey == chatKey, attachments.count < 10 else { break }
                 let saved = PersistenceStore.saveChatAttachmentImage(jpegData)
-                attachments.append(Attachment(
+                appendAttachment(Attachment(
                     kind: "image",
                     fileName: "foto-\(attachments.count + 1).jpg",
                     mediaFileName: saved.fileName,
                     pixelWidth: saved.width > 0 ? saved.width : nil,
                     pixelHeight: saved.height > 0 ? saved.height : nil
-                ))
+                ), for: chatKey)
             }
         }
-        photoItems = []
+        if store.activeDraftKey == chatKey { photoItems = [] }
     }
 
     private func appendUIImage(_ image: UIImage, prefix: String) async {
+        let chatKey = store.activeDraftKey
+        guard attachments.count < 10 else {
+            store.showToast("Maks 10 lampiran per pesan", icon: "paperclip", isError: true)
+            return
+        }
         if let jpegData = await Self.resizeImageToJPEGDataInBackground(image, maxDimension: 1568) {
+            guard store.activeDraftKey == chatKey, attachments.count < 10 else { return }
             let saved = PersistenceStore.saveChatAttachmentImage(jpegData)
-            attachments.append(Attachment(
+            appendAttachment(Attachment(
                 kind: "image",
                 fileName: "\(prefix)-\(attachments.count + 1).jpg",
                 mediaFileName: saved.fileName,
                 pixelWidth: saved.width > 0 ? saved.width : nil,
                 pixelHeight: saved.height > 0 ? saved.height : nil
-            ))
+            ), for: chatKey)
         }
     }
 
@@ -553,12 +582,14 @@ struct ComposerView: View {
     }
 
     private func loadFiles(_ urls: [URL]) {
-        for url in urls {
+        let chatKey = store.activeDraftKey
+        for url in urls.prefix(max(0, 10 - attachments.count)) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let content = try? CappedFile.text(at: url, maxBytes: CappedFile.attachmentTextMaxBytes) {
-                attachments.append(Attachment(kind: "text", fileName: url.lastPathComponent,
-                                              textContent: String(content.prefix(200_000))))
+                appendAttachment(Attachment(kind: "text", fileName: url.lastPathComponent,
+                                              textContent: String(content.prefix(200_000))),
+                                 for: chatKey)
             }
         }
     }

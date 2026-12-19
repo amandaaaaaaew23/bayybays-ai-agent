@@ -317,7 +317,9 @@ struct PersonaSettingsView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
-                                Text(persona.systemPrompt).font(.caption)
+                                // ronde31-persona-redacted: pratinjau daftar
+                                // teredaksi; teks utuh hanya di editor persona.
+                                Text(PrivacyGate.redactForDiagnosticExport(persona.systemPrompt)).font(.caption)
                                     .foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
@@ -957,16 +959,27 @@ struct DataSettingsView: View {
     @State private var status: String?
     @State private var confirmWipe = false
     @State private var confirmReset = false
+    // Ronde31: hasil parse impor ditahan dulu, belum diterapkan.
+    @State private var pendingImportSettings: AppSettings?
+    @State private var pendingImportChats: [Chat] = []
+    @State private var showImportConfirm = false
 
     var body: some View {
         Form {
             Section("Cadangan") {
                 Button {
+                    // ronde31-export-checked-settings
                     if let data = PersistenceStore.exportAll(settings: store.settings, chats: store.chats) {
                         let url = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("mandy-agent-backup.json")
-                        try? data.write(to: url)
-                        exportFile = ExportFile(url: url)
+                            .appendingPathComponent("mandy-agent-backup-\(UUID().uuidString).json")
+                        do {
+                            try data.write(to: url, options: .atomic)
+                            exportFile = ExportFile(url: url)
+                        } catch {
+                            status = "Gagal ekspor: \(error.localizedDescription)"
+                        }
+                    } else {
+                        status = "Gagal ekspor: data cadangan tidak dapat dirakit."
                     }
                 } label: { Label("Export settings + semua chat", systemImage: "square.and.arrow.up") }
                 Button { showImporter = true } label: {
@@ -1003,15 +1016,21 @@ struct DataSettingsView: View {
                 status = "File cadangan tidak valid."
                 return
             }
-            let nonEmptyChats = chats.filter { !$0.messages.isEmpty }
-            store.settings = settings
-            for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
-            store.chats = nonEmptyChats
-            for chat in nonEmptyChats { PersistenceStore.saveChat(chat) }
-            store.sortChats()
-            store.selectedChatID = store.chats.first?.id
-            status = "Import selesai: \(nonEmptyChats.count) chat berisi pesan."
+            // Parse saja dulu; penerapan menunggu konfirmasi user.
+            pendingImportSettings = settings
+            pendingImportChats = chats.filter { !$0.messages.isEmpty }
+            showImportConfirm = true
         }
+        .confirmationDialog("Impor cadangan ini?", isPresented: $showImportConfirm, titleVisibility: .visible) {
+            Button("Impor & Timpa Data Saat Ini", role: .destructive) { applyPendingImport() }
+            Button("Batal", role: .cancel) {
+                pendingImportSettings = nil
+                pendingImportChats = []
+            }
+        } message: {
+            Text("Cadangan berisi \(pendingImportChats.count) chat (\(pendingImportChats.reduce(0) { $0 + $1.messages.count }) pesan), \(pendingImportSettings?.personas.count ?? 0) persona, \(pendingImportSettings?.profiles.count ?? 0) profil, \(pendingImportSettings?.memories.count ?? 0) memori. Data saat ini (\(store.chats.count) chat) akan ditimpa. API key Keychain tidak berubah.")
+        }
+        .accessibilityIdentifier("ronde31-pending-import")
         .confirmationDialog("Hapus semua chat?", isPresented: $confirmWipe, titleVisibility: .visible) {
             Button("Hapus semua", role: .destructive) {
                 for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
@@ -1026,6 +1045,32 @@ struct DataSettingsView: View {
                 store.settings.activePersonaID = store.settings.personas.first?.id
             }
         }
+    }
+}
+
+extension DataSettingsView {
+    /// Ronde31: simpan + verifikasi chat baru terbaca dari disk
+    /// SEBELUM chat lama (yang id-nya tidak ada di cadangan) dihapus.
+    fileprivate func applyPendingImport() {
+        guard let settings = pendingImportSettings else { return }
+        let newChats = pendingImportChats
+        pendingImportSettings = nil
+        pendingImportChats = []
+        for chat in newChats { PersistenceStore.saveChat(chat) }
+        let persistedIDs = Set(PersistenceStore.loadChats().map(\.id))
+        guard newChats.allSatisfy({ persistedIDs.contains($0.id) }) else {
+            status = "Impor dibatalkan: chat baru gagal terverifikasi tersimpan; data lama tidak dihapus."
+            return
+        }
+        let newIDs = Set(newChats.map(\.id))
+        for chat in store.chats where !newIDs.contains(chat.id) {
+            PersistenceStore.deleteChat(id: chat.id)
+        }
+        store.settings = settings
+        store.chats = newChats
+        store.sortChats()
+        store.selectedChatID = store.chats.first?.id
+        status = "Import selesai: \(newChats.count) chat berisi pesan."
     }
 }
 
@@ -1121,6 +1166,7 @@ struct DebugSettingsView: View {
 struct SystemSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var workspaceFiles: [String] = []
+    @State private var revealSystemPrompt = false
 
     var body: some View {
         @Bindable var store = store
@@ -1163,11 +1209,18 @@ struct SystemSettingsView: View {
             footer: { Text("Matikan semuanya kalau mau system prompt persona dikirim apa adanya, tanpa tambahan apa pun. Bila Override system prompt total aktif, pengetahuan bawaan dan konteks otomatis tidak disuntikkan.") }
 
             Section("System prompt yang benar-benar dikirim") {
-                Text(store.assembledSystemPrompt())
+                // ronde31-prompt-redacted: default teredaksi, mentah
+                // hanya sesudah reveal eksplisit; copy selalu teredaksi.
+                let assembled = store.assembledSystemPrompt()
+                Text(revealSystemPrompt ? assembled
+                     : PrivacyGate.redactForDiagnosticExport(assembled))
                     .font(.caption.monospaced()).textSelection(.enabled)
+                Toggle("Tampilkan mentah (bisa berisi memori/rahasia)", isOn: $revealSystemPrompt)
+                    .font(.caption)
                 Button {
-                    UIPasteboard.general.string = store.assembledSystemPrompt()
-                } label: { Label("Copy system prompt final", systemImage: "doc.on.doc") }
+                    UIPasteboard.general.string =
+                        PrivacyGate.redactForDiagnosticExport(assembled)
+                } label: { Label("Copy system prompt (tersensor aman)", systemImage: "doc.on.doc") }
             }
 
             Section("Request & jaringan") {

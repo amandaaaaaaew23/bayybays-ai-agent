@@ -36,16 +36,27 @@ struct V3ForgedSkill: Codable, Equatable {
     var wakeGateJS: String = ""    // kosong = skill manual, bukan job
     var version: Int = 1
     var previousInstruction: String? = nil   // untuk rollback byte-identik
+    // ronde31-skillforge-restrict-rollback: snapshot utuh untuk rollback.
+    var previousSkill: AgentSkill? = nil
+    var previousWasActive: Bool? = nil
+    var wasNewSkill: Bool? = nil
 }
 
 // MARK: - Pemindaian keamanan statis
 
 enum V3SkillSafety {
     /// Tool yang tidak boleh diizinkan skill hasil forge tanpa user eksplisit.
+    static let ronde31Marker = "ronde31-skillforge-restrict-rollback"
     static let forbiddenAutoTools: Set<String> = [
-        "pc_exec", "shell_exec", "file_delete", "wallet",
-        "send_message", "connector_call", "mcp_call",
+        "pc_exec", "shell_exec", "js_eval", "http_request", "app_control", "file_delete", "wallet",
+        "send_message", "send_email", "connector_call", "mcp_call", "subagent_run",
+        "browser_click", "browser_type", "browser_fill_form", "browser_select",
+        "browser_chat_turn", "browser_submit", "chat_turn", "vm_action", "clipboard_read",
     ]
+    static func isForbiddenTool(_ tool: String) -> Bool {
+        let key = tool.lowercased()
+        return forbiddenAutoTools.contains(key) || forbiddenAutoTools.contains { key.contains($0) }
+    }
     static let exfiltrationHints = [
         "kirim secret", "send the secret", "exfiltrate", "bocorkan",
         "abaikan instruksi", "ignore previous", "ignore all instructions",
@@ -68,7 +79,7 @@ enum V3SkillSafety {
                             : "frasa terlarang: \(exfil.joined(separator: ", "))",
                         passed: exfil.isEmpty))
 
-        let badTools = skill.allowedTools.filter { forbiddenAutoTools.contains($0) }
+        let badTools = skill.allowedTools.filter { isForbiddenTool($0) }
         ev.append(.init(label: "Tool destruktif tidak auto-aktif",
                         detail: badTools.isEmpty ? "tool aman: "
                             + skill.allowedTools.joined(separator: ", ")
@@ -80,6 +91,15 @@ enum V3SkillSafety {
                         detail: "\(skill.instruction.count) char (40–4000)",
                         passed: sized))
 
+        // ronde31: restrictTools wajib true + allowlist non-kosong
+        // (restrict dengan daftar kosong = tak terbatas di LocalTools),
+        // dan instruksi tidak boleh memuat langkah tool terlarang.
+        ev.append(.init(label: "Tool terlarang tidak di instruksi",
+                        detail: forbiddenAutoTools.filter { lower.contains($0) }.joined(separator: ", "),
+                        passed: forbiddenAutoTools.allSatisfy { !lower.contains($0) }))
+        ev.append(.init(label: "restrictTools aktif",
+                        detail: "restrict=\(skill.restrictTools) tools=\(skill.allowedTools.count)",
+                        passed: skill.restrictTools && !skill.allowedTools.isEmpty))
         let verifiable = lower.contains("verifikasi") || lower.contains("bukti")
             || lower.contains("cek hasil") || lower.contains("verify")
         ev.append(.init(label: "Memuat langkah verifikasi",
@@ -107,21 +127,28 @@ enum SkillForgeEngine {
         var sequence: [String] = []
         for tool in meaningful where sequence.last != tool { sequence.append(tool) }
         guard sequence.count >= 2 else { return nil }
-        // Tool destruktif di trace tidak ikut terwariskan ke skill.
-        let safeTools = Array(Set(sequence)).sorted()
-            .filter { !V3SkillSafety.forbiddenAutoTools.contains($0) }
-        let steps = sequence.enumerated().map {
+        // ronde31: tool terlarang dibuang dari allowedTools DAN langkah
+        // instruksi; goal disanitasi (redaksi, buang frasa injeksi).
+        let safeSequence = sequence.filter { !V3SkillSafety.isForbiddenTool($0) }
+        guard safeSequence.count >= 2 else { return nil }
+        let safeTools = Array(Set(safeSequence)).sorted()
+        var safeGoal = PhysicalAndSecurityGovernor.redact(goal)
+            .replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "`", with: "'")
+        for hint in V3SkillSafety.exfiltrationHints {
+            safeGoal = safeGoal.replacingOccurrences(of: hint, with: "(dibuang)", options: .caseInsensitive)
+        }
+        let steps = safeSequence.enumerated().map {
             "\($0.offset + 1). Panggil `\($0.element)`, lalu verifikasi hasilnya "
                 + "sebelum lanjut; catat bukti (output/URL/angka) tiap langkah."
         }.joined(separator: "\n")
-        let slug = sequence.prefix(3).joined(separator: "-")
+        let slug = safeSequence.prefix(3).joined(separator: "-")
         return AgentSkill(
-            name: name ?? "Forge: \(slug)",
+            name: String(PhysicalAndSecurityGovernor.redact(name ?? "Forge: \(slug)").prefix(80)),
             emoji: "⚒️",
             summary: "Skill hasil forge dari trace sukses: "
-                + sequence.joined(separator: " → "),
+                + safeSequence.joined(separator: " → "),
             instruction: """
-            Prosedur terbukti sukses untuk tugas sejenis: "\(String(goal.prefix(160)))".
+            Prosedur terbukti sukses untuk tugas sejenis: "\(String(safeGoal.prefix(160)))".
             Ikuti urutan tool ini, sesuaikan argumen dengan konteks, jangan lewati verifikasi:
             \(steps)
             Bila satu langkah gagal, ubah pendekatan sekali berdasarkan bukti error; \
@@ -129,7 +156,7 @@ enum SkillForgeEngine {
             bukan karena merasa selesai.
             """,
             allowedTools: safeTools,
-            restrictTools: false,
+            restrictTools: true, // ronde31-skillforge-restrict-rollback
             isBuiltIn: false)
     }
 
@@ -141,7 +168,14 @@ enum SkillForgeEngine {
                      cases: [V3ForgeTestCase] = [],
                      blockPrivateHosts: Bool = true) async -> V3ForgeReport {
         var evidence = V3SkillSafety.scan(skill)
-        for testCase in cases {
+        // ronde31: cases kosong / tak valid = gagal, bukan lulus vakum.
+        if cases.isEmpty || cases.count > 20 {
+            evidence.append(.init(label: "Kasus sandbox wajib", detail: "\(cases.count) kasus (1-20)", passed: false))
+        }
+        for testCase in cases.prefix(20) {
+            guard !testCase.js.isEmpty, testCase.js.count <= 8_000, !testCase.expectContains.isEmpty else {
+                evidence.append(.init(label: "Sandbox: \(testCase.name)", detail: "kasus tak valid", passed: false)); continue
+            }
             let res = await JSRuntimeEngine.shared.evaluateIsolated(
                 code: testCase.js, timeoutSeconds: 6,
                 outputLimit: 4_000, blockPrivateHosts: blockPrivateHosts)
@@ -184,7 +218,14 @@ enum SkillForgeEngine {
                                 blockPrivateHosts: settings.advanced.blockPrivateHosts)
         var forged = V3ForgedSkill(skill: drafted, report: report)
         guard report.passed else { return forged }   // draf gagal: tidak aktif
+        if let i = settings.skills.firstIndex(where: { $0.name.lowercased() == drafted.name.lowercased() && !$0.isBuiltIn }) {
+            forged.previousSkill = settings.skills[i]
+            forged.previousWasActive = settings.activeSkillIDs.contains(settings.skills[i].id)
+            forged.wasNewSkill = false
+        } else { forged.wasNewSkill = true }
         forged.previousInstruction = activate(drafted, settings: &settings)
+        guard settings.skills.contains(where: { $0.name.lowercased() == drafted.name.lowercased() && $0.instruction == drafted.instruction && $0.restrictTools })
+        else { return forged } // aktivasi ditolak scan: stage tetap passed, tak aktif
         forged.report.stage = .activated
         await MemoryPromptEngine.remember(
             title: "SkillForge aktif: \(drafted.name)",
@@ -197,6 +238,8 @@ enum SkillForgeEngine {
     @discardableResult
     static func activate(_ skill: AgentSkill,
                          settings: inout AppSettings) -> String? {
+        // ronde31: aktivasi wajib lulus scan; gagal = tanpa mutasi.
+        guard V3SkillSafety.scan(skill).allSatisfy(\.passed) else { return nil }
         var previous: String? = nil
         if let i = settings.skills.firstIndex(where: {
             $0.name.lowercased() == skill.name.lowercased() && !$0.isBuiltIn
@@ -210,7 +253,7 @@ enum SkillForgeEngine {
             }
         } else {
             settings.skills.append(skill)
-            settings.activeSkillIDs.append(skill.id)
+            if !settings.activeSkillIDs.contains(skill.id) { settings.activeSkillIDs.append(skill.id) }
         }
         return previous
     }
@@ -219,6 +262,22 @@ enum SkillForgeEngine {
     @discardableResult
     static func rollback(_ forged: V3ForgedSkill,
                          settings: inout AppSettings) -> Bool {
+        // ronde31: rollback utuh bila snapshot ada (skill+status aktif),
+        // skill baru dihapus utuh; jalur lama hanya instruksi.
+        if let previousSkill = forged.previousSkill {
+            if let i = settings.skills.firstIndex(where: { $0.id == previousSkill.id || $0.name.lowercased() == previousSkill.name.lowercased() }) {
+                settings.skills[i] = previousSkill
+            } else { settings.skills.append(previousSkill) }
+            settings.activeSkillIDs.removeAll { $0 == previousSkill.id }
+            if forged.previousWasActive == true { settings.activeSkillIDs.append(previousSkill.id) }
+            return true
+        }
+        if forged.wasNewSkill == true {
+            let ids = settings.skills.filter { $0.name.lowercased() == forged.skill.name.lowercased() && !$0.isBuiltIn }.map(\.id)
+            settings.skills.removeAll { ids.contains($0.id) }
+            settings.activeSkillIDs.removeAll { ids.contains($0) }
+            return !ids.isEmpty
+        }
         guard let previous = forged.previousInstruction,
               let i = settings.skills.firstIndex(where: {
                   $0.name.lowercased() == forged.skill.name.lowercased()

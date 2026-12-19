@@ -215,8 +215,16 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
     // MARK: - Tier persetujuan
     // Ronde 19 (Carbon): clipboard_read destruktif (konfirmasi wajib
     // tainted maupun bersih) karena isinya masuk konteks LLM eksternal.
-    nonisolated private static let destructiveTools: [String] = [ "pc_exec", "shell_exec", "file_delete", "connector_call", "mcp_call",
-        "wallet", "send_message", "vm_action", "payment", "transfer_funds", "uninstall", "browser_submit", "form_submit", "post_message", "send_email", "delete_account", "factory_reset", "clipboard_read", ]
+    static let ronde31Marker = "ronde31-governor-failclosed-unknown-tool"
+    nonisolated private static let destructiveTools: [String] = [ "pc_exec", "shell_exec", "js_eval", "http_request", "file_delete", "connector_call", "mcp_call",
+        "wallet", "send_message", "vm_action", "vm_sandbox_exec", "payment", "transfer_funds", "uninstall", "browser_submit", "form_submit", "post_message", "send_email", "delete_account", "factory_reset", "clipboard_read", "job_delete", "toggle_tool", "set_model", "set_persona", "set_system_prompt", "set_privacy", "set_agent_limits", ]
+    /// ronde31: hanya tool baca yang dikenal persis yang boleh tier read;
+    /// tool tak dikenal fail-closed ke destructive, bukan read.
+    nonisolated private static let readTools: Set<String> = [ "get_datetime", "web_search", "web_fetch", "file_list", "file_read",
+        "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find", "browser_screenshot", "browser_tabs",
+        "calculator", "calendar_events", "device_info", "app_knowledge", "agent_plan", "benchmark_apex12",
+        "benchmark_core6", "job_list", "pc_list", "pc_status", "vm_list", "contacts_search", "location_current",
+        "csv_quick_stats", "text_hash_stats", "jwt_inspect", "memory_read", "specialist_profile", ]
     nonisolated private static let writeTools: [String] = [ "file_write", "file_append", "browser_click", "browser_type",
         "browser_chat_turn", "app_control", "job_create", "memory", "skill_install", "clipboard_write", "reminder_create",
         "plugin_install", "settings_write", "outbox", "browser_navigate", "calendar_create", "note_write", ]
@@ -228,27 +236,28 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
         Self.tier(forTool: name, tainted: isTainted)
     }
     nonisolated static func tier(forTool name: String, tainted: Bool) -> ApprovalTier {
-        let key = name.lowercased()
+        let key = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty { return .destructive }
         if destructiveTools.contains(where: { key.contains($0) }) {
             return .destructive
         }
+        if readTools.contains(key) { return .read }
         if writeTools.contains(where: { key.contains($0) }) {
             return tainted ? .destructive : .reversibleWrite
         }
-        return .read
+        return .destructive // ronde31-governor-failclosed-unknown-tool
+    }
+    nonisolated static func tier(forTool name: String, argumentsJSON: String, tainted: Bool) -> ApprovalTier {
+        var result = tier(forTool: name, tainted: tainted)
+        let args = argumentsJSON.lowercased()
+        if destructiveArgPatterns.contains(where: { args.contains($0) }) { result = .destructive }
+        if tainted, result == .reversibleWrite, args.contains("http://") || args.contains("https://") { result = .destructive }
+        return result
     }
     /// Tier dengan inspeksi argumen: pola destruktif di JSON argumen atau
     /// URL keluar saat tainted menaikkan tier ke destruktif.
     func tier(forTool name: String, argumentsJSON: String) -> ApprovalTier {
-        var result = tier(forTool: name)
-        let args = argumentsJSON.lowercased()
-        if Self.destructiveArgPatterns.contains(where: { args.contains($0) }) {
-            result = .destructive
-        }
-        if isTainted, result == .reversibleWrite, args.contains("http://") || args.contains("https://") {
-            result = .destructive
-        }
-        return result
+        Self.tier(forTool: name, argumentsJSON: argumentsJSON, tainted: isTainted)
     }
     func needsApproval(tool name: String) -> Bool {
         tier(forTool: name) == .destructive
@@ -263,8 +272,21 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
     func inspect(tool: String, text: String) -> SentinelVerdict {
         Self.inspect(tool: tool, text: text, tainted: isTainted, allowedSurrogates: registeredSurrogates)
     }
+    /// ronde31: overload terikat argumen; persetujuan menilai JSON persis ini.
+    func inspect(tool: String, text: String, argumentsJSON: String) -> SentinelVerdict {
+        Self.inspect(tool: tool, text: text, argumentsJSON: argumentsJSON, tainted: isTainted, allowedSurrogates: registeredSurrogates)
+    }
+    nonisolated static func inspect(tool: String, text: String, argumentsJSON: String, tainted: Bool, allowedSurrogates: Set<String>) -> SentinelVerdict {
+        inspect(tool: tool, text: text + "\n" + argumentsJSON, tainted: tainted, allowedSurrogates: allowedSurrogates,
+                tierOverride: tier(forTool: tool, argumentsJSON: argumentsJSON, tainted: tainted), argumentsChecked: true)
+    }
     nonisolated static func inspect(tool: String, text: String, tainted: Bool, allowedSurrogates: Set<String>) -> SentinelVerdict {
-        let tier = tier(forTool: tool, tainted: tainted)
+        inspect(tool: tool, text: text, tainted: tainted, allowedSurrogates: allowedSurrogates,
+                tierOverride: nil, argumentsChecked: false)
+    }
+    private nonisolated static func inspect(tool: String, text: String, tainted: Bool, allowedSurrogates: Set<String>,
+                                            tierOverride: ApprovalTier?, argumentsChecked: Bool) -> SentinelVerdict {
+        let tier = tierOverride ?? tier(forTool: tool, tainted: tainted)
         var reasons: [String] = []
         if containsRawSecret(text) {
             reasons.append("secret mentah terdeteksi, hanya {{SECRET:nama}} yang boleh keluar")
@@ -277,6 +299,12 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
         }
         if tier == .destructive {
             reasons.append(tainted ? "sesi tainted, aksi keluar butuh persetujuan user" : "tool destruktif/keluar butuh persetujuan user")
+            return SentinelVerdict(decision: .needsApproval, tier: tier, reasons: reasons)
+        }
+        // ronde31: API lama tanpa argumen tidak boleh mengizinkan tulis;
+        // argumen belum diperiksa = fail-closed minta persetujuan.
+        if tier != .read && !argumentsChecked {
+            reasons.append("argumen belum diperiksa (ronde31-governor-failclosed-unknown-tool)")
             return SentinelVerdict(decision: .needsApproval, tier: tier, reasons: reasons)
         }
         return SentinelVerdict(decision: .allow, tier: tier, reasons: reasons)

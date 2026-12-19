@@ -220,10 +220,21 @@ struct ModelSelectorSheet: View {
 
                 HStack {
                     Button {
+                        // ronde31-catalog-merge: hanya freeModels hasil
+                        // refresh yang digabung ke settings TERKINI;
+                        // edit lain selama await tidak ditimpa copy basi.
+                        guard !store.freeRouter.isRefreshingCatalog else { return }
                         Task {
                             var copy = store.settings
                             await store.freeRouter.refreshCatalog(settings: &copy)
-                            store.settings = copy
+                            let current = store.settings.freeModels
+                            let currentIDs = Set(current.map(\.id))
+                            let refreshedByID = Dictionary(
+                                copy.freeModels.map { ($0.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+                            store.settings.freeModels =
+                                current.map { refreshedByID[$0.id] ?? $0 }
+                                + copy.freeModels.filter { !currentIDs.contains($0.id) }
                         }
                     } label: {
                         if store.freeRouter.isRefreshingCatalog {
@@ -232,6 +243,7 @@ struct ModelSelectorSheet: View {
                             Label(" Segarkan Katalog", systemImage: "arrow.clockwise")
                         }
                     }
+                    .disabled(store.freeRouter.isRefreshingCatalog)
                     Spacer()
                     Button("Reset Cooldown") {
                         store.freeRouter.resetAllCooldowns()
@@ -516,11 +528,16 @@ struct ThemeStudioView: View {
                     Button {
                         // Ronde 24: ekspor bundle bays.theme.v1 (tema+avatar,
                         // tanpa nama file lokal/nama persona).
-                        if let data = try? ThemeSecurityPolicy.exportData(
-                            theme: store.settings.theme, avatar: store.settings.avatarConfig) {
-                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-theme.json")
-                            try? data.write(to: url)
+                        // ronde31-export-checked-theme
+                        do {
+                            let data = try ThemeSecurityPolicy.exportData(
+                                theme: store.settings.theme, avatar: store.settings.avatarConfig)
+                            let url = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("bays-ai-theme-\(UUID().uuidString).json")
+                            try data.write(to: url, options: .atomic)
                             exportThemeFile = ExportFile(url: url)
+                        } catch {
+                            statusNote = "Gagal ekspor tema: \(error.localizedDescription)"
                         }
                     } label: { Label("Ekspor JSON", systemImage: "square.and.arrow.up") }
 
@@ -977,10 +994,15 @@ struct JSToolsSettingsView: View {
                 } label: { Label("Buat Tool JavaScript Baru", systemImage: "plus.circle.fill") }
 
                 Button {
-                    if let data = try? JSONEncoder().encode(store.settings.customJSTools) {
-                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-jstools.json")
-                        try? data.write(to: url)
+                    // ronde31-export-checked-jstools
+                    do {
+                        let data = try JSONEncoder().encode(store.settings.customJSTools)
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("bays-jstools-\(UUID().uuidString).json")
+                        try data.write(to: url, options: .atomic)
                         exportFile = ExportFile(url: url)
+                    } catch {
+                        statusMsg = "Gagal ekspor tool JS: \(error.localizedDescription)"
                     }
                 } label: { Label("Ekspor Semua Tool JS (JSON)", systemImage: "square.and.arrow.up") }
 
@@ -1192,13 +1214,16 @@ struct JSToolEditorView: View {
 struct MCPServerSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var showToken = false
+    @State private var showPairingQR = false
+    @State private var revealedToken = ""
     @State private var copiedBanner: String?
 
     private var mcp: MCPServerService { store.mcpServer }
 
     var body: some View {
         @Bindable var store = store
-        let token = mcp.ensureToken()
+        // ronde31-qr-reveal: ensureToken TIDAK dipanggil saat render;
+        // token/QR hanya dibuat sesudah tap tampilkan eksplisit.
 
         Form {
             Section {
@@ -1254,47 +1279,79 @@ struct MCPServerSettingsView: View {
                 LabeledContent("Endpoint MCP", value: mcp.primaryEndpointURL(port: store.settings.mcpServer.port))
                     .font(.caption.monospaced())
 
-                if let qr = mcp.pairingQRImage(config: store.settings.mcpServer) {
-                    HStack {
-                        Spacer()
-                        Image(uiImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 170, height: 170)
-                            .padding(8)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-                        Spacer()
+                if showPairingQR {
+                    if let qr = mcp.pairingQRImage(config: store.settings.mcpServer) {
+                        HStack {
+                            Spacer()
+                            Image(uiImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 170, height: 170)
+                                .padding(8)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                            Spacer()
+                        }
                     }
+                    Button("Sembunyikan QR Pairing") { showPairingQR = false }
+                        .font(.caption.weight(.semibold))
+                    Text("QR berisi token pairing; otomatis sembunyi dalam 60 detik.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        _ = mcp.ensureToken()
+                        showPairingQR = true
+                    } label: { Label("Tampilkan QR Pairing", systemImage: "qrcode") }
                 }
 
                 HStack {
                     if showToken {
-                        Text(token).font(.caption2.monospaced()).textSelection(.enabled)
+                        Text(revealedToken).font(.caption2.monospaced()).textSelection(.enabled)
                     } else {
-                        Text(String(repeating: "•", count: 24) + token.suffix(6))
+                        Text(String(repeating: "•", count: 24))
                             .font(.caption.monospaced())
                     }
                     Spacer()
-                    Button { showToken.toggle() } label: {
+                    Button {
+                        if showToken {
+                            showToken = false
+                            revealedToken = ""
+                        } else {
+                            revealedToken = mcp.ensureToken()
+                            showToken = true
+                        }
+                    } label: {
                         Image(systemName: showToken ? "eye.slash" : "eye")
                     }
                     Button("Rotasi") {
                         mcp.rotateToken()
+                        showToken = false
+                        revealedToken = ""
+                        showPairingQR = false
                         copiedBanner = "Token 256-bit baru dibuat di Keychain."
                     }
                     .font(.caption.weight(.semibold))
                 }
 
                 Button {
-                    UIPasteboard.general.string = mcp.openCodeConfigJSON(config: store.settings.mcpServer)
-                    copiedBanner = "✅ Konfigurasi JSON OpenCode tersalin ke clipboard."
+                    // ronde31-clipboard-expiry: config berisi token;
+                    // kadaluarsa 120 dtk + tidak ikut Universal Clipboard.
+                    UIPasteboard.general.setItems(
+                        [[UTType.plainText.identifier:
+                            mcp.openCodeConfigJSON(config: store.settings.mcpServer)]],
+                        options: [.expirationDate: Date().addingTimeInterval(120),
+                                  .localOnly: true])
+                    copiedBanner = "✅ Konfigurasi JSON OpenCode tersalin (kadaluarsa 120 dtk, lokal saja)."
                     store.haptic()
                 } label: { Label("Salin Konfigurasi JSON untuk OpenCode", systemImage: "doc.on.doc") }
 
                 Button {
-                    UIPasteboard.general.string = mcp.claudeDesktopConfigJSON(config: store.settings.mcpServer)
-                    copiedBanner = "✅ Konfigurasi JSON Claude Desktop tersalin."
+                    UIPasteboard.general.setItems(
+                        [[UTType.plainText.identifier:
+                            mcp.claudeDesktopConfigJSON(config: store.settings.mcpServer)]],
+                        options: [.expirationDate: Date().addingTimeInterval(120),
+                                  .localOnly: true])
+                    copiedBanner = "✅ Konfigurasi JSON Claude Desktop tersalin (kadaluarsa 120 dtk, lokal saja)."
                     store.haptic()
                 } label: { Label("Salin Konfigurasi JSON untuk Claude Desktop", systemImage: "doc.on.doc") }
 
@@ -1374,7 +1431,9 @@ struct MCPServerSettingsView: View {
                             Text("\(log.source) · \(log.durationMs) ms · \(log.timestamp.formatted(date: .omitted, time: .standard))")
                                 .font(.caption2).foregroundStyle(.secondary)
                             if !log.argsPreview.isEmpty {
-                                Text(log.argsPreview).font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                                // ronde31-activity-redacted
+                                Text(PrivacyGate.redactForDiagnosticExport(log.argsPreview))
+                                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -1383,6 +1442,16 @@ struct MCPServerSettingsView: View {
         }
         .navigationTitle("MCP Server iPhone")
         .baysScrollBottomInset()
+        .task(id: showPairingQR) {
+            guard showPairingQR else { return }
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            if !Task.isCancelled { showPairingQR = false }
+        }
+        .onDisappear {
+            showPairingQR = false
+            showToken = false
+            revealedToken = ""
+        }
     }
 }
 

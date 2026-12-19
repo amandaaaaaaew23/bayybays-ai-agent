@@ -685,6 +685,11 @@ struct PCFileBrowserView: View {
     @State private var newFolderName = ""
     @State private var showUploadImporter = false
     @State private var shareFile: ExportFile?
+    @State private var pendingDeleteItem: PCFileItem?
+    @State private var fileActionBusy = false
+    @State private var loadGeneration = 0
+    @State private var editSaving = false
+    @State private var editSaveError: String?
 
     var body: some View {
         List {
@@ -738,7 +743,7 @@ struct PCFileBrowserView: View {
                             Task { await openTextFile(item.path) }
                         }
                     }
-                    .swipeActions {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !item.isDir {
                             Button {
                                 Task { await downloadFile(item.path) }
@@ -746,15 +751,14 @@ struct PCFileBrowserView: View {
                                 Label("Unduh", systemImage: "arrow.down.circle")
                             }
                             .tint(.blue)
+                            .disabled(fileActionBusy)
                         }
                         Button(role: .destructive) {
-                            Task {
-                                statusNote = try? await store.pcService.deleteFile(pc: pc, path: item.path)
-                                await loadDir(currentPath)
-                            }
+                            pendingDeleteItem = item
                         } label: {
                             Label("Hapus", systemImage: "trash")
                         }
+                        .disabled(fileActionBusy)
                     }
                 }
             }
@@ -767,6 +771,30 @@ struct PCFileBrowserView: View {
             }
         }
         .task { await loadDir(currentPath) }
+        .confirmationDialog(
+            "Hapus \(pendingDeleteItem?.name ?? "item ini") dari PC?",
+            isPresented: Binding(get: { pendingDeleteItem != nil },
+                                 set: { if !$0 { pendingDeleteItem = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Permanen", role: .destructive) {
+                guard let item = pendingDeleteItem, !fileActionBusy else { return }
+                pendingDeleteItem = nil
+                fileActionBusy = true
+                Task {
+                    do {
+                        statusNote = try await store.pcService.deleteFile(pc: pc, path: item.path)
+                    } catch {
+                        statusNote = "Gagal menghapus \(item.name): \(error.localizedDescription)"
+                    }
+                    fileActionBusy = false
+                    await loadDir(currentPath)
+                }
+            }
+            Button("Batal", role: .cancel) { pendingDeleteItem = nil }
+        } message: {
+            Text(pendingDeleteItem?.path ?? "")
+        }
+        .accessibilityIdentifier("ronde31-confirm-delete-file")
         .alert("Buat Folder Baru", isPresented: $showNewFolderAlert) {
             TextField("Nama folder", text: $newFolderName)
             Button("Batal", role: .cancel) {}
@@ -805,26 +833,44 @@ struct PCFileBrowserView: View {
             set: { if !$0 { editingFilePath = nil } }
         )) {
             NavigationStack {
-                TextEditor(text: $editingContent)
-                    .font(.caption.monospaced())
-                    .padding(10)
+                VStack(spacing: 0) {
+                    TextEditor(text: $editingContent)
+                        .font(.caption.monospaced())
+                        .padding(10)
+                    if let editSaveError {
+                        Text(editSaveError).font(.caption).foregroundStyle(.red)
+                            .padding(.horizontal, 12).padding(.bottom, 8)
+                    }
+                }
                     .navigationTitle((editingFilePath as NSString?)?.lastPathComponent ?? "Edit File")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Batal") { editingFilePath = nil }
+                                .disabled(editSaving)
                         }
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("Simpan ke PC") {
-                                guard let path = editingFilePath else { return }
+                            // ronde31-edit-checked: sheet hanya tutup
+                            // sesudah simpan sukses; gagal = error tampil.
+                            Button(editSaving ? "Menyimpan…" : "Simpan ke PC") {
+                                guard let path = editingFilePath, !editSaving else { return }
                                 let bodyToSave = editingContent
-                                editingFilePath = nil
+                                editSaving = true
+                                editSaveError = nil
                                 Task {
-                                    statusNote = try? await store.pcService.writeFile(pc: pc, path: path, content: bodyToSave)
-                                    await loadDir(currentPath)
+                                    do {
+                                        statusNote = try await store.pcService.writeFile(pc: pc, path: path, content: bodyToSave)
+                                        editSaving = false
+                                        editingFilePath = nil
+                                        await loadDir(currentPath)
+                                    } catch {
+                                        editSaving = false
+                                        editSaveError = "Gagal menyimpan: \(error.localizedDescription)"
+                                    }
                                 }
                             }
                             .fontWeight(.semibold)
+                            .disabled(editSaving)
                         }
                     }
             }
@@ -833,11 +879,17 @@ struct PCFileBrowserView: View {
     }
 
     private func loadDir(_ path: String) async {
+        // ronde31-loaddir-generation: respons basi tidak menimpa
+        // direktori yang lebih baru diminta user.
+        loadGeneration += 1
+        let generation = loadGeneration
         do {
             let (resolved, list) = try await store.pcService.listFiles(pc: pc, path: path)
+            guard generation == loadGeneration else { return }
             currentPath = resolved
             items = list
         } catch {
+            guard generation == loadGeneration else { return }
             statusNote = "Gagal memuat direktori: \(error.localizedDescription)"
         }
     }
@@ -855,7 +907,14 @@ struct PCFileBrowserView: View {
         do {
             let (name, data) = try await store.pcService.downloadSmallFile(pc: pc, path: path)
             try DiskGuard.requireFree(neededBytes: Int64(data.count))
-            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            // ronde31-download-safename: nama dari daemon tidak boleh
+            // mengandung path traversal.
+            var safeName = (name as NSString).lastPathComponent
+            if safeName.isEmpty || safeName == "." || safeName == ".." {
+                safeName = "unduhan.bin"
+            }
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString)-\(safeName)")
             try data.write(to: tempURL, options: .atomic)
             shareFile = ExportFile(url: tempURL)
         } catch {
@@ -882,10 +941,17 @@ struct PCScreenshotSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding()
                 Button {
-                    if let data = image.jpegData(compressionQuality: 0.85),
-                       let url = try? WorkspaceFS.resolveSafeURL("pc_capture.jpg") {
-                        try? data.write(to: url)
+                    // ronde31-screenshot-checked
+                    do {
+                        guard let data = image.jpegData(compressionQuality: 0.85) else {
+                            status = "Gagal membuat JPEG screenshot."
+                            return
+                        }
+                        let url = try WorkspaceFS.resolveSafeURL("pc_capture.jpg")
+                        try data.write(to: url, options: .atomic)
                         status = "Tersimpan di AgentWorkspace/pc_capture.jpg"
+                    } catch {
+                        status = "Gagal menyimpan: \(error.localizedDescription)"
                     }
                 } label: {
                     Label("Simpan ke Workspace", systemImage: "square.and.arrow.down")
@@ -945,6 +1011,8 @@ struct VMOrchestratorView: View {
     @State private var sandboxResult: String?
     @State private var isRunningSandbox = false
     @State private var statusBanner: String?
+    @State private var pendingDeleteVM: VMInstanceInfo?
+    @State private var vmBusyKeys: Set<String> = []
 
     private var activePC: PCProfile? { store.settings.activePC }
     private var instances: [VMInstanceInfo] {
@@ -983,6 +1051,9 @@ struct VMOrchestratorView: View {
                                 Text("IP: \(vm.ipv4) · CPU: \(vm.cpuLimit) · RAM: \(vm.ramLimit)")
                                     .font(.caption).foregroundStyle(.secondary)
 
+                                // ronde31-vm-inflight: aksi VM nonaktif
+                                // selama aksi VM yang sama berjalan.
+                                let vmBusy = vmBusyKeys.contains("\(vm.engine):\(vm.name)")
                                 HStack(spacing: 10) {
                                     Button("Start") { vmAct(vm, "start") }
                                     Button("Stop") { vmAct(vm, "stop") }
@@ -995,11 +1066,12 @@ struct VMOrchestratorView: View {
                                     }
                                     Spacer()
                                     Button(role: .destructive) {
-                                        vmAct(vm, "delete")
+                                        pendingDeleteVM = vm
                                     } label: {
                                         Image(systemName: "trash")
                                     }
                                 }
+                                .disabled(vmBusy)
                                 .font(.caption.weight(.semibold))
                                 .buttonStyle(.borderless)
                             }
@@ -1069,6 +1141,22 @@ struct VMOrchestratorView: View {
                     _ = try? await store.pcService.refreshVMs(for: pc)
                 }
             }
+            .confirmationDialog(
+                "Hapus VM \(pendingDeleteVM?.name ?? "")?",
+                isPresented: Binding(get: { pendingDeleteVM != nil },
+                                     set: { if !$0 { pendingDeleteVM = nil } }),
+                titleVisibility: .visible) {
+                Button("Hapus Permanen", role: .destructive) {
+                    if let vm = pendingDeleteVM {
+                        pendingDeleteVM = nil
+                        vmAct(vm, "delete")
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingDeleteVM = nil }
+            } message: {
+                Text("Instance \(pendingDeleteVM?.engine ?? "") \(pendingDeleteVM?.name ?? "") akan dihapus permanen dari PC.")
+            }
+            .accessibilityIdentifier("ronde31-confirm-delete-vm")
             .sheet(isPresented: $showAddPC) {
                 NavigationStack { PCProfileEditorSheet(existing: nil) }
             }
@@ -1098,12 +1186,16 @@ struct VMOrchestratorView: View {
 
     private func vmAct(_ vm: VMInstanceInfo, _ action: String) {
         guard let pc = activePC else { return }
+        let key = "\(vm.engine):\(vm.name)"
+        guard !vmBusyKeys.contains(key) else { return }
+        vmBusyKeys.insert(key)
         Task {
             do {
                 statusBanner = try await store.pcService.vmAction(pc: pc, engine: vm.engine, name: vm.name, action: action)
             } catch {
                 statusBanner = "Gagal \(action): \(error.localizedDescription)"
             }
+            vmBusyKeys.remove(key)
         }
     }
 
@@ -1224,6 +1316,8 @@ struct VMSnapshotSheet: View {
     @State private var snapshots: [VMSnapshotInfo] = []
     @State private var newSnapName = "snap1"
     @State private var status: String?
+    @State private var pendingRestore: VMSnapshotInfo?
+    @State private var snapshotBusy = false
 
     var body: some View {
         List {
@@ -1232,15 +1326,21 @@ struct VMSnapshotSheet: View {
                     TextField("Nama snapshot", text: $newSnapName)
                         .autocapitalization(.none).autocorrectionDisabled()
                     Button("Simpan") {
+                        guard !snapshotBusy else { return }
+                        snapshotBusy = true
                         Task {
-                            if let (list, msg) = try? await store.pcService.vmSnapshots(
-                                pc: pc, engine: vm.engine, name: vm.name, op: "create", snapshotName: newSnapName
-                            ) {
+                            do {
+                                let (list, msg) = try await store.pcService.vmSnapshots(
+                                    pc: pc, engine: vm.engine, name: vm.name, op: "create", snapshotName: newSnapName)
                                 snapshots = list
                                 status = msg
+                            } catch {
+                                status = "Gagal membuat snapshot: \(error.localizedDescription)"
                             }
+                            snapshotBusy = false
                         }
                     }
+                    .disabled(snapshotBusy)
                 }
                 if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
@@ -1255,22 +1355,41 @@ struct VMSnapshotSheet: View {
                             Text(s.createdAt).font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Restore") {
-                            Task {
-                                if let (_, msg) = try? await store.pcService.vmSnapshots(
-                                    pc: pc, engine: vm.engine, name: vm.name, op: "restore", snapshotName: s.name
-                                ) {
-                                    status = msg
-                                }
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
+                        Button("Restore") { pendingRestore = s }
+                            .font(.caption.weight(.semibold))
+                            .disabled(snapshotBusy)
                     }
                 }
             }
         }
         .navigationTitle("Snapshot \(vm.name)")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Restore snapshot \(pendingRestore?.name ?? "")?",
+            isPresented: Binding(get: { pendingRestore != nil },
+                                 set: { if !$0 { pendingRestore = nil } }),
+            titleVisibility: .visible) {
+            Button("Restore (Timpa State VM)", role: .destructive) {
+                guard let snap = pendingRestore, !snapshotBusy else { return }
+                pendingRestore = nil
+                snapshotBusy = true
+                Task {
+                    do {
+                        let (_, msg) = try await store.pcService.vmSnapshots(
+                            pc: pc, engine: vm.engine, name: vm.name,
+                            op: "restore", snapshotName: snap.name)
+                        status = msg
+                    } catch {
+                        status = "Gagal restore: \(error.localizedDescription)"
+                    }
+                    snapshotBusy = false
+                }
+            }
+            Button("Batal", role: .cancel) { pendingRestore = nil }
+        } message: {
+            Text("State VM \(vm.name) saat ini akan ditimpa snapshot \(pendingRestore?.name ?? "").")
+        }
+        .accessibilityIdentifier("ronde31-confirm-restore-snapshot")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { Button("Tutup") { dismiss() } }
         }

@@ -58,6 +58,7 @@ struct ApexHistoryEntry: Codable {
 }
 
 enum ApexBenchmarkSuite {
+    static let ronde31Marker = "ronde31-apex-exact-12-set"
     // MARK: Skor & penalti
 
     static let duplicatePenalty = 5.0
@@ -65,36 +66,46 @@ enum ApexBenchmarkSuite {
     static let slowPenalty = 2.0
 
     static func penalty(for result: ApexResult) -> Double {
-        var penalty = Double(result.duplicates) * duplicatePenalty
+        var penalty = Double(max(0, result.duplicates)) * duplicatePenalty
         penalty += Double(max(0, result.iterations - freeIterations))
         if let budget = ApexCase.byID(result.caseID)?.budgetMs, result.ms > budget {
             penalty += slowPenalty
         }
+        if ApexCase.byID(result.caseID) == nil { penalty += duplicatePenalty } // ronde31 ID palsu
         return penalty
     }
 
+    /// ronde31-apex-exact-12-set: denominator = bobot total SELURUH
+    /// 12 kasus (bukan subset yang disetor); ID tak dikenal tak dapat
+    /// bobot dan kena penalti; kasus hilang = 0 untuk kasus itu.
+    static var totalWeight: Double { ApexCase.all.map(\.weight).reduce(0, +) }
     static func score(_ results: [ApexResult]) -> Double {
         let deduped = dedupe(results)
-        guard !deduped.isEmpty else { return 0 }
         var earned = 0.0
-        var possible = 0.0
         var penalties = 0.0
         for result in deduped {
-            let weight = ApexCase.byID(result.caseID)?.weight ?? 1
-            possible += weight
-            if result.passed { earned += weight }
+            if let weight = ApexCase.byID(result.caseID)?.weight, result.passed { earned += weight }
             penalties += penalty(for: result)
         }
-        guard possible > 0 else { return 0 }
-        return min(100, max(0, earned / possible * 100 - penalties))
+        guard totalWeight > 0 else { return 0 }
+        return min(100, max(0, earned / totalWeight * 100 - penalties))
     }
 
+    /// ronde31: rerun tidak menghapus gagal — gabungan ambil terburuk:
+    /// passed hanya bila SEMUA entri lulus, duplikat/iterasi/ms terakumulasi.
     static func dedupe(_ results: [ApexResult]) -> [ApexResult] {
         var byID: [String: ApexResult] = [:]
         var order: [String] = []
         for result in results {
-            if byID[result.caseID] == nil { order.append(result.caseID) }
-            byID[result.caseID] = result
+            if var prev = byID[result.caseID] {
+                prev.passed = prev.passed && result.passed
+                prev.ms = max(prev.ms, result.ms)
+                prev.duplicates = max(0, prev.duplicates) + max(0, result.duplicates) + 1
+                prev.iterations = max(prev.iterations, result.iterations)
+                byID[result.caseID] = prev
+            } else {
+                order.append(result.caseID); byID[result.caseID] = result
+            }
         }
         return order.compactMap { byID[$0] }
     }
@@ -110,9 +121,12 @@ enum ApexBenchmarkSuite {
     }
 
     static func badgeEarned(_ results: [ApexResult], source: String = "agent") -> Bool {
+        // ronde31: badge wajib tepat set A01-A12, tanpa ID palsu/duplikat
+        // entri, dan semua lulus.
+        guard results.count == ApexCase.all.count,
+              Set(results.map(\.caseID)) == Set(ApexCase.all.map(\.id)) else { return false }
         let deduped = dedupe(results)
-        guard deduped.count == ApexCase.all.count else { return false }
-        guard deduped.allSatisfy({ $0.duplicates == 0 }) else { return false }
+        guard deduped.allSatisfy({ $0.passed && $0.duplicates == 0 }) else { return false }
         let current = score(deduped)
         guard current >= 85 else { return false }
         if let previous = loadHistory().last(where: { $0.source == source }) {
@@ -124,6 +138,7 @@ enum ApexBenchmarkSuite {
     // MARK: Pencatatan
 
     static func record(_ result: ApexResult, source: String = "agent") {
+        guard ApexCase.byID(result.caseID) != nil else { return } // ronde31 tolak ID palsu
         Task {
             await SQLiteStoreEngine.shared.recordBenchmark( caseID: result.caseID, passed: result.passed, ms: result.ms,
                 detail: "source=\(source) dup \(result.duplicates) iter \(result.iterations) "
@@ -136,8 +151,9 @@ enum ApexBenchmarkSuite {
     static func recordRun(_ results: [ApexResult], source: String) {
         let deduped = dedupe(results)
         var history = loadHistory()
-        history.append(ApexHistoryEntry( at: Date(), score: score(deduped), passedCount: deduped.filter(\.passed).count,
-            totalCount: deduped.count, source: source))
+        history.append(ApexHistoryEntry( at: Date(), score: score(results),
+            passedCount: deduped.filter { $0.passed && ApexCase.byID($0.caseID) != nil }.count,
+            totalCount: ApexCase.all.count, source: source))
         if history.count > 200 { history.removeFirst(history.count - 200) }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -161,7 +177,10 @@ enum ApexBenchmarkSuite {
 
     static var summary: String {
         let stored = BenchmarkStore.load().filter { ApexCase.byID($0.caseID) != nil }
-        let passed = Set(stored.filter(\.passed).map(\.caseID)).count
+        // ronde31: hasil terakhir per kasus menentukan, gagal baru tak tertutup lulus lama.
+        var latest: [String: Bool] = [:]
+        for entry in stored.sorted(by: { $0.at < $1.at }) { latest[entry.caseID] = entry.passed }
+        let passed = latest.values.filter { $0 }.count
         let source = stored.max(by: { $0.at < $1.at })?.source ?? "-"
         return "Apex12 \(passed)/12 lulus (\(source))"
     }
@@ -183,11 +202,14 @@ enum ApexBenchmarkSuite {
             }
             lines.append(line)
         }
-        let finalScore = score(deduped)
+        for result in deduped where ApexCase.byID(result.caseID) == nil {
+            lines.append("DITOLAK \(result.caseID) ID tak dikenal (ronde31-apex-exact-12-set)")
+        }
+        let finalScore = score(results)
         lines.append("SKOR Apex12 (\(source)): "
             + "\(String(format: "%.1f", finalScore)) "
             + "grade \(grade(forScore: finalScore)) "
-            + "badge \(badgeEarned(deduped, source: source) ? "LULUS" : "gugur")")
+            + "badge \(badgeEarned(results, source: source) ? "LULUS" : "gugur")")
         return lines.joined(separator: "\n")
     }
 

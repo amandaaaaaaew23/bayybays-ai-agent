@@ -105,13 +105,13 @@ struct MemoryItem: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        category = try c.decodeIfPresent(MemoryCategory.self, forKey: .category) ?? .fact
+        category = c.ronde31Enum(MemoryCategory.self, forKey: .category, default: .fact)
         content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
-        sensitivity = try c.decodeIfPresent(PrivacyLevel.self, forKey: .sensitivity) ?? .personal
+        sensitivity = c.ronde31Enum(PrivacyLevel.self, forKey: .sensitivity, default: .secret) // ronde31-memory-sensitivity-secret
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         sourceRef = try c.decodeIfPresent(String.self, forKey: .sourceRef) ?? "manual"
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+        updatedAt = c.ronde31Date(forKey: .updatedAt, default: createdAt)
     }
 }
 
@@ -208,7 +208,7 @@ struct AvatarConfig: Codable, Equatable {
         let d = AvatarConfig()
         primaryColorHex = try c.decodeIfPresent(String.self, forKey: .primaryColorHex) ?? d.primaryColorHex
         secondaryColorHex = try c.decodeIfPresent(String.self, forKey: .secondaryColorHex) ?? d.secondaryColorHex
-        size = try c.decodeIfPresent(Double.self, forKey: .size) ?? d.size
+        size = c.ronde31Double(forKey: .size, default: d.size, range: 48...512) // ronde31-avatar-size-clamp
         showInChatHeader = try c.decodeIfPresent(Bool.self, forKey: .showInChatHeader) ?? d.showInChatHeader
         faceStyle = try c.decodeIfPresent(String.self, forKey: .faceStyle) ?? d.faceStyle
     }
@@ -235,10 +235,10 @@ struct VoiceCallConfig: Codable, Equatable {
         ttsMode = try c.decodeIfPresent(String.self, forKey: .ttsMode) ?? d.ttsMode
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? d.language
         voiceIdentifier = try c.decodeIfPresent(String.self, forKey: .voiceIdentifier) ?? d.voiceIdentifier
-        rate = try c.decodeIfPresent(Double.self, forKey: .rate) ?? d.rate
-        pitch = try c.decodeIfPresent(Double.self, forKey: .pitch) ?? d.pitch
+        rate = c.ronde31Double(forKey: .rate, default: d.rate, range: 0.1...1.0) // ronde31-voice-rate-clamp
+        pitch = c.ronde31Double(forKey: .pitch, default: d.pitch, range: 0.5...2.0)
         bargeInEnabled = try c.decodeIfPresent(Bool.self, forKey: .bargeInEnabled) ?? d.bargeInEnabled
-        autoSendSilenceSeconds = try c.decodeIfPresent(Double.self, forKey: .autoSendSilenceSeconds) ?? d.autoSendSilenceSeconds
+        autoSendSilenceSeconds = c.ronde31Double(forKey: .autoSendSilenceSeconds, default: d.autoSendSilenceSeconds, range: 0.3...10)
         saveTranscriptToChat = try c.decodeIfPresent(Bool.self, forKey: .saveTranscriptToChat) ?? d.saveTranscriptToChat
         cloudTTSVoice = try c.decodeIfPresent(String.self, forKey: .cloudTTSVoice) ?? d.cloudTTSVoice
     }
@@ -271,9 +271,9 @@ struct OutboxItem: Identifiable, Codable, Equatable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         chatID = try c.decodeIfPresent(UUID.self, forKey: .chatID)
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
-        attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
-        privacyLevel = try c.decodeIfPresent(String.self, forKey: .privacyLevel) ?? "public"
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        attachments = c.ronde31LossyArray(Attachment.self, forKey: .attachments, default: [])
+        privacyLevel = PrivacyLevel(rawValue: (try? c.decodeIfPresent(String.self, forKey: .privacyLevel)) ?? "")?.rawValue ?? PrivacyLevel.secret.rawValue // ronde31-outbox-privacy-secret
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
         statusNote = try c.decodeIfPresent(String.self, forKey: .statusNote) ?? "Menunggu koneksi online"
     }
 }
@@ -327,10 +327,14 @@ struct TeamAgentConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = TeamAgentConfig()
-        let decodedRoles = try c.decodeIfPresent([TeamAgentRole].self, forKey: .activeRoles) ?? d.activeRoles
-        activeRoles = decodedRoles.isEmpty ? d.activeRoles : Array(decodedRoles.prefix(3))
-        maxStepsPerAgent = min(max(try c.decodeIfPresent(Int.self, forKey: .maxStepsPerAgent) ?? d.maxStepsPerAgent, 1), 6)
-        maxTokensPerAgent = min(max(try c.decodeIfPresent(Int.self, forKey: .maxTokensPerAgent) ?? d.maxTokensPerAgent, 256), 16384)
+        // ronde31-teamrole-unknown-reviewer: peran tak dikenal -> reviewer, bukan gagal total.
+        let rawRoles = (try? c.decodeIfPresent([String].self, forKey: .activeRoles)) ?? nil
+        let decodedRoles = rawRoles?.map { TeamAgentRole(rawValue: $0) ?? .reviewer } ?? d.activeRoles
+        var uniqRoles: [TeamAgentRole] = []
+        for r in decodedRoles where !uniqRoles.contains(r) { uniqRoles.append(r) }
+        activeRoles = uniqRoles.isEmpty ? [.reviewer] : Array(uniqRoles.prefix(3))
+        maxStepsPerAgent = c.ronde31Int(forKey: .maxStepsPerAgent, default: d.maxStepsPerAgent, range: 1...6)
+        maxTokensPerAgent = c.ronde31Int(forKey: .maxTokensPerAgent, default: d.maxTokensPerAgent, range: 256...16384)
         roleProfileOverrides = try c.decodeIfPresent([String: String].self, forKey: .roleProfileOverrides) ?? [:]
     }
 }
@@ -655,12 +659,12 @@ struct EvalLogEntry: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        timestamp = c.ronde31Date(forKey: .timestamp, default: Date())
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "tool"
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         succeeded = try c.decodeIfPresent(Bool.self, forKey: .succeeded) ?? true
-        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
-        rating = try c.decodeIfPresent(Int.self, forKey: .rating)
+        durationMs = c.ronde31Int(forKey: .durationMs, default: 0, range: 0...86400000)
+        rating = c.ronde31OptionalInt(forKey: .rating, range: -1...1)
         detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
         messageID = try c.decodeIfPresent(UUID.self, forKey: .messageID)
     }
@@ -694,7 +698,7 @@ struct ImprovementProposal: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
         targetKind = try c.decodeIfPresent(String.self, forKey: .targetKind) ?? "persona"
         targetID = try c.decodeIfPresent(UUID.self, forKey: .targetID)
         targetName = try c.decodeIfPresent(String.self, forKey: .targetName) ?? "Persona Aktif"
@@ -796,14 +800,14 @@ struct FullAppBackupBundle: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? "bays.Ai"
         appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? "3.0"
-        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 3
-        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        schemaVersion = c.ronde31Int(forKey: .schemaVersion, default: 3, range: 0...1000000) // ronde31-bundle-schema-preserved-for-reject
+        exportedAt = c.ronde31Date(forKey: .exportedAt, default: Date())
         settings = try c.decode(AppSettings.self, forKey: .settings)
-        chats = try c.decodeIfPresent([Chat].self, forKey: .chats) ?? []
-        memories = try c.decodeIfPresent([MemoryItem].self, forKey: .memories) ?? []
-        evalLogs = try c.decodeIfPresent([EvalLogEntry].self, forKey: .evalLogs) ?? []
-        proposals = try c.decodeIfPresent([ImprovementProposal].self, forKey: .proposals) ?? []
-        outbox = try c.decodeIfPresent([OutboxItem].self, forKey: .outbox) ?? []
+        chats = c.ronde31LossyArray(Chat.self, forKey: .chats, default: [])
+        memories = c.ronde31LossyArray(MemoryItem.self, forKey: .memories, default: [])
+        evalLogs = c.ronde31LossyArray(EvalLogEntry.self, forKey: .evalLogs, default: [])
+        proposals = c.ronde31LossyArray(ImprovementProposal.self, forKey: .proposals, default: [])
+        outbox = c.ronde31LossyArray(OutboxItem.self, forKey: .outbox, default: [])
         keychainVault = try c.decodeIfPresent([String: String].self, forKey: .keychainVault)
     }
 }

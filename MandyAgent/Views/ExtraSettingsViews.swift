@@ -9,6 +9,30 @@ import Contacts
 import EventKit
 import Photos
 
+/// ronde31-webhook-migrate: webhook lama menyimpan URL penuh
+/// (termasuk secret segmen terakhir) di baseURL plaintext. Pindahkan
+/// secret ke Keychain konektor, baseURL tinggal prefix + {token}.
+/// Hanya bila Keychain save sukses; gagal = tidak diubah.
+func ronde31MigrateWebhookSecrets(_ connectors: inout [ConnectorProfile]) {
+    for i in connectors.indices {
+        let c = connectors[i]
+        guard c.kind == .webhook, c.auth == .none,
+              let comps = URLComponents(string: c.baseURL),
+              comps.scheme?.lowercased() == "https", let host = comps.host,
+              comps.path.contains("/webhooks/") || comps.path.contains("/services/")
+        else { continue }
+        let segments = comps.path.split(separator: "/").map(String.init)
+        guard segments.count >= 2, let secret = segments.last,
+              secret.count >= 8, secret != "{token}" else { continue }
+        guard KeychainStore.save(secret.removingPercentEncoding ?? secret,
+                                 account: c.keychainAccount) else { continue }
+        var prefix = "https://\(host)"
+        if let port = comps.port { prefix += ":\(port)" }
+        prefix += "/" + segments.dropLast().joined(separator: "/") + "/{token}"
+        connectors[i].baseURL = prefix
+    }
+}
+
 // MARK: - Konektor
 
 struct ConnectorSettingsView: View {
@@ -23,7 +47,9 @@ struct ConnectorSettingsView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(connector.name).fontWeight(.semibold)
-                                Text("\(connector.kind.label) · \(connector.baseURL)")
+                                // ronde31-connector-host-only: path webhook
+                                // berisi secret, daftar hanya tampil host.
+                                Text("\(connector.kind.label) · \(URLComponents(string: connector.baseURL)?.host ?? "—")")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 if !connector.notes.isEmpty {
                                     Text(connector.notes).font(.caption2)
@@ -86,6 +112,7 @@ struct ConnectorSettingsView: View {
             }
         }
         .navigationTitle("Konektor")
+        .onAppear { ronde31MigrateWebhookSecrets(&store.settings.connectors) }
     }
 }
 

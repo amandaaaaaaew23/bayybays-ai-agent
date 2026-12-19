@@ -27,6 +27,8 @@ enum SubmitJournalState: String, Sendable { case reserved, completed, rejected, 
 actor SQLiteStoreEngine {
     static let shared = SQLiteStoreEngine(); private var db: OpaquePointer?; private var statementCache: [String: OpaquePointer] = [:]
     private var hasMemoryCreatedColumn = false; private var lastRetentionAt: Double = 0; private(set) var lastError: String = ""
+    /// ronde31-reserve-outcome-distinguished: "reserved"|"ronde31-reserve-conflict-existing"|"ronde31-reserve-db-error:..."
+    private(set) var lastReserveSubmitOutcome: String = ""
     /// SQLITE_TRANSIENT: SQLite menyalin teks saat bind.
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private enum BindValue {
@@ -51,10 +53,15 @@ actor SQLiteStoreEngine {
         // File DB terenkripsi at-rest oleh iOS, bisa dibuka setelah unlock pertama
         // (agar resume marathon tetap jalan saat app bangun di background).
         try? FileManager.default.setAttributes( [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
-        exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=512;")
-        createSchema(); migrate(); exec("PRAGMA user_version=3;")
+        let pragmaOK = exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=512;")
+        // ronde31-sqlite-user-version-only-after-migration-ok
+        if pragmaOK, createSchema(), migrate() {
+            if !exec("PRAGMA user_version=3;") { NSLog("SQLite ronde31-user-version-write-failed: %@", lastError) }
+        } else {
+            NSLog("SQLite ronde31-schema-migration-failed user_version tidak dinaikkan: %@", lastError)
+        }
     }
-    private func createSchema() {
+    @discardableResult private func createSchema() -> Bool {
         exec("""
         CREATE TABLE IF NOT EXISTS runs( id TEXT PRIMARY KEY, goal TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL DEFAULT '', started REAL
         NOT NULL DEFAULT 0, finished REAL NOT NULL DEFAULT 0, evidence TEXT NOT NULL DEFAULT '', updated REAL NOT NULL DEFAULT 0);
@@ -81,25 +88,27 @@ actor SQLiteStoreEngine {
     }
     /// Migrasi DB lama (skema v1 tanpa kolom tambahan). Nama tabel/kolom di
     /// sini konstanta internal, bukan input pengguna.
-    private func migrate() {
-        addColumnIfMissing(table: "runs", column: "updated", definition: "REAL NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "nodes", column: "parent_id", definition: "TEXT NOT NULL DEFAULT ''")
-        addColumnIfMissing(table: "nodes", column: "depth", definition: "INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "nodes", column: "attempts", definition: "INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "nodes", column: "heartbeat", definition: "REAL NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "nodes", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "artifacts", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(table: "playbooks", column: "successes", definition: "INTEGER NOT NULL DEFAULT 0")
+    @discardableResult private func migrate() -> Bool {
+        var ok = true
+        ok = addColumnIfMissing(table: "runs", column: "updated", definition: "REAL NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "nodes", column: "parent_id", definition: "TEXT NOT NULL DEFAULT ''") && ok
+        ok = addColumnIfMissing(table: "nodes", column: "depth", definition: "INTEGER NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "nodes", column: "attempts", definition: "INTEGER NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "nodes", column: "heartbeat", definition: "REAL NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "nodes", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "artifacts", column: "tool_count", definition: "INTEGER NOT NULL DEFAULT 0") && ok
+        ok = addColumnIfMissing(table: "playbooks", column: "successes", definition: "INTEGER NOT NULL DEFAULT 0") && ok
         // memory_fts lama mungkin tanpa kolom created; FTS5 tidak bisa
         // ALTER ADD COLUMN, jadi catat keberadaannya dan sesuaikan INSERT.
         hasMemoryCreatedColumn = tableColumns("memory_fts").contains("created")
+        return ok
     }
     private func tableColumns(_ table: String) -> [String] {
         query("PRAGMA table_info(\(table))").compactMap { $0.count > 1 ? $0[1] : nil }
     }
-    private func addColumnIfMissing(table: String, column: String, definition: String) {
-        guard !tableColumns(table).contains(column) else { return }
-        exec("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+    @discardableResult private func addColumnIfMissing(table: String, column: String, definition: String) -> Bool {
+        guard !tableColumns(table).contains(column) else { return true }
+        return exec("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
     }
     func close() {
         for stmt in statementCache.values { sqlite3_finalize(stmt) }
@@ -137,32 +146,45 @@ actor SQLiteStoreEngine {
         }
         statementCache[sql] = stmt; return stmt
     }
-    private func bind(_ stmt: OpaquePointer, _ values: [BindValue]) {
+    @discardableResult private func bind(_ stmt: OpaquePointer, _ values: [BindValue]) -> Bool {
+        var ok = true
         for (i, value) in values.enumerated() {
             let idx = Int32(i + 1)
+            let rc: Int32
             switch value {
-            case .text(let s): sqlite3_bind_text(stmt, idx, s, -1, transient)
-            case .int(let n): sqlite3_bind_int64(stmt, idx, Int64(n))
-            case .double(let d): sqlite3_bind_double(stmt, idx, d)
-            case .null: sqlite3_bind_null(stmt, idx)
+            case .text(let s): rc = sqlite3_bind_text(stmt, idx, s, -1, transient)
+            case .int(let n): rc = sqlite3_bind_int64(stmt, idx, Int64(n))
+            case .double(let d): rc = sqlite3_bind_double(stmt, idx, d.isFinite ? d : 0)
+            case .null: rc = sqlite3_bind_null(stmt, idx)
             }
+            if rc != SQLITE_OK { ok = false; captureError() }
         }
+        return ok
     }
     /// Jalankan tulis; kembalikan jumlah baris berubah (-1 bila gagal).
     @discardableResult
     private func write(_ sql: String, _ values: [BindValue] = []) -> Int {
-        guard let db, let stmt = statement(for: sql) else { return -1 }
-        bind(stmt, values); let rc = sqlite3_step(stmt); let changes = Int(sqlite3_changes(db))
+        guard let db, let stmt = statement(for: sql) else {
+            NSLog("SQLite ronde31-write-failed-propagated prepare: %@", lastError); return -1
+        }
+        guard bind(stmt, values) else {
+            sqlite3_reset(stmt); sqlite3_clear_bindings(stmt)
+            NSLog("SQLite ronde31-write-failed-propagated bind: %@", lastError); return -1
+        }
+        let rc = sqlite3_step(stmt); let changes = Int(sqlite3_changes(db))
         sqlite3_reset(stmt); sqlite3_clear_bindings(stmt)
         guard rc == SQLITE_DONE || rc == SQLITE_ROW else {
-            captureError(); return -1
+            captureError()
+            NSLog("SQLite ronde31-write-failed-propagated step rc=%d: %@", rc, lastError)
+            return -1
         }
         return changes
     }
     private func query(_ sql: String, _ values: [BindValue] = []) -> [[String]] {
         guard let stmt = statement(for: sql) else { return [] }
         bind(stmt, values); var rows: [[String]] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC: Int32 = SQLITE_ROW
+        while { stepRC = sqlite3_step(stmt); return stepRC == SQLITE_ROW }() {
             let cols = sqlite3_column_count(stmt); var row: [String] = []; row.reserveCapacity(Int(cols))
             for c in 0..<cols {
                 if let text = sqlite3_column_text(stmt, c) {
@@ -171,14 +193,20 @@ actor SQLiteStoreEngine {
             }
             rows.append(row)
         }
+        if stepRC != SQLITE_DONE { captureError(); NSLog("SQLite ronde31-query-failed rc=%d: %@", stepRC, lastError) }
         sqlite3_reset(stmt); sqlite3_clear_bindings(stmt); return rows
     }
     private func scalarInt(_ sql: String, _ values: [BindValue] = []) -> Int {
         query(sql, values).first?.first.flatMap { Int($0) } ?? 0
     }
     private func transaction(_ body: () -> Bool) -> Bool {
+        // ronde31-sqlite-transaction-rollback-on-any-failure
         guard exec("BEGIN IMMEDIATE;") else { return false }
-        if body() { return exec("COMMIT;") }
+        if body() {
+            if exec("COMMIT;") { return true }
+            NSLog("SQLite ronde31-commit-failed-rollback: %@", lastError)
+            exec("ROLLBACK;"); return false
+        }
         exec("ROLLBACK;"); return false
     }
     private func clean(_ text: String, limit: Int) -> String { String(PhysicalAndSecurityGovernor.redact(text).prefix(limit)) }
@@ -204,24 +232,26 @@ actor SQLiteStoreEngine {
     func recordNode(id: String, runID: String, title: String, profile: String, status: String, deltaE: Double, artifact: String) {
         recordNodeFull(SQLiteNodeRecord( id: id, runID: runID, title: title, profile: profile, status: status, deltaE: deltaE, artifact: artifact))
     }
-    func recordNodeFull(_ node: SQLiteNodeRecord) {
+    @discardableResult func recordNodeFull(_ node: SQLiteNodeRecord) -> Bool {
         // FK nodes.run_id -> runs.id: pastikan baris run ada (orkestrator
         // mencatat node sebelum run selesai/verdict diketahui).
-        if !node.runID.isEmpty { write("INSERT OR IGNORE INTO runs(id, started, updated) VALUES(?,?,?)", [.text(node.runID), .double(now), .double(now)]) }
-        write("""
+        if !node.runID.isEmpty {
+            guard write("INSERT OR IGNORE INTO runs(id, started, updated) VALUES(?,?,?)", [.text(node.runID), .double(now), .double(now)]) >= 0 else { return false }
+        }
+        return write("""
         INSERT INTO nodes(id, run_id, title, profile, status, delta_e, artifact, parent_id, depth, attempts, heartbeat)
         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id, title=excluded.title, profile=excluded.profile,
         status=excluded.status, delta_e=excluded.delta_e, artifact=excluded.artifact, parent_id=excluded.parent_id, depth=excluded.depth,
         attempts=excluded.attempts, heartbeat=excluded.heartbeat
         """, [.text(node.id), .text(node.runID),
               .text(clean(node.title, limit: 300)), .text(node.profile), .text(node.status), .double(node.deltaE),
-              .text(clean(node.artifact, limit: 2000)), .text(node.parentID), .int(node.depth), .int(node.attempts), .double(now)])
+              .text(clean(node.artifact, limit: 2000)), .text(node.parentID), .int(node.depth), .int(node.attempts), .double(now)]) >= 0
     }
     /// Banyak node dalam satu transaksi (snapshot graf utuh).
     @discardableResult
     func recordNodes(_ nodes: [SQLiteNodeRecord]) -> Bool {
         transaction {
-            for node in nodes { recordNodeFull(node) }
+            for node in nodes where !recordNodeFull(node) { return false }
             return true
         }
     }
@@ -333,7 +363,15 @@ actor SQLiteStoreEngine {
         INSERT INTO submit_journal(key, tool, payload_hash, state, result, created, updated) VALUES(?,?,?,'reserved','',?,?) ON CONFLICT(key)
         DO NOTHING
         """, [.text(key), .text(tool), .text(payloadHash), .double(t), .double(t)])
-        return changes == 1
+        if changes == 1 { lastReserveSubmitOutcome = "reserved"; return true }
+        if changes == 0 {
+            lastReserveSubmitOutcome = "ronde31-reserve-conflict-existing"
+            lastError = lastReserveSubmitOutcome
+        } else {
+            lastReserveSubmitOutcome = "ronde31-reserve-db-error:\(lastError)"
+            NSLog("SQLite %@", lastReserveSubmitOutcome)
+        }
+        return false
     }
     func submitState(key: String) -> SubmitJournalState? {
         query("SELECT state FROM submit_journal WHERE key=?", [.text(key)]) .first?.first.flatMap { SubmitJournalState(rawValue: $0) }
@@ -341,8 +379,11 @@ actor SQLiteStoreEngine {
     func completeSubmit(key: String, result: String) { transitionSubmit(key: key, state: .completed, result: result) }
     func rejectSubmit(key: String, reason: String) { transitionSubmit(key: key, state: .rejected, result: reason) }
     func markSubmitUnknown(key: String, note: String = "") { transitionSubmit(key: key, state: .unknown, result: note) }
-    private func transitionSubmit(key: String, state: SubmitJournalState, result: String) {
-        write("UPDATE submit_journal SET state=?, result=?, updated=? WHERE key=?", [.text(state.rawValue), .text(clean(result, limit: 1000)), .double(now), .text(key)])
+    @discardableResult private func transitionSubmit(key: String, state: SubmitJournalState, result: String) -> Bool {
+        // ronde31-submit-transition-failure-propagated
+        let changes = write("UPDATE submit_journal SET state=?, result=?, updated=? WHERE key=?", [.text(state.rawValue), .text(clean(result, limit: 1000)), .double(now), .text(key)])
+        if changes != 1 { NSLog("SQLite ronde31-submit-transition-failed changes=%d %@", changes, lastError); return false }
+        return true
     }
     /// Baris "key|tool|state" yang masih reserved/unknown (perlu verifikasi).
     func pendingSubmits() -> [String] {

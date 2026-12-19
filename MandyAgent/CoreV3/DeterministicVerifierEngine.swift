@@ -7,6 +7,7 @@ import Foundation
 // MARK: - DeterministicVerifierEngine (CoreV3)
 
 enum DeterministicVerifierEngine {
+    static let ronde31Marker = "ronde31-verifier-bound-positive-evidence"
     // MARK: Tipe laporan
 
     struct Report {
@@ -50,10 +51,17 @@ enum DeterministicVerifierEngine {
         let joined = toolOutputs.joined(separator: "\n")
         let answer = finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if !toolTrace.isEmpty {
-            evidence.append(.init( label: "Bukti output tool ada", detail: "\(toolTrace.count) panggilan, \(toolOutputs.count) output",
-                passed: !toolOutputs.isEmpty))
+        // ronde31-verifier-bound-positive-evidence: SUCCEEDED wajib bukti
+        // positif terikat run ini (trace + output substantif non-error +
+        // jawaban). Output tanpa trace dianggap bukti run lama/tak terikat.
+        let substantive = toolOutputs.contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isErrorOutput($0) && !isPaused(toolOutputs: [$0])
         }
+        let boundEvidence = !toolTrace.isEmpty && substantive && !answer.isEmpty
+        evidence.append(.init( label: "Bukti positif terikat run",
+            detail: boundEvidence ? "\(toolTrace.count) panggilan, \(toolOutputs.count) output"
+                : "trace/output substantif/jawaban tidak lengkap atau tak terikat",
+            passed: boundEvidence))
 
         let sends = verifiedSendCount(in: toolOutputs)
         let duplicates = duplicateCount(in: toolOutputs)
@@ -63,9 +71,11 @@ enum DeterministicVerifierEngine {
         if let claimed = claimedSendCount(in: answer) {
             evidence.append(.init( label: "Jumlah kiriman sesuai bukti", detail: "klaim \(claimed), terverifikasi \(sends)",
                 passed: claimed == sends))
-        } else if answer.lowercased().contains("submitted_verified: true"), sends == 0 {
-            evidence.append(.init( label: "Jumlah kiriman sesuai bukti", detail: "klaim submitted_verified tanpa bukti output tool",
-                passed: false))
+        } else if claimsSent(answer) {
+            // ronde31: klaim kirim non-numerik pun wajib bukti kiriman.
+            evidence.append(.init( label: "Jumlah kiriman sesuai bukti",
+                detail: sends > 0 ? "klaim kirim, terverifikasi \(sends)" : "klaim kirim tanpa bukti output tool",
+                passed: sends > 0))
         }
 
         let secretLabels = secretFindings(in: answer)
@@ -173,28 +183,48 @@ enum DeterministicVerifierEngine {
 
     // MARK: Error tool terbuka
 
+    /// ronde31: error hanya tertutup sukses tool YANG SAMA sesudahnya;
+    /// sukses tak terkait / tanpa identitas tool tidak menutup apa pun.
     static func openToolErrorCount(in toolOutputs: [String]) -> Int {
-        var open = 0
+        var open: [String?] = []
         for output in toolOutputs {
-            if isSuccessOutput(output) {
-                open = 0
-            } else if isErrorOutput(output) {
-                open += 1
+            if isErrorOutput(output) {
+                open.append(toolIdentity(in: output))
+            } else if isSuccessOutput(output), let tool = toolIdentity(in: output),
+                      let idx = open.firstIndex(where: { $0 == tool }) {
+                open.remove(at: idx)
             }
         }
-        return open
+        return open.count
     }
-
+    private static func toolIdentity(in output: String) -> String? {
+        if let m = firstCapture(pattern: "(?:^|\\n)\\s*tool\\s*[:=]\\s*([A-Za-z0-9_.-]+)", in: output) { return m.lowercased() }
+        if let m = firstCapture(pattern: "\"tool\"\\s*:\\s*\"([A-Za-z0-9_.-]+)\"", in: output) { return m.lowercased() }
+        // Format "browser_chat_turn putaran 1 submitted_verified: true"
+        let first = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        if first.contains("_"), first.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) { return first.lowercased() }
+        return nil
+    }
+    private static func claimsSent(_ answer: String) -> Bool {
+        let a = answer.lowercased()
+        let phrases = ["submitted_verified: true", "sudah terkirim", "berhasil dikirim", "pesan terkirim",
+                       "kiriman terkirim", "telah dikirim", "sudah dikirim", "submitted successfully",
+                       "sent successfully", "message sent", "submission submitted"]
+        return phrases.contains { a.contains($0) }
+    }
     private static func isErrorOutput(_ output: String) -> Bool {
-        if output.contains("error_code:") && !output.contains("error_code: NONE") {
-            return true
-        }
-        let markers = ["status: FAILED", "\"ok\": false", "\"ok\":false", "Traceback (most recent call last)"]
-        return markers.contains { output.contains($0) }
+        // ronde31: FAILED/ok:false menang atas ok:true dalam output sama.
+        let markers = ["status: FAILED", "status:FAILED", "\"ok\": false", "\"ok\":false",
+                       "ok: false", "Traceback (most recent call last)"]
+        if markers.contains(where: { output.contains($0) }) { return true }
+        if output.contains("error_code:") && !output.contains("error_code: NONE")
+            && !output.contains("error_code: none") { return true }
+        return false
     }
-
     private static func isSuccessOutput(_ output: String) -> Bool {
-        let markers = ["submitted_verified: true", "error_code: NONE", "status: SUCCEEDED", "\"ok\": true", "\"ok\":true"]
+        guard !isErrorOutput(output) else { return false }
+        let markers = ["submitted_verified: true", "error_code: NONE", "status: SUCCEEDED", "\"ok\": true", "\"ok\":true", "ok: true"]
         return markers.contains { output.contains($0) }
     }
 

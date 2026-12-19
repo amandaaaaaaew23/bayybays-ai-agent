@@ -25,7 +25,9 @@ struct HermesAgentProfilesView: View {
                         }
                         Text("Skills bawaan profil: \(persona.defaultSkillIDs.count) · Skills aktif: \(store.activeSkills().count) · Memori: \(store.memoriesV3.count) · Routines: \(store.settings.automations.filter(\.enabled).count)")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text(persona.systemPrompt).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        // ronde31-persona-redacted
+                        Text(PrivacyGate.redactForDiagnosticExport(persona.systemPrompt))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(3)
                     }
                     .padding(.vertical, 4)
                 }

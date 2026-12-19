@@ -62,25 +62,39 @@ enum ImageThumbnailCache {
 /// Folder ini terekspos ke aplikasi Files (UIFileSharingEnabled) supaya user
 /// punya akses penuh ke datanya sendiri.
 enum PersistenceStore {
+    // ronde31-root-migration-serialized-recursive-once
+    private static let rootLock = NSRecursiveLock()
+    private static let activityLock = NSRecursiveLock()
     static var root: URL {
+        rootLock.lock(); defer { rootLock.unlock() }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("bays", isDirectory: true)
         let legacy = docs.appendingPathComponent("MandyAgent", isDirectory: true)
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path), fm.fileExists(atPath: legacy.path) {
-            // Migrasi aman: pindah folder lama utuh, data tidak hilang.
             try? fm.moveItem(at: legacy, to: dir)
         }
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: legacy.path) {
-            // Keduanya ada: salin file lama yang belum ada di folder baru, jangan timpa.
-            if let items = try? fm.contentsOfDirectory(atPath: legacy.path) {
-                for item in items {
-                    let src = legacy.appendingPathComponent(item)
-                    let dst = dir.appendingPathComponent(item)
-                    if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+        // Migrasi rekursif per-file SEKALI (flag): file yang sengaja
+        // dihapus user di folder baru tidak dibangkitkan lagi.
+        let flag = dir.appendingPathComponent(".ronde31-legacy-migrated")
+        if fm.fileExists(atPath: legacy.path), !fm.fileExists(atPath: flag.path) {
+            if let en = fm.enumerator(at: legacy, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+                for case let src as URL in en {
+                    let rel = String(src.path.dropFirst(legacy.path.count + 1))
+                    if rel.isEmpty || rel.hasPrefix("..") { continue }
+                    let dst = dir.appendingPathComponent(rel)
+                    let vals = try? src.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    if vals?.isSymbolicLink == true { continue }
+                    if vals?.isDirectory == true {
+                        try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
+                    } else if !fm.fileExists(atPath: dst.path) {
+                        try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? fm.copyItem(at: src, to: dst)
+                    }
                 }
             }
+            try? Data("ronde31-legacy-migration-done".utf8).write(to: flag, options: [.atomic])
         }
         return dir
     }
@@ -115,8 +129,20 @@ enum PersistenceStore {
         return e
     }
     private static var decoder: JSONDecoder {
+        // ronde31-persistence-date-fractional-and-plain-iso8601
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        d.dateDecodingStrategy = .custom { dec in
+            let c = try dec.singleValueContainer()
+            if let s = try? c.decode(String.self) {
+                let frac = ISO8601DateFormatter(); frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let v = frac.date(from: s) { return v }
+                let plain = ISO8601DateFormatter(); plain.formatOptions = [.withInternetDateTime]
+                if let v = plain.date(from: s) { return v }
+                throw DecodingError.dataCorruptedError(in: c, debugDescription: "ronde31 tanggal ISO8601 tidak dikenal")
+            }
+            let n = try c.decode(Double.self)
+            return Date(timeIntervalSince1970: abs(n) > 10_000_000_000 ? n / 1000 : n)
+        }
         return d
     }
 
@@ -135,10 +161,25 @@ enum PersistenceStore {
         }
     }
 
+    /// Karantina salinan file bila ada record terbuang/gagal total:
+    /// `<nama>.corrupt-<timestamp>-<hash8>` di folder yang sama, sekali per isi.
+    nonisolated static func quarantineCorrupt(data: Data, sourceURL: URL?, label: String) {
+        // ronde31-lossy-quarantine-corrupt-timestamp
+        let dir = sourceURL?.deletingLastPathComponent() ?? root
+        let base = sourceURL?.lastPathComponent ?? label
+        let hash8 = SHA256.hash(data: data).prefix(4).map { String(format: "%02x", $0) }.joined()
+        if let existing = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
+           existing.contains(where: { $0.hasPrefix(base + ".corrupt-") && $0.hasSuffix(hash8) }) { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let dst = dir.appendingPathComponent("\(base).corrupt-\(stamp)-\(hash8)")
+        try? data.write(to: dst, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        NSLog("PersistenceStore: karantina ronde31-lossy-quarantine %@ -> %@", base, dst.lastPathComponent)
+    }
+
     /// Decoding defensif per-record: 1 elemen korup dilewati tanpa merusak sisa koleksi.
-    nonisolated static func decodeArrayDefensively<T: Decodable>(_ type: T.Type, from data: Data) -> [T]? {
-        let localDec = JSONDecoder()
-        localDec.dateDecodingStrategy = .iso8601
+    nonisolated static func decodeArrayDefensively<T: Decodable>(_ type: T.Type, from data: Data,
+                                                                  sourceURL: URL? = nil) -> [T]? {
+        let localDec = decoder
         if let exact = try? CappedJSON.decode([T].self, from: data, using: localDec,
                                               maxDepth: JSONDepthGuard.persistenceMaxDepth) {
             return exact
@@ -146,8 +187,13 @@ enum PersistenceStore {
         if let wrapped = try? CappedJSON.decode([LossyDecodableItem<T>].self, from: data,
                                                 using: localDec,
                                                 maxDepth: JSONDepthGuard.persistenceMaxDepth) {
-            return wrapped.compactMap(\.value)
+            let kept = wrapped.compactMap(\.value)
+            if kept.count < wrapped.count {
+                quarantineCorrupt(data: data, sourceURL: sourceURL, label: "array.json")
+            }
+            return kept
         }
+        quarantineCorrupt(data: data, sourceURL: sourceURL, label: "array.json")
         return nil
     }
 
@@ -157,6 +203,13 @@ enum PersistenceStore {
     @discardableResult
     nonisolated static func saveDataReporting(_ data: Data, to url: URL,
                                               keepBackup: Bool = false) -> Bool {
+        // ronde31-save-over-read-cap-rejected: jangan tulis JSON state
+        // yang melebihi cap baca sendiri (32MB); file lama utuh.
+        if url.pathExtension.lowercased() == "json", data.count > CappedFile.stateJSONMaxBytes {
+            NSLog("PersistenceStore: ronde31-save-over-read-cap-rejected %@ %d byte > cap %d",
+                  url.lastPathComponent, data.count, CappedFile.stateJSONMaxBytes)
+            return false
+        }
         let fm = FileManager.default
         if keepBackup, fm.fileExists(atPath: url.path),
            let prevSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
@@ -184,6 +237,21 @@ enum PersistenceStore {
     /// saveDataReporting (tanpa fallback downgrade proteksi).
     nonisolated static func writeProtectedAtomic(_ data: Data, to url: URL, keepBackup: Bool = false) {
         saveDataReporting(data, to: url, keepBackup: keepBackup)
+    }
+
+    /// Encode array dengan pangkas terang (halving dari ekor) agar muat cap baca.
+    nonisolated static func encodeCappedArray<T: Encodable>(_ items: [T], label: String, maxBytes: Int = CappedFile.stateJSONMaxBytes) -> Data? {
+        // ronde31-save-array-trim-to-read-cap
+        var kept = items
+        while true {
+            guard let data = try? encoder.encode(kept) else { return nil }
+            if data.count <= maxBytes { return data }
+            if kept.isEmpty { return nil }
+            let newCount = kept.count / 2
+            NSLog("PersistenceStore: ronde31-save-array-trim-to-read-cap %@ %d->%d item (%d byte)",
+                  label, kept.count, newCount, data.count)
+            kept = Array(kept.prefix(newCount))
+        }
     }
 
     static func saveChatAttachmentImage(_ jpegData: Data) -> (fileName: String, width: Int, height: Int) {
@@ -256,7 +324,7 @@ enum PersistenceStore {
         let url = root.appendingPathComponent("settings.json")
         if let data = try? encoder.encode(settings) {
             if !saveDataReporting(data, to: url, keepBackup: true) {
-                NSLog("PersistenceStore: saveSettings gagal tertulis")
+                NSLog("PersistenceStore: ronde31-save-settings-rejected-or-failed (cap/gagal tulis), file lama utuh")
             }
         } else {
             NSLog("PersistenceStore: saveSettings gagal encode")
@@ -268,7 +336,8 @@ enum PersistenceStore {
         guard let files = try? fm.contentsOfDirectory(at: chatsDir, includingPropertiesForKeys: nil) else { return [] }
         var chats: [Chat] = []
         for f in files where f.pathExtension == "json" {
-            if let data = try? CappedFile.data(at: f, maxBytes: CappedFile.stateJSONMaxBytes),
+            let rawData = try? CappedFile.data(at: f, maxBytes: CappedFile.stateJSONMaxBytes)
+            if let data = rawData,
                let chat = try? decodeState(Chat.self, from: data) {
                 if chat.messages.isEmpty {
                     // Migrasi v2: bersihkan chat 0 pesan yang menumpuk di v1
@@ -285,9 +354,18 @@ enum PersistenceStore {
                         chats.append(chat)
                     }
                 }
+            } else if let data = rawData {
+                // ronde31-chat-file-quarantine-on-decode-fail
+                quarantineCorrupt(data: data, sourceURL: f, label: f.lastPathComponent)
             }
         }
-        return chats.sorted { $0.updatedAt > $1.updatedAt }
+        // ronde31-duplicate-chat-id-keep-latest-updated
+        var byID: [UUID: Chat] = [:]
+        for chat in chats {
+            if let prev = byID[chat.id], prev.updatedAt >= chat.updatedAt { continue }
+            byID[chat.id] = chat
+        }
+        return byID.values.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     static func saveChat(_ chat: Chat) {
@@ -300,7 +378,7 @@ enum PersistenceStore {
         let url = chatsDir.appendingPathComponent("\(slimmed.id.uuidString).json")
         if let data = try? encoder.encode(slimmed) {
             if !saveDataReporting(data, to: url) {
-                NSLog("PersistenceStore: saveChat gagal tertulis")
+                NSLog("PersistenceStore: ronde31-save-chat-rejected-or-failed (cap/gagal tulis), file lama utuh")
             }
         } else {
             NSLog("PersistenceStore: saveChat gagal encode")
@@ -359,13 +437,13 @@ enum PersistenceStore {
     static func loadMCPAudit() -> [MCPAuditEntry] {
         let url = root.appendingPathComponent("mcp_audit.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(MCPAuditEntry.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(MCPAuditEntry.self, from: data, sourceURL: url) else { return [] }
         return list
     }
 
     static func saveMCPAudit(_ entries: [MCPAuditEntry]) {
         let url = root.appendingPathComponent("mcp_audit.json")
-        if let data = try? encoder.encode(entries) {
+        if let data = encodeCappedArray(entries, label: "mcp_audit") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -375,21 +453,32 @@ enum PersistenceStore {
     static func loadMemoriesV3() -> [MemoryItem] {
         let url = root.appendingPathComponent("memories_v3.json")
         if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-           let items = decodeArrayDefensively(MemoryItem.self, from: data) {
-            return items
+           let items = decodeArrayDefensively(MemoryItem.self, from: data, sourceURL: url) {
+            return dedupeMemories(items)
         }
         let bakURL = url.appendingPathExtension("bak")
         if let bakData = try? CappedFile.data(at: bakURL, maxBytes: CappedFile.stateJSONMaxBytes),
-           let recovered = decodeArrayDefensively(MemoryItem.self, from: bakData) {
+           let recovered = decodeArrayDefensively(MemoryItem.self, from: bakData, sourceURL: bakURL) {
             writeProtectedAtomic(bakData, to: url)
-            return recovered
+            return dedupeMemories(recovered)
         }
         return []
     }
 
+    /// ronde31-duplicate-memory-id-keep-latest-updated
+    nonisolated static func dedupeMemories(_ items: [MemoryItem]) -> [MemoryItem] {
+        var byID: [UUID: MemoryItem] = [:]; var order: [UUID] = []
+        for item in items {
+            if let prev = byID[item.id] {
+                if item.updatedAt > prev.updatedAt { byID[item.id] = item }
+            } else { byID[item.id] = item; order.append(item.id) }
+        }
+        return order.compactMap { byID[$0] }
+    }
+
     static func saveMemoriesV3(_ items: [MemoryItem]) {
         let url = root.appendingPathComponent("memories_v3.json")
-        if let data = try? encoder.encode(items) {
+        if let data = encodeCappedArray(items, label: "memories_v3") {
             if !saveDataReporting(data, to: url, keepBackup: true) {
                 NSLog("PersistenceStore: saveMemoriesV3 gagal tertulis")
             }
@@ -401,13 +490,20 @@ enum PersistenceStore {
     static func loadOutbox() -> [OutboxItem] {
         let url = root.appendingPathComponent("outbox.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let items = decodeArrayDefensively(OutboxItem.self, from: data) else { return [] }
-        return items
+              let items = decodeArrayDefensively(OutboxItem.self, from: data, sourceURL: url) else { return [] }
+        // ronde31-duplicate-outbox-id-keep-latest
+        var byID: [UUID: OutboxItem] = [:]; var order: [UUID] = []
+        for item in items {
+            if let prev = byID[item.id] {
+                if item.createdAt > prev.createdAt { byID[item.id] = item }
+            } else { byID[item.id] = item; order.append(item.id) }
+        }
+        return order.compactMap { byID[$0] }
     }
 
     static func saveOutbox(_ items: [OutboxItem]) {
         let url = root.appendingPathComponent("outbox.json")
-        if let data = try? encoder.encode(items) {
+        if let data = encodeCappedArray(items, label: "outbox") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -415,13 +511,13 @@ enum PersistenceStore {
     static func loadEvalLogs() -> [EvalLogEntry] {
         let url = root.appendingPathComponent("eval_logs.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(EvalLogEntry.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(EvalLogEntry.self, from: data, sourceURL: url) else { return [] }
         return list
     }
 
     static func saveEvalLogs(_ entries: [EvalLogEntry]) {
         let url = root.appendingPathComponent("eval_logs.json")
-        if let data = try? encoder.encode(entries) {
+        if let data = encodeCappedArray(entries, label: "eval_logs") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -429,23 +525,77 @@ enum PersistenceStore {
     static func loadProposals() -> [ImprovementProposal] {
         let url = root.appendingPathComponent("eval_proposals.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(ImprovementProposal.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(ImprovementProposal.self, from: data, sourceURL: url) else { return [] }
         return list
     }
 
     static func saveProposals(_ list: [ImprovementProposal]) {
         let url = root.appendingPathComponent("eval_proposals.json")
-        if let data = try? encoder.encode(list) {
+        if let data = encodeCappedArray(list, label: "eval_proposals") {
             writeProtectedAtomic(data, to: url)
         }
     }
 
-    static func exportFullBundle(_ bundle: FullAppBackupBundle) -> Data? {
-        try? encoder.encode(bundle)
+    /// Redaksi secret plaintext untuk export tak terenkripsi; salinan saja,
+    /// settings lokal pemanggil tidak diubah.
+    nonisolated static func redactedSettingsForExport(_ settings: AppSettings) -> AppSettings {
+        // ronde31-export-redact-plaintext-secrets
+        var s = settings
+        s.customHeadersJSON = "{}"
+        s.extraBodyJSON = "{}"
+        s.advanced.searchEndpoint = ""
+        s.mcpServer.relayWebSocketURL = ""
+        s.mcpServer.relayEnabled = false
+        s.web3Wallet.customRPCByChain = [:]
+        s.web3Wallet.misesCloudURL = ""
+        s.customMarketplaceURL = ""
+        for i in s.connectors.indices { s.connectors[i].headersJSON = "{}" }
+        func stripQuery(_ raw: String) -> String {
+            guard var c = URLComponents(string: raw) else { return raw }
+            c.query = nil; c.fragment = nil; c.user = nil; c.password = nil
+            return c.string ?? raw
+        }
+        for i in s.profiles.indices { s.profiles[i].baseURL = stripQuery(s.profiles[i].baseURL) }
+        for i in s.freeModels.indices { s.freeModels[i].baseURL = stripQuery(s.freeModels[i].baseURL) }
+        return s
     }
 
+    static func exportFullBundle(_ bundle: FullAppBackupBundle) -> Data? {
+        // ronde31-export-bundle-redact-unless-vault: PersistenceStore tidak
+        // tahu enkripsi pemanggil; bundle bervault (jalur terenkripsi
+        // bersecret) utuh, selain itu diredaksi agar export plaintext aman.
+        var copy = bundle
+        if copy.keychainVault == nil {
+            copy.settings = redactedSettingsForExport(copy.settings)
+        }
+        return try? encoder.encode(copy)
+    }
+
+    /// Versi schema teratas bundle/settings bila terbaca dari JSON mentah.
+    nonisolated static func declaredSchemaVersion(data: Data) -> Int? {
+        guard let obj = (try? CappedJSON.parseObject(with: data)) as? [String: Any] else { return nil }
+        if let v = obj["schemaVersion"] as? NSNumber { return v.intValue }
+        if let settings = obj["settings"] as? [String: Any],
+           let v = settings["schemaVersion"] as? NSNumber { return v.intValue }
+        return nil
+    }
+    static let supportedSchemaVersion = 3
+
     static func importFullBundle(data: Data) -> FullAppBackupBundle? {
-        if let full = try? decodeState(FullAppBackupBundle.self, from: data) {
+        // ronde31-import-schema-too-new-rejected: tolak terang, data lokal tak berubah.
+        if let v = declaredSchemaVersion(data: data), v > supportedSchemaVersion {
+            NSLog("PersistenceStore: ronde31-import-schema-too-new-rejected schemaVersion=%d > %d", v, supportedSchemaVersion)
+            return nil
+        }
+        if var full = try? decodeState(FullAppBackupBundle.self, from: data) {
+            if full.schemaVersion > supportedSchemaVersion { return nil }
+            var byID: [UUID: Chat] = [:]
+            for chat in full.chats {
+                if let prev = byID[chat.id], prev.updatedAt >= chat.updatedAt { continue }
+                byID[chat.id] = chat
+            }
+            full.chats = byID.values.sorted { $0.updatedAt > $1.updatedAt }
+            full.memories = dedupeMemories(full.memories)
             return full
         }
         // Fallback kompatibilitas file backup v1/v2 lama
@@ -466,14 +616,25 @@ enum PersistenceStore {
     }
 
     static func exportAll(settings: AppSettings, chats: [Chat]) -> Data? {
+        // ronde31-export-all-redacted-plaintext
         struct Bundle: Codable { var settings: AppSettings; var chats: [Chat]; var exportedAt: Date }
-        return try? encoder.encode(Bundle(settings: settings, chats: chats, exportedAt: Date()))
+        return try? encoder.encode(Bundle(settings: redactedSettingsForExport(settings),
+                                          chats: chats, exportedAt: Date()))
     }
 
     static func importAll(data: Data) -> (AppSettings, [Chat])? {
+        if let v = declaredSchemaVersion(data: data), v > supportedSchemaVersion {
+            NSLog("PersistenceStore: ronde31-import-all-schema-too-new-rejected schemaVersion=%d", v)
+            return nil
+        }
         struct Bundle: Codable { var settings: AppSettings; var chats: [Chat]; var exportedAt: Date? }
         guard let b = try? decodeState(Bundle.self, from: data) else { return nil }
-        return (b.settings, b.chats)
+        var byID: [UUID: Chat] = [:]
+        for chat in b.chats {
+            if let prev = byID[chat.id], prev.updatedAt >= chat.updatedAt { continue }
+            byID[chat.id] = chat
+        }
+        return (b.settings, byID.values.sorted { $0.updatedAt > $1.updatedAt })
     }
 
     // MARK: - Poles Final v3 Persistence (Draft Ketikan per Chat & Browser Mises)
@@ -495,13 +656,13 @@ enum PersistenceStore {
     static func loadBrowserTabs() -> [BrowserTabSnapshotRecord] {
         let url = root.appendingPathComponent("browser_tabs.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(BrowserTabSnapshotRecord.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(BrowserTabSnapshotRecord.self, from: data, sourceURL: url) else { return [] }
         return list
     }
 
     static func saveBrowserTabs(_ list: [BrowserTabSnapshotRecord]) {
         let url = root.appendingPathComponent("browser_tabs.json")
-        if let data = try? encoder.encode(list) {
+        if let data = encodeCappedArray(list, label: "browser_tabs") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -509,13 +670,13 @@ enum PersistenceStore {
     static func loadBrowserHistory() -> [BrowserHistoryItem] {
         let url = root.appendingPathComponent("browser_history.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(BrowserHistoryItem.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(BrowserHistoryItem.self, from: data, sourceURL: url) else { return [] }
         return list
     }
 
     static func saveBrowserHistory(_ list: [BrowserHistoryItem]) {
         let url = root.appendingPathComponent("browser_history.json")
-        if let data = try? encoder.encode(Array(list.prefix(500))) {
+        if let data = encodeCappedArray(Array(list.prefix(500)), label: "browser_history") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -523,7 +684,7 @@ enum PersistenceStore {
     static func loadBrowserBookmarks() -> [BrowserBookmarkItem] {
         let url = root.appendingPathComponent("browser_bookmarks.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(BrowserBookmarkItem.self, from: data) else {
+              let list = decodeArrayDefensively(BrowserBookmarkItem.self, from: data, sourceURL: url) else {
             return BrowserBookmarkItem.defaultDAppsAndSites
         }
         return list
@@ -531,7 +692,7 @@ enum PersistenceStore {
 
     static func saveBrowserBookmarks(_ list: [BrowserBookmarkItem]) {
         let url = root.appendingPathComponent("browser_bookmarks.json")
-        if let data = try? encoder.encode(list) {
+        if let data = encodeCappedArray(list, label: "browser_bookmarks") {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -541,7 +702,7 @@ enum PersistenceStore {
     static func loadBrowserUserscripts(externalRestore: Bool = false) -> [BrowserUserscript] {
         let url = root.appendingPathComponent("browser_userscripts.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: 8 * 1024 * 1024),
-              let saved = decodeArrayDefensively(BrowserUserscript.self, from: data) else {
+              let saved = decodeArrayDefensively(BrowserUserscript.self, from: data, sourceURL: url) else {
             return BrowserUserscript.builtInCatalog
         }
         return UserscriptSecurityPolicy.sanitizedScripts(saved,
@@ -550,7 +711,7 @@ enum PersistenceStore {
 
     static func saveBrowserUserscripts(_ list: [BrowserUserscript]) {
         let url = root.appendingPathComponent("browser_userscripts.json")
-        if let data = try? encoder.encode(list) {
+        if let data = encodeCappedArray(list, label: "browser_userscripts", maxBytes: 8 * 1024 * 1024) {
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -565,7 +726,12 @@ enum PersistenceStore {
 
     static func saveBrowserGMStorage(_ map: [String: [String: String]]) {
         let url = root.appendingPathComponent("browser_gm_storage.json")
+        // ronde31-gm-storage-save-within-2mb-read-cap
         if let data = try? encoder.encode(map) {
+            if data.count > 2 * 1024 * 1024 {
+                NSLog("PersistenceStore: ronde31-gm-storage-save-rejected %d byte > cap baca 2MB", data.count)
+                return
+            }
             writeProtectedAtomic(data, to: url)
         }
     }
@@ -621,12 +787,13 @@ enum PersistenceStore {
     }
 
     nonisolated static func loadActivityItems() -> [AgentActivityItem] {
+        activityLock.lock(); defer { activityLock.unlock() } // ronde31-activity-rmw-serialized
         let url = root.appendingPathComponent("activity_items.json")
         // Cap baca stateJSONMaxBytes (32MB >= 16MB) = jalur penyelamat
         // file lama pra-ronde17 yang sudah >4MB: tetap termuat sekali,
         // dipangkas, lalu ditulis balik bersih di bawah.
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
+              let list = decodeArrayDefensively(AgentActivityItem.self, from: data, sourceURL: url) else { return [] }
         let capped = list.prefix(activityMaxItems).map(sanitizedActivityItem)
         if data.count > activityMaxBytes || list.count > activityMaxItems {
             saveActivityItems(capped)
@@ -638,12 +805,14 @@ enum PersistenceStore {
     /// (RunWorkspaceShellIntent headless, onToolExecution nil).
     /// Baca-tambah-tulis activity_items.json dengan cap yang sama.
     nonisolated static func appendActivityItem(_ item: AgentActivityItem) {
+        activityLock.lock(); defer { activityLock.unlock() } // ronde31-activity-append-serialized
         var items = loadActivityItems()
         items.insert(item, at: 0)
         saveActivityItems(items)
     }
 
     nonisolated static func saveActivityItems(_ items: [AgentActivityItem]) {
+        activityLock.lock(); defer { activityLock.unlock() }
         let url = root.appendingPathComponent("activity_items.json")
         var capped = items.prefix(activityMaxItems).map(sanitizedActivityItem)
         while true {

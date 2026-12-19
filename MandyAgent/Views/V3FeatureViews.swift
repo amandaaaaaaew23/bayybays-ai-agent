@@ -246,22 +246,33 @@ struct MemoryView: View {
                     }
 
                     Button {
+                        // ronde31-export-checked-memories-md
                         let md = MemoryManager.exportMarkdown(items: store.memoriesV3)
-                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-memories.md")
-                        try? md.write(to: url, atomically: true, encoding: .utf8)
-                        exportFile = ExportFile(url: url)
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("bays-memories-\(UUID().uuidString).md")
+                        do {
+                            try md.write(to: url, atomically: true, encoding: .utf8)
+                            exportFile = ExportFile(url: url)
+                        } catch {
+                            statusMessage = "Gagal ekspor Markdown: \(error.localizedDescription)"
+                        }
                     } label: {
                         Label("Ekspor sebagai Markdown (.md)", systemImage: "doc.richtext")
                     }
 
                     Button {
+                        // ronde31-export-checked-memories-json
                         let enc = JSONEncoder()
                         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
                         enc.dateEncodingStrategy = .iso8601
-                        if let data = try? enc.encode(store.memoriesV3) {
-                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-memories.json")
-                            try? data.write(to: url)
+                        do {
+                            let data = try enc.encode(store.memoriesV3)
+                            let url = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("bays-memories-\(UUID().uuidString).json")
+                            try data.write(to: url, options: .atomic)
                             exportFile = ExportFile(url: url)
+                        } catch {
+                            statusMessage = "Gagal ekspor JSON: \(error.localizedDescription)"
                         }
                     } label: {
                         Label("Ekspor sebagai JSON", systemImage: "curlybraces")
@@ -580,7 +591,9 @@ struct ConnectorsHubView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(conn.name).font(.subheadline.weight(.bold))
-                                    Text(conn.baseURL).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                    // ronde31-connector-host-only
+                                    Text(URLComponents(string: conn.baseURL)?.host ?? conn.kind.label)
+                                        .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
                             Toggle("", isOn: Binding(
@@ -841,7 +854,8 @@ struct OneClickConnectorSetupSheet: View {
                 Section("Konfigurasi \(presetTitle)") {
                     Text(presetHelp).font(.caption).foregroundStyle(.secondary)
                     if presetKey == "discord" {
-                        TextField("Opsional: Full Discord Webhook URL", text: $webhookURL)
+                        // ronde31-webhook-securefield: URL webhook = kredensial.
+                        SecureField("Opsional: Full Discord Webhook URL", text: $webhookURL)
                             .autocapitalization(.none).autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
@@ -875,12 +889,16 @@ struct OneClickConnectorSetupSheet: View {
             .navigationTitle("Setup \(presetTitle)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("Batal") { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Batal") { dismiss() }.disabled(testing)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Selesai") {
                         Task { await saveAndTest(closeAfter: true) }
                     }
                     .fontWeight(.semibold)
+                    .disabled(testing || tokenTemporarilyUnavailable
+                              || (token.isEmpty && webhookURL.isEmpty))
                 }
             }
             .onAppear {
@@ -940,11 +958,41 @@ struct OneClickConnectorSetupSheet: View {
     }
 
     private func saveAndTest(closeAfter: Bool) async {
+        // ronde31-saveandtest-guard: tap ganda tidak menjalankan dua kali.
+        guard !testing else { return }
         // Ronde 27: terkunci = jangan simpan/aktifkan apa pun dari
         // nilai kosong hasil load gagal.
         guard !tokenTemporarilyUnavailable else {
             testStatus = "Keychain terkunci sementara — token tidak diubah."
             return
+        }
+        // ronde31-webhook-keychain: segmen terakhir URL webhook adalah
+        // secret; hanya prefix + {token} yang masuk baseURL plaintext,
+        // secret-nya disimpan ke Keychain konektor (builder mengganti
+        // {token} saat request). Validasi sebelum mutasi apa pun.
+        var webhookPrefix: String?
+        var webhookSecret: String?
+        let rawWebhook = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if presetKey == "discord" && !rawWebhook.isEmpty {
+            guard let comps = URLComponents(string: rawWebhook),
+                  comps.scheme?.lowercased() == "https", let host = comps.host,
+                  comps.user == nil, comps.password == nil else {
+                testStatus = "URL webhook tidak valid (wajib https tanpa userinfo)."
+                return
+            }
+            let segments = comps.path.split(separator: "/").map(String.init)
+            guard segments.count >= 2, let secret = segments.last,
+                  secret.count >= 8, secret != "{token}" else {
+                testStatus = "URL webhook tidak valid (segmen secret tidak ditemukan)."
+                return
+            }
+            var prefix = "https://\(host)"
+            if let port = comps.port { prefix += ":\(port)" }
+            prefix += "/" + segments.dropLast().joined(separator: "/") + "/{token}"
+            // Query (mis. ?wait=true) dibuang: validateBaseURL menolak
+            // query di baseURL, menyimpannya membuat request gagal.
+            webhookPrefix = prefix
+            webhookSecret = secret.removingPercentEncoding ?? secret
         }
         testing = true
         var conn: ConnectorProfile
@@ -961,10 +1009,17 @@ struct OneClickConnectorSetupSheet: View {
             store.settings.connectors.append(conn)
         }
 
-        if presetKey == "discord" && !webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let webhookPrefix, let webhookSecret {
             conn.kind = .webhook
-            conn.baseURL = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            conn.baseURL = webhookPrefix
             conn.auth = .none
+            guard KeychainStore.save(webhookSecret, account: conn.keychainAccount) else {
+                testing = false
+                testStatus = "Gagal menyimpan secret webhook ke Keychain; konektor tidak diubah."
+                return
+            }
+            loadedToken = webhookSecret
+            token = webhookSecret
         }
         conn.enabled = true
         conn.defaultTarget = extraTarget.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -976,7 +1031,7 @@ struct OneClickConnectorSetupSheet: View {
             testStatus = "CONNECTOR_HEADER_VALUE_INVALID: token terlalu panjang/berisi CR-LF."
             return
         }
-        if !cleanTok.isEmpty {
+        if !cleanTok.isEmpty && webhookSecret == nil {
             let formattedTok = (presetKey == "discord" && !cleanTok.lowercased().hasPrefix("bot ") && conn.kind != .webhook)
                 ? "Bot \(cleanTok)" : cleanTok
             KeychainStore.save(formattedTok, account: conn.keychainAccount)
@@ -1494,6 +1549,10 @@ struct SyncBackupView: View {
     @State private var showImporter = false
     @State private var statusMsg: String?
     @State private var busyPC = false
+    // Ronde31: bundle hasil parse ditahan, belum diterapkan.
+    @State private var pendingBundle: FullAppBackupBundle?
+    @State private var pendingFromPC = false
+    @State private var showRestoreConfirm = false
 
     var body: some View {
         @Bindable var store = store
@@ -1613,9 +1672,19 @@ struct SyncBackupView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let raw = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes) else { return }
-            importWholeAppData(raw)
+            guard let raw = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes) else {
+                statusMsg = "⚠️ File cadangan tidak dapat dibaca / terlalu besar."
+                return
+            }
+            importWholeAppData(raw, fromPC: false)
         }
+        .confirmationDialog("Pulihkan cadangan ini?", isPresented: $showRestoreConfirm, titleVisibility: .visible) {
+            Button("Pulihkan & Timpa Data Saat Ini", role: .destructive) { applyPendingBundle() }
+            Button("Batal", role: .cancel) { pendingBundle = nil }
+        } message: {
+            Text("Cadangan berisi \(pendingBundle?.chats.count ?? 0) chat, \(pendingBundle?.memories.count ?? 0) memori, \(pendingBundle?.settings.skills.count ?? 0) skill, \(pendingBundle?.settings.personas.count ?? 0) persona\(pendingBundle?.keychainVault == nil ? "" : ", termasuk vault Keychain terenkripsi"). Data saat ini (\(store.chats.count) chat) akan ditimpa.")
+        }
+        .accessibilityIdentifier("ronde31-pending-restore")
     }
 
     private func buildExportPayload() throws -> Data {
@@ -1641,7 +1710,9 @@ struct SyncBackupView: View {
         do {
             let data = try buildExportPayload()
             let ext = encryptBackup ? "baysbackup.json" : "json"
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-v3-vault.\(ext)")
+            // ronde31-export-checked-vault
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bays-ai-v3-vault-\(UUID().uuidString).\(ext)")
             try data.write(to: url, options: .atomic)
             exportFile = ExportFile(url: url)
             statusMsg = "✅ File cadangan lengkap siap dibagikan (\(data.count / 1024) KB)."
@@ -1650,19 +1721,40 @@ struct SyncBackupView: View {
         }
     }
 
-    private func importWholeAppData(_ raw: Data) {
+    /// Parse/dekripsi saja; penerapan menunggu konfirmasi user.
+    private func importWholeAppData(_ raw: Data, fromPC: Bool) {
         do {
             let decrypted = try NetworkSyncService.decryptAESGCMIfNeeded(rawData: raw, passphrase: passphrase)
             guard let bundle = PersistenceStore.importFullBundle(data: decrypted) else {
                 statusMsg = "⚠️ Format file cadangan tidak valid."
                 return
             }
-            let restoredSecrets = store.applyFullBackupBundle(bundle)
-            let vaultNote = restoredSecrets > 0 ? ", \(restoredSecrets) kunci Keychain" : ""
-            statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill\(vaultNote)."
+            pendingBundle = bundle
+            pendingFromPC = fromPC
+            showRestoreConfirm = true
         } catch {
             statusMsg = "⚠️ Gagal impor: \(error.localizedDescription)"
         }
+    }
+
+    private func applyPendingBundle() {
+        guard let bundle = pendingBundle else { return }
+        let fromPC = pendingFromPC
+        pendingBundle = nil
+        pendingFromPC = false
+        // Simpan + verifikasi chat cadangan terbaca dari disk dulu
+        // sebelum applyFullBackupBundle menimpa data lama.
+        let newChats = bundle.chats.filter { !$0.messages.isEmpty }
+        for chat in newChats { PersistenceStore.saveChat(chat) }
+        let persistedIDs = Set(PersistenceStore.loadChats().map(\.id))
+        guard newChats.allSatisfy({ persistedIDs.contains($0.id) }) else {
+            statusMsg = "⚠️ Restore dibatalkan: chat cadangan gagal terverifikasi tersimpan; data lama tidak ditimpa."
+            return
+        }
+        let restoredSecrets = store.applyFullBackupBundle(bundle)
+        if fromPC { store.settings.lastPCSyncAt = Date() }
+        let vaultNote = restoredSecrets > 0 ? ", \(restoredSecrets) kunci Keychain" : ""
+        statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill\(vaultNote)."
     }
 
     private func backupToPC(pc: PCProfile) async {
@@ -1682,8 +1774,7 @@ struct SyncBackupView: View {
         busyPC = true
         do {
             let raw = try await store.pcService.pullLatestAppBackup(pc: pc)
-            importWholeAppData(raw)
-            store.settings.lastPCSyncAt = Date()
+            importWholeAppData(raw, fromPC: true)
         } catch {
             statusMsg = "⚠️ Gagal restore dari PC: \(error.localizedDescription)"
         }
@@ -1934,6 +2025,7 @@ struct MarketplacePublishSheet: View {
     @State private var selectedSkillID: UUID?
     @State private var selectedToolID: UUID?
     @State private var exportFile: ExportFile?
+    @State private var publishError: String?
 
     var body: some View {
         NavigationStack {
@@ -1963,6 +2055,9 @@ struct MarketplacePublishSheet: View {
                         Label("Buat & Bagikan JSON Paket (SHA-256 Otomatis)", systemImage: "square.and.arrow.up")
                     }
                     .disabled(selectedSkillID == nil && selectedToolID == nil)
+                    if let publishError {
+                        Text(publishError).font(.caption).foregroundStyle(.red)
+                    }
                 }
             }
             .navigationTitle("Terbitkan Paket")
@@ -1994,12 +2089,20 @@ struct MarketplacePublishSheet: View {
             jsTool: tool,
             permissions: perms
         )
+        // ronde31-export-checked-package
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(pkg) {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(slug)-package.json")
-            try? data.write(to: url, options: .atomic)
+        do {
+            let data = try enc.encode(pkg)
+            let safeSlug = slug.isEmpty ? "paket" : slug
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(safeSlug)-package-\(UUID().uuidString).json")
+            try data.write(to: url, options: .atomic)
             exportFile = ExportFile(url: url)
+            publishError = nil
+        } catch {
+            exportFile = nil
+            publishError = "Gagal membuat paket: \(error.localizedDescription)"
         }
     }
 }

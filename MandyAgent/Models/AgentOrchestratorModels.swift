@@ -79,10 +79,10 @@ struct AgentTodoItem: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? "t1"
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Langkah tugas"
-        status = try c.decodeIfPresent(AgentTodoStatus.self, forKey: .status) ?? .pending
+        status = c.ronde31Enum(AgentTodoStatus.self, forKey: .status, default: .pending)
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         evidence = try c.decodeIfPresent(String.self, forKey: .evidence) ?? ""
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        updatedAt = c.ronde31Date(forKey: .updatedAt, default: Date())
     }
 }
 
@@ -155,25 +155,25 @@ struct AgentRunState: Identifiable, Codable, Equatable {
         goal = try c.decodeIfPresent(String.self, forKey: .goal) ?? ""
         isActionTask = try c.decodeIfPresent(Bool.self, forKey: .isActionTask) ?? true
         taskDomains = try c.decodeIfPresent([String].self, forKey: .taskDomains) ?? []
-        todos = try c.decodeIfPresent([AgentTodoItem].self, forKey: .todos) ?? []
+        todos = c.ronde31LossyArray(AgentTodoItem.self, forKey: .todos, default: [])
         workingNotes = try c.decodeIfPresent([String].self, forKey: .workingNotes) ?? []
         evidenceItems = try c.decodeIfPresent([String].self, forKey: .evidenceItems) ?? []
-        iteration = try c.decodeIfPresent(Int.self, forKey: .iteration) ?? 0
-        maxIterations = try c.decodeIfPresent(Int.self, forKey: .maxIterations) ?? 25
-        executedToolCount = try c.decodeIfPresent(Int.self, forKey: .executedToolCount) ?? 0
-        noToolRejectionCount = try c.decodeIfPresent(Int.self, forKey: .noToolRejectionCount) ?? 0
-        prematureGiveUpCount = try c.decodeIfPresent(Int.self, forKey: .prematureGiveUpCount) ?? 0
-        handoffRejectionCount = try c.decodeIfPresent(Int.self, forKey: .handoffRejectionCount) ?? 0
-        discussionSendCount = try c.decodeIfPresent(Int.self, forKey: .discussionSendCount) ?? 0
-        fallbackParseCount = try c.decodeIfPresent(Int.self, forKey: .fallbackParseCount) ?? 0
+        iteration = c.ronde31Int(forKey: .iteration, default: 0, range: 0...100000)
+        maxIterations = c.ronde31Int(forKey: .maxIterations, default: 25, range: 1...100000)
+        executedToolCount = c.ronde31Int(forKey: .executedToolCount, default: 0, range: 0...100000)
+        noToolRejectionCount = c.ronde31Int(forKey: .noToolRejectionCount, default: 0, range: 0...100000)
+        prematureGiveUpCount = c.ronde31Int(forKey: .prematureGiveUpCount, default: 0, range: 0...100000)
+        handoffRejectionCount = c.ronde31Int(forKey: .handoffRejectionCount, default: 0, range: 0...100000)
+        discussionSendCount = c.ronde31Int(forKey: .discussionSendCount, default: 0, range: 0...100000)
+        fallbackParseCount = c.ronde31Int(forKey: .fallbackParseCount, default: 0, range: 0...100000)
         lastActionHashes = try c.decodeIfPresent([String].self, forKey: .lastActionHashes) ?? []
-        consecutiveNoChangeActions = try c.decodeIfPresent(Int.self, forKey: .consecutiveNoChangeActions) ?? 0
+        consecutiveNoChangeActions = c.ronde31Int(forKey: .consecutiveNoChangeActions, default: 0, range: 0...100000)
         isWaitingUserTakeover = try c.decodeIfPresent(Bool.self, forKey: .isWaitingUserTakeover) ?? false
         takeoverReason = try c.decodeIfPresent(String.self, forKey: .takeoverReason) ?? ""
         isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         wasInterruptedInBackground = try c.decodeIfPresent(Bool.self, forKey: .wasInterruptedInBackground) ?? false
-        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        startedAt = c.ronde31Date(forKey: .startedAt, default: Date())
+        updatedAt = c.ronde31Date(forKey: .updatedAt, default: startedAt)
     }
 
     var completedTodoCount: Int {
@@ -284,5 +284,15 @@ struct QueuedUserMessage: Identifiable, Codable, Equatable {
         self.attachments = attachments
         self.createdAt = createdAt
         self.mode = mode
+    }
+    // ronde31-queued-mode-unknown-steer-tolerant
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        chatID = (try? c.decodeIfPresent(UUID.self, forKey: .chatID)) ?? nil ?? UUID()
+        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? nil ?? ""
+        attachments = c.ronde31LossyArray(Attachment.self, forKey: .attachments, default: [])
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+        mode = c.ronde31Enum(QueuedMessageMode.self, forKey: .mode, default: .steer)
     }
 }

@@ -323,20 +323,20 @@ struct ThemeConfig: Codable, Equatable {
         backgroundMode = try c.decodeIfPresent(String.self, forKey: .backgroundMode) ?? d.backgroundMode
         gradientStartHex = try c.decodeIfPresent(String.self, forKey: .gradientStartHex) ?? d.gradientStartHex
         gradientEndHex = try c.decodeIfPresent(String.self, forKey: .gradientEndHex) ?? d.gradientEndHex
-        gradientAngle = try c.decodeIfPresent(Double.self, forKey: .gradientAngle) ?? d.gradientAngle
+        gradientAngle = c.ronde31Double(forKey: .gradientAngle, default: d.gradientAngle, range: 0...360)
         wallpaperFileName = try c.decodeIfPresent(String.self, forKey: .wallpaperFileName) ?? d.wallpaperFileName
-        wallpaperBlur = try c.decodeIfPresent(Double.self, forKey: .wallpaperBlur) ?? d.wallpaperBlur
-        wallpaperDim = try c.decodeIfPresent(Double.self, forKey: .wallpaperDim) ?? d.wallpaperDim
+        wallpaperBlur = c.ronde31Double(forKey: .wallpaperBlur, default: d.wallpaperBlur, range: 0...50)
+        wallpaperDim = c.ronde31Double(forKey: .wallpaperDim, default: d.wallpaperDim, range: 0...1)
         fontFamily = try c.decodeIfPresent(String.self, forKey: .fontFamily) ?? d.fontFamily
-        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? d.fontSize
+        fontSize = c.ronde31Double(forKey: .fontSize, default: d.fontSize, range: 10...32) // ronde31-fontsize-clamp
         fontWeight = try c.decodeIfPresent(String.self, forKey: .fontWeight) ?? d.fontWeight
-        lineSpacing = try c.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? d.lineSpacing
-        bubbleCornerRadius = try c.decodeIfPresent(Double.self, forKey: .bubbleCornerRadius) ?? d.bubbleCornerRadius
-        bubbleMaxWidthPercent = try c.decodeIfPresent(Double.self, forKey: .bubbleMaxWidthPercent) ?? d.bubbleMaxWidthPercent
+        lineSpacing = c.ronde31Double(forKey: .lineSpacing, default: d.lineSpacing, range: 0...20)
+        bubbleCornerRadius = c.ronde31Double(forKey: .bubbleCornerRadius, default: d.bubbleCornerRadius, range: 0...40)
+        bubbleMaxWidthPercent = c.ronde31Double(forKey: .bubbleMaxWidthPercent, default: d.bubbleMaxWidthPercent, range: 50...100)
         density = try c.decodeIfPresent(String.self, forKey: .density) ?? d.density
         assistantStyle = try c.decodeIfPresent(String.self, forKey: .assistantStyle) ?? d.assistantStyle
         composerStyle = try c.decodeIfPresent(String.self, forKey: .composerStyle) ?? d.composerStyle
-        composerCornerRadius = try c.decodeIfPresent(Double.self, forKey: .composerCornerRadius) ?? d.composerCornerRadius
+        composerCornerRadius = c.ronde31Double(forKey: .composerCornerRadius, default: d.composerCornerRadius, range: 0...40)
         toolbarPosition = try c.decodeIfPresent(String.self, forKey: .toolbarPosition) ?? d.toolbarPosition
         customPersonaName = try c.decodeIfPresent(String.self, forKey: .customPersonaName) ?? d.customPersonaName
         customAvatarEmoji = try c.decodeIfPresent(String.self, forKey: .customAvatarEmoji) ?? d.customAvatarEmoji
@@ -801,12 +801,12 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "custom_js_tool"
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? name
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? "Tool JavaScript custom"
-        parameters = try c.decodeIfPresent([JSToolParam].self, forKey: .parameters) ?? []
+        parameters = c.ronde31LossyArray(JSToolParam.self, forKey: .parameters, default: [])
         rawSchemaOverride = try c.decodeIfPresent(String.self, forKey: .rawSchemaOverride) ?? ""
         code = try c.decodeIfPresent(String.self, forKey: .code) ?? "return JSON.stringify(args);"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         requireConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requireConfirmation) ?? true
-        timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? 8
+        timeoutSeconds = c.ronde31Double(forKey: .timeoutSeconds, default: 8, range: 0.5...60) // ronde31-js-timeout-clamp
     }
 
     var sanitizedName: String {
@@ -917,15 +917,16 @@ struct MCPServerConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = MCPServerConfig()
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
-        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
+        port = c.ronde31Int(forKey: .port, default: d.port, range: 1024...65535)
         allowLANAccess = try c.decodeIfPresent(Bool.self, forKey: .allowLANAccess) ?? d.allowLANAccess
         keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? d.keepAwake
         allowedOrigins = try c.decodeIfPresent(String.self, forKey: .allowedOrigins) ?? d.allowedOrigins
         relayEnabled = try c.decodeIfPresent(Bool.self, forKey: .relayEnabled) ?? d.relayEnabled
         relayWebSocketURL = try c.decodeIfPresent(String.self, forKey: .relayWebSocketURL) ?? d.relayWebSocketURL
         var perms = d.toolPermissions
-        if let saved = try c.decodeIfPresent([String: MCPToolPermission].self, forKey: .toolPermissions) {
-            for (k, v) in saved { perms[k] = v }
+        // ronde31-mcp-permission-unknown-deny: izin tak dikenal -> deny (fail-closed).
+        if let saved = (try? c.decodeIfPresent([String: String].self, forKey: .toolPermissions)) ?? nil {
+            for (k, v) in saved { perms[k] = MCPToolPermission(rawValue: v) ?? .deny }
         }
         toolPermissions = perms
     }
@@ -965,6 +966,22 @@ struct MCPAuditEntry: Identifiable, Codable, Equatable {
     var argsPreview: String
     var decision: String
     var durationMs: Int
+    // ronde31-mcp-audit-tolerant-decode
+    init(id: UUID = UUID(), timestamp: Date = Date(), source: String, toolName: String,
+         argsPreview: String, decision: String, durationMs: Int) {
+        self.id = id; self.timestamp = timestamp; self.source = source; self.toolName = toolName
+        self.argsPreview = argsPreview; self.decision = decision; self.durationMs = durationMs
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        timestamp = c.ronde31Date(forKey: .timestamp, default: Date())
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? nil ?? ""
+        toolName = (try? c.decodeIfPresent(String.self, forKey: .toolName)) ?? nil ?? ""
+        argsPreview = (try? c.decodeIfPresent(String.self, forKey: .argsPreview)) ?? nil ?? ""
+        decision = (try? c.decodeIfPresent(String.self, forKey: .decision)) ?? nil ?? "deny"
+        durationMs = c.ronde31Int(forKey: .durationMs, default: 0, range: 0...86400000)
+    }
 }
 
 struct MCPPendingApproval: Identifiable {
@@ -1028,7 +1045,7 @@ struct PCProfile: Identifiable, Codable, Equatable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "PC Ubuntu"
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? "100.64.0.1"
-        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8788
+        port = c.ronde31Int(forKey: .port, default: 8788, range: 1...65535)
         useTLS = try c.decodeIfPresent(Bool.self, forKey: .useTLS) ?? false
         allowAgentTools = try c.decodeIfPresent(Bool.self, forKey: .allowAgentTools) ?? true
     }
@@ -1148,16 +1165,16 @@ struct AutomationRule: Identifiable, Codable, Equatable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Automation"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         triggerKind = try c.decodeIfPresent(String.self, forKey: .triggerKind) ?? "interval"
-        intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 60
-        dailyHour = try c.decodeIfPresent(Int.self, forKey: .dailyHour) ?? 8
-        dailyMinute = try c.decodeIfPresent(Int.self, forKey: .dailyMinute) ?? 0
+        intervalMinutes = c.ronde31Int(forKey: .intervalMinutes, default: 60, range: 1...10080) // ronde31-automation-interval-clamp
+        dailyHour = c.ronde31Int(forKey: .dailyHour, default: 8, range: 0...23)
+        dailyMinute = c.ronde31Int(forKey: .dailyMinute, default: 0, range: 0...59)
         actionKind = try c.decodeIfPresent(String.self, forKey: .actionKind) ?? "agentPrompt"
         toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? "get_datetime"
         payload = try c.decodeIfPresent(String.self, forKey: .payload) ?? ""
         notifyOnFinish = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFinish) ?? true
-        lastRunAt = try c.decodeIfPresent(Date.self, forKey: .lastRunAt)
+        lastRunAt = c.ronde31Date(forKey: .lastRunAt, default: nil)
         lastResultSummary = try c.decodeIfPresent(String.self, forKey: .lastResultSummary)
         wakeGateJS = try c.decodeIfPresent(String.self, forKey: .wakeGateJS) ?? ""
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        createdAt = c.ronde31Date(forKey: .createdAt, default: nil)
     }
 }

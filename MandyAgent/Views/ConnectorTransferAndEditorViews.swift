@@ -185,8 +185,9 @@ struct ConnectorEditorView: View {
         }
         .navigationTitle("Edit konektor")
         .onAppear {
-            guard draft == nil,
-                  let current = store.settings.connectors.first(
+            guard draft == nil else { return }
+            ronde31MigrateWebhookSecrets(&store.settings.connectors)
+            guard let current = store.settings.connectors.first(
                       where: { $0.id == connectorID }) else { return }
             draft = current
             let tokenStatus = KeychainStore.loadStatus(account: current.keychainAccount)

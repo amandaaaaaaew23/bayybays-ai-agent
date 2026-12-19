@@ -978,7 +978,8 @@ private struct MuseActivityRow: View {
                             .foregroundStyle(.tertiary)
                     }
 
-                    Text(item.summary)
+                    // ronde31-activity-redacted
+                    Text(PrivacyGate.redactForDiagnosticExport(item.summary))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -1004,6 +1005,7 @@ private struct ActivityEntryDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedDetail = false
     @State private var copiedArgs = false
+    @State private var revealRawDetail = false
     @State private var selectingPartialText: ShareText? = nil
 
     /// Ambil versi terbaru secara reaktif bila aktivitas sedang berjalan live
@@ -1099,6 +1101,9 @@ private struct ActivityEntryDetailSheet: View {
                     .padding(14)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
+                    Toggle("Tampilkan mentah (bisa berisi rahasia)", isOn: $revealRawDetail)
+                        .font(.caption)
+
                     // Kartu Input / Argumen bila tersedia
                     let cleanArgs = entry.argumentsText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanArgs.isEmpty && cleanArgs != "{}" {
@@ -1124,7 +1129,9 @@ private struct ActivityEntryDetailSheet: View {
                                 .buttonStyle(.plain)
                             }
 
-                            Text(Self.prettyPrintedJSONIfPossible(cleanArgs))
+                            Text(Self.prettyPrintedJSONIfPossible(
+                                revealRawDetail ? cleanArgs
+                                : PrivacyGate.redactForDiagnosticExport(cleanArgs)))
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1143,7 +1150,9 @@ private struct ActivityEntryDetailSheet: View {
                             Spacer()
                             HStack(spacing: 14) {
                                 Button {
-                                    selectingPartialText = ShareText(text: entry.detailText)
+                                    selectingPartialText = ShareText(text: revealRawDetail
+                                        ? entry.detailText
+                                        : PrivacyGate.redactForDiagnosticExport(entry.detailText))
                                 } label: {
                                     Label("Pilih Teks", systemImage: "selection.pin.in.out")
                                         .font(.caption.weight(.semibold))
@@ -1168,7 +1177,9 @@ private struct ActivityEntryDetailSheet: View {
                             }
                         }
 
-                        Text(entry.detailText.isEmpty ? "(kosong)" : entry.detailText)
+                        Text(entry.detailText.isEmpty ? "(kosong)"
+                             : revealRawDetail ? entry.detailText
+                             : PrivacyGate.redactForDiagnosticExport(entry.detailText))
                             .font(entry.kind == .reasoning ? .callout : .caption.monospaced())
                             .foregroundStyle(.primary)
                             .lineSpacing(3)

@@ -54,20 +54,20 @@ struct NavBarConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = NavBarConfig()
-        preset = try c.decodeIfPresent(String.self, forKey: .preset) ?? d.preset
+        preset = NavBarPreset(rawValue: (try? c.decodeIfPresent(String.self, forKey: .preset)) ?? "")?.rawValue ?? d.preset // ronde31-navbar-preset-default
         sizePreset = try c.decodeIfPresent(String.self, forKey: .sizePreset) ?? d.sizePreset
-        height = min(max(try c.decodeIfPresent(Double.self, forKey: .height) ?? d.height, 40), 72)
+        height = c.ronde31Double(forKey: .height, default: d.height, range: 40...72)
         showLabels = try c.decodeIfPresent(Bool.self, forKey: .showLabels) ?? d.showLabels
-        iconSize = min(max(try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? d.iconSize, 12), 26)
+        iconSize = c.ronde31Double(forKey: .iconSize, default: d.iconSize, range: 12...26)
         iconWeight = try c.decodeIfPresent(String.self, forKey: .iconWeight) ?? d.iconWeight
         activeColorHex = try c.decodeIfPresent(String.self, forKey: .activeColorHex) ?? d.activeColorHex
         capsuleColorHex = try c.decodeIfPresent(String.self, forKey: .capsuleColorHex) ?? d.capsuleColorHex
-        capsuleOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .capsuleOpacity) ?? d.capsuleOpacity, 0), 1)
+        capsuleOpacity = c.ronde31Double(forKey: .capsuleOpacity, default: d.capsuleOpacity, range: 0...1)
         blurStyle = try c.decodeIfPresent(String.self, forKey: .blurStyle) ?? d.blurStyle
         showEdgeHighlight = try c.decodeIfPresent(Bool.self, forKey: .showEdgeHighlight) ?? d.showEdgeHighlight
-        cornerRadius = min(max(try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? d.cornerRadius, 8), 38)
-        bottomPadding = min(max(try c.decodeIfPresent(Double.self, forKey: .bottomPadding) ?? d.bottomPadding, 0), 32)
-        horizontalMargin = min(max(try c.decodeIfPresent(Double.self, forKey: .horizontalMargin) ?? d.horizontalMargin, 8), 84)
+        cornerRadius = c.ronde31Double(forKey: .cornerRadius, default: d.cornerRadius, range: 8...38)
+        bottomPadding = c.ronde31Double(forKey: .bottomPadding, default: d.bottomPadding, range: 0...32)
+        horizontalMargin = c.ronde31Double(forKey: .horizontalMargin, default: d.horizontalMargin, range: 8...84)
         indicatorAnimation = try c.decodeIfPresent(String.self, forKey: .indicatorAnimation) ?? d.indicatorAnimation
         hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? d.hapticsEnabled
         autoHideOnKeyboard = try c.decodeIfPresent(Bool.self, forKey: .autoHideOnKeyboard) ?? d.autoHideOnKeyboard
@@ -184,6 +184,19 @@ struct BrowserTabSnapshotRecord: Identifiable, Codable, Equatable {
     var title: String
     var isDesktopMode: Bool = false
     var createdAt: Date = Date()
+    // ronde31-browser-tab-tolerant-decode
+    init(id: UUID = UUID(), urlString: String, title: String, isDesktopMode: Bool = false, createdAt: Date = Date()) {
+        self.id = id; self.urlString = urlString; self.title = title
+        self.isDesktopMode = isDesktopMode; self.createdAt = createdAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        urlString = (try? c.decodeIfPresent(String.self, forKey: .urlString)) ?? nil ?? ""
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil ?? ""
+        isDesktopMode = (try? c.decodeIfPresent(Bool.self, forKey: .isDesktopMode)) ?? nil ?? false
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+    }
 }
 
 struct BrowserHistoryItem: Identifiable, Codable, Equatable {
@@ -191,6 +204,17 @@ struct BrowserHistoryItem: Identifiable, Codable, Equatable {
     var title: String
     var urlString: String
     var visitedAt: Date = Date()
+    // ronde31-browser-history-tolerant-decode
+    init(id: UUID = UUID(), title: String, urlString: String, visitedAt: Date = Date()) {
+        self.id = id; self.title = title; self.urlString = urlString; self.visitedAt = visitedAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil ?? ""
+        urlString = (try? c.decodeIfPresent(String.self, forKey: .urlString)) ?? nil ?? ""
+        visitedAt = c.ronde31Date(forKey: .visitedAt, default: Date())
+    }
 }
 
 struct BrowserBookmarkItem: Identifiable, Codable, Equatable {
@@ -199,6 +223,18 @@ struct BrowserBookmarkItem: Identifiable, Codable, Equatable {
     var urlString: String
     var folder: String = "Utama"
     var createdAt: Date = Date()
+    // ronde31-browser-bookmark-tolerant-decode
+    init(id: UUID = UUID(), title: String, urlString: String, folder: String = "Utama", createdAt: Date = Date()) {
+        self.id = id; self.title = title; self.urlString = urlString; self.folder = folder; self.createdAt = createdAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil ?? ""
+        urlString = (try? c.decodeIfPresent(String.self, forKey: .urlString)) ?? nil ?? ""
+        folder = (try? c.decodeIfPresent(String.self, forKey: .folder)) ?? nil ?? "Utama"
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+    }
 
     static var defaultDAppsAndSites: [BrowserBookmarkItem] {
         [
@@ -534,6 +570,20 @@ struct Web3ChainConfig: Identifiable, Codable, Equatable {
     var symbol: String
     var rpcURL: String
     var explorerURL: String
+    // ronde31-web3chain-tolerant-decode-clamp
+    init(chainIdHex: String, chainDecimal: Int, name: String, symbol: String, rpcURL: String, explorerURL: String) {
+        self.chainIdHex = chainIdHex; self.chainDecimal = chainDecimal; self.name = name
+        self.symbol = symbol; self.rpcURL = rpcURL; self.explorerURL = explorerURL
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chainIdHex = (try? c.decodeIfPresent(String.self, forKey: .chainIdHex)) ?? nil ?? "0x1"
+        chainDecimal = c.ronde31Int(forKey: .chainDecimal, default: 1, range: 0...100000000)
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil ?? ""
+        symbol = (try? c.decodeIfPresent(String.self, forKey: .symbol)) ?? nil ?? ""
+        rpcURL = (try? c.decodeIfPresent(String.self, forKey: .rpcURL)) ?? nil ?? ""
+        explorerURL = (try? c.decodeIfPresent(String.self, forKey: .explorerURL)) ?? nil ?? ""
+    }
 
     static let presets: [Web3ChainConfig] = [
         Web3ChainConfig(chainIdHex: "0x1", chainDecimal: 1, name: "Ethereum Mainnet", symbol: "ETH", rpcURL: "https://cloudflare-eth.com", explorerURL: "https://etherscan.io"),
@@ -607,6 +657,20 @@ struct BrowserAgentActionLog: Identifiable, Codable, Equatable {
     var summary: String
     var urlString: String
     var succeeded: Bool
+    // ronde31-browser-actionlog-tolerant-decode
+    init(id: UUID = UUID(), timestamp: Date = Date(), toolName: String, summary: String, urlString: String, succeeded: Bool) {
+        self.id = id; self.timestamp = timestamp; self.toolName = toolName
+        self.summary = summary; self.urlString = urlString; self.succeeded = succeeded
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil ?? UUID()
+        timestamp = c.ronde31Date(forKey: .timestamp, default: Date())
+        toolName = (try? c.decodeIfPresent(String.self, forKey: .toolName)) ?? nil ?? ""
+        summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? nil ?? ""
+        urlString = (try? c.decodeIfPresent(String.self, forKey: .urlString)) ?? nil ?? ""
+        succeeded = (try? c.decodeIfPresent(Bool.self, forKey: .succeeded)) ?? nil ?? false
+    }
 }
 
 // MARK: - 5. Pemeta Error Manusiawi & Toast/Undo Global (neon-ux.txt)
@@ -820,16 +884,16 @@ struct AgentActivityItem: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        kind = try c.decodeIfPresent(AgentActivityKind.self, forKey: .kind) ?? .tool
+        kind = c.ronde31Enum(AgentActivityKind.self, forKey: .kind, default: .tool)
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Aktivitas"
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
         detailText = try c.decodeIfPresent(String.self, forKey: .detailText) ?? ""
         argumentsText = try c.decodeIfPresent(String.self, forKey: .argumentsText) ?? ""
-        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        timestamp = c.ronde31Date(forKey: .timestamp, default: Date())
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "done"
         chatID = try c.decodeIfPresent(UUID.self, forKey: .chatID)
         chatTitle = try c.decodeIfPresent(String.self, forKey: .chatTitle) ?? ""
         modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
-        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        durationMs = c.ronde31OptionalInt(forKey: .durationMs, range: 0...86400000)
     }
 }
