@@ -87,22 +87,40 @@ final class MCPServerService {
     // MARK: - Token 256-bit di Keychain & Constant-Time Compare
 
     func ensureToken() -> String {
-        let existing = KeychainStore.load(account: Self.tokenKeychainAccount)
-        if existing.count >= 32 { return existing }
-        return rotateToken()
+        // Ronde 27: token baru hanya bila notFound, atau existing terbaca
+        // dan memang <32. Terkunci sementara: kembalikan kosong
+        // (fail-closed), JANGAN rotate/menimpa token yang mungkin ada.
+        switch KeychainStore.loadStatus(account: Self.tokenKeychainAccount) {
+        case .ok(let existing) where existing.count >= 32:
+            return existing
+        case .ok, .notFound:
+            return rotateToken()
+        case .temporarilyUnavailable:
+            return ""
+        }
     }
 
     @discardableResult
     func rotateToken() -> String {
         // Fail-closed: RNG/Keychain gagal = token lama yang valid dipertahankan.
-        let old = KeychainStore.load(account: Self.tokenKeychainAccount)
+        // Ronde 27: terkunci sementara = jangan rotate, jangan timpa.
+        let old: String
+        switch KeychainStore.loadStatus(account: Self.tokenKeychainAccount) {
+        case .ok(let existing): old = existing
+        case .notFound: old = ""
+        case .temporarilyUnavailable: return ""
+        }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             return old
         }
         let hex = bytes.map { String(format: "%02x", $0) }.joined()
         KeychainStore.save(hex, account: Self.tokenKeychainAccount)
-        guard KeychainStore.load(account: Self.tokenKeychainAccount) == hex else {
+        let verify = KeychainStore.loadStatus(account: Self.tokenKeychainAccount)
+        guard verify.value == hex else {
+            // Verifikasi terkunci: jangan timpa lagi (token baru mungkin
+            // sudah tersimpan; ensureToken berikutnya membacanya).
+            if verify.isTemporarilyUnavailable { return "" }
             if old.count >= 32 { KeychainStore.save(old, account: Self.tokenKeychainAccount) }
             return old
         }

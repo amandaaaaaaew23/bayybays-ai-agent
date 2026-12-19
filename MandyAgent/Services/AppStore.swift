@@ -134,6 +134,22 @@ final class AppStore {
         if loadedSettings.activePersonaID == nil {
             loadedSettings.activePersonaID = loadedSettings.personas.first?.id
         }
+        // Ronde 27: migrasi persona default lama "Mandy" -> "bays" SATU
+        // KALI saja, SEBELUM sanitasi/disambiguasi nama di bawah (agar
+        // tidak lahir dua "bays": disambiguasi memberi nama unik).
+        // Persona custom bernama "Mandy" yang dibuat user SESUDAH
+        // migrasi tidak boleh dibalikkan tiap boot.
+        if !UserDefaults.standard.bool(forKey: "didMigrateLegacyMandyPersonaV1") {
+            var personaRenamed = false
+            for i in loadedSettings.personas.indices where loadedSettings.personas[i].name == "Mandy" {
+                loadedSettings.personas[i].name = "bays"
+                loadedSettings.personas[i].systemPrompt = loadedSettings.personas[i].systemPrompt
+                    .replacingOccurrences(of: "Kamu adalah Mandy,", with: "Kamu adalah bays,")
+                personaRenamed = true
+            }
+            UserDefaults.standard.set(true, forKey: "didMigrateLegacyMandyPersonaV1")
+            if personaRenamed { PersistenceStore.saveSettings(loadedSettings) }
+        }
         // Ronde 22: sanitasi kandidat gratis hasil load/restore.
         loadedSettings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(loadedSettings.freeModels)
         // Ronde 23: sanitasi konektor boot (enabled sah dipertahankan;
@@ -163,7 +179,7 @@ final class AppStore {
             let prof = loadedSettings.activeProfile
             let lowerURL = prof.baseURL.lowercased()
             let isLocal = lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1")
-            let hasActiveKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+            let hasActiveKey = !KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "".isEmpty
             if hasActiveKey || isLocal {
                 loadedSettings.modelMode = "custom"
             } else {
@@ -229,15 +245,6 @@ final class AppStore {
             loadedSettings.sideloadLastRefreshedAt = syncedRefresh
             PersistenceStore.saveSettings(loadedSettings)
         }
-        // Migrasi nama tampil: persona default lama "Mandy" -> "bays" (id persona tidak berubah).
-        var personaRenamed = false
-        for i in loadedSettings.personas.indices where loadedSettings.personas[i].name == "Mandy" {
-            loadedSettings.personas[i].name = "bays"
-            loadedSettings.personas[i].systemPrompt = loadedSettings.personas[i].systemPrompt
-                .replacingOccurrences(of: "Kamu adalah Mandy,", with: "Kamu adalah bays,")
-            personaRenamed = true
-        }
-        if personaRenamed { PersistenceStore.saveSettings(loadedSettings) }
         MemoryManager.prewarmIndexInBackground(items: loadedMems)
 
         self.settings = loadedSettings
@@ -325,7 +332,9 @@ final class AppStore {
         }
         shell.onToolExecution = { [weak self] _, rawOutput, isError in
             guard let self else { return }
-            self.agentTerminal.output(rawOutput, actor: Self.terminalActor, isError: isError)
+            self.agentTerminal.output(
+                ToolOutputSanitizer.sanitize(rawOutput, maxBytes: 65_536),
+                actor: Self.terminalActor, isError: isError)
         }
 
         mcpServer.availableToolsProvider = { [weak self] in
@@ -736,7 +745,7 @@ final class AppStore {
         if lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1") || lowerURL.contains("192.168.") || lowerURL.contains("100.") {
             return false
         }
-        return KeychainStore.load(account: profile.keychainAccount).isEmpty
+        return KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "".isEmpty
     }
 
     func persona(for chat: Chat?) -> Persona {
@@ -1463,13 +1472,16 @@ final class AppStore {
         case .allowStandard:
             useFree = isFreeMode
             profile = settings.activeProfile
-            apiKey = useFree ? "" : KeychainStore.load(account: profile.keychainAccount)
+            apiKey = useFree ? "" : KeychainStore.loadStatus(account: profile.keychainAccount).value ?? ""
             if useFree && initialChat.privacyLevel == .personal {
                 effectiveSettings.freePrivacyFirst = true
             }
         case .blockedSecret:
             return
         }
+        // Ronde 27: apiKey didaftarkan sebelum request keluar agar
+        // echo provider tersensor dari output.
+        LocalSentinel.registerSecretValue(apiKey)
 
         let lastUserText = promptOverride
             ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
@@ -1505,10 +1517,30 @@ final class AppStore {
         // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
         var emptyResponseRetryCount = 0
         var checkpointTrace: [String] = []
+        // Ronde 27: tool sukses yang sudah commit di run ini + bendera
+        // keluar karena Stop. Checkpoint hanya dipertahankan bila Stop
+        // terjadi sesudah >=1 tool sukses; sukses/batal normal bersih.
+        var committedSuccessfulToolTrace: [String] = []
+        var lastCommittedToolName = ""
+        var lastCommittedToolSummary = ""
+        var preserveCheckpointOnStop = false
         CheckpointStore.save(AgentCheckpoint(chatID: targetChatID, goal: lastUserText, iteration: 0, toolTrace: [], lastToolName: "", lastToolSummary: "mulai", status: "running", updatedAt: Date()))
         // Ronde 26: sukses final/batal/error/batas iterasi = checkpoint
         // dibersihkan, relaunch <24 jam tidak auto-send tugas yang sama.
-        defer { CheckpointStore.clear() }
+        // Ronde 27 pengecualian: keluar karena Stop sesudah >=1 tool
+        // sukses commit -> simpan checkpoint berisi hasil commit itu.
+        defer {
+            if preserveCheckpointOnStop && !committedSuccessfulToolTrace.isEmpty {
+                CheckpointStore.save(AgentCheckpoint(
+                    chatID: targetChatID, goal: lastUserText, iteration: iteration,
+                    toolTrace: committedSuccessfulToolTrace,
+                    lastToolName: lastCommittedToolName,
+                    lastToolSummary: lastCommittedToolSummary,
+                    status: "suspended", updatedAt: Date()))
+            } else {
+                CheckpointStore.clear()
+            }
+        }
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1631,6 +1663,20 @@ final class AppStore {
                             assistant.thoughtSignature = sig
                         case .usage:
                             break // sudah dicatat ModelUsageStore di LLMClient
+                        case .resetAttempt:
+                            // Ronde 27: kandidat gagal di tengah stream;
+                            // kosongkan state attempt belum-commit agar
+                            // fallback mulai bersih. Pesan/riwayat yang
+                            // sudah commit tidak disentuh.
+                            assistant.content = ""
+                            assistant.reasoning = nil
+                            assistant.thinkingBlocks = nil
+                            assistant.thoughtSignature = nil
+                            assistant.toolCalls = []
+                            toolCalls = []
+                            thinkingBlocks = []
+                            hasUnflushedText = false
+                            updateStreamingMessage(assistant, in: targetChatID)
                         }
                     }
                     if hasUnflushedText {
@@ -1644,6 +1690,7 @@ final class AppStore {
                     if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
                     }
+                    preserveCheckpointOnStop = true
                     logActivity("Generasi dihentikan user")
                     return
                 } catch {
@@ -1653,6 +1700,7 @@ final class AppStore {
                 var attempt = 0
                 while attempt <= settings.maxRetries && !succeeded {
                     attempt += 1
+                    assistant.content = ""
                     assistant.reasoning = nil
                     assistant.thinkingBlocks = nil
                     assistant.thoughtSignature = nil
@@ -1706,6 +1754,17 @@ final class AppStore {
                                 assistant.thoughtSignature = sig
                             case .usage:
                                 break // sudah dicatat ModelUsageStore di LLMClient
+                            case .resetAttempt:
+                                // Ronde 27: attempt belum-commit dikosongkan.
+                                assistant.content = ""
+                                assistant.reasoning = nil
+                                assistant.thinkingBlocks = nil
+                                assistant.thoughtSignature = nil
+                                assistant.toolCalls = []
+                                toolCalls = []
+                                thinkingBlocks = []
+                                hasUnflushedText = false
+                                updateStreamingMessage(assistant, in: targetChatID)
                             }
                         }
                         if hasUnflushedText {
@@ -1722,6 +1781,7 @@ final class AppStore {
                         if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
                         }
+                        preserveCheckpointOnStop = true
                         logActivity("Generasi dihentikan user")
                         return
                     } catch {
@@ -1741,6 +1801,7 @@ final class AppStore {
                         do {
                             try await Task.sleep(nanoseconds: backoffNs)
                         } catch {
+                            preserveCheckpointOnStop = true
                             assistant.isCancelled = true
                             if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                             updateStreamingMessage(assistant, in: targetChatID)
@@ -1947,6 +2008,10 @@ final class AppStore {
 
             var results: [Message] = []
 
+            // Hanya tool yang belum jalan (atau batal sebelum jalan)
+            // yang masuk sini: ditandai cancelled (status "denied" =
+            // konvensi UI existing, isCancelled+result "cancelled").
+            // Tool yang sudah kembali TIDAK boleh ditimpa fungsi ini.
             func cancelRemainingTools(from startIndex: Int) {
                 for j in startIndex..<toolCalls.count {
                     var cancelled = toolCalls[j]
@@ -1966,6 +2031,7 @@ final class AppStore {
 
             for i in toolCalls.indices {
                 if Task.isCancelled {
+                    preserveCheckpointOnStop = true
                     cancelRemainingTools(from: i)
                     logActivity("Eksekusi tool dibatalkan user")
                     return
@@ -2028,6 +2094,7 @@ final class AppStore {
                     let approved = await requestToolConfirmation(call, targetBanner: banner)
                     pausedConfirmationSeconds += Date().timeIntervalSince(waitStart)
                     if Task.isCancelled {
+                        preserveCheckpointOnStop = true
                         cancelRemainingTools(from: i)
                         return
                     }
@@ -2062,8 +2129,17 @@ final class AppStore {
                     detail: isError ? output : String(output.prefix(120))
                 )
 
-                if Task.isCancelled {
+                // Ronde 27: cancel terdeteksi SESUDAH tool kembali tidak
+                // boleh menimpa hasil aslinya. Tool sukses/gagal nyata
+                // dicatat apa adanya (done + output teredaksi); hanya
+                // tool yang batal sebelum jalan (guard DIBATALKAN) yang
+                // ditandai cancelled. Sesudah itu berhenti: 0 panggilan
+                // LLM lanjutan, pairing tool_call/result tetap 1:1.
+                let cancelledAfterTool = Task.isCancelled
+                if cancelledAfterTool && isError && output.hasPrefix("DIBATALKAN:") {
+                    preserveCheckpointOnStop = true
                     cancelRemainingTools(from: i)
+                    logActivity("Tool \(call.name) batal sebelum jalan (Stop)")
                     return
                 }
 
@@ -2091,7 +2167,23 @@ final class AppStore {
                 recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: toolMs, persistNow: true)
                 results.append(Message(role: .tool, content: contextOutput,
                                        toolCallID: call.id, toolName: call.name, isError: isError))
+                if !isError {
+                    committedSuccessfulToolTrace.append(call.name)
+                    lastCommittedToolName = call.name
+                    lastCommittedToolSummary = String(output.prefix(240))
+                }
                 logActivity("Tool \(call.name) selesai (\(output.count) chars, error=\(isError))")
+                if cancelledAfterTool {
+                    preserveCheckpointOnStop = true
+                    if i + 1 < toolCalls.count {
+                        cancelRemainingTools(from: i + 1)
+                    } else {
+                        toolStatus = nil
+                        appendToolResults(results, to: targetChatID)
+                    }
+                    logActivity("Stop sesudah tool \(call.name) commit; hasil asli dipertahankan, tanpa LLM lanjutan")
+                    return
+                }
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
@@ -2302,6 +2394,10 @@ final class AppStore {
                         switch ev {
                         case .text(let c): text += c
                         case .toolCall(let tc): calls.append(tc)
+                        case .resetAttempt:
+                            // Ronde 27: attempt belum-commit dikosongkan.
+                            text = ""
+                            calls = []
                         default: break
                         }
                     }
@@ -2609,8 +2705,12 @@ final class AppStore {
         let operationID = agentTerminal.toolStarted(
             name: name, argumentsJSON: argumentsJSON, actor: actor)
         let started = Date()
-        let result = await executeSingleToolDirectInternal(
+        let rawResult = await executeSingleToolDirectInternal(
             name: name, argumentsJSON: argumentsJSON)
+        // Ronde 27: redaksi satu pintu — string teredaksi yang sama
+        // untuk model (role tool), UI, persist, checkpoint, aktivitas.
+        let result = (ToolOutputSanitizer.sanitize(
+            rawResult.0, maxBytes: max(settings.toolOutputLimit, 1_000)), rawResult.1)
         agentTerminal.toolFinished(
             operationID: operationID, name: name, output: result.0,
             isError: result.1,
@@ -2738,11 +2838,16 @@ final class AppStore {
                     onRawStreamLine: nil
                 )
                 for try await ev in stream {
-                    if case .text(let chunk) = ev { collected += chunk }
+                    switch ev {
+                    case .text(let chunk): collected += chunk
+                    case .resetAttempt: collected = "" // Ronde 27: attempt bersih
+                    default: break
+                    }
                 }
             } else {
                 let prof = settings.activeProfile
-                let key = KeychainStore.load(account: prof.keychainAccount)
+                let key = KeychainStore.loadStatus(account: prof.keychainAccount).value ?? ""
+                LocalSentinel.registerSecretValue(key)
                 let stream = LLMClient.stream(
                     settings: tempSettings,
                     profile: prof,
@@ -2752,7 +2857,11 @@ final class AppStore {
                     onDebugPayload: { _ in }
                 )
                 for try await ev in stream {
-                    if case .text(let chunk) = ev { collected += chunk }
+                    switch ev {
+                    case .text(let chunk): collected += chunk
+                    case .resetAttempt: collected = "" // Ronde 27: attempt bersih
+                    default: break
+                    }
                 }
             }
             let clean = collected.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3465,7 +3574,11 @@ final class AppStore {
             ).stream
             var lastFlush = Date.distantPast
             for try await ev in stream {
-                if case .text(let chunk) = ev {
+                if case .resetAttempt = ev {
+                    // Ronde 27: attempt belum-commit dikosongkan.
+                    assistant.content = ""
+                    updateStreamingMessage(assistant, in: targetChatID)
+                } else if case .text(let chunk) = ev {
                     assistant.content += LocalSentinel.censor(chunk)
                     if Date().timeIntervalSince(lastFlush) >= 0.045 {
                         updateStreamingMessage(assistant, in: targetChatID)
@@ -3545,6 +3658,10 @@ final class AppStore {
                     switch ev {
                     case .text(let c): stepText += c
                     case .toolCall(let tc): stepCalls.append(tc)
+                    case .resetAttempt:
+                        // Ronde 27: attempt belum-commit dikosongkan.
+                        stepText = ""
+                        stepCalls = []
                     default: break
                     }
                 }
@@ -3607,6 +3724,7 @@ final class AppStore {
                 : (pcService.ollamaStatusByPC[pc.id]?.models.first ?? "gemma4:e4b")
             let prof = pcService.makeOllamaProxyProfile(pc: pc, model: mdl)
             let tok = pcService.token(for: pc)
+            LocalSentinel.registerSecretValue(tok)
             let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: tok,
                                      systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
             return (s, "Ollama \(pc.name)")
@@ -3615,7 +3733,8 @@ final class AppStore {
         if let overrideID = overrideProfileID,
            let prof = settings.profiles.first(where: { $0.id == overrideID }),
            (chatPrivacy != .secret || prof.canHandleSecretChat) {
-            let key = KeychainStore.load(account: prof.keychainAccount)
+            let key = KeychainStore.loadStatus(account: prof.keychainAccount).value ?? ""
+            LocalSentinel.registerSecretValue(key)
             if prof.isLocalOrPrivateEndpoint || !key.isEmpty {
                 let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: key,
                                          systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
@@ -3650,7 +3769,8 @@ final class AppStore {
             }
             return (s, "🔒 Secret tertahan")
         }
-        let key = KeychainStore.load(account: prof.keychainAccount)
+        let key = KeychainStore.loadStatus(account: prof.keychainAccount).value ?? ""
+        LocalSentinel.registerSecretValue(key)
         let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: key,
                                  systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
         return (s, "\(prof.name) · \(prof.model)")
@@ -3689,9 +3809,15 @@ final class AppStore {
         var full = ""
         do {
             for try await ev in managed.stream {
-                if case .text(let chunk) = ev {
+                switch ev {
+                case .text(let chunk):
                     full += chunk
                     onChunk(full)
+                case .resetAttempt:
+                    // Ronde 27: attempt belum-commit dikosongkan.
+                    full = ""
+                    onChunk(full)
+                default: break
                 }
             }
             return full.isEmpty ? "Maaf, aku tidak menangkap jawaban dari model." : full
@@ -3795,19 +3921,19 @@ final class AppStore {
         if includeKeychainSecrets {
             var collected: [String: String] = [:]
             for p in settings.profiles {
-                let k = KeychainStore.load(account: p.keychainAccount)
+                let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
                 if !k.isEmpty { collected[p.keychainAccount] = k }
             }
             for c in settings.connectors {
-                let k = KeychainStore.load(account: c.keychainAccount)
+                let k = KeychainStore.loadStatus(account: c.keychainAccount).value ?? ""
                 if !k.isEmpty { collected[c.keychainAccount] = k }
             }
             for pc in settings.pcProfiles {
-                let k = KeychainStore.load(account: pc.keychainAccount)
+                let k = KeychainStore.loadStatus(account: pc.keychainAccount).value ?? ""
                 if !k.isEmpty { collected[pc.keychainAccount] = k }
             }
             for extraAcc in ["search-api-key", "bays-web3-local-vault-seed"] {
-                let k = KeychainStore.load(account: extraAcc)
+                let k = KeychainStore.loadStatus(account: extraAcc).value ?? ""
                 if !k.isEmpty { collected[extraAcc] = k }
             }
             if !collected.isEmpty {
@@ -4394,6 +4520,12 @@ final class AppStore {
                     }
                 case .reasoning(let rChunk):
                     finalAssistant.reasoning = (finalAssistant.reasoning ?? "") + rChunk
+                case .resetAttempt:
+                    // Ronde 27: attempt belum-commit dikosongkan.
+                    finalAssistant.content = ""
+                    finalAssistant.reasoning = nil
+                    hasUnflushed = false
+                    updateStreamingMessage(finalAssistant, in: targetChatID)
                 default:
                     break
                 }

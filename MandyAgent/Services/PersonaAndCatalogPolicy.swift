@@ -197,6 +197,88 @@ enum PersonaAndCatalogPolicy {
         return nil
     }
 
+    // MARK: - Persona bawaan + validasi edit UI (ronde 27 klaster F)
+
+    /// Nama persis 4 persona bawaan `Persona.defaults`.
+    static let builtinPersonaNames: [String] = ["bays", "Coder", "Riset", "Bebas"]
+
+    /// Identifikasi persona bawaan untuk data existing. `Persona` tidak
+    /// punya flag isBuiltin dan UUID defaults acak tiap dibuat, jadi satu-
+    /// satunya penanda stabil yang tersedia adalah nama persis. Posisi
+    /// SENGAJA tidak dipakai: `sanitizedPersonas` memindah persona aktif
+    /// ke depan, sehingga "4 pertama" bisa menggeser persona bawaan asli
+    /// keluar posisi 4 dan perlindungannya hilang diam-diam. Nama persis
+    /// aman karena nama persona unik case-insensitive (sanitasi +
+    /// validasi edit), jadi persona custom tidak bisa memakai nama ini
+    /// selama persona bawaannya ada.
+    /// Batasan yang disadari: persona custom/impor yang persis bernama
+    /// bawaan (mis. dibuat setelah persona bawaan terhapus di versi lama)
+    /// ikut terlindungi dari hapus/rename. Itu fail-safe ke arah aman:
+    /// prompt/emoji/skill-nya tetap bisa diedit dalam cap, hanya nama
+    /// yang terkunci dan tidak bisa dihapus dari UI.
+    static func isBuiltinPersona(_ persona: Persona) -> Bool {
+        builtinPersonaNames.contains(persona.name)
+    }
+
+    /// Persona bawaan tidak boleh dihapus dari UI.
+    static func canDeletePersona(_ persona: Persona) -> Bool {
+        !isBuiltinPersona(persona)
+    }
+
+    /// Validasi simpan draft editor persona (fail-closed). Return kode
+    /// error/nil. Berbeda dari `validatePersonaMutation` (jalur
+    /// app_control buat-baru): di sini duplikat dicek terhadap persona
+    /// LAIN saat edit, plus emoji/skill/proteksi bawaan.
+    static func validatePersonaEdit(draftName: String, draftEmoji: String,
+                                    draftPrompt: String, draftSkillIDs: [UUID],
+                                    editing: Persona,
+                                    existing: [Persona]) -> String? {
+        // Nama sesudah strip kontrol/Bidi + trim, SEBELUM cap cleanLine
+        // (cleanLine memotong diam-diam; di editor kelebihan harus ditolak
+        // eksplisit, bukan dipotong).
+        let strippedName = stripControls(draftName, keepNewlines: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if isBuiltinPersona(editing), strippedName != editing.name {
+            return "PERSONA_BUILTIN_PROTECTED"
+        }
+        if strippedName.isEmpty || strippedName.utf8.count > maxPersonaNameBytes {
+            return "PERSONA_NAME_INVALID"
+        }
+        let takenByOthers = Set(existing.filter { $0.id != editing.id }
+            .map { $0.name.lowercased() })
+        if takenByOthers.contains(strippedName.lowercased()) {
+            return "PERSONA_NAME_DUPLICATE"
+        }
+        let emoji = draftEmoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        if emoji.count > 1 || emoji.utf8.count > maxEmojiBytes {
+            return "PERSONA_EMOJI_INVALID"
+        }
+        if draftPrompt.utf8.count > maxPromptBytes {
+            return "PERSONA_PROMPT_TOO_LARGE"
+        }
+        if draftSkillIDs.count > maxDefaultSkillIDs {
+            return "PERSONA_SKILL_LIMIT_EXCEEDED"
+        }
+        return nil
+    }
+
+    /// Terapkan draft yang sudah lolos `validatePersonaEdit` lewat jalur
+    /// pembersihan policy existing (cleanLine/cleanEmoji/cleanPrompt),
+    /// skill didedupe urutan dipertahankan.
+    static func applyingPersonaEdit(draftName: String, draftEmoji: String,
+                                    draftPrompt: String, draftSkillIDs: [UUID],
+                                    to persona: Persona) -> Persona {
+        var out = persona
+        out.name = isBuiltinPersona(persona)
+            ? persona.name
+            : cleanLine(draftName, maxBytes: maxPersonaNameBytes)
+        out.emoji = cleanEmoji(draftEmoji)
+        out.systemPrompt = cleanPrompt(draftPrompt)
+        var seen = Set<UUID>()
+        out.defaultSkillIDs = draftSkillIDs.filter { seen.insert($0).inserted }
+        return out
+    }
+
     // MARK: - Custom JS tools
 
     static var reservedToolNames: Set<String> { Set(LocalTools.all.map(\.name)) }

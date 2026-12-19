@@ -412,7 +412,7 @@ struct HermesKeysView: View {
         List {
             Section {
                 ForEach(store.settings.profiles) { profile in
-                    let hasKey = !KeychainStore.load(account: profile.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "").isEmpty
                     HStack(spacing: 12) {
                         Image(systemName: hasKey ? "key.fill" : "key")
                             .foregroundStyle(hasKey ? .green : .secondary)
@@ -431,7 +431,7 @@ struct HermesKeysView: View {
 
             Section {
                 ForEach(store.settings.connectors) { connector in
-                    let hasKey = !KeychainStore.load(account: connector.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: connector.keychainAccount).value ?? "").isEmpty
                     HStack(spacing: 12) {
                         Image(systemName: hasKey ? "key.fill" : "key")
                             .foregroundStyle(hasKey ? .green : .secondary)

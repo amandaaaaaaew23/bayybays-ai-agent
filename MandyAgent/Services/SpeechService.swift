@@ -9,6 +9,12 @@ final class SpeechService: NSObject {
     var isRecording = false
     var transcript = ""
     var isUsingOnDeviceRecognition = true
+    /// Ronde 27: status dikte terlihat (on-device vs cloud Apple vs ditolak
+    /// Secret) agar fallback cloud tidak pernah diam-diam.
+    var dictationStatusText: String = ""
+    /// Level privasi dikte terkunci saat startDictation (rotasi segmen
+    /// memakai level yang sama, tidak bisa turun di tengah dikte).
+    private(set) var dictationPrivacyLevel: PrivacyLevel = .publicMode
     var isSpeaking = false
     var speakingMessageID: UUID?
 
@@ -107,7 +113,10 @@ final class SpeechService: NSObject {
         AudioSessionArbiter.shared.release(.speechTTS)
     }
 
-    func startDictation(language: String) async -> Bool {
+    /// Ronde 27: pemanggil wajib meneruskan level privasi chat aktif;
+    /// default .publicMode hanya untuk pemanggil lama di file lain yang
+    /// belum meneruskan (lihat laporan ronde 27 klaster D).
+    func startDictation(language: String, privacyLevel: PrivacyLevel = .publicMode) async -> Bool {
         // Ronde 9 (V5): dikte ditolak selama panggilan suara aktif.
         guard !AudioSessionArbiter.shared.isHeld(by: .voiceCall) else { return false }
         if isSpeaking { stopSpeaking() }
@@ -126,8 +135,23 @@ final class SpeechService: NSObject {
 
         let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "id-ID" : language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cleanLang)) ?? self.fallbackRecognizer
-        guard let recognizer, recognizer.isAvailable else { return false }
+        guard let recognizer, recognizer.isAvailable else {
+            if privacyLevel == .secret {
+                dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: pengenalan suara bahasa \(cleanLang) tidak tersedia; dikte Secret tidak dimulai."
+            }
+            return false
+        }
+        // Ronde 27 gerbang Secret dikte (fail-closed): hanya Apple on-device;
+        // bila tidak didukung, tolak — jangan fallback cloud Apple diam-diam.
+        if privacyLevel == .secret, !recognizer.supportsOnDeviceRecognition {
+            dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: dikte Secret butuh pengenalan suara on-device bahasa \(cleanLang); dikte tidak dimulai."
+            isUsingOnDeviceRecognition = false
+            return false
+        }
 
+        // Kunci level hanya untuk sesi yang benar-benar mulai (pemenang
+        // double-start), agar panggilan kalah tidak menurunkan level sesi aktif.
+        dictationPrivacyLevel = privacyLevel
         activeLanguage = cleanLang
         activeRecognizer = recognizer
         accumulatedPrefix = ""
@@ -167,13 +191,27 @@ final class SpeechService: NSObject {
 
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
-            // Privasi ASR (#23): wajibkan pengenalan on-device bila didukung perangkat
-            if recognizer.supportsOnDeviceRecognition {
+            // Privasi ASR (#23): wajibkan pengenalan on-device bila didukung perangkat.
+            // Ronde 27: Secret fail-closed di setiap segmen (termasuk rotasi) —
+            // tanpa dukungan on-device segmen ditolak, bukan cloud Apple.
+            if dictationPrivacyLevel == .secret {
+                guard recognizer.supportsOnDeviceRecognition else {
+                    dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: dikte Secret dihentikan, on-device tidak tersedia."
+                    return false
+                }
                 req.requiresOnDeviceRecognition = true
                 isUsingOnDeviceRecognition = true
+                dictationStatusText = "Dikte Secret (on-device)"
+            } else if recognizer.supportsOnDeviceRecognition {
+                req.requiresOnDeviceRecognition = true
+                isUsingOnDeviceRecognition = true
+                dictationStatusText = "Dikte on-device"
             } else {
+                // Publik/personal: perilaku existing, tetapi fallback cloud
+                // Apple kini berstatus terlihat, tidak diam-diam.
                 req.requiresOnDeviceRecognition = false
                 isUsingOnDeviceRecognition = false
+                dictationStatusText = "Dikte cloud Apple (bahasa belum tersedia on-device)"
             }
 
             let input = engine.inputNode
@@ -268,6 +306,13 @@ final class SpeechService: NSObject {
         request = nil
         task = nil
         isRecording = false
+        // Ronde 27: sisa transkrip Secret dibersihkan saat berhenti
+        // (teks yang sudah masuk composer tidak disentuh).
+        if dictationPrivacyLevel == .secret {
+            transcript = ""
+            accumulatedPrefix = ""
+            currentSegmentText = ""
+        }
         AudioSessionArbiter.shared.release(.dictation)
     }
 }

@@ -763,7 +763,7 @@ extension ConnectorProfile {
     }
 
     var isConfiguredWithStoredToken: Bool {
-        isConfigured(token: KeychainStore.load(account: keychainAccount))
+        isConfigured(token: KeychainStore.loadStatus(account: keychainAccount).value ?? "")
     }
 
     /// Label status siap tampil untuk get_state/UI: aktif vs belum diatur.

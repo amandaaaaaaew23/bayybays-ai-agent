@@ -61,7 +61,8 @@ final class PCRemoteService {
     }
 
     func token(for pc: PCProfile) -> String {
-        KeychainStore.load(account: pc.keychainAccount)
+        // Ronde 27: terkunci = kosong untuk turn ini (fail-closed).
+        KeychainStore.loadStatus(account: pc.keychainAccount).value ?? ""
     }
 
     func saveToken(_ value: String, for pc: PCProfile) {

@@ -2306,7 +2306,9 @@ final class BrowserSessionStore {
             return clean
         }
         guard autoCreate else { return clean }
-        let seed = ensuredKeychainVaultSeed()
+        // Ronde 27: seed terkunci/kosong = berhenti fail-closed, alamat
+        // tidak dibuat dari seed pengganti (alamat lama tetap utuh).
+        guard let seed = ensuredKeychainVaultSeed() else { return clean }
         let digest = SHA256.hash(data: Data(seed.utf8))
         let addrHex = digest.suffix(20).map { String(format: "%02x", $0) }.joined()
         let generated = "0x" + addrHex
@@ -2314,15 +2316,24 @@ final class BrowserSessionStore {
         return generated
     }
 
-    private func ensuredKeychainVaultSeed() -> String {
+    /// Ronde 27: seed baru HANYA bila .notFound. Terkunci sementara ->
+    /// nil (jangan generate, jangan save; pemanggil berhenti fail-closed).
+    /// Nilai .ok kosong dianggap rusak -> nil, bukan ditimpa diam-diam.
+    private func ensuredKeychainVaultSeed() -> String? {
         let account = "bays-web3-local-vault-seed"
-        let existing = KeychainStore.load(account: account)
-        if !existing.isEmpty { return existing }
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let fresh = bytes.map { String(format: "%02x", $0) }.joined()
-        KeychainStore.save(fresh, account: account)
-        return fresh
+        switch KeychainStore.loadStatus(account: account) {
+        case .ok(let existing):
+            return existing.isEmpty ? nil : existing
+        case .temporarilyUnavailable:
+            return nil
+        case .notFound:
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+                    == errSecSuccess else { return nil }
+            let fresh = bytes.map { String(format: "%02x", $0) }.joined()
+            guard KeychainStore.save(fresh, account: account) else { return nil }
+            return fresh
+        }
     }
 
     private func requestUserWeb3Approval(origin: String, method: String, preview: String) async -> Bool {

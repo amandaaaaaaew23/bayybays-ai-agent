@@ -1,6 +1,11 @@
 import Foundation
 
 enum StreamEvent {
+    /// Ronde 27: kandidat router gratis gagal sebelum output bermakna dan
+    /// fallback ke kandidat berikutnya; konsumen wajib membersihkan
+    /// reasoning/teks-whitespace/tool-call rusak kandidat gagal.
+    /// Idempoten: boleh diterima walau belum ada event apa pun.
+    case resetAttempt
     case text(String)
     case usage(TokenUsage)
     case reasoning(String)
@@ -915,6 +920,59 @@ enum LLMClient {
         }
     }
 
+    // MARK: Ronde 27 — hardening parsing SSE
+
+    /// Slot akumulator tool-call streaming. Satu index provider bisa punya
+    /// beberapa slot bila id berubah di tengah stream (anti-tabrakan).
+    private struct ToolSlot {
+        var index: Int
+        var record: ToolCallRecord
+        /// True bila id berasal dari provider (bukan sintetis kita).
+        var explicitID: Bool
+        var closed = false
+        /// Argumen datang dalam bentuk bukan JSON object (mis. Gemini args non-dict).
+        var argsInvalid = false
+    }
+
+    private static let filteredFinishReasons: Set<String> = [
+        "CONTENT_FILTER", "SAFETY", "RECITATION", "PROHIBITED_CONTENT",
+        "BLOCKLIST", "MALFORMED_FUNCTION_CALL", "REFUSAL",
+    ]
+    private static let truncatedFinishReasons: Set<String> = [
+        "LENGTH", "MAX_TOKENS", "MAX_OUTPUT_TOKENS",
+    ]
+
+    private static func normalizedReason(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return v.isEmpty ? nil : v
+    }
+
+    private static func throwIfFiltered(reason: String?) throws {
+        if let reason, filteredFinishReasons.contains(reason) {
+            throw LLMError(message: "SSE_CONTENT_FILTERED: respons dihentikan filter provider (\(reason)); tool call tidak dieksekusi.")
+        }
+    }
+
+    /// Validasi SEMUA tool-call sebelum satu pun di-flush: nama wajib
+    /// non-kosong, argumen wajib JSON object valid ("" = "{}" sah untuk
+    /// tool tanpa argumen).
+    private static func validatedToolCalls(_ slots: [ToolSlot]) throws -> [ToolCallRecord] {
+        var out: [ToolCallRecord] = []
+        for slot in slots {
+            var rec = slot.record
+            let args = rec.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+            let argsValid = !slot.argsInvalid && (args.isEmpty ||
+                ((try? CappedJSON.parseObject(with: Data(args.utf8))) as? [String: Any]) != nil)
+            guard !rec.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, argsValid else {
+                throw LLMError(message: "SSE_INVALID_TOOL_CALL: tool call rusak (nama kosong atau argumen bukan JSON object valid) tidak dieksekusi.")
+            }
+            if args.isEmpty { rec.argumentsJSON = "{}" }
+            out.append(rec)
+        }
+        return out
+    }
+
     private static func streamRequest(req: URLRequest, profile: ProviderProfile,
                                       isFreeGateway: Bool = false,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
@@ -948,12 +1006,26 @@ enum LLMClient {
                            limitResetAt: limitHeaders.resetAt)
         }
         var collectedUsage: TokenUsage? = nil
-        var openAIToolCalls: [Int: ToolCallRecord] = [:]
-        var anthropicBlocks: [Int: ToolCallRecord] = [:]
+        // Ronde 27: akumulator tool-call terpadu berbentuk slot agar index
+        // sama dengan id berbeda tidak saling menimpa/menggabung.
+        var toolSlots: [ToolSlot] = []
         var anthropicThinking: [Int: ThinkingBlock] = [:]
         var pendingGeminiSig: String?
         var currentEvent = ""
         var thinkFilter = ThinkTagStreamFilter()
+        // Sinyal selesai terminal: OpenAI [DONE]/finish_reason non-nil,
+        // Anthropic message_stop, Gemini finishReason terminal.
+        var sawTerminalSignal = false
+        var truncated = false
+        var sawMeaningfulText = false
+        func noteYieldedText(_ events: [StreamEvent]) {
+            for ev in events {
+                if case .text(let t) = ev,
+                   !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sawMeaningfulText = true
+                }
+            }
+        }
 
         // Ronde 13: cap per baris 2MB + total 32MB ditegakkan SEBELUM
         // baris utuh terbentuk (jalur .lines lama membuffer baris
@@ -964,19 +1036,32 @@ enum LLMClient {
             maxTotalBytes: CappedNetwork.llmStreamMaxBytes) {
             try Task.checkCancellation()
             if !line.isEmpty { onRawLine?(String(line.prefix(600))) }
+            // Baris komentar SSE (": ...") dan baris kosong diabaikan.
+            if line.hasPrefix(":") { continue }
             if line.hasPrefix("event:") {
                 currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
                 continue
             }
             guard line.hasPrefix("data:") else { continue }
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
+            if payload.isEmpty { continue }
+            if payload == "[DONE]" {
+                if kind == .openAI { sawTerminalSignal = true }
+                break
+            }
+            // Ronde 27: chunk data non-kosong yang gagal parse adalah
+            // stream rusak, bukan chunk yang boleh dibuang diam-diam.
             guard let data = payload.data(using: .utf8),
-                  let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { continue }
+                  let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
+                throw LLMError(message: "SSE_MALFORMED_JSON_CHUNK: chunk data SSE bukan JSON object valid; stream dihentikan, tool call tidak dieksekusi.")
+            }
             if let err = obj["error"] as? [String: Any] {
                 let errCode = (err["code"] as? NSNumber)?.intValue
                 throw LLMError(message: "Error dari provider: \(err["message"] as? String ?? "\(err)")",
                                statusCode: errCode)
+            }
+            if let errText = obj["error"] as? String, !errText.isEmpty {
+                throw LLMError(message: "Error dari provider: \(errText)")
             }
             if let u = Self.parseUsage(obj: obj, kind: kind) {
                 // Anthropic: input di message_start, output di message_delta -> gabung.
@@ -992,8 +1077,20 @@ enum LLMClient {
             }
             switch kind {
             case .openAI:
-                guard let choices = obj["choices"] as? [[String: Any]],
-                      let delta = choices.first?["delta"] as? [String: Any] else { continue }
+                let choice = (obj["choices"] as? [[String: Any]])?.first
+                let finish = Self.normalizedReason(choice?["finish_reason"] as? String)
+                // Filter dicek sebelum delta chunk ini di-yield/diakumulasi.
+                try Self.throwIfFiltered(reason: finish)
+                if let finish {
+                    sawTerminalSignal = true
+                    if Self.truncatedFinishReasons.contains(finish) { truncated = true }
+                }
+                // Chunk usage-only / finish-only tanpa delta tetap sah;
+                // stream lanjut dibaca sampai [DONE]/EOF (usage menyusul).
+                guard let delta = choice?["delta"] as? [String: Any] else { continue }
+                if let refusal = delta["refusal"] as? String, !refusal.isEmpty {
+                    throw LLMError(message: "SSE_CONTENT_FILTERED: provider menolak permintaan (refusal); tool call tidak dieksekusi.")
+                }
                 for key in ["reasoning_content", "reasoning"] {
                     if let r = delta[key] as? String, !r.isEmpty {
                         continuation.yield(.reasoning(r))
@@ -1001,34 +1098,113 @@ enum LLMClient {
                     }
                 }
                 if let text = delta["content"] as? String, !text.isEmpty {
-                    for ev in thinkFilter.feed(text) {
+                    let events = thinkFilter.feed(text)
+                    noteYieldedText(events)
+                    for ev in events {
                         continuation.yield(ev)
                     }
                 }
                 if let calls = delta["tool_calls"] as? [[String: Any]] {
                     for call in calls {
                         let idx = (call["index"] as? NSNumber)?.intValue ?? 0
-                        var rec = openAIToolCalls[idx] ?? ToolCallRecord(
-                            id: call["id"] as? String ?? "call_\(idx)", name: "", argumentsJSON: "")
-                        if let id = call["id"] as? String, !id.isEmpty { rec.id = id }
-                        if let fn = call["function"] as? [String: Any] {
-                            if let n = fn["name"] as? String, !n.isEmpty { rec.name += n }
-                            if let a = fn["arguments"] as? String { rec.argumentsJSON += a }
+                        let incomingID = (call["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        let slotPos: Int
+                        if let incomingID {
+                            if let existing = toolSlots.firstIndex(where: {
+                                $0.explicitID && $0.record.id == incomingID
+                            }) {
+                                // Id yang sama di index berbeda = tabrakan.
+                                guard toolSlots[existing].index == idx else {
+                                    throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(incomingID) dipakai di index berbeda; tool call tidak dieksekusi.")
+                                }
+                                slotPos = existing
+                            } else if let synthetic = toolSlots.lastIndex(where: {
+                                $0.index == idx && !$0.explicitID
+                            }) {
+                                // Slot sintetis di index ini mengadopsi id asli.
+                                toolSlots[synthetic].record.id = incomingID
+                                toolSlots[synthetic].explicitID = true
+                                slotPos = synthetic
+                            } else {
+                                // Index sama, id berbeda dari slot aktif:
+                                // buka slot baru, jangan gabung nama/argumen.
+                                toolSlots.append(ToolSlot(
+                                    index: idx,
+                                    record: ToolCallRecord(id: incomingID, name: "", argumentsJSON: ""),
+                                    explicitID: true))
+                                slotPos = toolSlots.count - 1
+                            }
+                        } else if let active = toolSlots.lastIndex(where: { $0.index == idx }) {
+                            slotPos = active
+                        } else {
+                            toolSlots.append(ToolSlot(
+                                index: idx,
+                                record: ToolCallRecord(id: "call_\(idx)", name: "", argumentsJSON: ""),
+                                explicitID: false))
+                            slotPos = toolSlots.count - 1
                         }
-                        openAIToolCalls[idx] = rec
+                        if let fn = call["function"] as? [String: Any] {
+                            if let n = fn["name"] as? String, !n.isEmpty {
+                                toolSlots[slotPos].record.name += n
+                            }
+                            if let a = fn["arguments"] as? String {
+                                toolSlots[slotPos].record.argumentsJSON += a
+                            } else if let aDict = fn["arguments"] as? [String: Any],
+                                      let aData = try? JSONSerialization.data(withJSONObject: aDict) {
+                                toolSlots[slotPos].record.argumentsJSON += String(decoding: aData, as: UTF8.self)
+                            }
+                        }
                     }
                 }
             case .anthropic:
                 let type = obj["type"] as? String ?? currentEvent
                 switch type {
+                case "message_start":
+                    let stop = Self.normalizedReason(
+                        (obj["message"] as? [String: Any])?["stop_reason"] as? String)
+                    try Self.throwIfFiltered(reason: stop)
+                case "message_delta":
+                    let stop = Self.normalizedReason(
+                        (obj["delta"] as? [String: Any])?["stop_reason"] as? String)
+                    try Self.throwIfFiltered(reason: stop)
+                    if let stop, Self.truncatedFinishReasons.contains(stop) {
+                        truncated = true
+                    }
+                    // Bukan terminal: tetap wajib menunggu message_stop.
+                case "message_stop":
+                    sawTerminalSignal = true
                 case "content_block_start":
                     let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                     if let block = obj["content_block"] as? [String: Any] {
                         switch block["type"] as? String {
                         case "tool_use":
-                            anthropicBlocks[idx] = ToolCallRecord(
-                                id: block["id"] as? String ?? "toolu_\(idx)",
-                                name: block["name"] as? String ?? "", argumentsJSON: "")
+                            let incomingID = (block["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                            if let incomingID,
+                               let existing = toolSlots.firstIndex(where: {
+                                   $0.explicitID && $0.record.id == incomingID
+                               }) {
+                                guard toolSlots[existing].index == idx else {
+                                    throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(incomingID) dipakai di index berbeda; tool call tidak dieksekusi.")
+                                }
+                                // Start ulang slot yang sama: argumen yang
+                                // sudah terakumulasi tidak direset.
+                                if toolSlots[existing].record.name.isEmpty {
+                                    toolSlots[existing].record.name = block["name"] as? String ?? ""
+                                }
+                                toolSlots[existing].closed = false
+                            } else {
+                                // Index sama id berbeda = slot baru; slot
+                                // lama dipertahankan untuk di-flush.
+                                let syntheticID = toolSlots.contains(where: { $0.record.id == "toolu_\(idx)" })
+                                    ? "toolu_\(idx)_\(toolSlots.count)" : "toolu_\(idx)"
+                                toolSlots.append(ToolSlot(
+                                    index: idx,
+                                    record: ToolCallRecord(
+                                        id: incomingID ?? syntheticID,
+                                        name: block["name"] as? String ?? "",
+                                        argumentsJSON: ""),
+                                    explicitID: incomingID != nil))
+                            }
                         case "thinking":
                             let initialThinking = block["thinking"] as? String ?? ""
                             let initialSig = block["signature"] as? String ?? ""
@@ -1048,12 +1224,15 @@ enum LLMClient {
                         }
                     }
                 case "content_block_delta":
-                    let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                     guard let delta = obj["delta"] as? [String: Any] else { continue }
                     switch delta["type"] as? String {
                     case "text_delta":
-                        if let t = delta["text"] as? String, !t.isEmpty { continuation.yield(.text(t)) }
+                        if let t = delta["text"] as? String, !t.isEmpty {
+                            noteYieldedText([.text(t)])
+                            continuation.yield(.text(t))
+                        }
                     case "thinking_delta":
+                        let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                         if let t = delta["thinking"] as? String, !t.isEmpty {
                             var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
                             tb.thinking = (tb.thinking ?? "") + t
@@ -1061,25 +1240,56 @@ enum LLMClient {
                             continuation.yield(.reasoning(t))
                         }
                     case "signature_delta":
+                        let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                         if let sig = delta["signature"] as? String, !sig.isEmpty {
                             var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
                             tb.signature = (tb.signature ?? "") + sig
                             anthropicThinking[idx] = tb
                         }
                     case "input_json_delta":
-                        if var rec = anthropicBlocks[idx] {
-                            rec.argumentsJSON += delta["partial_json"] as? String ?? ""
-                            anthropicBlocks[idx] = rec
+                        let partial = delta["partial_json"] as? String ?? ""
+                        if obj["index"] != nil {
+                            let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
+                            // Index eksplisit tak dikenal: jangan tempel
+                            // ke slot lain (mengorupsi argumen), gagal keras.
+                            guard let pos = toolSlots.lastIndex(where: { $0.index == idx }) else {
+                                throw LLMError(message: "SSE_UNKNOWN_TOOL_BLOCK_INDEX: input_json_delta index \(idx) tanpa content_block tool_use yang cocok; tool call tidak dieksekusi.")
+                            }
+                            toolSlots[pos].record.argumentsJSON += partial
+                        } else if let pos = toolSlots.lastIndex(where: { !$0.closed }) {
+                            // Index hilang dari gateway: slot tool aktif
+                            // terakhir adalah satu-satunya yang cocok.
+                            toolSlots[pos].record.argumentsJSON += partial
+                        } else {
+                            throw LLMError(message: "SSE_UNKNOWN_TOOL_BLOCK_INDEX: input_json_delta tanpa index dan tanpa slot tool aktif; tool call tidak dieksekusi.")
                         }
                     default: break
+                    }
+                case "content_block_stop":
+                    if let idx = (obj["index"] as? NSNumber)?.intValue,
+                       let pos = toolSlots.lastIndex(where: { $0.index == idx }) {
+                        toolSlots[pos].closed = true
                     }
                 case "error":
                     throw LLMError(message: "Error Anthropic: \(obj)")
                 default: break
                 }
             case .gemini:
-                guard let candidates = obj["candidates"] as? [[String: Any]],
-                      let content = candidates.first?["content"] as? [String: Any],
+                if let feedback = obj["promptFeedback"] as? [String: Any],
+                   let block = Self.normalizedReason(feedback["blockReason"] as? String),
+                   block != "BLOCK_REASON_UNSPECIFIED" {
+                    throw LLMError(message: "SSE_CONTENT_FILTERED: prompt diblokir filter provider (\(block)); tool call tidak dieksekusi.")
+                }
+                let candidate = (obj["candidates"] as? [[String: Any]])?.first
+                let finish = Self.normalizedReason(candidate?["finishReason"] as? String)
+                // Filter dicek sebelum parts chunk ini di-yield/diakumulasi,
+                // termasuk kandidat tanpa content (blokir safety).
+                try Self.throwIfFiltered(reason: finish)
+                if let finish, finish != "FINISH_REASON_UNSPECIFIED" {
+                    sawTerminalSignal = true
+                    if Self.truncatedFinishReasons.contains(finish) { truncated = true }
+                }
+                guard let content = candidate?["content"] as? [String: Any],
                       let parts = content["parts"] as? [[String: Any]] else { continue }
                 for part in parts {
                     let partSig = part["thoughtSignature"] as? String
@@ -1088,6 +1298,7 @@ enum LLMClient {
                             continuation.yield(.reasoning(text))
                             if let sig = partSig, !sig.isEmpty { pendingGeminiSig = sig }
                         } else {
+                            noteYieldedText([.text(text)])
                             continuation.yield(.text(text))
                             if let sig = partSig ?? pendingGeminiSig, !sig.isEmpty {
                                 continuation.yield(.thoughtSignature(sig))
@@ -1103,24 +1314,58 @@ enum LLMClient {
                         }
                     }
                     if let fc = part["functionCall"] as? [String: Any] {
-                        let args = fc["args"] as? [String: Any] ?? [:]
-                        let argsData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)
+                        // Ronde 27: functionCall Gemini DIBUFFER, tidak
+                        // langsung di-yield, agar filter/truncation/EOF
+                        // sesudahnya tidak mengeksekusi call yang belum sah.
+                        var argsInvalid = false
+                        let argsJSON: String
+                        if let rawArgs = fc["args"] {
+                            if let args = rawArgs as? [String: Any],
+                               let argsData = try? JSONSerialization.data(withJSONObject: args) {
+                                argsJSON = String(decoding: argsData, as: UTF8.self)
+                            } else {
+                                argsInvalid = true
+                                argsJSON = ""
+                            }
+                        } else {
+                            argsJSON = "{}"
+                        }
                         let rawID = fc["id"] as? String
                         let providerID = (rawID?.isEmpty == false) ? rawID : nil
+                        if let providerID,
+                           toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
+                            throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
+                        }
                         let callID = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
                         let effectiveSig = partSig ?? pendingGeminiSig
                         pendingGeminiSig = nil
-                        continuation.yield(.toolCall(ToolCallRecord(
-                            id: callID,
-                            name: fc["name"] as? String ?? "",
-                            argumentsJSON: String(decoding: argsData, as: UTF8.self),
-                            providerCallID: providerID,
-                            thoughtSignature: effectiveSig)))
+                        toolSlots.append(ToolSlot(
+                            index: toolSlots.count,
+                            record: ToolCallRecord(
+                                id: callID,
+                                name: fc["name"] as? String ?? "",
+                                argumentsJSON: argsJSON,
+                                providerCallID: providerID,
+                                thoughtSignature: effectiveSig),
+                            explicitID: providerID != nil,
+                            argsInvalid: argsInvalid))
                     }
                 }
             }
         }
-        for ev in thinkFilter.flush() {
+        // Ronde 27: EOF tanpa sinyal selesai = stream terpotong di tengah;
+        // tool-call yang terakumulasi tidak boleh di-flush/dieksekusi.
+        guard sawTerminalSignal else {
+            throw LLMError(message: "SSE_UNEXPECTED_EOF: stream berakhir tanpa sinyal selesai provider; tool call tidak dieksekusi.")
+        }
+        if truncated && !toolSlots.isEmpty {
+            throw LLMError(message: "SSE_TRUNCATED_TOOL_CALL: respons terpotong batas token saat tool call belum utuh; tool call tidak dieksekusi.")
+        }
+        // Validasi semua tool-call dulu; satu rusak = tidak ada yang di-flush.
+        let validatedCalls = try Self.validatedToolCalls(toolSlots)
+        let flushedThink = thinkFilter.flush()
+        noteYieldedText(flushedThink)
+        for ev in flushedThink {
             continuation.yield(ev)
         }
         for (_, tb) in anthropicThinking.sorted(by: { $0.key < $1.key }) {
@@ -1130,19 +1375,11 @@ enum LLMClient {
                 continuation.yield(.thinkingBlock(tb))
             }
         }
-        for (_, rec) in openAIToolCalls.sorted(by: { $0.key < $1.key }) where !rec.name.isEmpty {
-            var r = rec
-            if r.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                r.argumentsJSON = "{}"
-            }
-            continuation.yield(.toolCall(r))
+        for rec in validatedCalls {
+            continuation.yield(.toolCall(rec))
         }
-        for (_, rec) in anthropicBlocks.sorted(by: { $0.key < $1.key }) where !rec.name.isEmpty {
-            var r = rec
-            if r.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                r.argumentsJSON = "{}"
-            }
-            continuation.yield(.toolCall(r))
+        if truncated && sawMeaningfulText {
+            continuation.yield(.text("\n\n⚠️ [Respons terpotong batas token]"))
         }
         if let collectedUsage, !collectedUsage.isEmpty {
             continuation.yield(.usage(collectedUsage))

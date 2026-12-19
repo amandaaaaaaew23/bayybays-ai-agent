@@ -11,7 +11,11 @@ import CryptoKit
 @MainActor
 final class RemoteTestService {
     private(set) var isEnabled: Bool = UserDefaults.standard.bool(forKey: "remote_test_enabled")
-    private(set) var pairingCode: String = KeychainStore.load(account: "remote-test-pairing-code")
+    private(set) var pairingCode: String =
+        KeychainStore.loadStatus(account: "remote-test-pairing-code").value ?? ""
+    /// Ronde 27: true bila kode mungkin ada tetapi Keychain terkunci
+    /// sementara; pairing nonaktif, kode baru tidak dibuat/disimpan.
+    private(set) var pairingCodeTemporarilyUnavailable = false
     private(set) var statusLabel: String = "Mati"
     private(set) var isConnected: Bool = false
     private(set) var commandLog: [String] = []
@@ -39,26 +43,65 @@ final class RemoteTestService {
 
     private let brokerURL = URL(string: "wss://broker.hivemq.com:8884/mqtt")!
 
-    func attach(store: AppStore) {
-        self.store = store
-        if pairingCode.count < 16 {
+    /// Ronde 27: kode baru (termasuk migrasi legacy) HANYA bila
+    /// .notFound. Terkunci -> false, tanpa generate/save/hapus legacy.
+    /// Kode .ok yang terlalu pendek juga false (tidak ditimpa diam-diam).
+    @discardableResult
+    private func refreshPairingCode() -> Bool {
+        switch KeychainStore.loadStatus(account: "remote-test-pairing-code") {
+        case .ok(let code):
+            pairingCodeTemporarilyUnavailable = false
+            pairingCode = code
+            return code.count >= 16
+        case .notFound:
+            pairingCodeTemporarilyUnavailable = false
             // Migrasi kode lama dari UserDefaults ke Keychain lalu hapus plaintext.
             let legacy = UserDefaults.standard.string(forKey: "remote_test_code") ?? ""
             pairingCode = legacy.count >= 16 ? legacy : Self.makeCode()
             KeychainStore.save(pairingCode, account: "remote-test-pairing-code")
             UserDefaults.standard.removeObject(forKey: "remote_test_code")
+            return true
+        case .temporarilyUnavailable:
+            pairingCodeTemporarilyUnavailable = true
+            return false
         }
-        if isEnabled { connect(); store.background.acquire(reason: "Remote Test") }
+    }
+
+    private var pairingUnavailableLabel: String {
+        pairingCodeTemporarilyUnavailable
+            ? "Keychain terkunci sementara — pairing nonaktif"
+            : "Kode pairing tidak valid — pairing nonaktif"
+    }
+
+    func attach(store: AppStore) {
+        self.store = store
+        let usable = refreshPairingCode()
+        if isEnabled && usable { connect(); store.background.acquire(reason: "Remote Test") }
+        else if isEnabled { statusLabel = pairingUnavailableLabel }
     }
 
     func setEnabled(_ on: Bool) {
         isEnabled = on
         UserDefaults.standard.set(on, forKey: "remote_test_enabled")
-        if on { reconnectAttempt = 0; connect(); store?.background.acquire(reason: "Remote Test") }
+        if on {
+            reconnectAttempt = 0
+            if refreshPairingCode() { connect(); store?.background.acquire(reason: "Remote Test") }
+            else { statusLabel = pairingUnavailableLabel }
+        }
         else { disconnect(reason: "Mati"); store?.background.release(reason: "Remote Test") }
     }
 
     func regenerateCode() {
+        // Ronde 27: rotate eksplisit boleh bila kode terbaca/belum ada,
+        // tetapi terkunci sementara = jangan buat/simpan kode baru.
+        if KeychainStore.loadStatus(account: "remote-test-pairing-code")
+            .isTemporarilyUnavailable {
+            pairingCodeTemporarilyUnavailable = true
+            statusLabel = pairingUnavailableLabel
+            log("Ganti kode ditolak: Keychain terkunci sementara")
+            return
+        }
+        pairingCodeTemporarilyUnavailable = false
         pairingCode = Self.makeCode()
         KeychainStore.save(pairingCode, account: "remote-test-pairing-code")
         UserDefaults.standard.removeObject(forKey: "remote_test_code")
@@ -92,6 +135,11 @@ final class RemoteTestService {
 
     private func connect() {
         guard isEnabled, task == nil, !reconnectScheduled else { return }
+        // Ronde 27: tanpa kode valid terbaca, pairing nonaktif sementara.
+        guard refreshPairingCode() else {
+            statusLabel = pairingUnavailableLabel
+            return
+        }
         generation += 1
         let gen = generation
         isSocketOpen = false
@@ -370,7 +418,9 @@ final class RemoteTestService {
         }
         let id = obj["id"] as? String ?? UUID().uuidString
         let type = obj["type"] as? String ?? ""
-        guard Self.constantTimeEqual(obj["token"] as? String ?? "", pairingCode) else {
+        // Ronde 27: kode kosong/pendek tidak boleh cocok dengan token kosong.
+        guard pairingCode.count >= 16,
+              Self.constantTimeEqual(obj["token"] as? String ?? "", pairingCode) else {
             log("Token salah, perintah \(type) ditolak")
             publishResult(["id": id, "ok": false, "error": "token salah"])
             return

@@ -111,21 +111,23 @@ enum MediaVaultHelper {
 enum KeychainVaultHelper {
     static func collectSecretsForEncryptedVault(settings: AppSettings) -> [String: String] {
         var vault: [String: String] = [:]
-        for p in settings.profiles {
-            let v = KeychainStore.load(account: p.keychainAccount)
-            if !v.isEmpty { vault[p.keychainAccount] = v }
+        // Ronde 27: hanya nilai .ok non-kosong yang diekspor. Terkunci
+        // sementara dilewati + dicatat, TIDAK diekspor sebagai kosong
+        // seolah secret hilang (backup tidak mengklaim lengkap).
+        var lockedCount = 0
+        func collect(_ account: String) {
+            let status = KeychainStore.loadStatus(account: account)
+            if status.isTemporarilyUnavailable { lockedCount += 1; return }
+            if let v = status.value, !v.isEmpty { vault[account] = v }
         }
-        for c in settings.connectors {
-            let v = KeychainStore.load(account: c.keychainAccount)
-            if !v.isEmpty { vault[c.keychainAccount] = v }
-        }
-        for pc in settings.pcProfiles {
-            let v = KeychainStore.load(account: pc.keychainAccount)
-            if !v.isEmpty { vault[pc.keychainAccount] = v }
-        }
+        for p in settings.profiles { collect(p.keychainAccount) }
+        for c in settings.connectors { collect(c.keychainAccount) }
+        for pc in settings.pcProfiles { collect(pc.keychainAccount) }
         for extraAccount in ["search-api-key", "bays-web3-local-vault-seed"] {
-            let v = KeychainStore.load(account: extraAccount)
-            if !v.isEmpty { vault[extraAccount] = v }
+            collect(extraAccount)
+        }
+        if lockedCount > 0 {
+            NSLog("KeychainVaultHelper: %d secret terkunci sementara, dilewati dari ekspor vault", lockedCount)
         }
         return vault
     }

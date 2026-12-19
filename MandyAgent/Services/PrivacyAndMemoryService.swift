@@ -317,7 +317,7 @@ enum PrivacyGate {
             }
             // Cek apakah profil aktif di Use Model API kebetulan sudah siap untuk Secret
             let prof = settings.activeProfile
-            let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+            let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
             if prof.isLocalOrPrivateEndpoint || (prof.allowSecretMode && hasKey) {
                 return .blockedSecret("Chat ini bermode 🔒 Secret dan tidak boleh dikirim ke Gateway Gratis publik. Ketuk pil model di atas untuk beralih ke Use Model API (\(prof.name)) atau nyalakan Ollama di PC Ubuntu Daemon.")
             }

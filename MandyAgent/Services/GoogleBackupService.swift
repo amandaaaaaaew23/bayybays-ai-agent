@@ -24,6 +24,22 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     var lastRestoreAt: Date? = UserDefaults.standard.object(forKey: "bays_google_last_restore") as? Date
     var pendingRestore = false
     var showRestoreConfirmation = false
+    /// Ronde 27: isi dialog konfirmasi restore (domain lokal + freshness).
+    var restoreConfirmationMessage = ""
+
+    // Ronde 27: snapshot binding. Pratinjau/konfirmasi membekukan daftar
+    // remote; eksekusi memakai daftar beku ini, tidak listing ulang.
+    private struct RestoreSnapshotEntry {
+        var path: String; var item: DriveItem
+    }
+    private struct RestoreSnapshot {
+        var entries: [RestoreSnapshotEntry]
+        var hash: String
+        var createdAt: Date
+        var skippedPolicy: Int
+    }
+    private var frozenRestoreSnapshot: RestoreSnapshot?
+    private static let restoreSnapshotTTL: TimeInterval = 300
 
     var autoBackupEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "bays_google_auto") as? Bool ?? true }
@@ -47,10 +63,21 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         set { UserDefaults.standard.set(min(59, max(0, newValue)), forKey: "bays_google_sched_minute") }
     }
 
-    var isLoggedIn: Bool { !KeychainStore.load(account: "google-refresh-token").isEmpty }
+    /// Ronde 27: Keychain terkunci sementara (mis. perangkat belum
+    /// dibuka sesudah restart) bukan berarti logout.
+    var isKeychainLocked: Bool {
+        KeychainStore.loadStatus(account: "google-refresh-token").isTemporarilyUnavailable
+    }
+    var isLoggedIn: Bool {
+        let status = KeychainStore.loadStatus(account: "google-refresh-token")
+        // Terkunci: jangan jatuh ke false (UI tidak boleh menawarkan
+        // login ulang yang menimpa refresh token yang masih ada).
+        if status.isTemporarilyUnavailable { return true }
+        return !(status.value ?? "").isEmpty
+    }
     /// Custom Client ID opsional (advanced); kosong = pakai bawaan.
     var customClientID: String {
-        get { KeychainStore.load(account: "google-client-id") }
+        get { KeychainStore.loadStatus(account: "google-client-id").value ?? "" }
         set { KeychainStore.save(newValue.trimmingCharacters(in: .whitespacesAndNewlines), account: "google-client-id") }
     }
     var clientID: String { customClientID.isEmpty ? Self.defaultClientID : customClientID }
@@ -90,6 +117,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     // MARK: - Login OAuth PKCE
 
     func login() async {
+        // Ronde 27: Keychain terkunci -> jangan mulai OAuth; login ulang
+        // bisa menimpa refresh token lama yang sebenarnya masih sah.
+        guard !isKeychainLocked else {
+            setStatus("Keychain terkunci sementara. Buka kunci perangkat lalu coba lagi; refresh token lama dipertahankan, tidak perlu login ulang.")
+            return
+        }
         // Client ID bawaan selalu ada; user cukup Login Google.
         isBusy = true; defer { isBusy = false }
         do {
@@ -134,7 +167,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 KeychainStore.save(access, account: "google-access-token")
             }
             try await fetchProfile()
-            setStatus("Login sebagai \(profileEmail)")
+            // Ronde 27: login HANYA menyelesaikan OAuth, tanpa restore
+            // otomatis. Restore selalu manual lewat tombol Restore.
+            setStatus("Login sebagai \(profileEmail). Data lokal tidak diubah; tekan Restore dari Drive bila ingin restore manual.")
         } catch {
             setStatus("Login gagal: \(error.localizedDescription)")
         }
@@ -221,20 +256,42 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = params.map { "\($0.key)=\($0.value.urlFormEncoded)" }.joined(separator: "&").data(using: .utf8)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+        let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard statusCode == 200,
               let json = try CappedJSON.parseObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "bays.google", code: 3,
+            // Ronde 27: HTTP 5xx = gangguan server sementara, ditandai
+            // khusus agar pemanggil tidak menghapus refresh token.
+            throw NSError(domain: "bays.google", code: statusCode >= 500 ? 503 : 3,
                           userInfo: [NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self).prefix(200).description])
         }
         return json
     }
 
     private func validAccessToken() async throws -> String {
-        let refresh = KeychainStore.load(account: "google-refresh-token")
+        let refreshStatus = KeychainStore.loadStatus(account: "google-refresh-token")
+        if refreshStatus.isTemporarilyUnavailable {
+            throw NSError(domain: "bays.google", code: 27, userInfo: [
+                NSLocalizedDescriptionKey: "KEYCHAIN_LOCKED: Keychain terkunci sementara; refresh token dipertahankan, buka kunci perangkat lalu coba lagi"])
+        }
+        let refresh = refreshStatus.value ?? ""
         guard !refresh.isEmpty else { throw NSError(domain: "bays.google", code: 4, userInfo: [NSLocalizedDescriptionKey: "Belum login Google"]) }
-        let token = try await tokenRequest([
-            "client_id": try validatedClientID(), "refresh_token": refresh, "grant_type": "refresh_token",
-        ])
+        let token: [String: Any]
+        do {
+            token = try await tokenRequest([
+                "client_id": try validatedClientID(), "refresh_token": refresh, "grant_type": "refresh_token",
+            ])
+        } catch {
+            // Ronde 27: offline/error jaringan/HTTP 5xx saat refresh
+            // TIDAK menghapus refresh token dan TIDAK membuat logout;
+            // sesi dipertahankan untuk percobaan berikutnya.
+            let ns = error as NSError
+            let isOffline = ns.domain == NSURLErrorDomain
+            if isOffline || ns.code == 503 {
+                throw NSError(domain: "bays.google", code: 28, userInfo: [
+                    NSLocalizedDescriptionKey: "TOKEN_REFRESH_TRANSIENT: refresh token gagal sementara (offline/server); sesi Google dipertahankan, coba lagi nanti"])
+            }
+            throw error
+        }
         guard let access = token["access_token"] as? String else {
             throw NSError(domain: "bays.google", code: 5, userInfo: [NSLocalizedDescriptionKey: "Token Google tidak valid, login ulang"])
         }
@@ -1127,6 +1184,160 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return .ok
     }
 
+
+    // MARK: Ronde 27 — snapshot binding + domain lokal/freshness
+
+    /// Hash SHA-256 atas daftar snapshot terurut (path, fileID, md5,
+    /// modifiedTime, size) agar daftar beku tidak bisa berubah diam-diam.
+    private static func snapshotHash(_ entries: [RestoreSnapshotEntry]) -> String {
+        let lines = entries.sorted { $0.path < $1.path }.map { e in
+            [e.path, e.item.id, e.item.md5,
+             e.item.modified.map { String(Int64($0.timeIntervalSince1970)) } ?? "-",
+             String(e.item.sizeBytes)].joined(separator: "\u{1f}")
+        }
+        return SHA256.hash(data: Data(lines.joined(separator: "\n").utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func restoreDomain(of relativePath: String) -> String {
+        if relativePath.hasPrefix("chats/") { return "Chat" }
+        if relativePath == "settings.json" { return "Pengaturan" }
+        if relativePath == "memories_v3.json" { return "Memori" }
+        if relativePath.hasPrefix("Media/") { return "Media" }
+        if relativePath == "browser_userscripts.json" { return "Userscript browser" }
+        if relativePath.hasPrefix("AgentWorkspace/")
+            || relativePath.hasPrefix("Downloads/") { return "File workspace" }
+        return "File lokal lain"
+    }
+
+    /// Laporan domain lokal tidak kosong + freshness vs snapshot remote.
+    /// Konfirmasi wajib bila domain mana pun tidak kosong (bukan hanya
+    /// chat); domain lokal lebih baru dari padanan remotenya ditandai
+    /// eksplisit per domain dengan jumlah/tanggal.
+    private func localRestoreReport(
+        store: AppStore, entries: [RestoreSnapshotEntry]
+    ) -> (hasLocalData: Bool, message: String) {
+        struct Domain { var count = 0; var newest: Date?; var detail = "" }
+        var local: [String: Domain] = [:]
+        func bump(_ name: String, _ mtime: Date?) {
+            var d = local[name] ?? Domain()
+            d.count += 1
+            if let mtime, mtime > (d.newest ?? .distantPast) { d.newest = mtime }
+            local[name] = d
+        }
+        let (files, _, limitExceeded) = localFiles()
+        // Pengaturan hanya dihitung bila non-default.
+        var nonDefault: [String] = []
+        if store.settings.profiles != ProviderProfile.defaults { nonDefault.append("profiles") }
+        if store.settings.connectors != ConnectorProfile.presets { nonDefault.append("connectors") }
+        if store.settings.personas != Persona.defaults { nonDefault.append("personas") }
+        if store.settings.skills != AgentSkill.defaults { nonDefault.append("skills") }
+        if store.settings.theme != ThemeConfig() { nonDefault.append("tema") }
+        if nonDefault.isEmpty, store.settings != AppSettings() {
+            nonDefault.append("pengaturan lain")
+        }
+        for file in files {
+            let rel = file.relative
+            if Self.isHiddenPath(rel) || Self.secretTier(relativePath: rel) != .none
+                || Self.isTransientSQLiteSidecar(rel)
+                || (rel as NSString).lastPathComponent == ".DS_Store" { continue }
+            let vals = try? file.url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mtime = vals?.contentModificationDate
+            let size = vals?.fileSize ?? 0
+            switch Self.restoreDomain(of: rel) {
+            case "Pengaturan":
+                if !nonDefault.isEmpty { bump("Pengaturan", mtime) }
+            case "Memori", "Userscript browser", "File lokal lain":
+                // JSON/teks nyaris kosong ("[]"/"{}") bukan data nyata.
+                if size > 4 { bump(Self.restoreDomain(of: rel), mtime) }
+            default:
+                bump(Self.restoreDomain(of: rel), mtime)
+            }
+        }
+        if !store.chats.isEmpty {
+            var d = local["Chat"] ?? Domain()
+            d.count = max(d.count, store.chats.count)
+            if let newest = store.chats.map(\.updatedAt).max(),
+               newest > (d.newest ?? .distantPast) { d.newest = newest }
+            local["Chat"] = d
+        }
+        if !nonDefault.isEmpty {
+            var d = local["Pengaturan"] ?? Domain()
+            d.count = max(d.count, 1)
+            d.detail = nonDefault.joined(separator: ", ")
+            local["Pengaturan"] = d
+        }
+        var remote: [String: Domain] = [:]
+        for e in entries {
+            var d = remote[Self.restoreDomain(of: e.path)] ?? Domain()
+            d.count += 1
+            if let m = e.item.modified, m > (d.newest ?? .distantPast) { d.newest = m }
+            remote[Self.restoreDomain(of: e.path)] = d
+        }
+        func fmt(_ date: Date?) -> String {
+            date?.formatted(date: .abbreviated, time: .shortened) ?? "tanggal tidak diketahui"
+        }
+        let order = ["Chat", "Pengaturan", "Memori", "File workspace",
+                     "Media", "Userscript browser", "File lokal lain"]
+        var lines: [String] = []
+        for name in order {
+            guard let d = local[name], d.count > 0 else { continue }
+            var line = "• \(name): \(d.count) item lokal, terbaru \(fmt(d.newest))"
+            if !d.detail.isEmpty { line += " (\(d.detail))" }
+            if let r = remote[name] {
+                line += "; backup Drive \(r.count) file, terbaru \(fmt(r.newest))"
+                if let ln = d.newest, let rn = r.newest, ln > rn {
+                    line += " — LOKAL LEBIH BARU"
+                }
+            } else {
+                line += "; tidak ada padanan di backup Drive (akan hilang)"
+            }
+            lines.append(line)
+        }
+        if limitExceeded {
+            lines.append("• File lokal melebihi batas scan; isi lokal tidak bisa dipastikan kosong")
+        }
+        let hasLocal = !lines.isEmpty
+        let message = hasLocal
+            ? "Restore akan menimpa data lokal berikut:\n" + lines.joined(separator: "\n")
+            : "Data lokal kosong; restore langsung dari snapshot Drive."
+        return (hasLocal, message)
+    }
+
+    /// Verifikasi metadata file remote masih sama persis dengan snapshot
+    /// beku sebelum unduh; berubah = batal fail-closed.
+    private func verifySnapshotEntry(path: String, item: DriveItem, access: String) async throws {
+        let url = try Self.driveURL(
+            path: "/drive/v3/files/\(try Self.validatedDriveID(item.id))",
+            query: [.init(name: "fields", value: "id,name,md5Checksum,modifiedTime,size")])
+        let meta: [String: Any]
+        do {
+            meta = try await driveJSON(url, access: access)
+        } catch {
+            // File hilang/tidak terbaca sejak pratinjau = snapshot berubah.
+            throw Self.driveError(29, "RESTORE_SNAPSHOT_CHANGED: file \(path) tidak lagi sama/ada di Drive sejak pratinjau; restore dibatalkan sebelum menimpa data lokal, ulangi Restore untuk pratinjau baru")
+        }
+        let metaMD5 = meta["md5Checksum"] as? String ?? ""
+        let metaSize = Int64(meta["size"] as? String ?? "") ?? -1
+        let metaModified = (meta["modifiedTime"] as? String)
+            .flatMap { ISO8601DateFormatter().date(from: $0) }
+        let modifiedMismatch: Bool = {
+            switch (item.modified, metaModified) {
+            case (nil, nil): return false
+            case let (a?, b?): return abs(a.timeIntervalSince(b)) > 1
+            default: return true
+            }
+        }()
+        guard (meta["id"] as? String) == item.id,
+              (meta["name"] as? String) == (path as NSString).lastPathComponent,
+              metaMD5 == item.md5,
+              metaSize == item.sizeBytes,
+              !modifiedMismatch else {
+            throw Self.driveError(29, "RESTORE_SNAPSHOT_CHANGED: file \(path) berubah di Drive sejak pratinjau; restore dibatalkan sebelum menimpa data lokal, ulangi Restore untuk pratinjau baru")
+        }
+    }
+
     /// Restore seluruh struktur Drive/data bays.Ai kembali ke Documents/bays.
     /// Path divalidasi sebelum unduh; staging diverifikasi; swap berjurnal
     /// dengan rollback; file lokal yang dikecualikan keamanan dipertahankan.
@@ -1136,56 +1347,92 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         recoverInterruptedRestoreIfNeeded()
         do {
             let access = try await validAccessToken()
-            let rootID = try await ensureRootFolder(access: access)
-            let remote = try await remoteTree(rootID: rootID, access: access)
-            let remoteFiles = remote.filter { !$0.value.isFolder }
-            guard !remoteFiles.isEmpty else {
-                setStatus("Belum ada backup di Drive/\(Self.folderName)"); return
-            }
-            // Validasi struktural semua path sebelum byte apa pun diunduh.
-            var seenNormalized = Set<String>()
-            var accepted: [(path: String, item: DriveItem)] = []
-            var skippedPolicy = 0
-            for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
-                switch Self.restorePathVerdict(path) {
-                case .abort(let bad):
-                    throw NSError(domain: "bays.google", code: 11,
-                                  userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote tidak aman (\(bad.prefix(80)))"])
-                case .skipPolicy:
-                    skippedPolicy += 1
-                case .ok:
-                    let normalized = path.precomposedStringWithCanonicalMapping.lowercased()
-                    guard seenNormalized.insert(normalized).inserted else {
-                        throw NSError(domain: "bays.google", code: 12,
-                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote duplikat/tabrak huruf (\(path.prefix(80)))"])
-                    }
-                    accepted.append((path, item))
+            let accepted: [(path: String, item: DriveItem)]
+            var skippedPolicy: Int
+            if force {
+                // Ronde 27: force HANYA berarti user sudah mengonfirmasi
+                // snapshot beku ini. Tanpa snapshot sah/belum kedaluwarsa,
+                // fail-closed: force tidak melewati konfirmasi konflik
+                // maupun snapshot binding, dan tidak listing ulang.
+                guard let snapshot = frozenRestoreSnapshot,
+                      Date().timeIntervalSince(snapshot.createdAt) <= Self.restoreSnapshotTTL,
+                      Self.snapshotHash(snapshot.entries) == snapshot.hash else {
+                    frozenRestoreSnapshot = nil
+                    pendingRestore = false
+                    showRestoreConfirmation = false
+                    throw Self.driveError(29, "RESTORE_SNAPSHOT_CHANGED: pratinjau restore tidak ada/kedaluwarsa (maks 300 detik); tekan Restore dari Drive untuk pratinjau dan konfirmasi baru")
                 }
-            }
-            let acceptedPaths = Set(accepted.map { $0.path.lowercased() })
-            for entry in accepted {
-                let parts = entry.path.split(separator: "/").map(String.init)
-                for i in 1..<max(parts.count, 1) {
-                    let prefix = parts[..<i].joined(separator: "/").lowercased()
-                    if acceptedPaths.contains(prefix) {
-                        throw NSError(domain: "bays.google", code: 13,
-                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: tabrakan file/folder remote (\(entry.path.prefix(80)))"])
+                frozenRestoreSnapshot = nil // snapshot sekali pakai
+                accepted = snapshot.entries.map { (path: $0.path, item: $0.item) }
+                skippedPolicy = snapshot.skippedPolicy
+            } else {
+                let rootID = try await ensureRootFolder(access: access)
+                let remote = try await remoteTree(rootID: rootID, access: access)
+                let remoteFiles = remote.filter { !$0.value.isFolder }
+                guard !remoteFiles.isEmpty else {
+                    setStatus("Belum ada backup di Drive/\(Self.folderName)"); return
+                }
+                // Validasi struktural semua path sebelum byte apa pun diunduh.
+                var seenNormalized = Set<String>()
+                var validated: [(path: String, item: DriveItem)] = []
+                var skipped = 0
+                for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
+                    switch Self.restorePathVerdict(path) {
+                    case .abort(let bad):
+                        throw NSError(domain: "bays.google", code: 11,
+                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote tidak aman (\(bad.prefix(80)))"])
+                    case .skipPolicy:
+                        skipped += 1
+                    case .ok:
+                        let normalized = path.precomposedStringWithCanonicalMapping.lowercased()
+                        guard seenNormalized.insert(normalized).inserted else {
+                            throw NSError(domain: "bays.google", code: 12,
+                                          userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: path remote duplikat/tabrak huruf (\(path.prefix(80)))"])
+                        }
+                        validated.append((path, item))
                     }
                 }
-            }
-            guard !accepted.isEmpty else {
-                setStatus("Backup Drive hanya berisi file yang dikecualikan keamanan"); return
-            }
-            guard accepted.count <= Self.maxRestoreFiles else {
-                throw Self.driveError(25, "Restore dibatalkan: file remote melebihi \(Self.maxRestoreFiles)")
-            }
-            let remoteNewest = accepted.compactMap { $0.item.modified }.max() ?? .distantPast
-            let localNewest = store.chats.map(\.updatedAt).max() ?? .distantPast
-            if !force && localNewest > remoteNewest && !store.chats.isEmpty {
-                pendingRestore = true
-                showRestoreConfirmation = true
-                setStatus("Data lokal lebih baru dari backup Drive. Konfirmasi restore?")
-                return
+                let acceptedPaths = Set(validated.map { $0.path.lowercased() })
+                for entry in validated {
+                    let parts = entry.path.split(separator: "/").map(String.init)
+                    for i in 1..<max(parts.count, 1) {
+                        let prefix = parts[..<i].joined(separator: "/").lowercased()
+                        if acceptedPaths.contains(prefix) {
+                            throw NSError(domain: "bays.google", code: 13,
+                                          userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: tabrakan file/folder remote (\(entry.path.prefix(80)))"])
+                        }
+                    }
+                }
+                guard !validated.isEmpty else {
+                    setStatus("Backup Drive hanya berisi file yang dikecualikan keamanan"); return
+                }
+                guard validated.count <= Self.maxRestoreFiles else {
+                    throw Self.driveError(25, "Restore dibatalkan: file remote melebihi \(Self.maxRestoreFiles)")
+                }
+                // Bekukan snapshot (path, fileID, md5/modifiedTime, size)
+                // + hash SHA-256 + kedaluwarsa 300 detik.
+                let entries = validated.map {
+                    RestoreSnapshotEntry(path: $0.path, item: $0.item)
+                }
+                let snapshot = RestoreSnapshot(
+                    entries: entries, hash: Self.snapshotHash(entries),
+                    createdAt: Date(), skippedPolicy: skipped)
+                frozenRestoreSnapshot = snapshot
+                // Konfirmasi wajib bila domain lokal mana pun tidak kosong.
+                let report = localRestoreReport(store: store, entries: entries)
+                if report.hasLocalData {
+                    pendingRestore = true
+                    restoreConfirmationMessage = report.message
+                        + "\nSnapshot \(String(snapshot.hash.prefix(12)))… berlaku 300 detik; bila Drive berubah, restore batal otomatis."
+                    showRestoreConfirmation = true
+                    setStatus("Restore menunggu konfirmasi: data lokal tidak kosong.")
+                    return
+                }
+                // Lokal benar-benar kosong: restore langsung dari snapshot
+                // yang sama (tetap terikat binding, tanpa listing ulang).
+                frozenRestoreSnapshot = nil
+                accepted = validated
+                skippedPolicy = skipped
             }
             await SQLiteStoreEngine.shared.checkpoint()
             let fm = FileManager.default
@@ -1235,6 +1482,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         throw Self.driveError(26, "Restore dibatalkan: total staging melebihi \(Self.maxRestoreTotalBytes / 1024 / 1024)MB")
                     }
                     try DiskGuard.requireFree(neededBytes: expectedBytes)
+                    // Ronde 27: metadata remote wajib sama dengan
+                    // snapshot beku sebelum byte diunduh.
+                    try await verifySnapshotEntry(path: path, item: item, access: access)
                     var req = URLRequest(url: try Self.driveURL(
                         path: "/drive/v3/files/\(try Self.validatedDriveID(item.id))",
                         query: [.init(name: "alt", value: "media")]))
@@ -1245,9 +1495,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         throw NSError(domain: "bays.google", code: 10,
                                       userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])
                     }
-                    if !item.md5.isEmpty && item.md5 != Self.md5Hex(data) {
-                        throw NSError(domain: "bays.google", code: 14,
-                                      userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: md5 \(path) tidak cocok"])
+                    // Ronde 27: ukuran + md5 hasil unduh wajib sama
+                    // dengan snapshot; mismatch batal sebelum swap.
+                    if Int64(data.count) != item.sizeBytes
+                        || (!item.md5.isEmpty && item.md5 != Self.md5Hex(data)) {
+                        throw Self.driveError(29, "RESTORE_SNAPSHOT_CHANGED: isi \(path) berubah sejak pratinjau; restore dibatalkan sebelum menimpa data lokal, ulangi Restore untuk pratinjau baru")
                     }
                     var finalData = data
                     if (path as NSString).pathExtension.lowercased() == "json" {
@@ -1383,10 +1635,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
     }
 
+    /// Konfirmasi user atas snapshot beku yang ditampilkan; eksekusi
+    /// tetap terikat snapshot itu (force bukan jalan pintas).
     func confirmPendingRestore(store: AppStore) {
         pendingRestore = false
         showRestoreConfirmation = false
         Task { await restoreFromDrive(store: store, force: true) }
+    }
+
+    func cancelPendingRestore() {
+        pendingRestore = false
+        showRestoreConfirmation = false
+        frozenRestoreSnapshot = nil
+        setStatus("Restore dibatalkan; data lokal tidak diubah.")
     }
 
     // MARK: - Jadwal auto backup

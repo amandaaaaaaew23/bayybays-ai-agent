@@ -286,7 +286,7 @@ struct VoiceCallView: View {
                                 store.haptic()
                             }
                         } else {
-                            Task { await vc.startCall(settings: store.settings) }
+                            Task { await vc.startCall(settings: store.settings, privacyLevel: store.currentChatPrivacy) }
                         }
                     } label: {
                         AvatarCanvasView(
@@ -367,7 +367,7 @@ struct VoiceCallView: View {
                         } else {
                             Button {
                                 store.haptic()
-                                Task { await vc.startCall(settings: store.settings) }
+                                Task { await vc.startCall(settings: store.settings, privacyLevel: store.currentChatPrivacy) }
                             } label: {
                                 VStack(spacing: 4) {
                                     Image(systemName: "phone.fill")

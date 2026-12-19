@@ -87,6 +87,9 @@ struct ConnectorEditorView: View {
     @State private var tokenDraft = ""
     @State private var savedToken = ""
     @State private var showToken = false
+    // Ronde 27: token terkunci sementara -> field dikunci, save tidak
+    // menulis/menghapus token (kosong dari load gagal bukan token hilang).
+    @State private var tokenTemporarilyUnavailable = false
     @State private var status: String?
     @State private var busy = false
 
@@ -143,8 +146,12 @@ struct ConnectorEditorView: View {
                         Button { showToken.toggle() } label: {
                             Image(systemName: showToken ? "eye.slash" : "eye")
                         }
+                        .disabled(tokenTemporarilyUnavailable)
                     }
-                    Text(tokenDraft.isEmpty
+                    .disabled(tokenTemporarilyUnavailable)
+                    Text(tokenTemporarilyUnavailable
+                         ? "Keychain terkunci sementara — token tidak ditampilkan dan tidak akan diubah saat Simpan."
+                         : tokenDraft.isEmpty
                          ? "Belum ada token."
                          : "Token \(tokenDraft.count) karakter (tersimpan di Keychain saat Simpan).")
                         .font(.caption).foregroundStyle(.secondary)
@@ -166,7 +173,7 @@ struct ConnectorEditorView: View {
                                   systemImage: "antenna.radiowaves.left.and.right")
                         }
                     }
-                    .disabled(busy)
+                    .disabled(busy || tokenTemporarilyUnavailable)
                     if let status {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }
@@ -181,7 +188,9 @@ struct ConnectorEditorView: View {
                   let current = store.settings.connectors.first(
                       where: { $0.id == connectorID }) else { return }
             draft = current
-            savedToken = KeychainStore.load(account: current.keychainAccount)
+            let tokenStatus = KeychainStore.loadStatus(account: current.keychainAccount)
+            tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+            savedToken = tokenStatus.value ?? ""
             tokenDraft = savedToken
         }
     }
@@ -198,7 +207,8 @@ struct ConnectorEditorView: View {
         do {
             let validated = try ConnectorSecurityPolicy.validateDraftForSave(
                 draft, existing: store.settings.connectors,
-                pendingToken: tokenDraft)
+                // Terkunci: token tidak ikut divalidasi/ditulis sama sekali.
+                pendingToken: tokenTemporarilyUnavailable ? nil : tokenDraft)
             guard let i = store.settings.connectors.firstIndex(
                 where: { $0.id == connectorID }) else { return }
             let old = store.settings.connectors[i]
@@ -208,7 +218,7 @@ struct ConnectorEditorView: View {
                 next.discoveredTools = []
             }
             store.settings.connectors[i] = next
-            if tokenDraft != savedToken {
+            if !tokenTemporarilyUnavailable && tokenDraft != savedToken {
                 if tokenDraft.isEmpty {
                     KeychainStore.delete(account: next.keychainAccount)
                 } else {
@@ -224,7 +234,9 @@ struct ConnectorEditorView: View {
                 LocalTools.mcpSessions.clearConnector(next.id)
             }
             self.draft = next
-            status = "✅ Tersimpan."
+            status = tokenTemporarilyUnavailable
+                ? "✅ Tersimpan (token Keychain tidak diubah: terkunci sementara)."
+                : "✅ Tersimpan."
         } catch {
             status = "⚠️ \(error.localizedDescription)"
         }

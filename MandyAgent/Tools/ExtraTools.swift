@@ -44,7 +44,10 @@ extension LocalTools {
         // statusnya "belum diatur", bukan rusak — cegah 401/404 token contoh.
         // Token draft editor (override) dihitung sebagai token nyata untuk tes.
         let key = context.connectorTokenOverrides[connector.id]
-            ?? KeychainStore.load(account: connector.keychainAccount)
+            ?? KeychainStore.loadStatus(account: connector.keychainAccount).value ?? ""
+        // Ronde 27: daftarkan token persis sebelum request keluar agar
+        // echo server (termasuk bentuk Basic base64) tersensor.
+        LocalSentinel.registerSecretValue(key)
         guard connector.enabled, connector.isConfigured(token: key) else {
             throw ConnectorSecurityPolicy.error(
                 "CONNECTOR_DISABLED_OR_UNCONFIGURED",
@@ -135,11 +138,13 @@ extension LocalTools {
                 throw NSError(domain: "connector", code: 8,
                               userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: {{SECRET:\(name)}} tidak ada di allowlist surrogate terdaftar. Request tidak dikirim."])
             }
-            let value = KeychainStore.load(account: LocalSentinel.keychainAccount(for: name))
+            let value = KeychainStore.loadStatus(account: LocalSentinel.keychainAccount(for: name)).value ?? ""
             guard !value.isEmpty else {
                 throw NSError(domain: "connector", code: 8,
                               userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: secret \"\(name)\" belum tersimpan di Keychain. Request tidak dikirim."])
             }
+            // Ronde 27: nilai persis didaftarkan sebelum request dikirim.
+            LocalSentinel.registerSecretValue(value)
             result = (result as NSString).replacingCharacters(
                 in: match.range, with: try transform(value))
         }
@@ -246,11 +251,14 @@ extension LocalTools {
         }
         let sessionProfile = sessionMatches.first
         let sessionKey = sessionProfile?.id.uuidString ?? connectorName.lowercased()
+        let sessionToken = sessionProfile.map {
+            context.connectorTokenOverrides[$0.id]
+                ?? KeychainStore.loadStatus(account: $0.keychainAccount).value ?? ""
+        } ?? ""
+        // Ronde 27: token MCP didaftarkan sebelum request keluar pertama.
+        LocalSentinel.registerSecretValue(sessionToken)
         let sessionFingerprint = sessionProfile.map {
-            ConnectorSecurityPolicy.sessionFingerprint(
-                profile: $0,
-                token: context.connectorTokenOverrides[$0.id]
-                    ?? KeychainStore.load(account: $0.keychainAccount))
+            ConnectorSecurityPolicy.sessionFingerprint(profile: $0, token: sessionToken)
         } ?? String()
         let isNotification = method.hasPrefix("notifications/")
 
@@ -344,8 +352,10 @@ extension LocalTools {
             var req = URLRequest(url: url)
             req.timeoutInterval = context.timeoutSeconds
             req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
-            let key = KeychainStore.load(account: "search-api-key")
+            let key = KeychainStore.loadStatus(account: "search-api-key").value ?? ""
             if !key.isEmpty {
+                // Ronde 27: search-api-key didaftarkan sebelum request keluar.
+                LocalSentinel.registerSecretValue(key)
                 // Bearer search key tidak boleh plaintext: https / loopback saja.
                 guard url.scheme?.lowercased() == "https" || isLoopbackHost(host) else {
                     throw NSError(domain: "search", code: 3,

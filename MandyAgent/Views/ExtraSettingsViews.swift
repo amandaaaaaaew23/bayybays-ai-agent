@@ -37,8 +37,8 @@ struct ConnectorSettingsView: View {
                                     guard let i = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) else { return }
                                     // Ronde 23: aktif hanya bila URL/token nyata.
                                     if on, !connector.isConfigured(
-                                        token: KeychainStore.load(
-                                            account: connector.keychainAccount)) {
+                                        token: KeychainStore.loadStatus(
+                                            account: connector.keychainAccount).value ?? "") {
                                         banner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu sebelum mengaktifkan \(connector.name)."
                                         return
                                     }
@@ -94,6 +94,10 @@ struct ConnectorSettingsView: View {
 struct BrowserSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var searchKey = ""
+    // Ronde 27: search key terkunci sementara -> field dikunci dan
+    // onChange tidak menulis kosong/menghapus key yang mungkin ada.
+    @State private var searchKeyTemporarilyUnavailable = false
+    @State private var suppressNextSearchKeySave = false
     @State private var showBrowser = false
     @State private var cacheClearedNotice: String?
 
@@ -137,9 +141,21 @@ struct BrowserSettingsView: View {
                     .autocapitalization(.none).autocorrectionDisabled()
                     .font(.caption.monospaced())
                 SecureField("API key search (Brave/Tavily/dll)", text: $searchKey)
+                    .disabled(searchKeyTemporarilyUnavailable)
                     .onChange(of: searchKey) { _, v in
+                        // Terkunci / pengisian programatik dari load:
+                        // jangan simpan (kosong dari load gagal bukan hapus).
+                        if suppressNextSearchKeySave {
+                            suppressNextSearchKeySave = false
+                            return
+                        }
+                        guard !searchKeyTemporarilyUnavailable else { return }
                         KeychainStore.save(v, account: "search-api-key")
                     }
+                if searchKeyTemporarilyUnavailable {
+                    Text("Keychain terkunci sementara — API key search tidak ditampilkan dan tidak akan diubah.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Blokir host lokal/private (web_fetch & http_request)",
                        isOn: $store.settings.advanced.blockPrivateHosts)
                 NumberInputRow(label: "Batas unduh web/API", unit: "KB",
@@ -151,7 +167,15 @@ struct BrowserSettingsView: View {
         .sheet(isPresented: $showBrowser) {
             BrowserView(initialURL: store.settings.advanced.browserHomepage)
         }
-        .onAppear { searchKey = KeychainStore.load(account: "search-api-key") }
+        .onAppear {
+            let keyStatus = KeychainStore.loadStatus(account: "search-api-key")
+            searchKeyTemporarilyUnavailable = keyStatus.isTemporarilyUnavailable
+            let loaded = keyStatus.value ?? ""
+            if loaded != searchKey {
+                suppressNextSearchKeySave = true
+                searchKey = loaded
+            }
+        }
     }
 
     private func clearBrowserData() {

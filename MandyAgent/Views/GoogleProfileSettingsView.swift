@@ -31,14 +31,21 @@ struct GoogleProfileSettingsView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if google.isLoggedIn {
+                if google.isKeychainLocked {
+                    // Ronde 27: Keychain terkunci bukan logout; jangan
+                    // tawarkan login ulang yang menimpa refresh token.
+                    Label("Keychain terkunci sementara", systemImage: "lock.fill")
+                        .foregroundStyle(.orange)
+                    Text("Sesi Google dipertahankan. Buka kunci perangkat lalu kembali ke halaman ini; tidak perlu login ulang.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if google.isLoggedIn {
                     Button("Logout", role: .destructive) { google.logout() }
+                    Text("Login tidak mengubah data lokal. Restore hanya manual lewat tombol Restore dari Drive di bawah, dengan konfirmasi bila data lokal tidak kosong.")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Button {
-                        Task {
-                            await google.login()
-                            if google.isLoggedIn { await google.restoreFromDrive(store: store) }
-                        }
+                        // Ronde 27: login hanya OAuth, tanpa restore otomatis.
+                        Task { await google.login() }
                     } label: {
                         Label("Login dengan Google", systemImage: "person.crop.circle.badge.checkmark")
                     }
@@ -70,11 +77,11 @@ struct GoogleProfileSettingsView: View {
                 Button {
                     Task { await google.backupNow(store: store) }
                 } label: { Label("Backup Sekarang", systemImage: "icloud.and.arrow.up") }
-                .disabled(!google.isLoggedIn || google.isBusy)
+                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked)
                 Button {
                     Task { await google.restoreFromDrive(store: store) }
                 } label: { Label("Restore dari Drive", systemImage: "icloud.and.arrow.down") }
-                .disabled(!google.isLoggedIn || google.isBusy)
+                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked)
                 Text("Backup mirror seluruh folder Documents/bays: file asli dengan subfolder sama. API key/token Keychain tidak ikut. Data utama tetap di iPhone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -111,13 +118,14 @@ struct GoogleProfileSettingsView: View {
             every = google.scheduleEvery
             startTime = Calendar.current.date(bySettingHour: google.scheduleHour, minute: google.scheduleMinute, second: 0, of: Date()) ?? Date()
         }
-        .alert("Data lokal lebih baru", isPresented: Binding(
+        .alert("Konfirmasi Restore", isPresented: Binding(
             get: { google.showRestoreConfirmation },
             set: { google.showRestoreConfirmation = $0 })) {
             Button("Tetap Restore", role: .destructive) { google.confirmPendingRestore(store: store) }
-            Button("Batal", role: .cancel) { google.pendingRestore = false }
+            Button("Batal", role: .cancel) { google.cancelPendingRestore() }
         } message: {
-            Text("Backup Drive lebih lama dari data di iPhone. Restore akan menimpa data lokal.")
+            // Ronde 27: domain lokal + freshness per domain, bukan generik.
+            Text(google.restoreConfirmationMessage)
         }
     }
 }

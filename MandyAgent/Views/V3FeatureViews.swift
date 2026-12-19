@@ -81,7 +81,7 @@ struct SystemHealthView: View {
 
             Section("Use Model API & Ollama PC Lokal") {
                 ForEach(store.settings.profiles) { prof in
-                    let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(prof.name) · \(prof.model)").font(.subheadline.weight(.semibold))
@@ -588,8 +588,8 @@ struct ConnectorsHubView: View {
                                 set: { on in
                                     guard let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) else { return }
                                     if on, !conn.isConfigured(
-                                        token: KeychainStore.load(
-                                            account: conn.keychainAccount)) {
+                                        token: KeychainStore.loadStatus(
+                                            account: conn.keychainAccount).value ?? "") {
                                         statusBanner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu."
                                         return
                                     }
@@ -689,7 +689,7 @@ struct ConnectorsHubView: View {
 
     private func oneClickRow(icon: String, title: String, subtitle: String, presetKey: String) -> some View {
         let configured = store.settings.connectors.first { $0.servicePreset == presetKey }
-            .map { !KeychainStore.load(account: $0.keychainAccount).isEmpty } ?? false
+            .map { !(KeychainStore.loadStatus(account: $0.keychainAccount).value ?? "").isEmpty } ?? false
         return Button {
             activePresetKey = presetKey
         } label: {
@@ -737,8 +737,8 @@ struct ConnectorsHubView: View {
                 // terkonfigurasi nyata (URL/token), bukan paksa enabled.
                 var probe = store.settings.connectors[idx]
                 probe.enabled = true
-                if probe.isConfigured(token: KeychainStore.load(
-                    account: probe.keychainAccount)) {
+                if probe.isConfigured(token: KeychainStore.loadStatus(
+                    account: probe.keychainAccount).value ?? "") {
                     store.settings.connectors[idx].enabled = true
                 }
             }
@@ -808,7 +808,11 @@ struct ConnectorsHubView: View {
             notes: "MCP Hub dari PC Ubuntu Daemon",
             servicePreset: presetTaken ? "custom" : "mcp"
         )
-        KeychainStore.save(store.pcService.token(for: pc), account: conn.keychainAccount)
+        // Ronde 27: token PC kosong/terkunci tidak disimpan sebagai kosong.
+        let pcToken = store.pcService.token(for: pc)
+        if !pcToken.isEmpty {
+            KeychainStore.save(pcToken, account: conn.keychainAccount)
+        }
         store.settings.connectors.append(conn)
         Task { await runMCPDiscovery(connector: conn) }
     }
@@ -821,6 +825,9 @@ struct OneClickConnectorSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var token = ""
+    // Ronde 27: token existing terkunci sementara -> field dikunci dan
+    // saveAndTest berhenti, tidak menimpa/menghapus token.
+    @State private var tokenTemporarilyUnavailable = false
     @State private var extraTarget = ""
     @State private var webhookURL = ""
     @State private var testing = false
@@ -838,6 +845,11 @@ struct OneClickConnectorSetupSheet: View {
                     }
                     SecureField(tokenPlaceholder, text: $token)
                         .autocapitalization(.none).autocorrectionDisabled()
+                        .disabled(tokenTemporarilyUnavailable)
+                    if tokenTemporarilyUnavailable {
+                        Text("Keychain terkunci sementara — token tidak ditampilkan dan tidak akan diubah. Buka lagi setelah perangkat ter-unlock.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if presetKey == "telegram" {
                         TextField("Default Chat ID (opsional, mis. 123456789)", text: $extraTarget)
                             .keyboardType(.numbersAndPunctuation)
@@ -850,7 +862,8 @@ struct OneClickConnectorSetupSheet: View {
                         if testing { ProgressView() }
                         else { Label("Simpan ke Keychain & Tes Koneksi", systemImage: "checkmark.shield") }
                     }
-                    .disabled(testing || (token.isEmpty && webhookURL.isEmpty))
+                    .disabled(testing || tokenTemporarilyUnavailable
+                              || (token.isEmpty && webhookURL.isEmpty))
 
                     if let testStatus {
                         Text(testStatus).font(.caption.monospaced())
@@ -870,7 +883,10 @@ struct OneClickConnectorSetupSheet: View {
             }
             .onAppear {
                 if let existing = store.settings.connectors.first(where: { $0.servicePreset == presetKey }) {
-                    token = KeychainStore.load(account: existing.keychainAccount)
+                    let tokenStatus = KeychainStore.loadStatus(
+                        account: existing.keychainAccount)
+                    tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+                    token = tokenStatus.value ?? ""
                     extraTarget = existing.defaultTarget
                 }
             }
@@ -908,6 +924,12 @@ struct OneClickConnectorSetupSheet: View {
     }
 
     private func saveAndTest(closeAfter: Bool) async {
+        // Ronde 27: terkunci = jangan simpan/aktifkan apa pun dari
+        // nilai kosong hasil load gagal.
+        guard !tokenTemporarilyUnavailable else {
+            testStatus = "Keychain terkunci sementara — token tidak diubah."
+            return
+        }
         testing = true
         var conn: ConnectorProfile
         if let idx = store.settings.connectors.firstIndex(where: { $0.servicePreset == presetKey }) {

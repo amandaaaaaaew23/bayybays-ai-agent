@@ -377,9 +377,12 @@ struct ComposerView: View {
                 store.hapticSelection()
             } else {
                 dictationBaseText = text
-                let ok = await speech.startDictation(language: store.settings.dictationLanguage)
+                let ok = await speech.startDictation(language: store.settings.dictationLanguage,
+                                                     privacyLevel: store.currentChatPrivacy)
                 if !ok {
-                    store.errorBanner = "Izin mikrofon atau pengenalan suara belum aktif. Buka Pengaturan iOS > bays.Ai."
+                    store.errorBanner = speech.dictationStatusText.isEmpty
+                        ? "Izin mikrofon atau pengenalan suara belum aktif. Buka Pengaturan iOS > bays.Ai."
+                        : speech.dictationStatusText
                 } else {
                     store.hapticSelection()
                 }

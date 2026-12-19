@@ -33,6 +33,22 @@ enum KeychainStore {
         case ok(String)
         case notFound
         case temporarilyUnavailable(OSStatus)
+
+        /// Ronde 27: nilai hanya bila terbaca; notFound/terkunci = nil.
+        /// Pemanggil runtime biasa: `loadStatus(account: x).value ?? ""`
+        /// (fail-closed untuk turn itu, tanpa mutasi kredensial).
+        var value: String? {
+            if case .ok(let v) = self { return v }
+            return nil
+        }
+
+        /// True bila item mungkin ada tetapi belum bisa dibaca (mis.
+        /// sebelum first unlock). Pemanggil destruktif/ensure/editor
+        /// DILARANG generate/rotate/menimpa/menghapus pada keadaan ini.
+        var isTemporarilyUnavailable: Bool {
+            if case .temporarilyUnavailable = self { return true }
+            return false
+        }
     }
 
     static func isValidAccount(_ account: String) -> Bool {
@@ -113,11 +129,6 @@ enum KeychainStore {
             // BUKAN berarti token hilang; pemanggil tidak boleh logout.
             return .temporarilyUnavailable(status)
         }
-    }
-
-    static func load(account: String) -> String {
-        if case .ok(let value) = loadStatus(account: account) { return value }
-        return ""
     }
 
     static func delete(account: String) {

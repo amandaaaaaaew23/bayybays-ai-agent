@@ -258,7 +258,7 @@ struct ModelSelectorSheet: View {
         List {
             Section {
                 ForEach(store.settings.profiles) { prof in
-                    let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
                     let isSelected = !store.isFreeMode && store.settings.activeProfile.id == prof.id
                     HStack {
                         Button {

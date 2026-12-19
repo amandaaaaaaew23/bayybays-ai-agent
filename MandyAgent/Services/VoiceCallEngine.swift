@@ -26,6 +26,13 @@ final class VoiceCallEngine: NSObject {
     var assistantLiveText: String = ""
     var statusText: String = "Ketuk Mulai Panggilan"
     var turns: [VoiceTurn] = []
+    /// Ronde 27 (klaster D): level privasi sesi terkunci saat startCall;
+    /// tidak bisa turun di tengah panggilan (bargeIn/ganti setting/chat
+    /// tidak mengubahnya). Hanya startCall berikutnya yang menetapkan ulang.
+    private(set) var sessionPrivacyLevel: PrivacyLevel = .publicMode
+    /// Pasangan turn (user+assistant) yang sudah disimpan ke chat, agar
+    /// endCall bisa flush sisa sebelum membersihkan sesi Secret.
+    private var savedTurnPairCount = 0
 
     /// Callback ke AppStore untuk meminta jawaban model aktif secara streaming
     var askModelStreamHandler: ((String, @escaping @MainActor (String) -> Void) async -> String)?
@@ -177,14 +184,32 @@ final class VoiceCallEngine: NSObject {
 
     // MARK: - Kontrol Siklus Panggilan
 
-    func startCall(settings: AppSettings) async {
+    func startCall(settings: AppSettings, privacyLevel: PrivacyLevel) async {
         // Ronde 9: tap ganda / start saat dialog izin tampil = 1 sesi saja.
         guard !isCallActive, !isStartingCall else { return }
         isStartingCall = true
         defer { isStartingCall = false }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
+        // Ronde 27: kunci level sesi sejak awal; pemanggil wajib meneruskan
+        // level chat aktif (tanpa default agar tidak fail-open ke publik).
+        sessionPrivacyLevel = privacyLevel
+        if turns.isEmpty { savedTurnPairCount = 0 }
         let generation = callGeneration
+
+        // Ronde 27 gerbang Secret STT (fail-closed, sebelum mic/izin):
+        // tanpa profil cloud STT yang lolos canHandleSecretChat, satu-satunya
+        // jalur adalah Apple on-device. Bila tidak didukung, tolak mulai
+        // panggilan — 0 audio keluar, tidak ada fallback cloud Apple diam-diam.
+        if privacyLevel == .secret, !Self.hasSecretCloudSTTKey(settings: settings, sttMode: currentConfig.sttMode) {
+            let lang = currentConfig.language.isEmpty ? "id-ID" : currentConfig.language
+            let recognizer = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer()
+            guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+                statusText = "SECRET_VOICE_STT_UNAVAILABLE: mode Secret butuh pengenalan suara on-device bahasa \(lang) atau profil STT cloud yang diizinkan Secret; panggilan tidak dimulai."
+                expression = .idle
+                return
+            }
+        }
 
         let micOK = await AVAudioApplication.requestRecordPermission()
         guard micOK else {
@@ -210,6 +235,8 @@ final class VoiceCallEngine: NSObject {
     }
 
     /// Idempoten: aman dipanggil dari Akhiri, Tutup, onDisappear, onDismiss.
+    /// Ronde 27: jalur cancel/error yang sama — transkrip disimpan dulu
+    /// (bila saveTranscriptToChat), baru sisa sesi dibersihkan.
     func endCall() {
         callGeneration += 1
         interruptedPhase = nil
@@ -218,6 +245,7 @@ final class VoiceCallEngine: NSObject {
             // arbiter yang tidak kita pegang.
             stopAudioCapture()
             stopAllPlayback()
+            clearSessionRemnants()
             return
         }
         isCallActive = false
@@ -230,8 +258,36 @@ final class VoiceCallEngine: NSObject {
         expression = .idle
         audioLevel = 0
         statusText = "Panggilan selesai"
+        clearSessionRemnants()
         // Engine/player sudah berhenti di atas: aman release (anti-isBusy).
         AudioSessionArbiter.shared.release(.voiceCall)
+    }
+
+    /// Ronde 27: flush pasangan turn yang belum tersimpan ke chat (sesuai
+    /// saveTranscriptToChat), lalu bersihkan sisa sesi. Sesi Secret: turns +
+    /// transkrip live/parsial dibuang seluruhnya. Sesi lain: turns dipertahankan
+    /// untuk panel transkrip, tetapi buffer PCM audio + parsial selalu dibuang.
+    /// Audio panggilan hanya di memori (WAV/PCM), tidak ada file sementara.
+    private func clearSessionRemnants() {
+        if currentConfig.saveTranscriptToChat {
+            var idx = savedTurnPairCount * 2
+            while idx + 1 < turns.count {
+                if turns[idx].role == .user, turns[idx + 1].role == .assistant {
+                    appendTurnToChatHandler?(turns[idx].text, turns[idx + 1].text)
+                    savedTurnPairCount += 1
+                }
+                idx += 2
+            }
+        }
+        pcmCollector.reset()
+        segmentTranscriptPrefix = ""
+        currentSegmentTranscript = ""
+        liveTranscript = ""
+        assistantLiveText = ""
+        if sessionPrivacyLevel == .secret {
+            turns.removeAll()
+            savedTurnPairCount = 0
+        }
     }
 
     /// Barge-in: memutus bicara AI / proses saat ini dan langsung mendengarkan user.
@@ -273,6 +329,20 @@ final class VoiceCallEngine: NSObject {
         let lang = currentConfig.language.isEmpty ? "id-ID" : currentConfig.language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer()
         let recognizerReady = recognizer?.isAvailable ?? false
+        // Ronde 27: cloud STT Secret hanya bila profil penyedia key lolos
+        // canHandleSecretChat (lihat pencari key); selain itu Apple on-device.
+        let secretSession = sessionPrivacyLevel == .secret
+        let secretCloudSTT = secretSession
+            && Self.hasSecretCloudSTTKey(settings: latestSettings, sttMode: currentConfig.sttMode)
+        // Pertahanan berlapis (mis. bahasa/mode diganti di tengah panggilan):
+        // Secret tanpa cloud lolos + tanpa on-device = akhiri fail-closed,
+        // jangan pernah jatuh ke cloud Apple.
+        if secretSession, !secretCloudSTT,
+           !(recognizerReady && (recognizer?.supportsOnDeviceRecognition ?? false)) {
+            endCall()
+            statusText = "SECRET_VOICE_STT_UNAVAILABLE: pengenalan suara on-device bahasa \(lang) tidak tersedia; panggilan Secret dihentikan."
+            return
+        }
         // Ronde 9 (V3): recognizer tidak tersedia + STT on-device =
         // gagal bersih SEBELUM mic menyala (dulu mic zombie "Mendengarkan").
         // Mode cloud STT tetap boleh merekam PCM tanpa recognizer.
@@ -295,7 +365,12 @@ final class VoiceCallEngine: NSObject {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
             let usingOnDeviceASR: Bool
-            if let recognizer, recognizer.supportsOnDeviceRecognition {
+            if secretSession {
+                // Ronde 27: Secret tidak pernah memakai cloud Apple, bahkan
+                // saat STT cloud lolos — recognizer Apple hanya on-device.
+                req.requiresOnDeviceRecognition = true
+                usingOnDeviceASR = recognizer?.supportsOnDeviceRecognition ?? false
+            } else if let recognizer, recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
                 usingOnDeviceASR = true
             } else {
@@ -303,7 +378,9 @@ final class VoiceCallEngine: NSObject {
                 usingOnDeviceASR = false
             }
 
-            let wantPCM = currentConfig.sttMode != "onDevice"
+            // Ronde 27: buffer PCM untuk cloud hanya dikumpulkan bila cloud
+            // memang akan dipakai; Secret tanpa profil lolos = 0 audio disiapkan keluar.
+            let wantPCM = currentConfig.sttMode != "onDevice" && (!secretSession || secretCloudSTT)
             let collectorRef = pcmCollector
             Self.installCaptureTap(
                 on: input,
@@ -324,7 +401,11 @@ final class VoiceCallEngine: NSObject {
             self.audioEngine = engine
             self.speechRequest = req
             self.expression = .listening
-            if !recognizerReady {
+            if secretSession && secretCloudSTT {
+                self.statusText = "Mendengarkan (Secret — STT cloud profil terizin)…"
+            } else if secretSession {
+                self.statusText = "Mendengarkan (Secret — on-device)…"
+            } else if !recognizerReady {
                 self.statusText = "Mendengarkan (Cloud STT — recognizer perangkat tidak tersedia)…"
             } else if currentConfig.sttMode == "onDevice" && !usingOnDeviceASR {
                 self.statusText = "Mendengarkan (Cloud Apple — bahasa belum ada on-device)…"
@@ -349,7 +430,9 @@ final class VoiceCallEngine: NSObject {
                 await self.beginListeningTurn(preserveExistingTranscript: true)
             }
 
-            if let recognizer, recognizerReady {
+            // Ronde 27: pada Secret + cloud lolos tetapi Apple on-device tidak
+            // didukung, task Apple tidak dibuat sama sekali (PCM cloud saja).
+            if let recognizer, recognizerReady, !secretSession || usingOnDeviceASR {
                 let reqRef = req
                 speechTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                     Task { @MainActor [weak self] in
@@ -465,7 +548,7 @@ final class VoiceCallEngine: NSObject {
             var sttLabel = "iOS On-Device"
 
             if self.currentConfig.sttMode == "groqWhisper", !recordedWAV.isEmpty,
-               let groqKey = Self.findGroqAPIKey(settings: self.latestSettings) {
+               let groqKey = Self.findGroqAPIKey(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
                 self.statusText = "Transkripsi Groq Whisper…"
                 if let cloudText = try? await Self.transcribeWithGroqWhisper(wavData: recordedWAV, apiKey: groqKey, language: self.currentConfig.language),
                    !cloudText.isEmpty {
@@ -473,7 +556,7 @@ final class VoiceCallEngine: NSObject {
                     sttLabel = "Groq Whisper"
                 }
             } else if self.currentConfig.sttMode == "geminiAudio", !recordedWAV.isEmpty,
-                      let geminiKey = Self.findGeminiAPIKey(settings: self.latestSettings) {
+                      let geminiKey = Self.findGeminiAPIKey(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
                 self.statusText = "Transkripsi Gemini Audio…"
                 if let cloudText = try? await Self.transcribeWithGemini(wavData: recordedWAV, apiKey: geminiKey, language: self.currentConfig.language),
                    !cloudText.isEmpty {
@@ -509,6 +592,7 @@ final class VoiceCallEngine: NSObject {
 
             if self.currentConfig.saveTranscriptToChat {
                 self.appendTurnToChatHandler?(finalUserText, cleanReply)
+                self.savedTurnPairCount += 1
             }
 
             await self.speakReplyAndResumeListening(cleanReply)
@@ -549,15 +633,18 @@ final class VoiceCallEngine: NSObject {
         var cloudData: Data?
         var cloudAttempted = false
         do {
+            // Ronde 27: pencari key menyaring canHandleSecretChat saat Secret;
+            // tanpa profil TTS lolos, cloudAttempted tetap false dan jalur
+            // di bawah memaksa AVSpeechSynthesizer lokal.
             if currentConfig.ttsMode == "geminiTTS",
-               let geminiKey = Self.findGeminiAPIKey(settings: latestSettings) {
+               let geminiKey = Self.findGeminiAPIKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
                 cloudAttempted = true
                 cloudData = try await Self.synthesizeWithGeminiTTS(
                     text: String(spokenClean.prefix(1500)),
                     apiKey: geminiKey,
                     voiceName: currentConfig.cloudTTSVoice)
             } else if currentConfig.ttsMode == "openAITTS",
-                      let (baseURL, openAIKey) = Self.findOpenAICompatTTSKey(settings: latestSettings) {
+                      let (baseURL, openAIKey) = Self.findOpenAICompatTTSKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
                 cloudAttempted = true
                 cloudData = try await Self.synthesizeWithOpenAITTS(
                     text: String(spokenClean.prefix(1500)),
@@ -741,32 +828,53 @@ final class VoiceCallEngine: NSObject {
 
     // MARK: - Cloud STT / TTS Endpoints (Memakai Key User di Keychain)
 
-    static func findGeminiAPIKey(settings: AppSettings) -> String? {
-        for p in settings.profiles where p.kind == .gemini || p.baseURL.lowercased().contains("googleapis.com") {
-            let k = KeychainStore.load(account: p.keychainAccount)
+    /// Ronde 27 gerbang Secret cloud voice: saat Secret, key hanya boleh
+    /// diambil dari profil yang canHandleSecretChat DAN allowSecretMode
+    /// (endpoint cloud STT/TTS di bawah tetap publik — Groq/Gemini hardcoded,
+    /// OpenAI dari baseURL profil — jadi profil lokal tanpa opt-in Secret
+    /// tidak cukup). Publik/personal: perilaku existing, cloud pilihan user.
+    private static func secretVoiceAllowed(_ p: ProviderProfile, privacyLevel: PrivacyLevel) -> Bool {
+        privacyLevel != .secret || (p.canHandleSecretChat && p.allowSecretMode)
+    }
+
+    /// Apakah mode STT terpilih punya profil cloud yang lolos gerbang Secret.
+    static func hasSecretCloudSTTKey(settings: AppSettings, sttMode: String) -> Bool {
+        switch sttMode {
+        case "groqWhisper": return findGroqAPIKey(settings: settings, privacyLevel: .secret) != nil
+        case "geminiAudio": return findGeminiAPIKey(settings: settings, privacyLevel: .secret) != nil
+        default: return false
+        }
+    }
+
+    static func findGeminiAPIKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> String? {
+        for p in settings.profiles where (p.kind == .gemini || p.baseURL.lowercased().contains("googleapis.com"))
+            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
+            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
             if !k.isEmpty { return k }
         }
         return nil
     }
 
-    static func findGroqAPIKey(settings: AppSettings) -> String? {
-        for p in settings.profiles where p.baseURL.lowercased().contains("groq.com") {
-            let k = KeychainStore.load(account: p.keychainAccount)
+    static func findGroqAPIKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> String? {
+        for p in settings.profiles where p.baseURL.lowercased().contains("groq.com")
+            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
+            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
             if !k.isEmpty { return k }
         }
         return nil
     }
 
-    static func findOpenAICompatTTSKey(settings: AppSettings) -> (String, String)? {
+    static func findOpenAICompatTTSKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> (String, String)? {
         let active = settings.activeProfile
-        if active.kind == .openAI {
-            let k = KeychainStore.load(account: active.keychainAccount)
+        if active.kind == .openAI, secretVoiceAllowed(active, privacyLevel: privacyLevel) {
+            let k = KeychainStore.loadStatus(account: active.keychainAccount).value ?? ""
             if !k.isEmpty && !active.baseURL.lowercased().contains("groq.com") && !active.baseURL.lowercased().contains("openrouter.ai") {
                 return (active.baseURL, k)
             }
         }
-        for p in settings.profiles where p.kind == .openAI && p.baseURL.lowercased().contains("api.openai.com") {
-            let k = KeychainStore.load(account: p.keychainAccount)
+        for p in settings.profiles where p.kind == .openAI && p.baseURL.lowercased().contains("api.openai.com")
+            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
+            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
             if !k.isEmpty { return (p.baseURL, k) }
         }
         return nil

@@ -205,21 +205,80 @@ enum LocalSentinel {
         for match in matches.reversed() {
             guard match.numberOfRanges > 1 else { continue }
             let name = ns.substring(with: match.range(at: 1))
-            let value = KeychainStore.load(account: keychainAccount(for: name))
+            let value = KeychainStore.loadStatus(account: keychainAccount(for: name)).value ?? ""
             guard !value.isEmpty else { continue }
-            lock.lock(); injectedValues.insert(value); lock.unlock()
+            // Ronde 27: daftarkan nilai persis (+varian base64) sebelum
+            // request keluar agar echo server tersensor; secret pendek
+            // (<8 byte) tetap disensor persis seperti perilaku lama.
+            registerSecretValue(value)
+            let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedValue.count >= 4 {
+                lock.lock(); injectedValues.insert(trimmedValue); lock.unlock()
+            }
             result = (result as NSString).replacingCharacters(in: match.range, with: value)
         }
         return result
     }
 
-    /// Sensor nilai secret yang pernah disuntik dari output model/tool sebelum tampil/tersimpan.
+    /// Ronde 27: registry nilai secret persis. Nilai di-trim, minimal
+    /// 8 byte UTF-8 (lebih pendek rawan false-positive kata umum).
+    /// Varian base64 nilai yang sama ikut didaftarkan agar bentuk
+    /// Basic base64 (mis. token "user:pass" tersimpan utuh) yang
+    /// di-echo server ikut tersensor. Panggil SEBELUM request keluar.
+    static func registerSecretValue(_ raw: String) {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.utf8.count >= 8 else { return }
+        let basicBase64 = Data(value.utf8).base64EncodedString()
+        lock.lock()
+        injectedValues.insert(value)
+        if basicBase64.utf8.count >= 8 { injectedValues.insert(basicBase64) }
+        lock.unlock()
+    }
+
+    /// Sensor nilai secret yang pernah disuntik/didaftarkan dari output
+    /// model/tool sebelum tampil/tersimpan. Nilai terpanjang dulu agar
+    /// varian turunan tidak menyisakan potongan secret induk.
     static func censor(_ text: String) -> String {
         if text.isEmpty { return text }
         lock.lock(); let values = injectedValues; lock.unlock()
         var result = text
-        for value in values where value.count >= 4 && result.contains(value) {
+        for value in values.sorted(by: { $0.count > $1.count })
+        where value.count >= 4 && result.contains(value) {
             result = result.replacingOccurrences(of: value, with: "{{SECRET:•••}}")
+        }
+        return result
+    }
+}
+
+/// Ronde 27: satu pintu redaksi output tool. Semua hasil tool utama
+/// melewati sini SEBELUM masuk pesan role tool ke model, UI, persist,
+/// checkpoint, dan detail aktivitas, sehingga satu string teredaksi
+/// yang sama dipakai semua permukaan.
+enum ToolOutputSanitizer {
+    /// Potong cap byte UTF-8 aman (tidak memecah scalar), lalu sensor
+    /// secret terdaftar + redaksi pola secret Governor. Redaksi juga
+    /// dijalankan sebelum potong agar secret yang menyeberangi batas
+    /// cap tidak bocor sebagian. JSON/kata pendek normal tidak diubah.
+    static func sanitize(_ raw: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        let preRedacted = PhysicalAndSecurityGovernor.redact(LocalSentinel.censor(raw))
+        var capped = preRedacted
+        var truncated = false
+        if preRedacted.utf8.count > maxBytes {
+            var usedBytes = 0
+            var scalars = String.UnicodeScalarView()
+            for scalar in preRedacted.unicodeScalars {
+                let scalarBytes = String(scalar).utf8.count
+                if usedBytes + scalarBytes > maxBytes { break }
+                scalars.append(scalar)
+                usedBytes += scalarBytes
+            }
+            capped = String(scalars)
+            truncated = true
+        }
+        var result = PhysicalAndSecurityGovernor.redact(LocalSentinel.censor(capped))
+        if truncated {
+            result += "\n[output dipotong: batas \(maxBytes) byte]"
         }
         return result
     }

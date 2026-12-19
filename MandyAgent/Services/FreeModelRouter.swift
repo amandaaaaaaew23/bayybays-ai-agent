@@ -223,10 +223,20 @@ final class FreeModelRouter {
         return AsyncThrowingStream { continuation in
             let outerTask = Task {
                 var lastErr: Error = LLMError(message: "Tidak ada kandidat model gratis yang aktif.")
+                // Ronde 27: kandidat gagal sebelum output bermakna wajib
+                // meng-emit .resetAttempt tepat sekali sebelum percobaan
+                // berikutnya (kandidat lain / retry mode teks) berjalan,
+                // agar konsumen membersihkan sisa kandidat gagal. Bila
+                // tidak ada percobaan berikutnya, tidak di-emit.
+                var needsResetBeforeNextAttempt = false
                 for (index, candidate) in candidates.enumerated() {
                     if Task.isCancelled {
                         continuation.finish(throwing: CancellationError())
                         return
+                    }
+                    if needsResetBeforeNextAttempt {
+                        continuation.yield(.resetAttempt)
+                        needsResetBeforeNextAttempt = false
                     }
                     let isFallback = index > 0
                     await MainActor.run {
@@ -241,6 +251,10 @@ final class FreeModelRouter {
                     var tryNextToolMode = false
                     for disableTools in toolModes {
                         tryNextToolMode = false
+                        if needsResetBeforeNextAttempt {
+                            continuation.yield(.resetAttempt)
+                            needsResetBeforeNextAttempt = false
+                        }
                         let startTime = Date()
                         let result = await Self.runSingleCandidateAttempt(
                             candidate: candidate,
@@ -275,6 +289,9 @@ final class FreeModelRouter {
                             continuation.finish(throwing: err)
                             return
                         case .failedBeforeFirstToken(let err):
+                            // Semua jalur fallback (error, TTFT, stream
+                            // selesai tanpa output bermakna) lewat sini.
+                            needsResetBeforeNextAttempt = true
                             lastErr = err
                             if !disableTools,
                                let llmErr = err as? LLMError,
@@ -377,6 +394,12 @@ final class FreeModelRouter {
                 onRawStreamLine: onRawStreamLine
             )
             for try await ev in stream {
+                // resetAttempt diteruskan apa adanya; bukan token pertama
+                // dan tidak mengubah status bermakna percobaan ini.
+                if case .resetAttempt = ev {
+                    onEvent(ev)
+                    continue
+                }
                 // Hanya teks nyata / tool call valid yang dihitung berhasil.
                 // Reasoning saja, teks kosong, atau tool call rusak = respons
                 // kosong -> fallback ke model gratis berikutnya.
