@@ -485,6 +485,10 @@ extension AppStore {
             return ("Job lokal aplikasi (\(settings.automations.count)):\n\(lines)", false)
 
         case "job_create":
+            // Ronde 26: cap 50 job lokal.
+            guard settings.automations.count < 50 else {
+                return ("Cap 50 job tercapai; hapus job lama dulu (job_delete).", true)
+            }
             let jobName = str("name")
             guard !jobName.isEmpty else { return ("name job wajib diisi.", true) }
             let triggerKind = str("trigger_kind").isEmpty ? "interval" : str("trigger_kind")

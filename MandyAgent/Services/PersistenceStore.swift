@@ -158,7 +158,11 @@ enum PersistenceStore {
            let prevSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            prevSize > 2 {
             let bakURL = url.appendingPathExtension("bak")
-            if let prevData = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes) {
+            // Ronde 26: .bak sehat tidak ditimpa byte yang gagal parse
+            // JSON (file rusak tidak menghancurkan cadangan terakhir).
+            if let prevData = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
+               (try? CappedJSON.parseObject(with: prevData,
+                                            options: [.allowFragments])) != nil {
                 try? prevData.write(to: bakURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
@@ -218,6 +222,13 @@ enum PersistenceStore {
         if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
            let s = try? decodeState(AppSettings.self, from: data) {
             return s
+        }
+        // Ronde 26: settings rusak dikarantina .corrupt (sekali, tidak
+        // menimpa karantina lama) sebelum fallback .bak/default.
+        let corruptURL = url.appendingPathExtension("corrupt")
+        if FileManager.default.fileExists(atPath: url.path),
+           !FileManager.default.fileExists(atPath: corruptURL.path) {
+            try? FileManager.default.copyItem(at: url, to: corruptURL)
         }
         let bakURL = url.appendingPathExtension("bak")
         if let bakData = try? CappedFile.data(at: bakURL, maxBytes: CappedFile.stateJSONMaxBytes),

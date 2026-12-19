@@ -717,9 +717,11 @@ enum LocalTools {
     }
 
     static func fetchLimited(req: URLRequest, maxKB: Int,
-                             blockPrivateRedirects: Bool = false) async throws -> (Data, Int) {
+                             blockPrivateRedirects: Bool = false,
+                             maxRedirectHops: Int? = nil) async throws -> (Data, Int) {
         let (data, status, _) = try await fetchLimitedWithHeaders(
-            req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects)
+            req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects,
+            maxRedirectHops: maxRedirectHops)
         return (data, status)
     }
 
@@ -756,7 +758,10 @@ enum LocalTools {
         var req = URLRequest(url: url)
         req.timeoutInterval = context.timeoutSeconds
         req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
-        let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
+        // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
+        let (data, status) = try await fetchLimited(
+            req: req, maxKB: context.maxFetchKB,
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3)
         var text = String(decoding: data, as: UTF8.self)
         if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
             text = stripHTML(text)
@@ -801,7 +806,10 @@ enum LocalTools {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
         }
-        let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
+        // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
+        let (data, status) = try await fetchLimited(
+            req: req, maxKB: context.maxFetchKB,
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3)
         return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
     }
 

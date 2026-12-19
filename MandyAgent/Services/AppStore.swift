@@ -1313,7 +1313,13 @@ final class AppStore {
         } else {
             background.acquire(reason: "tugas agent")
         }
-        let taskTitle = chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content ?? "Tugas bays.Ai"
+        // Ronde 26: chat personal/secret memakai judul generik agar prompt
+        // user tidak bocor ke Live Activity/notifikasi Lock Screen.
+        let taskPrivacy = chat(for: targetChatID)?.privacyLevel ?? .publicMode
+        let taskTitle = (taskPrivacy == .secret || taskPrivacy == .personal)
+            ? "Tugas bays.Ai"
+            : (chat(for: targetChatID)?.messages.last(where: { $0.role == .user })?.content
+               ?? "Tugas bays.Ai")
         let modelLabel = isFreeMode ? "Gratis · \(freeRouter.primaryDisplayCandidate(settings: settings).shortName)"
                                     : "\(settings.activeProfile.name) · \(settings.activeProfile.model)"
         liveActivity.start(taskTitle: taskTitle, modelLabel: modelLabel,
@@ -1388,12 +1394,15 @@ final class AppStore {
 
     private func agentLoop(targetChatID: UUID, promptOverride: String? = nil) async {
         guard let initialChat = chat(for: targetChatID) else { return }
-        if useV3Engine {
-            // M-Patch 28 split-brain guard: V3 aktif = loop lama dipotong total.
-            let prompt = promptOverride
-                ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
-            // Classifier deterministik: benchmark/app_control tidak ke researcher.
-            let v3Intent = IntentClassifier.classify(prompt)
+        // Ronde 26: V3 hanya mencegat benchmark/appControl/browser/research.
+        // Intent .chat (termasuk prompt tool-task file/job/memory/coder yang
+        // jatuh ke .chat) lanjut ke loop legacy penuh di bawah: tools +
+        // riwayat + persona + memori + attachment + steering utuh.
+        let v3Prompt = promptOverride
+            ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+        let v3Intent = IntentClassifier.classify(v3Prompt)
+        if useV3Engine && v3Intent != .chat {
+            let prompt = v3Prompt
             agentTerminal.status("Intent: \(String(describing: v3Intent))", actor: "bays")
             switch v3Intent {
             case .benchmarkApex:
@@ -1412,8 +1421,8 @@ final class AppStore {
                 let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": prompt]]])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
             case .chat:
-                let answer = await quickHeadlessAsk(prompt: prompt)
-                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer))) }
+                // Ronde 26: tidak tercapai (kondisi di atas); .chat = legacy.
+                break
             }
             return
         }
@@ -1497,6 +1506,9 @@ final class AppStore {
         var emptyResponseRetryCount = 0
         var checkpointTrace: [String] = []
         CheckpointStore.save(AgentCheckpoint(chatID: targetChatID, goal: lastUserText, iteration: 0, toolTrace: [], lastToolName: "", lastToolSummary: "mulai", status: "running", updatedAt: Date()))
+        // Ronde 26: sukses final/batal/error/batas iterasi = checkpoint
+        // dibersihkan, relaunch <24 jam tidak auto-send tugas yang sama.
+        defer { CheckpointStore.clear() }
 
         if useFree {
             logActivity("Mulai request Mode Gratis (Otomatis)")
@@ -1959,6 +1971,27 @@ final class AppStore {
                     return
                 }
                 var call = toolCalls[i]
+                // Ronde 26: cap batch 8 + deadline/budget dicek di dalam
+                // loop (bukan hanya antar-iterasi); sisa tetap dapat tool
+                // result agar pasangan tool_call/result utuh.
+                let batchElapsed = Date().timeIntervalSince(runStartedAt)
+                    - pausedConfirmationSeconds
+                let batchChars = accumulatedToolOutputChars
+                    + results.reduce(0) { $0 + $1.content.count }
+                if i >= 8 || batchElapsed >= maxActiveWallClockSeconds
+                    || batchChars >= maxRunToolCharsBudget {
+                    let skipMsg = i >= 8
+                        ? "dilewati: cap batch 8 tool per giliran; panggil lagi giliran berikutnya bila masih perlu."
+                        : "dilewati: deadline/budget run tercapai di tengah batch."
+                    call.status = "done"
+                    call.isError = true
+                    call.result = skipMsg
+                    updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                    recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
+                    results.append(Message(role: .tool, content: skipMsg,
+                                           toolCallID: call.id, toolName: call.name, isError: true))
+                    continue
+                }
                 let spec = LocalTools.spec(call.name, settings: settings)
 
                 if case .failure(let parseErr) = LocalTools.parseArguments(call.argumentsJSON) {
@@ -2323,6 +2356,13 @@ final class AppStore {
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
                                     toolCallID: tc.id, toolName: tc.name, isError: isErr))
             }
+            // Ronde 26: call di luar prefix(3) wajib tool result "dilewati"
+            // agar tidak ada tool_call tanpa pasangan (provider 400).
+            for tc in allowedCalls.dropFirst(3) {
+                msgs.append(Message(role: .tool,
+                                    content: "dilewati: cap 3 tool per langkah sub-agen; panggil lagi langkah berikutnya bila masih perlu.",
+                                    toolCallID: tc.id, toolName: tc.name, isError: true))
+            }
             awaitingReport = true
         }
         var clean = LocalSentinel.censor(finalText.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -2408,7 +2448,10 @@ final class AppStore {
             browser: $0["browser"] as? Bool ?? false) }
         if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true) }
         var artifacts: [String: String] = [:]
-        var report: [String] = []
+        // Ronde 26: laporan per nodeID ditimpa tiap percobaan (bukan
+        // append duplikat); urutan node pertama kali tampil dipertahankan.
+        var reportByNode: [String: String] = [:]
+        var reportOrder: [String] = []
         var guardCycles = 0
         while !orchestrator.isComplete && guardCycles < 64 {
             guardCycles += 1
@@ -2426,15 +2469,34 @@ final class AppStore {
                 let ok = result.status == "SUCCEEDED"
                 agentTerminal.status("Node \(node.id) \(result.status): \(result.summary)", actor: "graph", isError: !ok)
                 artifacts[node.id] = result.summary
-                orchestrator.record(nodeID: node.id, succeeded: ok,
-                                    deltaE: ok ? 1 : (result.evidence.isEmpty ? 0 : 0.5),
-                                    summary: result.summary)
+                // Ronde 26: attempts maks 2 per node; gagal kedua = FAILED
+                // terminal, bukan PENDING lagi sampai 64 gelombang.
+                if ok {
+                    orchestrator.record(nodeID: node.id, succeeded: true,
+                                        deltaE: 1, summary: result.summary)
+                } else if node.attempts >= 2 {
+                    orchestrator.recordFailed(nodeID: node.id,
+                                              summary: result.summary)
+                } else {
+                    orchestrator.record(nodeID: node.id, succeeded: false,
+                                        deltaE: result.evidence.isEmpty ? 0 : 0.5,
+                                        summary: result.summary)
+                }
                 // Laporan sub-agen wajib; final hanya ringkasan manusia.
                 let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                report.append(summary.isEmpty ? "Tugas belum menghasilkan laporan." : String(summary.prefix(1200)))
+                if reportByNode[node.id] == nil { reportOrder.append(node.id) }
+                reportByNode[node.id] = summary.isEmpty
+                    ? "Tugas belum menghasilkan laporan."
+                    : String(summary.prefix(1200))
             }
         }
-        let failed = orchestrator.nodes.contains { $0.status == "FAILED" || $0.status == "FROZEN" }
+        // Ronde 26: node non-terminal sesudah loop (guard gelombang habis/
+        // wave kosong) adalah gagal, bukan sukses diam-diam.
+        let failed = orchestrator.nodes.contains { !$0.isTerminal }
+            || orchestrator.nodes.contains {
+                ["FAILED", "FROZEN", "BLOCKED_AUTH"].contains($0.status)
+            }
+        let report = reportOrder.compactMap { reportByNode[$0] }
         return (IntentClassifier.cleanFinalAnswer(report.joined(separator: "\n\n")), failed)
     }
 
@@ -2472,6 +2534,18 @@ final class AppStore {
     func runBenchmarkCore6() async -> (String, Bool) {
         runningBenchmarkCount += 1
         defer { runningBenchmarkCount -= 1 }
+        // Ronde 26: namespace benchmark unik per run; file + memori
+        // benchmark dibersihkan sesudah selesai/batal, data user utuh.
+        let benchID = UUID().uuidString.prefix(8)
+        let benchFile = "benchmark/core6-tes-\(benchID).txt"
+        let benchMemory = "[benchmark-core6-\(benchID)] Warna favorit Bayu biru"
+        func cleanupBenchmarkArtifacts() {
+            if let url = try? WorkspaceFS.resolveSafeURL(benchFile) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            memoriesV3.removeAll { $0.content == benchMemory }
+            settings.memories.removeAll { $0 == benchMemory }
+        }
         var lines: [String] = []; var pass = 0; var completed = 0
         // Cancel kooperatif antar-kasus: kasus sesudah batal tidak pernah
         // jalan (termasuk kiriman browser), tidak dicatat sebagai FAIL,
@@ -2483,7 +2557,8 @@ final class AppStore {
             }
             let start = Date(); let ok = await body()
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            if Task.isCancelled && !ok {
+            // Ronde 26: ter-cancel di tengah tidak dicatat PASS/FAIL.
+            if Task.isCancelled {
                 lines.append("DIBATALKAN \(name) (terhenti di tengah) \(ms)ms")
                 return
             }
@@ -2494,8 +2569,8 @@ final class AppStore {
         }
         await run("calc", "Hitung") { let r = await self.executeSingleToolDirect(name: "calculator", argumentsJSON: "{\"expression\":\"123*456\"}"); return !r.1 && r.0.contains("56088") }
         await run("file", "File") {
-            _ = await self.executeSingleToolDirect(name: "file_write", argumentsJSON: "{\"path\":\"benchmark-tes.txt\",\"content\":\"halo bays\"}")
-            let r = await self.executeSingleToolDirect(name: "file_read", argumentsJSON: "{\"path\":\"benchmark-tes.txt\"}")
+            _ = await self.executeSingleToolDirect(name: "file_write", argumentsJSON: "{\"path\":\"\(benchFile)\",\"content\":\"halo bays\"}")
+            let r = await self.executeSingleToolDirect(name: "file_read", argumentsJSON: "{\"path\":\"\(benchFile)\"}")
             return !r.1 && r.0.contains("halo bays")
         }
         await run("plugin", "Plugin") { let r = await self.executeSingleToolDirect(name: "js_eval", argumentsJSON: "{\"code\":\"'bays'.split('').reverse().join('')\"}"); return !r.1 && r.0.contains("syab") }
@@ -2510,15 +2585,17 @@ final class AppStore {
             return !b.1
         }
         await run("memory", "Memori") {
-            _ = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"save\",\"text\":\"Warna favorit Bayu biru\",\"category\":\"preference\"}")
+            _ = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"save\",\"text\":\"\(benchMemory)\",\"category\":\"preference\"}")
             let r = await self.executeSingleToolDirect(name: "memory", argumentsJSON: "{\"action\":\"search\",\"text\":\"warna favorit\"}")
             return !r.1 && r.0.lowercased().contains("biru")
         }
+        cleanupBenchmarkArtifacts()
         if Task.isCancelled {
             lines.append("Benchmark Core6 DIBATALKAN oleh user: "
                 + "\(completed)/6 kasus selesai (\(pass) PASS), "
                 + "\(6 - completed) kasus tidak selesai. "
                 + "Skor final tidak dihitung.")
+            cleanupBenchmarkArtifacts()
             return (lines.joined(separator: "\n"), true)
         }
         lines.append("SKOR core6: \(pass)/6")
@@ -3483,11 +3560,21 @@ final class AppStore {
                 break
             }
 
+            // Ronde 26: pasangan tool_call/result utuh — yang tidak
+            // dieksekusi (non-aman/di luar cap) dapat result "dilewati".
             msgs.append(Message(role: .assistant, content: stepText, toolCalls: stepCalls))
-            for tc in stepCalls.prefix(3) where safeParallelTools.contains(tc.name) {
+            let teamExecuted = Array(stepCalls.prefix(3).filter {
+                safeParallelTools.contains($0.name)
+            })
+            for tc in teamExecuted {
                 updateTeamProgress(role: role, status: "running", stepInfo: "Tool \(tc.name)…", modelLabel: usedModelLabel, output: finalOutput)
                 let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
                 msgs.append(Message(role: .tool, content: out, toolCallID: tc.id, toolName: tc.name, isError: isErr))
+            }
+            for tc in stepCalls where !teamExecuted.contains(where: { $0.id == tc.id }) {
+                msgs.append(Message(role: .tool,
+                                    content: "dilewati: tool tidak aman paralel atau cap 3 tool per langkah Tim Agent.",
+                                    toolCallID: tc.id, toolName: tc.name, isError: true))
             }
         }
 
@@ -3742,6 +3829,44 @@ final class AppStore {
     func applyFullBackupBundle(_ bundle: FullAppBackupBundle) -> Int {
         var importedSettings = bundle.settings
         importedSettings.migratedMemoriesV3 = true
+        // Ronde 26: bundle = restore eksternal, sanitasi sama dengan
+        // restore Drive: konektor nonaktif + host-swap tidak mewarisi
+        // token Keychain, tema/avatar tersanitasi, persona/skill/JS tool
+        // tersanitasi (JS nonaktif), job nonaktif + cap 50, clamp
+        // navBar + numerik agar tidak lockout.
+        importedSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
+            importedSettings.connectors, isExternalRestore: true,
+            previousLocal: settings.connectors)
+        importedSettings.theme = ThemeSecurityPolicy.sanitizedTheme(
+            importedSettings.theme, mode: .local,
+            mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+        importedSettings.avatarConfig =
+            ThemeSecurityPolicy.sanitizedAvatar(importedSettings.avatarConfig)
+        importedSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
+            importedSettings.savedThemes,
+            mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+        PersonaAndCatalogPolicy.sanitizeSettings(&importedSettings,
+                                                 externalRestore: true)
+        importedSettings.automations = Array(importedSettings.automations.prefix(50))
+        for i in importedSettings.automations.indices {
+            importedSettings.automations[i].enabled = false
+        }
+        importedSettings.navBar.height = min(max(importedSettings.navBar.height, 40), 72)
+        importedSettings.navBar.iconSize = min(max(importedSettings.navBar.iconSize, 12), 26)
+        importedSettings.navBar.capsuleOpacity =
+            min(max(importedSettings.navBar.capsuleOpacity, 0), 1)
+        importedSettings.navBar.cornerRadius =
+            min(max(importedSettings.navBar.cornerRadius, 8), 38)
+        importedSettings.navBar.bottomPadding =
+            min(max(importedSettings.navBar.bottomPadding, 0), 32)
+        importedSettings.navBar.horizontalMargin =
+            min(max(importedSettings.navBar.horizontalMargin, 8), 84)
+        importedSettings.timeoutSeconds = min(max(importedSettings.timeoutSeconds, 1), 600)
+        importedSettings.toolTimeoutSeconds =
+            min(max(importedSettings.toolTimeoutSeconds, 1), 300)
+        importedSettings.maxRetries = min(max(importedSettings.maxRetries, 0), 5)
+        importedSettings.maxToolIterations =
+            min(max(importedSettings.maxToolIterations, 1), 100)
         settings = importedSettings
         memoriesV3 = bundle.memories
         evalService.logs = bundle.evalLogs

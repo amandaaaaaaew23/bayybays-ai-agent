@@ -12,8 +12,11 @@ struct JSEvalResult {
 final class JSRuntimeEngine {
     static let shared = JSRuntimeEngine()
 
-    private let replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
+    // Ronde 26: var agar antrean macet (infinite loop) bisa ditinggalkan
+    // dan REPL lanjut di antrean+konteks baru.
+    private var replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
     private var replContext: JSContext?
+    private var abandonedREPLWorkers = 0
     private let stuckLock = NSLock()
     private var activeStuckWorkers = 0
 
@@ -23,6 +26,19 @@ final class JSRuntimeEngine {
         replQueue.async { [weak self] in
             self?.replContext = nil
         }
+    }
+
+    /// Ronde 26: sesudah timeout REPL, antrean lama mungkin macet di
+    /// evaluateScript selamanya; tinggalkan + konteks baru. Cap 2 worker
+    /// macet agar infinite loop berulang tidak membocorkan thread.
+    private func recoverREPLAfterTimeout() {
+        stuckLock.lock()
+        abandonedREPLWorkers += 1
+        let abandoned = abandonedREPLWorkers
+        stuckLock.unlock()
+        guard abandoned <= 2 else { return }
+        replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
+        replContext = nil
     }
 
     /// Evaluasi kode JS sekali jalan (terisolasi) untuk js_eval atau CustomJSTool.
@@ -123,6 +139,14 @@ final class JSRuntimeEngine {
     ) async -> JSEvalResult {
         let effectiveTimeout = min(max(timeoutSeconds, 1), 20)
         let deadline = Date().addingTimeInterval(effectiveTimeout)
+        stuckLock.lock()
+        let abandoned = abandonedREPLWorkers
+        stuckLock.unlock()
+        if abandoned > 2 {
+            return JSEvalResult(
+                output: "Error: Terlalu banyak worker REPL JS macet karena infinite loop sebelumnya; mulai ulang aplikasi.",
+                logs: [], isError: true)
+        }
 
         final class Box: @unchecked Sendable {
             let lock = NSLock()
@@ -186,14 +210,17 @@ final class JSRuntimeEngine {
                 }
             }
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + effectiveTimeout) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + effectiveTimeout) { [weak self] in
                 box.lock.lock()
                 let shouldTimeout = !box.finished
                 box.finished = true
                 box.lock.unlock()
                 if shouldTimeout {
+                    // Ronde 26: konteks/antrean macet ditinggalkan agar
+                    // panggilan REPL berikutnya tidak antre selamanya.
+                    self?.recoverREPLAfterTimeout()
                     continuation.resume(returning: JSEvalResult(
-                        output: "Error: Evaluasi JS REPL timeout (\(Int(effectiveTimeout)) detik).",
+                        output: "Error: Evaluasi JS REPL timeout (\(Int(effectiveTimeout)) detik). Konteks REPL direset.",
                         logs: [],
                         isError: true
                     ))
@@ -530,7 +557,10 @@ final class JSRuntimeEngine {
             let reqCopy = req
             let task = Task.detached(priority: .userInitiated) {
                 do {
-                    let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes)
+                    // Ronde 26: http.* JS redirect privat diblokir konteks.
+                    let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes,
+                        blockPrivateRedirects: blockPrivateHosts,
+                        maxRedirectHops: 3)
                     respData = data
                     statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 } catch {

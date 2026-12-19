@@ -241,8 +241,11 @@ final class DynamicGraphOrchestrator {
         } else if summary.contains("BLOCKED_AUTH") || summary.contains("AUTH_WALL") {
             nodes[i].status = "BLOCKED_AUTH"
         } else if deltaE > 0 {
-            nodes[i].status = "PENDING"  // maju walau belum selesai: lanjut
-            nodes[i].zeroCycles = 0
+            // Ronde 26: deltaE pada kegagalan tidak me-reset hitungan
+            // gagal; node tetap PENDING sekali lagi lalu membeku.
+            nodes[i].zeroCycles += 1
+            nodes[i].status = nodes[i].zeroCycles >= Self.freezeAfterZeroCycles
+                ? "FROZEN" : "PENDING"
         } else {
             nodes[i].zeroCycles += 1; nodes[i].status = nodes[i].zeroCycles >= Self.freezeAfterZeroCycles
                 ? "FROZEN" : "PENDING"

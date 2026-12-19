@@ -1632,11 +1632,26 @@ enum BrowserDOMEngine {
     }
     """#
 
+    /// Ronde 26: escape atribut pagar + netralkan penutup </untrusted_
+    /// di body (ZWSP) agar satu blok pagar selalu utuh.
+    static func escapeUntrustedAttr(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    static func neutralizeUntrustedBody(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "</untrusted_",
+                                 with: "</\u{200B}untrusted_",
+                                 options: .caseInsensitive)
+    }
+
     /// Bungkus output halaman web eksternal dengan pagar anti-prompt-injection yang konsisten.
     @MainActor static func wrapUntrustedPageOutput(tab: BrowserTabController, tabPositionLabel: String, body: String, maxChars: Int = 9000) -> String {
-        let clipped = String(body.prefix(maxChars))
+        let clipped = neutralizeUntrustedBody(String(body.prefix(maxChars)))
         return """
-        <untrusted_page_content tab="\(tabPositionLabel)" url="\(tab.urlString)" title="\(tab.title)">
+        <untrusted_page_content tab="\(escapeUntrustedAttr(tabPositionLabel))" url="\(escapeUntrustedAttr(tab.urlString))" title="\(escapeUntrustedAttr(tab.title))">
         \(clipped)
         </untrusted_page_content>
         """
@@ -2032,10 +2047,21 @@ extension BrowserSessionStore {
               return r.width > 40 && r.height > 12 && s.visibility !== 'hidden' && s.display !== 'none'; };
             const cands = Array.from(document.querySelectorAll(
               '[contenteditable="true"], textarea, input[type="text"], input:not([type]), [role="textbox"]'))
-              .filter(el => vis(el) && el.type !== 'password');
+              .filter(el => vis(el));
             const el = cands.find(e => /minta|ask|message|pesan|chat|prompt/i.test(
                 String(e.getAttribute('aria-label') || e.getAttribute('placeholder') || ''))) || cands[0];
             if (!el) return JSON.stringify({ok:false,error_code:'NO_INPUT',text:'Tidak ada kolom chat terlihat.'});
+            // Ronde 26: cek field sensitif setara isSensitiveField
+            // (password/OTP/kartu/autocomplete) sebelum mengetik apa pun.
+            const __rt = String(el.type || '').toLowerCase();
+            const __ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+            const __nm = String(el.name || el.id || '').toLowerCase();
+            if (__rt === 'password' || __ac.includes('password')
+                || __ac.includes('cc-') || __ac === 'one-time-code'
+                || /(^|[_-])(passwd|password|otp|cvv|cvc|pin_code)($|[_-])/.test(__nm)) {
+              return JSON.stringify({ok:false,error_code:'AUTH_TAKEOVER_REQUIRED',
+                text:'ACTION_RESULT:\\n  tool: browser_type\\n  ok: false\\n  error_code: AUTH_TAKEOVER_REQUIRED\\n  detail: "Field password/sensitif terdeteksi. Minta user Ambil Alih."'});
+            }
             el.focus();
             let inserted = false;
             try {
@@ -2090,8 +2116,14 @@ extension BrowserSessionStore {
               '\\n    submitted_verified: ' + sentVerified +
               '\\n  hint: "Bila submitted true, panggil browser_wait lalu browser_read_dom untuk membaca balasan."'});
             """
-            var raw = await tab.callAgentDOMAsyncJS(
-                body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
+            // Ronde 26: lite hanya tanpa ref/selector agar target eksplisit
+            // + clear tidak diabaikan; selain itu jalur ref penuh.
+            let liteAllowed = ref.isEmpty
+                && selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var raw = liteAllowed
+                ? await tab.callAgentDOMAsyncJS(
+                    body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
+                : "{\"ok\":false}"
             let liteOK = (BrowserDOMEngine.parseEnvelopeJSON(raw)["ok"] as? Bool) ?? false
             // Idempotent guard Swift: timeout sesudah submit bisa berarti pesan SUDAH
             // terkirim. Dilarang menjalankan ulang browser_type; verifikasi via wait/read.
@@ -2108,7 +2140,7 @@ extension BrowserSessionStore {
                     specDict["fallback"] = true
                     raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
                 }
-                if raw.contains("JS_TIMEOUT") && !shouldSubmit {
+                if raw.contains("JS_TIMEOUT") && !shouldSubmit && liteAllowed {
                     // Pendekatan 4 hanya untuk ketik tanpa submit (aman diulang).
                     raw = await tab.callAgentDOMAsyncJS(
                         body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 15)

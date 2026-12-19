@@ -266,6 +266,8 @@ final class MCPServerService {
                         self.serverStatusText = "Aktif di \(scopeLabel):\(clampedPort)\(fallbackNote)"
                     case .failed(let err):
                         self.isListening = false
+                        ConnectorSecurityPolicy.activeMCPServerPort = nil // Ronde 26
+                        self.activePort = 0
                         if case .posix(let code) = err, code == .EADDRINUSE, retryOffset < 2,
                            self.currentConfig.enabled, !self.isPanicActive,
                            !self.isBackgroundSuspended {
@@ -275,6 +277,8 @@ final class MCPServerService {
                         }
                     case .cancelled:
                         self.isListening = false
+                        ConnectorSecurityPolicy.activeMCPServerPort = nil // Ronde 26
+                        self.activePort = 0
                         self.serverStatusText = "Nonaktif"
                     default:
                         break
@@ -301,6 +305,10 @@ final class MCPServerService {
         listener?.cancel()
         listener = nil
         isListening = false
+        // Ronde 26: port aktif dikosongkan agar policy konektor tidak
+        // memakai port basi sesudah server berhenti.
+        ConnectorSecurityPolicy.activeMCPServerPort = nil
+        activePort = 0
         serverStatusText = "Nonaktif"
     }
 

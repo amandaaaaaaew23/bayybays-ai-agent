@@ -353,7 +353,11 @@ extension LocalTools {
                 }
                 req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             }
-            let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
+            // Ronde 26: redirect search endpoint ke host privat diblokir.
+            let (data, status) = try await fetchLimited(
+                req: req, maxKB: context.maxFetchKB,
+                blockPrivateRedirects: context.blockPrivateHosts,
+                maxRedirectHops: 3)
             return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
         }
         let searchURL: String

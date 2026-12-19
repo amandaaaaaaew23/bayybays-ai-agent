@@ -580,18 +580,23 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             "sortkey", "cachekey", "hotkey", "hotkeys", "keybinding",
             "keybindings", "publickey", "tokenenabled"]
         if safeJoined.contains(joined) || joined.hasPrefix("keyboard") { return false }
+        // Ronde 26: token tunggal, api_token, secret_access_key, auth,
+        // seed ikut sensitif (safeJoined di atas tetap melindungi
+        // maxtokens/tokencount/dll).
         let sensitiveJoined: Set<String> = ["apikey", "apikeys", "secret", "secrets",
-            "clientsecret", "privatekey", "password", "passwd", "passphrase"]
+            "clientsecret", "privatekey", "password", "passwd", "passphrase",
+            "token", "apitoken", "secretaccesskey", "auth", "seed"]
         if sensitiveJoined.contains(joined) { return true }
         let sensitiveTokens: Set<String> = ["password", "passwd", "passphrase",
             "mnemonic", "credential", "credentials", "cookie", "authorization",
-            "bearer", "keychain"]
+            "bearer", "keychain", "auth", "seed"]
         if toks.contains(where: { sensitiveTokens.contains($0) }) { return true }
         let pairs: Set<String> = ["api|key", "api|keys", "private|key", "private|keys",
             "client|secret", "app|secret", "jwt|secret", "webhook|secret",
             "secret|key", "access|token", "refresh|token", "auth|token",
             "bearer|token", "id|token", "session|token", "seed|phrase",
-            "recovery|phrase", "signing|key", "master|key", "encryption|key"]
+            "recovery|phrase", "signing|key", "master|key", "encryption|key",
+            "api|token", "secret|access"]
         for i in toks.indices.dropLast() where pairs.contains("\(toks[i])|\(toks[i + 1])") {
             return true
         }
@@ -684,9 +689,47 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let ext = (relativePath as NSString).pathExtension.lowercased()
-        let binaryExts: Set<String> = ["sqlite", "sqlite3", "db", "png", "jpg",
+        // Ronde 26: sqlite/db/plist tidak bisa di-scan/redaksi andal ->
+        // exclude fail-closed (salinan bersih lama di Drive dipertahankan).
+        if ["sqlite", "sqlite3", "db", "plist"].contains(ext) {
+            return .excluded(reason: "binary_db_plist_excluded", retainRemote: true)
+        }
+        let binaryExts: Set<String> = ["png", "jpg",
             "jpeg", "webp", "gif", "heic", "pdf", "mp3", "m4a", "wav", "mp4", "mov"]
-        if ext == "json" {
+        // Ronde 26: turunan JSON (.json.bak/.json.old/.json.tmp/.jsonl/
+        // .ndjson) diperlakukan JSON teredaksi, bukan teks mentah.
+        let nameParts = (relativePath as NSString).lastPathComponent
+            .lowercased().split(separator: ".").map(String.init)
+        let isJSONDerived = nameParts.dropFirst().contains("json")
+        let isJSONLines = ext == "jsonl" || ext == "ndjson"
+            || nameParts.dropFirst().contains("jsonl")
+            || nameParts.dropFirst().contains("ndjson")
+        if isJSONLines {
+            guard size <= Self.jsonByteLimit,
+                  let data = try? CappedFile.data(at: url, maxBytes: Self.jsonByteLimit),
+                  let text = String(data: data, encoding: .utf8) else {
+                return .excluded(reason: "malformed_jsonl_excluded", retainRemote: true)
+            }
+            var cleanedLines: [String] = []
+            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    cleanedLines.append("")
+                    continue
+                }
+                guard let obj = try? CappedJSON.parseObject(
+                        with: Data(line.utf8), options: [.allowFragments]),
+                      Self.jsonDepth(obj) <= 64,
+                      let cleaned = try? JSONSerialization.data(
+                        withJSONObject: Self.redactJSONValue(obj, sensitive: false),
+                        options: [.sortedKeys, .withoutEscapingSlashes]) else {
+                    return .excluded(reason: "malformed_jsonl_excluded",
+                                     retainRemote: true)
+                }
+                cleanedLines.append(String(decoding: cleaned, as: UTF8.self))
+            }
+            return .upload(Data(cleanedLines.joined(separator: "\n").utf8))
+        }
+        if ext == "json" || isJSONDerived {
             guard size <= Self.jsonByteLimit else {
                 return .excluded(reason: "oversized_json_excluded", retainRemote: true)
             }
@@ -722,15 +765,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             || header.starts(with: Array("SQLite format 3".utf8))
             || header.starts(with: Array("bplist00".utf8))
         if looksBinary {
-            if ext == "plist" {
-                do {
-                    return .upload(try CappedFile.data(at: url, maxBytes: CappedFile.backupPlistMaxBytes))
-                } catch let e as NSError where e.domain == "bays.file" && e.code == 413 {
-                    return .excluded(reason: "oversized_plist_excluded", retainRemote: true)
-                } catch {
-                    return .excluded(reason: "read_error", retainRemote: true)
-                }
-            }
+            // Ronde 26: biner tak terklasifikasi (termasuk plist/sqlite
+            // berkedok ekstensi lain) exclude fail-closed.
             return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
         }
         let textExts: Set<String> = ["txt", "md", "markdown", "jsonl", "ndjson",
