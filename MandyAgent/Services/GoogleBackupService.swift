@@ -960,6 +960,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         let localObj = (try? CappedFile.data(at: localURL, maxBytes: Self.jsonByteLimit)).flatMap {
                             try? JSONSerialization.jsonObject(with: $0, options: [.allowFragments])
                         }
+                        // Ronde 16: mergeRedactedJSON rekursif; pohon remote
+                        // wajib lolos guard iteratif depth<=128 dulu.
+                        guard JSONDepthGuard.validateObject(
+                                remoteObj,
+                                maxDepth: JSONDepthGuard.internalRecursiveMaxDepth,
+                                maxNodes: 500_000,
+                                maxStringBytes: Self.jsonByteLimit) else {
+                            throw NSError(domain: "bays.google", code: 16,
+                                          userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: JSON remote terlalu dalam (\(path))"])
+                        }
                         let (merged, cleared) = Self.mergeRedactedJSON(remote: remoteObj, local: localObj)
                         clearedFields += cleared
                         finalData = try JSONSerialization.data(

@@ -421,6 +421,9 @@ final class JSRuntimeEngine {
                         return jsonEncode(["ok": false, "error":
                             "fs.write melebihi cap \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak."])
                     }
+                    guard DiskGuard.hasFree(neededBytes: Int64(content.utf8.count)) else {
+                        return jsonEncode(["ok": false, "error": "DISK_GUARD: ruang bebas tidak cukup untuk fs.write."])
+                    }
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try content.write(to: url, atomically: true, encoding: .utf8)
@@ -441,6 +444,9 @@ final class JSRuntimeEngine {
                     guard existingSize + content.utf8.count <= CappedFile.textMaxBytes else {
                         return jsonEncode(["ok": false, "error":
                             "fs.append melebihi cap total \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak; file lama utuh."])
+                    }
+                    guard DiskGuard.hasFree(neededBytes: Int64(content.utf8.count)) else {
+                        return jsonEncode(["ok": false, "error": "DISK_GUARD: ruang bebas tidak cukup untuk fs.append; file lama utuh."])
                     }
                     let handle = try FileHandle(forWritingTo: url)
                     defer { try? handle.close() }

@@ -48,13 +48,29 @@ extension BrowserTabController {
                 switch result {
                 case .success(let val):
                     if let s = val as? String {
-                        box.resumeOnce(s)
-                    } else if JSONSerialization.isValidJSONObject(val),
+                        // Ronde 16: hasil JS bridge cap 4MB; string JSON
+                        // (diawali {/[) juga depth<=64.
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let looksJSON = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+                        if s.utf8.count > JSONDepthGuard.jsBridgeMaxBytes
+                            || (looksJSON && !JSONDepthGuard.validateData(
+                                Data(s.utf8), maxBytes: JSONDepthGuard.jsBridgeMaxBytes,
+                                maxDepth: JSONDepthGuard.jsBridgeMaxDepth)) {
+                            box.resumeOnce("")
+                        } else {
+                            box.resumeOnce(s)
+                        }
+                    } else if JSONDepthGuard.validateObject(
+                                val, maxDepth: JSONDepthGuard.jsBridgeMaxDepth,
+                                maxNodes: JSONDepthGuard.jsBridgeMaxNodes,
+                                maxStringBytes: JSONDepthGuard.jsBridgeMaxBytes),
+                              JSONSerialization.isValidJSONObject(val),
                               let d = try? JSONSerialization.data(withJSONObject: val),
+                              d.count <= JSONDepthGuard.jsBridgeMaxBytes,
                               let json = String(data: d, encoding: .utf8) {
                         box.resumeOnce(json)
                     } else if let n = val as? NSNumber {
-                        box.resumeOnce(n.stringValue)
+                        box.resumeOnce(n.doubleValue.isFinite ? n.stringValue : "")
                     } else {
                         box.resumeOnce("")
                     }

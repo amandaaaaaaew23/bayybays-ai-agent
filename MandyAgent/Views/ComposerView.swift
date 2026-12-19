@@ -510,7 +510,10 @@ struct ComposerView: View {
 
     nonisolated private static func resizeToJPEGDataInBackground(_ data: Data, maxDimension: CGFloat) async -> Data? {
         await Task.detached(priority: .userInitiated) {
-            guard let image = UIImage(data: data) else { return nil }
+            // Ronde 16: downsample di ImageIO sebelum bitmap penuh ada;
+            // cap input 32MB menolak ProRAW/HEIC raksasa sebelum decode.
+            guard let image = CappedImage.decode(data, maxPixelSize: Int(maxDimension),
+                                                 maxInputBytes: CappedImage.inputMaxBytes) else { return nil }
             return Self.encodeResizedJPEGSync(image, maxDimension: maxDimension)
         }.value
     }

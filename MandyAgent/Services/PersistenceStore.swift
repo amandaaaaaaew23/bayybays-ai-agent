@@ -269,6 +269,9 @@ enum PersistenceStore {
     }
 
     static func saveMediaImage(_ data: Data, fileName: String) -> String? {
+        // Ronde 16: hasil re-encode ber-downsample wajib <=16MB + ruang bebas.
+        guard data.count <= DiskGuard.mediaMaxBytes,
+              DiskGuard.hasFree(neededBytes: Int64(data.count)) else { return nil }
         let url = root.appendingPathComponent(fileName)
         do {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -287,7 +290,8 @@ enum PersistenceStore {
         guard !fileName.isEmpty else { return nil }
         let url = root.appendingPathComponent(fileName)
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.mediaMaxBytes) else { return nil }
-        return UIImage(data: data)
+        return CappedImage.decode(data, maxPixelSize: CappedImage.chatMediaMaxPixel,
+                                  maxInputBytes: CappedFile.mediaMaxBytes)
     }
 
     static func loadMCPAudit() -> [MCPAuditEntry] {

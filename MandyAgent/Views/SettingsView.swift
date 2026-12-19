@@ -534,7 +534,11 @@ struct ParameterSettingsView: View {
     }
 
     private func jsonEditor(title: String, text: Binding<String>, hint: String) -> some View {
-        let parsed = try? JSONSerialization.jsonObject(with: Data(text.wrappedValue.utf8))
+        let rawJSON = Data(text.wrappedValue.utf8)
+        let parsed = JSONDepthGuard.validateData(rawJSON,
+                                                 maxBytes: JSONDepthGuard.settingsMaxBytes,
+                                                 maxDepth: JSONDepthGuard.settingsMaxDepth)
+            ? try? JSONSerialization.jsonObject(with: rawJSON) : nil
         let valid = parsed as? [String: Any] != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack {

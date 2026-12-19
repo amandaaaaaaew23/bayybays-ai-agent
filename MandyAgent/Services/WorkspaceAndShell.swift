@@ -348,11 +348,36 @@ final class MiniShellEngine {
                 let cleanOut = Self.stripANSI(currentStdin)
                 let url = try WorkspaceFS.resolveSafeURL(target, cwd: cwd)
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if appendRedirect && FileManager.default.fileExists(atPath: url.path) {
-                    let prev = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
-                    let sep = (prev.isEmpty || prev.hasSuffix("\n")) ? "" : "\n"
-                    try (prev + sep + cleanOut).write(to: url, atomically: true, encoding: .utf8)
+                // Ronde 16: redirect ber-cap total 8MB + DiskGuard;
+                // >> append sungguhan via FileHandle (bukan baca-tulis
+                // ulang), penolakan tidak menyentuh file lama.
+                if appendRedirect {
+                    if !FileManager.default.fileExists(atPath: url.path) {
+                        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                            return ("Error redirect: gagal membuat file target", true)
+                        }
+                    }
+                    let existingSize = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+                    var sep = ""
+                    if existingSize > 0, let reader = try? FileHandle(forReadingFrom: url) {
+                        defer { try? reader.close() }
+                        try? reader.seek(toOffset: UInt64(existingSize - 1))
+                        let last = (try? reader.read(upToCount: 1)) ?? Data()
+                        if last != Data([0x0A]) { sep = "\n" }
+                    }
+                    guard existingSize + sep.utf8.count + cleanOut.utf8.count <= DiskGuard.redirectMaxBytes else {
+                        return ("Error redirect: >> melebihi cap total 8MB, ditolak; file lama utuh.", true)
+                    }
+                    try DiskGuard.requireFree(neededBytes: Int64(sep.utf8.count + cleanOut.utf8.count))
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data((sep + cleanOut).utf8))
                 } else {
+                    guard cleanOut.utf8.count <= DiskGuard.redirectMaxBytes else {
+                        return ("Error redirect: > melebihi cap 8MB, ditolak; file lama utuh.", true)
+                    }
+                    try DiskGuard.requireFree(neededBytes: Int64(cleanOut.utf8.count))
                     try cleanOut.write(to: url, atomically: true, encoding: .utf8)
                 }
                 return ("", false)
@@ -747,6 +772,46 @@ final class MiniShellEngine {
                 _ = fm.fileExists(atPath: src.path, isDirectory: &srcIsDir)
                 if srcIsDir.boolValue && dst.path.hasPrefix(src.path + "/") {
                     return ("\(cmd): tidak bisa menyalin direktori ke dalam dirinya sendiri", true)
+                }
+                // Ronde 16: cp wajib pra-cek ukuran/jumlah/symlink +
+                // DiskGuard sebelum byte pertama disalin. mv sesama
+                // workspace (satu volume) tidak menambah pemakaian disk.
+                if cmd == "cp" {
+                    if WorkspaceFS.isSymlink(src) {
+                        return ("cp: sumber symlink ditolak demi keamanan sandbox", true)
+                    }
+                    var totalBytes: Int64 = 0
+                    var fileCount = 0
+                    if srcIsDir.boolValue {
+                        guard let enumerator = fm.enumerator(
+                            at: src,
+                            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
+                            options: []) else {
+                            return ("cp: gagal memindai direktori sumber", true)
+                        }
+                        for case let item as URL in enumerator {
+                            let vals = try? item.resourceValues(
+                                forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                            if vals?.isSymbolicLink == true {
+                                return ("cp: pohon sumber mengandung symlink, ditolak demi keamanan sandbox", true)
+                            }
+                            if vals?.isRegularFile == true {
+                                fileCount += 1
+                                totalBytes += Int64(vals?.fileSize ?? 0)
+                                if fileCount > DiskGuard.copyMaxFiles
+                                    || totalBytes > DiskGuard.copyMaxBytes {
+                                    return ("cp: melebihi cap 256MB/2000 file, ditolak sebelum menyalin", true)
+                                }
+                            }
+                        }
+                    } else {
+                        fileCount = 1
+                        totalBytes = Int64((try? src.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                        if totalBytes > DiskGuard.copyMaxBytes {
+                            return ("cp: file melebihi cap 256MB, ditolak sebelum menyalin", true)
+                        }
+                    }
+                    try DiskGuard.requireFree(neededBytes: totalBytes)
                 }
                 try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if cmd == "mv" && !fm.fileExists(atPath: dst.path) {

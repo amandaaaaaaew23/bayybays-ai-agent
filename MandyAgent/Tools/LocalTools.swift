@@ -335,6 +335,15 @@ enum LocalTools {
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let raw = (trimmed.isEmpty || trimmed.lowercased() == "null") ? "{}" : trimmed
+        // Ronde 16: argumen tool dari model = input tak tepercaya;
+        // cap 1MB + kedalaman <=64 sebelum parse.
+        guard JSONDepthGuard.validateData(Data(raw.utf8),
+                                          maxBytes: JSONDepthGuard.toolArgsMaxBytes,
+                                          maxDepth: JSONDepthGuard.toolArgsMaxDepth) else {
+            let err = NSError(domain: "tool", code: 11,
+                              userInfo: [NSLocalizedDescriptionKey: "Argumen tool melebihi cap 1MB/kedalaman JSON 64, ditolak."])
+            return .failure(err)
+        }
         do {
             guard let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
                 let err = NSError(domain: "tool", code: 10,
@@ -762,6 +771,7 @@ enum LocalTools {
         guard content.utf8.count <= 2 * 1024 * 1024 else {
             throw NSError(domain: "tool", code: 5, userInfo: [NSLocalizedDescriptionKey: "file_write melebihi cap 2MB, ditolak."])
         }
+        try DiskGuard.requireFree(neededBytes: Int64(content.utf8.count))
         let url = try safeURL(path: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)

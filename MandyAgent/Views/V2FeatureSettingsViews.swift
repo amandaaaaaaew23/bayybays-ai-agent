@@ -807,7 +807,11 @@ struct ThemeStudioView: View {
 
     private func savePickedMedia(item: PhotosPickerItem?, targetName: String, isWallpaper: Bool) async {
         guard let item, let data = try? await item.loadTransferable(type: Data.self),
-              let img = UIImage(data: data),
+              data.count <= CappedImage.inputMaxBytes,
+              DiskGuard.hasFree(neededBytes: Int64(min(data.count, DiskGuard.mediaMaxBytes))),
+              let img = CappedImage.decode(data,
+                                           maxPixelSize: isWallpaper ? CappedImage.wallpaperMaxPixel
+                                                                     : CappedImage.avatarMaxPixel),
               let jpg = img.jpegData(compressionQuality: 0.82),
               let saved = PersistenceStore.saveMediaImage(jpg, fileName: targetName) else { return }
         if isWallpaper {

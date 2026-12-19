@@ -795,6 +795,7 @@ struct PCFileBrowserView: View {
     private func downloadFile(_ path: String) async {
         do {
             let (name, data) = try await store.pcService.downloadSmallFile(pc: pc, path: path)
+            try DiskGuard.requireFree(neededBytes: Int64(data.count))
             let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
             try data.write(to: tempURL, options: .atomic)
             shareFile = ExportFile(url: tempURL)
@@ -858,7 +859,8 @@ struct PCScreenshotSheet: View {
             let res = try await store.pcService.captureScreenshot(pc: pc)
             if res.ok, let b64 = res.imageBase64,
                let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes),
-               let ui = UIImage(data: data) {
+               let ui = CappedImage.decode(data, maxPixelSize: CappedImage.pcScreenshotMaxPixel,
+                                           maxInputBytes: CappedBase64.pcMaxBytes) {
                 image = ui
                 status = "Tangkapan layar berhasil (\(data.count / 1024) KB)"
             } else {

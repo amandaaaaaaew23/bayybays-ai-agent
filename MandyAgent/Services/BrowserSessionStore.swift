@@ -79,11 +79,25 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
         }()
 
         let box = ScriptReplyBox(replyHandler)
+        // Ronde 16: body dari halaman web = tak tepercaya. Pohon Any
+        // divalidasi iteratif (depth/node/string/finite) SEBELUM
+        // isValidJSONObject/data(withJSONObject:) agar NaN/Infinity
+        // tidak melempar NSException crash; string cap 1MB+depth 64.
         let payloadData: Data?
-        if JSONSerialization.isValidJSONObject(message.body) {
-            payloadData = try? JSONSerialization.data(withJSONObject: message.body)
-        } else if let str = message.body as? String {
-            payloadData = Data(str.utf8)
+        if let str = message.body as? String {
+            let raw = Data(str.utf8)
+            payloadData = JSONDepthGuard.validateData(
+                raw, maxBytes: JSONDepthGuard.scriptMessageMaxBytes,
+                maxDepth: JSONDepthGuard.scriptMessageMaxDepth) ? raw : nil
+        } else if JSONDepthGuard.validateObject(
+                    message.body,
+                    maxDepth: JSONDepthGuard.scriptMessageMaxDepth,
+                    maxNodes: JSONDepthGuard.scriptMessageMaxNodes,
+                    maxStringBytes: JSONDepthGuard.scriptMessageMaxBytes),
+                  JSONSerialization.isValidJSONObject(message.body),
+                  let encoded = try? JSONSerialization.data(withJSONObject: message.body),
+                  encoded.count <= JSONDepthGuard.scriptMessageMaxBytes {
+            payloadData = encoded
         } else {
             payloadData = nil
         }
@@ -111,6 +125,10 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
     weak var session: BrowserSessionStore?
     let itemID: UUID
     var destinationURL: URL?
+    // Ronde 16: observasi progress untuk cap absolut 256MB live.
+    private var progressObservation: NSKeyValueObservation?
+    private var capCancelTriggered = false
+    private var lastFreeCheckBytes: Int64 = 0
 
     init(session: BrowserSessionStore, itemID: UUID) {
         self.session = session
@@ -125,14 +143,28 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
         completionHandler: @escaping (URL?) -> Void
     ) {
         let expectedLen = response.expectedContentLength
-        if expectedLen > 0,
-           let vals = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let avail = vals.volumeAvailableCapacityForImportantUsage,
-           avail < expectedLen + 32 * 1024 * 1024 {
+        // Ronde 16: cap absolut 256MB + DiskGuard. Panjang diketahui:
+        // tolak bila >256MB atau ruang < expected+cadangan 256MB.
+        // Panjang tak diketahui (chunked): tolak mulai bila bebas
+        // <512MB; sisanya dijaga observasi progress live di bawah.
+        let startRejectReason: String? = {
+            if expectedLen > DiskGuard.downloadMaxBytes {
+                return "Unduhan melebihi cap 256MB, ditolak."
+            }
+            if expectedLen > 0, !DiskGuard.hasFree(neededBytes: expectedLen) {
+                return "Ruang penyimpanan iPhone tidak mencukupi untuk unduhan ini."
+            }
+            if expectedLen <= 0, let free = DiskGuard.freeBytes(),
+               free < DiskGuard.downloadUnknownMinFreeBytes {
+                return "Ruang penyimpanan iPhone tidak mencukupi untuk unduhan berukuran tak diketahui."
+            }
+            return nil
+        }()
+        if let startRejectReason {
             let weakSession = session
             let id = itemID
             Task { @MainActor in
-                weakSession?.markDownloadFailed(id: id, error: "Ruang penyimpanan iPhone tidak mencukupi untuk unduhan ini.")
+                weakSession?.markDownloadFailed(id: id, error: startRejectReason)
             }
             completionHandler(nil)
             return
@@ -166,6 +198,21 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
             dest = PersistenceStore.downloadsDir.appendingPathComponent(stamped)
         }
         self.destinationURL = dest
+        progressObservation = download.progress.observe(\.completedUnitCount, options: [.new]) { [weak self] progress, _ in
+            guard let self, !self.capCancelTriggered else { return }
+            let done = progress.completedUnitCount
+            var overCap = done > DiskGuard.downloadMaxBytes
+            if !overCap, done - self.lastFreeCheckBytes >= 16 * 1024 * 1024 {
+                self.lastFreeCheckBytes = done
+                if let free = DiskGuard.freeBytes(), free < DiskGuard.reserveBytes {
+                    overCap = true
+                }
+            }
+            if overCap {
+                self.capCancelTriggered = true
+                download.cancel()
+            }
+        }
         let resolvedName = dest.lastPathComponent
         let weakSession = session
         let id = itemID
@@ -176,16 +223,35 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        progressObservation?.invalidate()
+        progressObservation = nil
         let dest = destinationURL
         let weakSession = session
         let id = itemID
+        // Sabuk pengaman: file hasil tetap wajib <=256MB.
+        if let dest,
+           let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           Int64(size) > DiskGuard.downloadMaxBytes {
+            try? FileManager.default.removeItem(at: dest)
+            Task { @MainActor in
+                weakSession?.markDownloadFailed(id: id, error: "Unduhan melebihi cap 256MB, file parsial dihapus.")
+            }
+            return
+        }
         Task { @MainActor in
             weakSession?.markDownloadFinished(id: id, url: dest)
         }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        let errText = error.localizedDescription
+        progressObservation?.invalidate()
+        progressObservation = nil
+        let errText = capCancelTriggered
+            ? "Unduhan dihentikan: melebihi cap 256MB atau ruang bebas di bawah cadangan 256MB; file parsial dihapus."
+            : error.localizedDescription
+        if capCancelTriggered, let dest = destinationURL {
+            try? FileManager.default.removeItem(at: dest)
+        }
         let weakSession = session
         let id = itemID
         Task { @MainActor in
@@ -411,10 +477,25 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 if let err = error {
                     box.resumeOnce(with: "JS Error: \(err.localizedDescription)")
                 } else if let str = result as? String {
-                    box.resumeOnce(with: str)
+                    // Ronde 16: hasil JS bridge cap 4MB; string JSON
+                    // (diawali {/[) juga depth<=64.
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let looksJSON = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+                    if str.utf8.count > JSONDepthGuard.jsBridgeMaxBytes
+                        || (looksJSON && !JSONDepthGuard.validateData(
+                            Data(str.utf8), maxBytes: JSONDepthGuard.jsBridgeMaxBytes,
+                            maxDepth: JSONDepthGuard.jsBridgeMaxDepth)) {
+                        box.resumeOnce(with: "")
+                    } else {
+                        box.resumeOnce(with: str)
+                    }
                 } else if let num = result as? NSNumber {
-                    box.resumeOnce(with: num.stringValue)
+                    box.resumeOnce(with: num.doubleValue.isFinite ? num.stringValue : "")
                 } else if let dict = result as? [String: Any],
+                          JSONDepthGuard.validateObject(
+                            dict, maxDepth: JSONDepthGuard.jsBridgeMaxDepth,
+                            maxNodes: JSONDepthGuard.jsBridgeMaxNodes,
+                            maxStringBytes: JSONDepthGuard.jsBridgeMaxBytes),
                           let data = try? JSONSerialization.data(withJSONObject: dict),
                           let json = String(data: data, encoding: .utf8) {
                     box.resumeOnce(with: json)
@@ -1650,6 +1731,9 @@ final class BrowserSessionStore {
         reply: ScriptReplyBox
     ) async {
         guard let data = payloadData,
+              JSONDepthGuard.validateData(data,
+                                          maxBytes: JSONDepthGuard.scriptMessageMaxBytes,
+                                          maxDepth: JSONDepthGuard.scriptMessageMaxDepth),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             reply.resolve(value: nil, error: "Payload bridge tidak valid.")
             return
