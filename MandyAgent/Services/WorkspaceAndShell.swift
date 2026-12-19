@@ -161,9 +161,9 @@ struct TerminalEntry: Identifiable, Equatable {
 @MainActor
 final class MiniShellEngine {
     /// Cap output shell/tool (ronde 11): cegah OOM dari cat/grep file raksasa.
-    static let maxOutputBytes = 256 * 1024
+    nonisolated static let maxOutputBytes = 256 * 1024
 
-    static func cappedOutput(_ text: String) -> String {
+    nonisolated static func cappedOutput(_ text: String) -> String {
         let bytes = Array(text.utf8)
         guard bytes.count > maxOutputBytes else { return text }
         return String(decoding: bytes.prefix(maxOutputBytes), as: UTF8.self)
@@ -171,7 +171,7 @@ final class MiniShellEngine {
     }
 
     /// Baca teks maks maxBytes byte via FileHandle (tidak memuat file utuh).
-    static func cappedReadText(at url: URL, maxBytes: Int) throws -> (String, Bool) {
+    nonisolated static func cappedReadText(at url: URL, maxBytes: Int) throws -> (String, Bool) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let cap = max(0, maxBytes)
