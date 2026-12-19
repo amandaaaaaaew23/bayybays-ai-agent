@@ -6,6 +6,7 @@ private enum InlineMarkdownCache {
     private static let cache: NSCache<NSString, NSAttributedString> = {
         let c = NSCache<NSString, NSAttributedString>()
         c.countLimit = 800
+        c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
 
@@ -20,7 +21,7 @@ private enum InlineMarkdownCache {
         ) {
             if raw.count <= 600 {
                 let nsAttr = NSAttributedString(attr)
-                cache.setObject(nsAttr, forKey: raw as NSString)
+                cache.setObject(nsAttr, forKey: raw as NSString, cost: raw.utf8.count)
             }
             return Text(attr)
         }
@@ -51,7 +52,10 @@ struct MarkdownView: View {
     }
 
     private var blocks: [Block] {
-        let allLines = text.components(separatedBy: "\n")
+        // Ronde 21: hanya proyeksi tampilan yang dibatasi (128KB,
+        // gambar ditahan, link maks 100); text asli utuh untuk salin.
+        let projected = MarkdownSafetyPolicy.displayProjection(text)
+        let allLines = projected.components(separatedBy: "\n")
         var result: [Block] = []
         var nonCodeBuffer: [String] = []
         var inCode = false
@@ -76,7 +80,18 @@ struct MarkdownView: View {
                         rows.append(Self.parseTableCells(rowLine))
                         j += 1
                     }
-                    result.append(.table(headers, rows))
+                    let cappedHeaders = headers.prefix(MarkdownSafetyPolicy.maxTableCols)
+                        .map { PersistenceStore.capUTF8($0, maxBytes: MarkdownSafetyPolicy.maxTableCellBytes) }
+                    let tableTruncated = headers.count > MarkdownSafetyPolicy.maxTableCols
+                        || rows.count > MarkdownSafetyPolicy.maxTableRows
+                        || rows.contains { $0.count > MarkdownSafetyPolicy.maxTableCols }
+                    var cappedRows = rows.prefix(tableTruncated
+                        ? MarkdownSafetyPolicy.maxTableRows - 1
+                        : MarkdownSafetyPolicy.maxTableRows)
+                        .map { $0.prefix(MarkdownSafetyPolicy.maxTableCols)
+                            .map { PersistenceStore.capUTF8($0, maxBytes: MarkdownSafetyPolicy.maxTableCellBytes) } }
+                    if tableTruncated { cappedRows.append(["[MARKDOWN_TABLE_TRUNCATED]"]) }
+                    result.append(.table(Array(cappedHeaders), cappedRows))
                     i = j
                 } else {
                     result.append(.line(current))
@@ -90,7 +105,10 @@ struct MarkdownView: View {
             let trimmedFence = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmedFence.hasPrefix("```") {
                 if inCode {
-                    result.append(.code(codeLang, codeLines.joined(separator: "\n")))
+                    result.append(.code(codeLang, MarkdownSafetyPolicy.capWithMarker(
+                        codeLines.joined(separator: "\n"),
+                        maxBytes: MarkdownSafetyPolicy.maxCodeBlockBytes,
+                        marker: "\n\u{2026}[CODE_BLOCK_TRUNCATED]")))
                     codeLines = []
                     inCode = false
                 } else {
@@ -107,9 +125,18 @@ struct MarkdownView: View {
             }
         }
         if inCode {
-            result.append(.code(codeLang, codeLines.joined(separator: "\n")))
+            // Fence menggantung (streaming SSE) ditutup virtual di sini.
+            result.append(.code(codeLang, MarkdownSafetyPolicy.capWithMarker(
+                codeLines.joined(separator: "\n"),
+                maxBytes: MarkdownSafetyPolicy.maxCodeBlockBytes,
+                marker: "\n\u{2026}[CODE_BLOCK_TRUNCATED]")))
         } else {
             flushNonCode()
+        }
+        // Ronde 21: maks 400 blok; sisanya 1 blok teks polos penanda.
+        if result.count > MarkdownSafetyPolicy.maxBlocks {
+            let kept = Array(result.prefix(MarkdownSafetyPolicy.maxBlocks - 1))
+            return kept + [.line("[MARKDOWN_BLOCK_CAP]")]
         }
         return result
     }
@@ -161,6 +188,21 @@ struct MarkdownView: View {
         .lineSpacing(theme.lineSpacing)
         .foregroundStyle(overrideTextColor ?? .primary)
         .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            // Ronde 21: semua klik link Markdown lewat policy fail-closed;
+            // penolakan = 1 audit persisten + toast, 0 navigasi keluar.
+            if let code = MarkdownSafetyPolicy.evaluateLink(url) {
+                store.upsertActivityItem(AgentActivityItem(
+                    kind: .browser,
+                    title: "Link Markdown ditahan",
+                    summary: code,
+                    detailText: MarkdownSafetyPolicy.auditPreview(url),
+                    status: "denied"), persistNow: true)
+                store.showToast("Link ditahan: \(code)", icon: "shield.lefthalf.filled", isError: true)
+                return .discarded
+            }
+            return .systemAction
+        })
         .transaction { txn in
             if isStreaming {
                 txn.disablesAnimations = true
