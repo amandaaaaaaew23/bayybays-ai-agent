@@ -39,7 +39,7 @@ enum ConnectorSecurityPolicy {
         "set-cookie", "connection", "keep-alive", "upgrade", "te", "expect",
         "x-api-key", "api-key", "x-auth-token",
     ]
-    private static let forbiddenAuthHeaderNames: Set<String> = [
+    static let forbiddenAuthHeaderNames: Set<String> = [
         "host", "content-length", "transfer-encoding", "content-type",
     ]
     static let forbiddenImportKeys: Set<String> = [
