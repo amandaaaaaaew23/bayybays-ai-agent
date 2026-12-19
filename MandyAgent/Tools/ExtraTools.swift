@@ -12,13 +12,21 @@ extension Notification.Name {
 extension LocalTools {
     static func connectorRequest(args: [String: Any], context: ToolContext,
                                  extraHeaders: [String: String] = [:]) async throws -> String {
+        try await connectorRequestResult(
+            args: args, context: context, extraHeaders: extraHeaders).0
+    }
+
+    /// Ronde 29 (A6): HTTP non-2xx = isError true, body tetap disertakan.
+    static func connectorRequestResult(args: [String: Any], context: ToolContext,
+                                       extraHeaders: [String: String] = [:]) async throws -> (String, Bool) {
         let (body, status, _) = try await connectorRequestDetailed(
             args: args, context: context, extraHeaders: extraHeaders)
         let name = args["connector"] as? String ?? ""
         let shown = context.connectors.first(where: {
             $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
         })?.name ?? name
-        return "[\(shown)] HTTP \(status)\n\n\(body)"
+        return ("[\(shown)] HTTP \(status)\n\n\(body)",
+                !(200...299).contains(status))
     }
 
     static func connectorRequestDetailed(args: [String: Any], context: ToolContext,
@@ -395,7 +403,7 @@ extension LocalTools {
         return "[\(connectorName)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
     }
 
-    static func webSearch(query: String, context: ToolContext) async throws -> String {
+    static func webSearchResult(query: String, context: ToolContext) async throws -> (String, Bool) {
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         if !context.searchEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let urlString = context.searchEndpoint.replacingOccurrences(of: "{query}", with: encoded)
@@ -426,7 +434,8 @@ extension LocalTools {
                 req: req, maxKB: context.maxFetchKB,
                 blockPrivateRedirects: context.blockPrivateHosts,
                 maxRedirectHops: 3)
-            return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+            return ("HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))",
+                    !(200...299).contains(status))
         }
         let searchURL: String
         switch context.searchEngine {
@@ -435,7 +444,7 @@ extension LocalTools {
         case "brave": searchURL = "https://search.brave.com/search?q=\(encoded)"
         default: searchURL = "https://html.duckduckgo.com/html/?q=\(encoded)"
         }
-        return try await webFetch(urlString: searchURL, context: context)
+        return try await webFetchResult(urlString: searchURL, context: context)
     }
 
     // MARK: Lokasi
@@ -444,7 +453,9 @@ extension LocalTools {
         let manager = CLLocationManager()
         let status = manager.authorizationStatus
         if status == .denied || status == .restricted {
-            return "Izin lokasi ditolak. Aktifkan di Pengaturan > Izin iOS."
+            // Ronde 29 (A6): izin ditolak = isError (throw).
+            throw NSError(domain: "location", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin lokasi ditolak. Aktifkan di Pengaturan > Izin iOS."])
         }
         if status == .notDetermined {
             manager.requestWhenInUseAuthorization()
@@ -467,7 +478,10 @@ extension LocalTools {
     static func searchContacts(query: String) async throws -> String {
         let store = CNContactStore()
         let granted = try await store.requestAccess(for: .contacts)
-        guard granted else { return "Izin kontak ditolak." }
+        guard granted else {
+            throw NSError(domain: "contacts", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin kontak ditolak."])
+        }
         let keys = [CNContactGivenNameKey, CNContactFamilyNameKey,
                     CNContactPhoneNumbersKey, CNContactEmailAddressesKey] as [CNKeyDescriptor]
         let predicate = CNContact.predicateForContacts(matchingName: query)
@@ -520,7 +534,10 @@ extension LocalTools {
     static func calendarEvents(days: Int) async throws -> String {
         let store = EKEventStore()
         let granted = try await store.requestFullAccessToEvents()
-        guard granted else { return "Izin kalender ditolak." }
+        guard granted else {
+            throw NSError(domain: "calendar", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin kalender ditolak."])
+        }
         let start = Date()
         let end = Calendar.current.date(byAdding: .day, value: max(days, 1), to: start) ?? start
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
@@ -536,7 +553,10 @@ extension LocalTools {
     static func createCalendarEvent(args: [String: Any]) async throws -> String {
         let store = EKEventStore()
         let granted = try await store.requestFullAccessToEvents()
-        guard granted else { return "Izin kalender ditolak." }
+        guard granted else {
+            throw NSError(domain: "calendar", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin kalender ditolak."])
+        }
         guard let start = parseFlexibleISO8601(args["start_iso"] as? String ?? "") else {
             throw NSError(domain: "calendar", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "start_iso tidak valid, pakai contoh 2026-12-18T09:00:00+07:00 atau 2026-12-18T09:00"])
@@ -555,7 +575,10 @@ extension LocalTools {
     static func createReminder(args: [String: Any]) async throws -> String {
         let store = EKEventStore()
         let granted = try await store.requestFullAccessToReminders()
-        guard granted else { return "Izin reminder ditolak." }
+        guard granted else {
+            throw NSError(domain: "reminder", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin reminder ditolak."])
+        }
         let reminder = EKReminder(eventStore: store)
         reminder.title = args["title"] as? String ?? "Pengingat"
         reminder.calendar = store.defaultCalendarForNewReminders()

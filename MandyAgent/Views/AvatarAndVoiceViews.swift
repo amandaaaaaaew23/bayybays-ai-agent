@@ -286,7 +286,7 @@ struct VoiceCallView: View {
                                 store.haptic()
                             }
                         } else {
-                            Task { await vc.startCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy) }
+                            vc.beginStartCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy)
                         }
                     } label: {
                         AvatarCanvasView(
@@ -367,7 +367,7 @@ struct VoiceCallView: View {
                         } else {
                             Button {
                                 store.haptic()
-                                Task { await vc.startCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy) }
+                                vc.beginStartCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy)
                             } label: {
                                 VStack(spacing: 4) {
                                     Image(systemName: "phone.fill")
@@ -407,7 +407,9 @@ struct VoiceCallView: View {
                 if !isEmbeddedInTab {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Tutup") {
-                            if vc.isCallActive { vc.endCall() }
+                            // Ronde 29 (C4): tanpa syarat isCallActive —
+                            // start tertunda saat dialog izin ikut batal.
+                            vc.endCall()
                             dismiss()
                         }
                         .fontWeight(.semibold)
@@ -418,10 +420,13 @@ struct VoiceCallView: View {
                 VoiceAndAvatarTuningSheet()
             }
         }
+        .onAppear { vc.setVoiceSheetPresented(true) }
         .onDisappear {
+            vc.setVoiceSheetPresented(false)
             // Sabuk pengaman V4 (bukan tab tertanam): view hilang =
-            // panggilan berakhir, mic tidak jalan tanpa UI.
-            if !isEmbeddedInTab, vc.isCallActive { vc.endCall() }
+            // panggilan/start tertunda berakhir, mic tidak jalan
+            // tanpa UI. Ronde 29 (C4): tanpa syarat isCallActive.
+            if !isEmbeddedInTab { vc.endCall() }
         }
     }
 

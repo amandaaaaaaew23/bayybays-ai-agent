@@ -1219,13 +1219,17 @@ struct MCPServerSettingsView: View {
                     .onChange(of: store.settings.mcpServer.port) { _, _ in
                         if store.settings.mcpServer.enabled { mcp.applyConfig(store.settings.mcpServer) }
                     }
-                Toggle("Izinkan Akses LAN / Tailscale (Opt-in)", isOn: Binding(
-                    get: { store.settings.mcpServer.allowLANAccess },
-                    set: { val in
-                        store.settings.mcpServer.allowLANAccess = val
-                        mcp.applyConfig(store.settings.mcpServer)
-                    }
+                // Ronde 29 B8b DITUNDA (fail-closed): bind LAN belum
+                // dibuka, lanEnabled tetap false di MCPServerService.
+                // Toggle jujur disabled, bukan opt-in palsu.
+                Toggle("Izinkan Akses LAN / Tailscale (belum tersedia)", isOn: Binding(
+                    get: { false },
+                    set: { _ in }
                 ))
+                .disabled(true)
+                Text("Akses LAN/Tailscale belum dibuka demi keamanan; server MCP hanya mengikat loopback 127.0.0.1. Gunakan Relay WebSocket untuk akses jarak jauh.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Keep-Awake (Cegah layar iPhone tidur saat aktif)", isOn: Binding(
                     get: { store.settings.mcpServer.keepAwake },
                     set: { val in
@@ -1241,7 +1245,7 @@ struct MCPServerSettingsView: View {
                     }
                 }
             } header: { Text("Server MCP HTTP Lokal (POST /mcp)") }
-            footer: { Text("Keamanan default: server hanya mengikat ke loopback 127.0.0.1 sesuai MCP 2026-07-28. Aktifkan 'Izinkan Akses LAN / Tailscale' bila ingin dikontrol dari laptop/PC lain dengan Bearer token 256-bit.") }
+            footer: { Text("Keamanan default: server hanya mengikat ke loopback 127.0.0.1 sesuai MCP 2026-07-28. Akses LAN/Tailscale belum dibuka (ditunda, fail-closed); kontrol dari laptop/PC lain lewat Relay WebSocket dengan Bearer token 256-bit.") }
 
             Section("Alamat Pairing, QR Code & Salin Config JSON") {
                 ForEach(mcp.localAddresses, id: \.self) { addr in

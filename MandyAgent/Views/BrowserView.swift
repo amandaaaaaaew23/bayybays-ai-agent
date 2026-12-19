@@ -1180,6 +1180,15 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                             Text("Semua Userscript berjalan di WKContentWorld terisolasi, terpisah penuh dari skrip halaman web & bridge Web3 Wallet.")
                         }
 
+                        if browser.activeTab.hasPendingUserscriptChanges {
+                            Section {
+                                Label("Perubahan userscript berlaku pada navigasi berikutnya; halaman ini tidak dimuat ulang.",
+                                      systemImage: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
                         if !browser.activeTab.gmMenuCommands.isEmpty && store.settings.browserUserscriptsEnabled {
                             Section("Aksi Script di Halaman Ini") {
                                 ForEach(browser.activeTab.gmMenuCommands) { cmd in
@@ -1250,11 +1259,12 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                                             .lineLimit(1)
                                     }
                                     Spacer()
+                                    // Ronde 29 B1: toggle mencabut/memasang
+                                    // live tanpa reload (form/login utuh).
                                     Toggle("", isOn: Binding(
                                         get: { sc.enabled },
                                         set: { _ in
                                             browser.toggleUserscript(id: sc.id)
-                                            browser.activeTab.webView.reload()
                                         }
                                     ))
                                     .labelsHidden()
@@ -1428,6 +1438,38 @@ struct UserscriptInstallConfirmSheet: View {
     @State private var acknowledgeWildcardRisk = false
     @State private var enableUpdatedScript = false
     @State private var showFullCode = false
+    // Ronde 29 B3: statistik + chunk kode dihitung SEKALI saat sheet
+    // dibuat, bukan tiap render; seluruh kode bisa diperiksa per
+    // chunk <=4096 byte (LazyVStack monospaced).
+    @State private var codeByteCount: Int
+    @State private var codeLineCount: Int
+    @State private var codeChunks: [String]
+
+    init(script: BrowserUserscript) {
+        self.script = script
+        _codeByteCount = State(initialValue: script.code.utf8.count)
+        _codeLineCount = State(
+            initialValue: script.code.components(separatedBy: .newlines).count)
+        _codeChunks = State(initialValue: Self.chunkCode(script.code, maxBytes: 4_096))
+    }
+
+    private static func chunkCode(_ code: String, maxBytes: Int) -> [String] {
+        var chunks: [String] = []
+        var current = ""
+        var currentBytes = 0
+        for scalar in code.unicodeScalars {
+            let scalarBytes = String(scalar).utf8.count
+            if currentBytes + scalarBytes > maxBytes, !current.isEmpty {
+                chunks.append(current)
+                current = ""
+                currentBytes = 0
+            }
+            current.unicodeScalars.append(scalar)
+            currentBytes += scalarBytes
+        }
+        if !current.isEmpty || chunks.isEmpty { chunks.append(current) }
+        return chunks
+    }
 
     /// Ronde 28 B5: script terpasang yang akan digantikan kandidat ini.
     private var existingScript: BrowserUserscript? {
@@ -1475,7 +1517,7 @@ struct UserscriptInstallConfirmSheet: View {
                     LabeledContent("Versi", value: script.version)
                     LabeledContent("Injeksi", value: script.runAt)
                     LabeledContent("Ukuran Kode",
-                                   value: "\(script.code.utf8.count) byte · \(script.code.components(separatedBy: .newlines).count) baris")
+                                   value: "\(codeByteCount) byte · \(codeLineCount) baris")
                     if let source = store.browser.pendingUserscriptInstallSource {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Sumber").font(.caption.weight(.bold)).foregroundStyle(.secondary)
@@ -1529,25 +1571,23 @@ struct UserscriptInstallConfirmSheet: View {
                     }
                 }
 
-                Section("Pratinjau Kode (\(script.code.count) karakter)") {
-                    if script.code.count > 4000 {
-                        Label("Kode lebih panjang dari pratinjau: hanya 4.000 dari \(script.code.count) karakter yang ditampilkan di bawah. Bagian yang tidak terlihat bisa berisi apa saja; periksa kode penuh sebelum memasang.",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .lineLimit(nil)
-                    }
-                    Text(String(script.code.prefix(4000)))
-                        .font(.caption2.monospaced())
-                        .textSelection(.enabled)
-                    if script.code.count > 4000 {
-                        DisclosureGroup("Lihat kode penuh (teks biasa)", isExpanded: $showFullCode) {
-                            Text(script.code)
-                                .font(.caption2.monospaced())
-                                .textSelection(.enabled)
-                        }
+                Section("Kode Penuh (\(codeByteCount) byte · \(codeChunks.count) bagian)") {
+                    Label("Seluruh kode dapat diperiksa di bawah sebelum memasang; tidak ada bagian yang disembunyikan.",
+                          systemImage: "doc.text.magnifyingglass")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil)
+                    DisclosureGroup("Lihat kode penuh (teks biasa)", isExpanded: $showFullCode) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(codeChunks.enumerated()), id: \.offset) { _, chunk in
+                                Text(chunk)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                     }
+                    .font(.caption.weight(.semibold))
                 }
             }
             .navigationTitle("Pasang Userscript?")
@@ -1561,7 +1601,8 @@ struct UserscriptInstallConfirmSheet: View {
                         let err = store.browser.installOrUpdateUserscript(
                             script, explicitEnableConsent: enableUpdatedScript)
                         if err == nil {
-                            store.browser.activeTab.webView.reload()
+                            // Ronde 29 B1/B2: tanpa reload; revisi lama
+                            // dicabut live, kode baru navigasi berikut.
                             store.hapticSuccess()
                             let note = (updateChangesBehavior && !enableUpdatedScript)
                                 ? " terpasang nonaktif" : " terpasang"

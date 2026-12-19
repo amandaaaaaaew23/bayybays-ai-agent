@@ -238,6 +238,14 @@ final class MiniShellEngine {
         }
 
         if isJSMode {
+            // Ronde 29 (C7): REPL JS tidak pernah jalan headless.
+            if headlessIntentMode {
+                isJSMode = false
+                entries.append(TerminalEntry(prompt: "js>", command: trimmed,
+                                             output: "JS_BLOCKED_IN_HEADLESS_INTENT",
+                                             isError: true, mode: "js"))
+                return
+            }
             if trimmed == ".exit" || trimmed == "exit" || trimmed == "shell" {
                 isJSMode = false
                 entries.append(TerminalEntry(prompt: "js>", command: trimmed,
@@ -266,6 +274,12 @@ final class MiniShellEngine {
         }
 
         if trimmed == "js" {
+            if headlessIntentMode {
+                entries.append(TerminalEntry(prompt: promptLabel, command: trimmed,
+                                             output: "JS_BLOCKED_IN_HEADLESS_INTENT",
+                                             isError: true, mode: "shell"))
+                return
+            }
             isJSMode = true
             entries.append(TerminalEntry(
                 prompt: promptLabel,
@@ -292,9 +306,14 @@ final class MiniShellEngine {
     }
 
     /// Perintah terlarang mode headless + kode penolakannya.
+    /// Ronde 29 (C7): dievaluasi pada argv[0] basename lowercase
+    /// sesudah tokenizer membuka kutip/escape tiap segmen, jadi
+    /// "curl", 'js', c"u"rl, \curl, dan /usr/bin/curl semua
+    /// tertolak sama seperti curl/js/agent polos.
     nonisolated static func headlessBlockedCode(in line: String) -> String? {
-        // Pisah segmen pada ; && || | dan newline di luar kutip,
-        // periksa token pertama tiap segmen (termasuk sesudah pipe).
+        // Pisah segmen pada ; && || | & newline dan pembuka subshell/
+        // substitusi di luar kutip; escape backslash dihormati agar
+        // \; tidak memisah segmen dan \curl tetap satu token.
         var segments: [String] = []
         var cur = ""
         var inSingle = false
@@ -303,25 +322,38 @@ final class MiniShellEngine {
         var i = 0
         while i < chars.count {
             let c = chars[i]
+            if c == "\\" && !inSingle, i + 1 < chars.count {
+                cur.append(c); cur.append(chars[i + 1]); i += 2; continue
+            }
             if c == "'" && !inDouble { inSingle.toggle(); cur.append(c); i += 1; continue }
             if c == "\"" && !inSingle { inDouble.toggle(); cur.append(c); i += 1; continue }
             if !inSingle && !inDouble {
-                if c == ";" || c == "|" || c == "\n" {
-                    if c == "|" && i + 1 < chars.count && chars[i + 1] == "|" { i += 1 }
+                if c == ";" || c == "|" || c == "&" || c == "\n" || c == "`" {
+                    if (c == "|" || c == "&") && i + 1 < chars.count && chars[i + 1] == c { i += 1 }
                     segments.append(cur); cur = ""; i += 1; continue
                 }
-                if c == "&" && i + 1 < chars.count && chars[i + 1] == "&" {
-                    segments.append(cur); cur = ""; i += 2; continue
+                if c == "(" {
+                    segments.append(cur); cur = ""; i += 1; continue
                 }
             }
             cur.append(c); i += 1
         }
         segments.append(cur)
         for seg in segments {
-            let first = seg.trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(whereSeparator: { $0.isWhitespace }).first
-                .map(String.init)?.lowercased() ?? ""
-            switch first {
+            // Tokenizer membuka kutip/unescape: "curl" -> curl,
+            // c"u"rl -> curl, \curl -> curl.
+            var tokens = tokenize(seg)
+            // Lewati penugasan env di depan (FOO=bar curl ...) dan
+            // sisa pembuka substitusi ($ di depan segmen $(...)).
+            while let first = tokens.first,
+                  first == "$" || first.range(
+                      of: #"^[A-Za-z_][A-Za-z0-9_]*="#,
+                      options: .regularExpression) != nil {
+                tokens.removeFirst()
+            }
+            guard let argv0 = tokens.first else { continue }
+            let base = (argv0 as NSString).lastPathComponent.lowercased()
+            switch base {
             case "agent": return "UNSUPPORTED_IN_HEADLESS_INTENT"
             case "curl": return "NETWORK_BLOCKED_IN_HEADLESS_INTENT"
             case "js": return "JS_BLOCKED_IN_HEADLESS_INTENT"
@@ -329,6 +361,19 @@ final class MiniShellEngine {
             }
         }
         return nil
+    }
+
+    /// Ronde 29 (C7) guard sink: handler curl/js/agent sendiri
+    /// menolak mode headless, bukan hanya gerbang executeForTool —
+    /// jalur executeLine/expandEnvVars tidak bisa melewatinya.
+    private func headlessSinkBlock(for command: String) -> (String, Bool)? {
+        guard headlessIntentMode else { return nil }
+        switch (command as NSString).lastPathComponent.lowercased() {
+        case "curl": return ("NETWORK_BLOCKED_IN_HEADLESS_INTENT", true)
+        case "js": return ("JS_BLOCKED_IN_HEADLESS_INTENT", true)
+        case "agent": return ("UNSUPPORTED_IN_HEADLESS_INTENT", true)
+        default: return nil
+        }
     }
 
     /// Dipakai oleh tool agent `shell_exec` maupun automation.
@@ -527,7 +572,7 @@ final class MiniShellEngine {
         return (input, nil, false)
     }
 
-    static func tokenize(_ input: String) -> [String] {
+    nonisolated static func tokenize(_ input: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var inSingle = false
@@ -571,6 +616,7 @@ final class MiniShellEngine {
 
     private func runSingleCommand(tokens: [String], stdin: String?) async -> (String, Bool) {
         let cmd = tokens[0]
+        if let blocked = headlessSinkBlock(for: cmd) { return blocked }
         let args = Array(tokens.dropFirst())
         let fm = FileManager.default
 
@@ -1110,9 +1156,11 @@ final class MiniShellEngine {
                 return Self.evalSimpleJQ(query: query, jsonText: Self.stripANSI(rawJSON))
 
             case "curl":
+                if let blocked = headlessSinkBlock(for: "curl") { return blocked }
                 return await runCurl(args: args)
 
             case "js":
+                if let blocked = headlessSinkBlock(for: "js") { return blocked }
                 let code = args.joined(separator: " ")
                 guard !code.isEmpty else {
                     return ("Gunakan: js \"1 + 2\" atau ketik 'js' saja untuk masuk REPL.", false)
@@ -1122,6 +1170,7 @@ final class MiniShellEngine {
                 return (res.output, res.isError)
 
             case "agent":
+                if let blocked = headlessSinkBlock(for: "agent") { return blocked }
                 guard let sub = args.first else {
                     return ("Gunakan: agent ask \"pertanyaanmu\"", true)
                 }
@@ -1174,6 +1223,7 @@ final class MiniShellEngine {
     }
 
     private func runCurl(args: [String]) async -> (String, Bool) {
+        if let blocked = headlessSinkBlock(for: "curl") { return blocked }
         var method = "GET"
         var headers: [String: String] = [:]
         var body: String? = nil

@@ -40,6 +40,17 @@ final class VoiceCallEngine: NSObject {
     /// Epoch sesi: naik tiap startCall/endCall. Callback (chunk
     /// streaming, reply, transkrip) dari epoch basi diabaikan.
     private var sessionEpoch = 0
+    /// Ronde 29 (C4): epoch start tertunda. Naik di beginStartCall,
+    /// endCall, dan onDisappear (lewat endCall); startCall memeriksa
+    /// epoch ini sesudah tiap await izin/sesi agar mic tidak menyala
+    /// sesudah sheet ditutup/Akhiri saat dialog izin tampil.
+    private(set) var voiceSessionEpoch = 0
+    private var pendingStartTask: Task<Void, Never>?
+    private var pendingStartID = 0
+    /// Sheet/tab suara masih tampil (diatur view onAppear/onDisappear).
+    private(set) var voiceSheetPresented = false
+    /// Mic benar-benar menyala (engine capture berjalan).
+    private(set) var micActive = false
     /// Pasangan turn (user+assistant) yang sudah disimpan ke chat, agar
     /// endCall bisa flush sisa sebelum membersihkan sesi Secret.
     private var savedTurnPairCount = 0
@@ -196,12 +207,58 @@ final class VoiceCallEngine: NSObject {
 
     // MARK: - Kontrol Siklus Panggilan
 
+    /// Ronde 29 (C4): pintu start dari view — task tertunda disimpan
+    /// agar endCall/onDisappear bisa membatalkannya, bukan Task lepas.
+    func beginStartCall(settings: AppSettings, chatID: UUID? = nil,
+                        privacyLevel: PrivacyLevel) {
+        guard !isCallActive, !isStartingCall, pendingStartTask == nil else { return }
+        voiceSessionEpoch += 1
+        let epoch = voiceSessionEpoch
+        pendingStartID += 1
+        let startID = pendingStartID
+        pendingStartTask = Task { @MainActor [weak self] in
+            await self?.startCall(settings: settings, chatID: chatID,
+                                  privacyLevel: privacyLevel, epoch: epoch)
+            // Hanya bersihkan referensi milik start ini (endCall bisa
+            // sudah membatalkan + start baru bisa sudah terdaftar).
+            if self?.pendingStartID == startID {
+                self?.pendingStartTask = nil
+            }
+        }
+    }
+
+    func setVoiceSheetPresented(_ presented: Bool) {
+        voiceSheetPresented = presented
+    }
+
+    /// Start tertunda masih sah: epoch cocok, sheet masih tampil,
+    /// task belum dibatalkan. Tidak sah = engine mati, micActive false.
+    private func pendingStartStillValid(epoch: Int) -> Bool {
+        let valid = epoch == voiceSessionEpoch && voiceSheetPresented
+            && !Task.isCancelled
+        if !valid {
+            stopAudioCapture()
+            stopAllPlayback()
+            micActive = false
+            isCallActive = false
+        }
+        return valid
+    }
+
     func startCall(settings: AppSettings, chatID: UUID? = nil,
                    privacyLevel: PrivacyLevel) async {
+        voiceSessionEpoch += 1
+        await startCall(settings: settings, chatID: chatID,
+                        privacyLevel: privacyLevel, epoch: voiceSessionEpoch)
+    }
+
+    private func startCall(settings: AppSettings, chatID: UUID?,
+                           privacyLevel: PrivacyLevel, epoch: Int) async {
         // Ronde 9: tap ganda / start saat dialog izin tampil = 1 sesi saja.
         guard !isCallActive, !isStartingCall else { return }
         isStartingCall = true
-        defer { isStartingCall = false }
+        defer { if epoch == voiceSessionEpoch { isStartingCall = false } }
+        guard pendingStartStillValid(epoch: epoch) else { return }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
         // Ronde 27+28: kunci chat asal + level privasi + epoch sesi sejak
@@ -234,6 +291,7 @@ final class VoiceCallEngine: NSObject {
         }
 
         let micOK = await AVAudioApplication.requestRecordPermission()
+        guard pendingStartStillValid(epoch: epoch) else { return }
         guard micOK else {
             statusText = "Izin mikrofon ditolak. Aktifkan di Pengaturan iOS."
             return
@@ -241,19 +299,27 @@ final class VoiceCallEngine: NSObject {
         let speechOK = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0 == .authorized) }
         }
+        guard pendingStartStillValid(epoch: epoch) else { return }
         guard speechOK else {
             statusText = "Izin pengenalan suara ditolak. Aktifkan di Pengaturan iOS."
             return
         }
         // Sheet ditutup/Akhiri saat dialog izin tampil: jangan nyalakan mic
-        // tanpa UI (endCall menaikkan callGeneration).
-        guard generation == callGeneration, !isCallActive else { return }
+        // tanpa UI (endCall menaikkan voiceSessionEpoch + callGeneration).
+        guard generation == callGeneration, !isCallActive,
+              pendingStartStillValid(epoch: epoch) else { return }
 
         callGeneration += 1
         isCallActive = true
         AudioSessionArbiter.shared.claim(.voiceCall)
         startLipSyncTicker()
         await beginListeningTurn()
+        // Epoch berubah selama beginListeningTurn: matikan lagi.
+        if epoch != voiceSessionEpoch || !voiceSheetPresented {
+            stopAudioCapture()
+            micActive = false
+            isCallActive = false
+        }
     }
 
     /// Idempoten: aman dipanggil dari Akhiri, Tutup, onDisappear, onDismiss.
@@ -265,28 +331,32 @@ final class VoiceCallEngine: NSObject {
         // ini yang datang sesudah Akhiri diabaikan. Flush transkrip di
         // clearSessionRemnants tetap memakai origin terkunci sesi ini.
         sessionEpoch += 1
+        // Ronde 29 (C4): naikkan voiceSessionEpoch + batalkan start
+        // tertunda + matikan engine TANPA syarat isCallActive, agar
+        // Tutup/onDisappear saat dialog izin tampil (panggilan belum
+        // aktif) tidak membiarkan mic menyala sesudahnya.
+        voiceSessionEpoch += 1
+        pendingStartTask?.cancel()
+        pendingStartTask = nil
+        isStartingCall = false
         interruptedPhase = nil
-        guard isCallActive else {
-            // Tetap hentikan sisa playback/capture yatim, tanpa release
-            // arbiter yang tidak kita pegang.
-            stopAudioCapture()
-            stopAllPlayback()
-            clearSessionRemnants()
-            return
-        }
+        let wasActive = isCallActive
         isCallActive = false
         silenceTimerTask?.cancel()
+        silenceTimerTask = nil
         activeTurnTask?.cancel()
         activeTurnTask = nil
         lipSyncTimerTask?.cancel()
+        lipSyncTimerTask = nil
         stopAudioCapture()
         stopAllPlayback()
+        micActive = false
         expression = .idle
         audioLevel = 0
-        statusText = "Panggilan selesai"
+        if wasActive { statusText = "Panggilan selesai" }
         clearSessionRemnants()
         // Engine/player sudah berhenti di atas: aman release (anti-isBusy).
-        AudioSessionArbiter.shared.release(.voiceCall)
+        if wasActive { AudioSessionArbiter.shared.release(.voiceCall) }
     }
 
     /// Ronde 27: flush pasangan turn yang belum tersimpan ke chat (sesuai
@@ -425,6 +495,7 @@ final class VoiceCallEngine: NSObject {
 
             engine.prepare()
             try engine.start()
+            self.micActive = true
             self.audioEngine = engine
             self.speechRequest = req
             self.expression = .listening
@@ -542,6 +613,7 @@ final class VoiceCallEngine: NSObject {
     }
 
     private func stopAudioCapture() {
+        micActive = false
         asrGeneration += 1
         silenceTimerTask?.cancel()
         silenceTimerTask = nil
@@ -575,17 +647,17 @@ final class VoiceCallEngine: NSObject {
             var sttLabel = "iOS On-Device"
 
             if self.currentConfig.sttMode == "groqWhisper", !recordedWAV.isEmpty,
-               let groqKey = Self.findGroqAPIKey(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
+               let groqEndpoint = Self.findGroqVoiceEndpoint(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
                 self.statusText = "Transkripsi Groq Whisper…"
-                if let cloudText = try? await Self.transcribeWithGroqWhisper(wavData: recordedWAV, apiKey: groqKey, language: self.currentConfig.language),
+                if let cloudText = try? await Self.transcribeWithGroqWhisper(wavData: recordedWAV, endpoint: groqEndpoint, privacyLevel: self.sessionPrivacyLevel, language: self.currentConfig.language),
                    !cloudText.isEmpty {
                     finalUserText = cloudText
                     sttLabel = "Groq Whisper"
                 }
             } else if self.currentConfig.sttMode == "geminiAudio", !recordedWAV.isEmpty,
-                      let geminiKey = Self.findGeminiAPIKey(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
+                      let geminiEndpoint = Self.findGeminiVoiceEndpoint(settings: self.latestSettings, privacyLevel: self.sessionPrivacyLevel) {
                 self.statusText = "Transkripsi Gemini Audio…"
-                if let cloudText = try? await Self.transcribeWithGemini(wavData: recordedWAV, apiKey: geminiKey, language: self.currentConfig.language),
+                if let cloudText = try? await Self.transcribeWithGemini(wavData: recordedWAV, endpoint: geminiEndpoint, privacyLevel: self.sessionPrivacyLevel, language: self.currentConfig.language),
                    !cloudText.isEmpty {
                     finalUserText = cloudText
                     sttLabel = "Gemini STT"
@@ -678,20 +750,19 @@ final class VoiceCallEngine: NSObject {
             // tanpa profil TTS lolos, cloudAttempted tetap false dan jalur
             // di bawah memaksa AVSpeechSynthesizer lokal.
             if currentConfig.ttsMode == "geminiTTS",
-               let geminiKey = Self.findGeminiAPIKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
+               let geminiEndpoint = Self.findGeminiVoiceEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
                 cloudAttempted = true
                 cloudData = try await Self.synthesizeWithGeminiTTS(
                     text: String(spokenClean.prefix(1500)),
-                    apiKey: geminiKey,
+                    endpoint: geminiEndpoint,
+                    privacyLevel: sessionPrivacyLevel,
                     voiceName: currentConfig.cloudTTSVoice)
             } else if currentConfig.ttsMode == "openAITTS",
-                      let tts = Self.findOpenAICompatTTSKey(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
+                      let tts = Self.findOpenAICompatTTSEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
                 cloudAttempted = true
                 cloudData = try await Self.synthesizeWithOpenAITTS(
                     text: String(spokenClean.prefix(1500)),
-                    baseURL: tts.baseURL,
-                    apiKey: tts.apiKey,
-                    allowInsecureLocalHTTP: tts.allowInsecureLocalHTTP,
+                    endpoint: tts,
                     privacyLevel: sessionPrivacyLevel,
                     voiceName: currentConfig.cloudTTSVoice)
             }
@@ -888,52 +959,137 @@ final class VoiceCallEngine: NSObject {
     /// Apakah mode STT terpilih punya profil cloud yang lolos gerbang Secret.
     static func hasSecretCloudSTTKey(settings: AppSettings, sttMode: String) -> Bool {
         switch sttMode {
-        case "groqWhisper": return findGroqAPIKey(settings: settings, privacyLevel: .secret) != nil
-        case "geminiAudio": return findGeminiAPIKey(settings: settings, privacyLevel: .secret) != nil
+        case "groqWhisper": return findGroqVoiceEndpoint(settings: settings, privacyLevel: .secret) != nil
+        case "geminiAudio": return findGeminiVoiceEndpoint(settings: settings, privacyLevel: .secret) != nil
         default: return false
         }
     }
 
-    static func findGeminiAPIKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> String? {
-        for p in settings.profiles where (p.kind == .gemini || p.baseURL.lowercased().contains("googleapis.com"))
-            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
-            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
-            if !k.isEmpty { return k }
-        }
-        return nil
+    // Ronde 29 (C5): host eksak via URLComponents, bukan contains.
+    // URL pengecoh evil.tld/?x=googleapis.com host-nya evil.tld dan
+    // tidak pernah dianggap Google/Groq/OpenAI. Key+baseURL selalu
+    // dari profil yang sama (terikat sesi lewat latestSettings +
+    // sessionPrivacyLevel pemanggil); sesi Secret hanya profil
+    // canHandleSecretChat (secretVoiceAllowed). URL STT/TTS dibangun
+    // relatif profile.baseURL agar proxy sah (LiteLLM/internal)
+    // tetap jalan; endpoint resmi hanya muncul bila baseURL profil
+    // memang host eksak generativelanguage.googleapis.com /
+    // api.groq.com / api.openai.com.
+    struct VoiceEndpoint {
+        var baseURL: String
+        var apiKey: String
+        var allowInsecureLocalHTTP: Bool
+        var host: String
     }
 
-    static func findGroqAPIKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode) -> String? {
-        for p in settings.profiles where p.baseURL.lowercased().contains("groq.com")
-            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
-            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
-            if !k.isEmpty { return k }
-        }
-        return nil
+    private static func exactHost(of baseURL: String) -> String? {
+        guard let host = URLComponents(
+            string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host
+        else { return nil }
+        var h = host.lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
+        return h.isEmpty ? nil : h
     }
 
-    /// Ronde 28 (C3): ikut membawa `allowInsecureLocalHTTP` profil asal
-    /// key agar TTS OpenAI melewati ModelEndpointPolicy yang sama
-    /// dengan LLMClient, bukan POST Bearer tanpa validasi endpoint.
-    static func findOpenAICompatTTSKey(settings: AppSettings, privacyLevel: PrivacyLevel = .publicMode)
-        -> (baseURL: String, apiKey: String, allowInsecureLocalHTTP: Bool)? {
-        let active = settings.activeProfile
-        if active.kind == .openAI, secretVoiceAllowed(active, privacyLevel: privacyLevel) {
-            let k = KeychainStore.loadStatus(account: active.keychainAccount).value ?? ""
-            if !k.isEmpty && !active.baseURL.lowercased().contains("groq.com") && !active.baseURL.lowercased().contains("openrouter.ai") {
-                return (active.baseURL, k, active.allowInsecureLocalHTTP)
+    /// Profil -> endpoint tervalidasi ModelEndpointPolicy, atau nil.
+    private static func voiceEndpoint(for p: ProviderProfile,
+                                      privacyLevel: PrivacyLevel) -> VoiceEndpoint? {
+        guard secretVoiceAllowed(p, privacyLevel: privacyLevel),
+              let host = exactHost(of: p.baseURL) else { return nil }
+        let key = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
+        guard !key.isEmpty,
+              ModelEndpointPolicy.validateBaseURL(
+                  p.baseURL, apiKey: key,
+                  allowInsecureLocalHTTP: p.allowInsecureLocalHTTP,
+                  freeCandidate: false) == nil else { return nil }
+        return VoiceEndpoint(baseURL: p.baseURL, apiKey: key,
+                             allowInsecureLocalHTTP: p.allowInsecureLocalHTTP,
+                             host: host)
+    }
+
+    static func findGeminiVoiceEndpoint(settings: AppSettings,
+                                        privacyLevel: PrivacyLevel = .publicMode) -> VoiceEndpoint? {
+        for p in settings.profiles
+        where p.kind == .gemini || exactHost(of: p.baseURL) == "generativelanguage.googleapis.com" {
+            if let endpoint = voiceEndpoint(for: p, privacyLevel: privacyLevel) {
+                return endpoint
             }
         }
-        for p in settings.profiles where p.kind == .openAI && p.baseURL.lowercased().contains("api.openai.com")
-            && secretVoiceAllowed(p, privacyLevel: privacyLevel) {
-            let k = KeychainStore.loadStatus(account: p.keychainAccount).value ?? ""
-            if !k.isEmpty { return (p.baseURL, k, p.allowInsecureLocalHTTP) }
+        return nil
+    }
+
+    static func findGroqVoiceEndpoint(settings: AppSettings,
+                                      privacyLevel: PrivacyLevel = .publicMode) -> VoiceEndpoint? {
+        for p in settings.profiles
+        where exactHost(of: p.baseURL) == "api.groq.com"
+            || p.name.lowercased().contains("groq") {
+            if let endpoint = voiceEndpoint(for: p, privacyLevel: privacyLevel) {
+                return endpoint
+            }
         }
         return nil
     }
 
-    private static func transcribeWithGroqWhisper(wavData: Data, apiKey: String, language: String) async throws -> String {
-        guard let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions") else { return "" }
+    /// Ronde 28 (C3) + 29 (C5): TTS OpenAI-compat dari profil aktif
+    /// (proxy sah tetap jalan) kecuali host eksak Groq/OpenRouter;
+    /// fallback hanya profil host eksak api.openai.com.
+    static func findOpenAICompatTTSEndpoint(settings: AppSettings,
+                                            privacyLevel: PrivacyLevel = .publicMode) -> VoiceEndpoint? {
+        let active = settings.activeProfile
+        if active.kind == .openAI,
+           exactHost(of: active.baseURL) != "api.groq.com",
+           exactHost(of: active.baseURL) != "openrouter.ai",
+           let endpoint = voiceEndpoint(for: active, privacyLevel: privacyLevel) {
+            return endpoint
+        }
+        for p in settings.profiles
+        where p.kind == .openAI && exactHost(of: p.baseURL) == "api.openai.com" {
+            if let endpoint = voiceEndpoint(for: p, privacyLevel: privacyLevel) {
+                return endpoint
+            }
+        }
+        return nil
+    }
+
+    /// Validasi endpoint voice sebelum key/audio/teks keluar:
+    /// ModelEndpointPolicy yang sama dengan LLMClient + Secret
+    /// menolak http non-loopback walau opt-in LAN profil aktif.
+    private static func validatedVoiceURL(endpoint: VoiceEndpoint, path: String,
+                                          privacyLevel: PrivacyLevel,
+                                          plaintextCode: String) throws -> URL {
+        if let code = ModelEndpointPolicy.validateBaseURL(
+            endpoint.baseURL, apiKey: endpoint.apiKey,
+            allowInsecureLocalHTTP: endpoint.allowInsecureLocalHTTP,
+            freeCandidate: false) {
+            throw NSError(domain: "bays.voice", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: code])
+        }
+        let comps = URLComponents(
+            string: endpoint.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        if privacyLevel == .secret,
+           comps?.scheme?.lowercased() == "http",
+           ModelEndpointPolicy.classifyHost(endpoint.host) != .loopback {
+            throw NSError(domain: "bays.voice", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: plaintextCode])
+        }
+        let base = endpoint.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + path),
+              exactHost(of: url.absoluteString) == endpoint.host else {
+            throw NSError(domain: "bays.voice", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "VOICE_ENDPOINT_URL_INVALID"])
+        }
+        return url
+    }
+
+    private static func transcribeWithGroqWhisper(wavData: Data, endpoint: VoiceEndpoint,
+                                                  privacyLevel: PrivacyLevel,
+                                                  language: String) async throws -> String {
+        // Relatif baseURL profil: api.groq.com/openai/v1 -> .../audio/transcriptions;
+        // proxy LiteLLM/internal dengan path /v1 juga benar.
+        let url = try validatedVoiceURL(endpoint: endpoint, path: "/audio/transcriptions",
+                                        privacyLevel: privacyLevel,
+                                        plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED")
+        let apiKey = endpoint.apiKey
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -960,8 +1116,15 @@ final class VoiceCallEngine: NSObject {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func transcribeWithGemini(wavData: Data, apiKey: String, language: String) async throws -> String {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent") else { return "" }
+    private static func transcribeWithGemini(wavData: Data, endpoint: VoiceEndpoint,
+                                             privacyLevel: PrivacyLevel,
+                                             language: String) async throws -> String {
+        let url = try validatedVoiceURL(
+            endpoint: endpoint,
+            path: "/models/gemini-2.5-flash:generateContent",
+            privacyLevel: privacyLevel,
+            plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED")
+        let apiKey = endpoint.apiKey
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 20
@@ -989,9 +1152,16 @@ final class VoiceCallEngine: NSObject {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func synthesizeWithGeminiTTS(text: String, apiKey: String, voiceName: String) async throws -> Data? {
+    private static func synthesizeWithGeminiTTS(text: String, endpoint: VoiceEndpoint,
+                                                privacyLevel: PrivacyLevel,
+                                                voiceName: String) async throws -> Data? {
         let model = "gemini-2.5-flash-preview-tts"
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else { return nil }
+        let url = try validatedVoiceURL(
+            endpoint: endpoint,
+            path: "/models/\(model):generateContent",
+            privacyLevel: privacyLevel,
+            plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED")
+        let apiKey = endpoint.apiKey
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 25
@@ -1030,33 +1200,22 @@ final class VoiceCallEngine: NSObject {
         return PCM16MonoCollector.wrapPCM16AsWAV(pcmBytes: rawAudio, sampleRate: 24000)
     }
 
-    private static func synthesizeWithOpenAITTS(text: String, baseURL: String, apiKey: String,
-                                                allowInsecureLocalHTTP: Bool,
+    private static func synthesizeWithOpenAITTS(text: String, endpoint: VoiceEndpoint,
                                                 privacyLevel: PrivacyLevel,
                                                 voiceName: String) async throws -> Data? {
-        // Ronde 28 (C3): validasi endpoint yang sama dengan LLMClient
-        // sebelum Bearer + teks balasan dikirim. https api.openai.com
-        // dan http loopback (127.0.0.1/localhost) tetap jalan; http
-        // publik/reserved/userinfo ditolak; http LAN butuh opt-in profil.
-        if let code = ModelEndpointPolicy.validateBaseURL(
-            baseURL, apiKey: apiKey,
-            allowInsecureLocalHTTP: allowInsecureLocalHTTP,
-            freeCandidate: false) {
-            throw NSError(domain: "bays.voice.tts", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: code])
+        // Ronde 28 (C3) + 29 (C5): validasi endpoint yang sama
+        // dengan LLMClient sebelum Bearer + teks balasan dikirim;
+        // Secret menolak http non-loopback (SECRET_TTS_PLAINTEXT_BLOCKED).
+        let url: URL
+        do {
+            url = try validatedVoiceURL(endpoint: endpoint, path: "/audio/speech",
+                                        privacyLevel: privacyLevel,
+                                        plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED")
+        } catch let error as NSError {
+            throw NSError(domain: "bays.voice.tts", code: error.code,
+                          userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
         }
-        // Sesi Secret: semua http non-loopback ditolak walau opt-in LAN
-        // profil aktif — teks balasan Secret tidak keluar plaintext.
-        if privacyLevel == .secret,
-           let comps = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-           comps.scheme?.lowercased() == "http",
-           let host = comps.host,
-           ModelEndpointPolicy.classifyHost(host) != .loopback {
-            throw NSError(domain: "bays.voice.tts", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "SECRET_TTS_PLAINTEXT_BLOCKED"])
-        }
-        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: base + "/audio/speech") else { return nil }
+        let apiKey = endpoint.apiKey
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 25

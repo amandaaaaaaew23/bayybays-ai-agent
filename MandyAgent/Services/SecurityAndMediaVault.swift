@@ -186,6 +186,88 @@ enum PCCommandPolicyGate {
         (#"\b(?:systemctl|reboot|shutdown|poweroff|ufw|iptables)\b"#, "Mengubah layanan sistem, firewall, atau daya host."),
     ]
 
+    /// Ronde 29 (C8): normalisasi salinan perintah sebelum regex —
+    /// buka kutip pembungkus, ~/$HOME/${HOME}/"/Users/<u>"/"/home/<u>"
+    /// menjadi <HOME>, // menjadi /, selesaikan /./ dan /../.
+    /// Perintah asli tidak diubah; hanya salinan ini yang dinilai,
+    /// jadi `cat "~/.ssh/id_rsa"`, `rm -rf $HOME/../..`-style dan
+    /// `/Users/bayu//.aws/./credentials` tidak lolos dari pola.
+    static func canonicalizePCExecCommand(_ raw: String) -> String {
+        var cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Buka kutip pembungkus keseluruhan (berulang, maks 3 lapis).
+        for _ in 0..<3 {
+            if cmd.count >= 2,
+               (cmd.hasPrefix("\"") && cmd.hasSuffix("\""))
+                || (cmd.hasPrefix("'") && cmd.hasSuffix("'")) {
+                cmd = String(cmd.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else { break }
+        }
+        // Kutip pembungkus token dibuka (isi tetap): "~/.ssh" -> ~/.ssh.
+        cmd = cmd.replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "'", with: "")
+        cmd = cmd.replacingOccurrences(of: "${HOME}", with: "<HOME>")
+            .replacingOccurrences(of: "$HOME", with: "<HOME>")
+        cmd = cmd.replacingOccurrences(
+            of: #"/(?:Users|home)/[^/\s;|&()<>`]+"#,
+            with: "<HOME>", options: .regularExpression)
+        cmd = cmd.replacingOccurrences(
+            of: #"(^|[\s=:(])~(?=/|\s|$|[;&|)`])"#,
+            with: "$1<HOME>", options: .regularExpression)
+        while cmd.contains("//") {
+            cmd = cmd.replacingOccurrences(of: "//", with: "/")
+        }
+        // Selesaikan /./ dan /../ per segmen path (iteratif).
+        for _ in 0..<16 {
+            let before = cmd
+            cmd = cmd.replacingOccurrences(of: "/./", with: "/")
+            cmd = cmd.replacingOccurrences(
+                of: #"/[^/\s;|&()<>`]+/\.\.(?=/|\s|$|[;&|)`])"#,
+                with: "", options: .regularExpression)
+            if cmd.hasSuffix("/.") { cmd = String(cmd.dropLast(2)) }
+            if cmd == before { break }
+        }
+        return cmd
+    }
+
+    /// Target sensitif pada perintah terkanonik: direktori kredensial
+    /// di <HOME> dan rm rekursif / atau <HOME> (termasuk di dalam
+    /// $(...)/backtick) = hard-block PC_EXEC_FORBIDDEN_TARGET,
+    /// bukan sekadar warning.
+    static func pcExecForbiddenTarget(inCanonical cmd: String) -> Bool {
+        let sensitive = #"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])|<HOME>/\.config/(?:bays-daemon|gcloud)(?:/|\s|$|[;&|)`])|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])"#
+        if cmd.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        // Pindai token: rm rekursif dengan target / atau <HOME>.
+        let separators = CharacterSet(charactersIn: " \t\n;&|")
+        let tokens = cmd.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "()`$")) }
+            .filter { !$0.isEmpty }
+        var idx = 0
+        while idx < tokens.count {
+            let base = (tokens[idx] as NSString).lastPathComponent.lowercased()
+            if base == "rm" {
+                var recursive = false
+                var j = idx + 1
+                while j < tokens.count {
+                    let tok = tokens[j]
+                    if tok == "--recursive" { recursive = true }
+                    else if tok.hasPrefix("-"), tok.count > 1,
+                            tok.dropFirst().contains(where: { $0 == "r" || $0 == "R" }) {
+                        recursive = true
+                    } else if ["/", "/*", "<HOME>", "<HOME>/", "<HOME>/*"].contains(tok),
+                              recursive {
+                        return true
+                    }
+                    j += 1
+                }
+            }
+            idx += 1
+        }
+        return false
+    }
+
     static func evaluateAgentCall(toolName: String, argumentsJSON: String) -> PolicyAssessment {
         guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
             return PolicyAssessment(allowed: false, blockReason: "Argumen JSON tidak valid.", riskWarnings: [])
@@ -196,14 +278,22 @@ enum PCCommandPolicyGate {
             if cmd.isEmpty {
                 return PolicyAssessment(allowed: false, blockReason: "Perintah kosong.", riskWarnings: [])
             }
+            // Ronde 29 (C8): nilai salinan terkanonik, bukan mentah.
+            let canonical = canonicalizePCExecCommand(cmd)
+            if pcExecForbiddenTarget(inCanonical: canonical) {
+                return PolicyAssessment(
+                    allowed: false,
+                    blockReason: "PC_EXEC_FORBIDDEN_TARGET: perintah menyentuh target sensitif (kredensial <HOME> atau rm rekursif / / <HOME>) dan diblokir keras oleh Policy Gate.",
+                    riskWarnings: [])
+            }
             for rule in fatalDestructivePatterns {
-                if cmd.range(of: rule.regex, options: [.regularExpression, .caseInsensitive]) != nil {
+                if canonical.range(of: rule.regex, options: [.regularExpression, .caseInsensitive]) != nil {
                     return PolicyAssessment(allowed: false, blockReason: rule.reason, riskWarnings: [])
                 }
             }
             var warnings: [String] = []
             for ind in highRiskIndicators {
-                if cmd.range(of: ind.regex, options: [.regularExpression, .caseInsensitive]) != nil {
+                if canonical.range(of: ind.regex, options: [.regularExpression, .caseInsensitive]) != nil {
                     warnings.append(ind.warning)
                 }
             }
@@ -213,8 +303,12 @@ enum PCCommandPolicyGate {
         if toolName == "pc_file" {
             let op = (args["op"] as? String ?? "").lowercased()
             let path = (args["path"] as? String ?? "")
-            let lowerPath = path.lowercased()
+            let lowerPath = canonicalizePCExecCommand(path).lowercased()
             if lowerPath.contains("bays-daemon/config.json")
+                || lowerPath.contains("<home>/.ssh")
+                || lowerPath.contains("<home>/.aws")
+                || lowerPath.contains("<home>/.gnupg")
+                || lowerPath.contains("<home>/.kube")
                 || lowerPath.contains(".ssh/id_")
                 || lowerPath.contains(".ssh/authorized_keys")
                 || lowerPath == "/etc/shadow" {

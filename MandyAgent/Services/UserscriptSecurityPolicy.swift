@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Ronde 25 (Neon memetakan, Carbon memutuskan, Mandy mengaudit kode):
@@ -29,6 +30,32 @@ enum UserscriptSecurityPolicy {
 
     static func cleanLine(_ raw: String, maxBytes: Int) -> String {
         PersonaAndCatalogPolicy.cleanLine(raw, maxBytes: maxBytes)
+    }
+
+    /// Ronde 29 B1: hex SHA-256 (CryptoKit) untuk nama world userscript.
+    static func sha256Hex(_ raw: String) -> String {
+        SHA256.hash(data: Data(raw.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Ronde 29 B1: nama WKContentWorld tidak lagi memuat id mentah
+    /// (id bisa bentrok/berkarakter aneh pasca-sanitasi): prefix tetap
+    /// "bays.us." + 32 hex pertama SHA-256(script.id).
+    static func worldName(scriptID: String) -> String {
+        "bays.us." + String(sha256Hex(scriptID).prefix(32))
+    }
+
+    /// Ronde 29 B2: id bentrok pasca-sanitasi didisambiguasi -2/-3/…
+    /// (total <=64 byte), bukan dibuang diam-diam.
+    static func disambiguatedID(_ raw: String, taken: Set<String>) -> String {
+        if !taken.contains(raw) { return raw }
+        var n = 2
+        while true {
+            let suffix = "-\(n)"
+            let candidate = cap(raw, maxIDBytes - suffix.utf8.count) + suffix
+            if !taken.contains(candidate) { return candidate }
+            n += 1
+        }
     }
 
     // MARK: - Matching terstruktur (Swift = JS)
@@ -319,7 +346,8 @@ enum UserscriptSecurityPolicy {
         var seenNames = Set(out.map { $0.name.lowercased() })
         for rawScript in raw where !builtinIDs.contains(rawScript.id) {
             var s = sanitizedUserScript(rawScript, externalRestore: externalRestore)
-            if seenIDs.contains(s.id) { continue }
+            // Ronde 29 B2: bentrok id pasca-sanitasi -> -2/-3, bukan drop.
+            s.id = disambiguatedID(s.id, taken: seenIDs)
             seenIDs.insert(s.id)
             if seenNames.contains(s.name.lowercased()) {
                 s.name = PersonaAndCatalogPolicy.disambiguated(

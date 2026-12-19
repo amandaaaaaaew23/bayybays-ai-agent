@@ -178,10 +178,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"mode":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
         ToolSpec(name: "browser_click", label: "Browser: Klik Elemen",
                  description: "Klik elemen berdasarkan ref (e1.. dari snapshot terbaru), atau selector/text/index. Hasil menyertakan verify url_changed/dom_changed + diff.",
-                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_type", label: "Browser: Ketik ke Input",
                  description: "Ketik ke input berdasarkan ref snapshot terbaru (atau selector/index). submit=true Enter. Field password diblokir, minta Ambil Alih.",
-                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: true),
         ToolSpec(name: "browser_snapshot", label: "Browser: Snapshot DOM ber-ref",
                  description: "Ambil snapshot terbaru: teks konten utama/blok pesan chat + ref elemen untuk aksi berikutnya.",
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
@@ -193,10 +193,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_select", label: "Browser: Pilih dropdown",
                  description: "Pilih opsi dropdown berdasarkan ref + value/text opsi.",
-                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_fill_form", label: "Browser: Isi form",
                  description: "Isi beberapa field form sekaligus berdasarkan ref. fields: objek ref->nilai.",
-                 parametersJSON: #"{"type":"object","properties":{"fields":{"type":"object"},"submit_ref":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"fields":{"type":"object"},"submit_ref":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_scroll", label: "Browser: Gulir Halaman",
                  description: "Gulir tab browser aktif. direction: down | up | top | bottom. amount dalam piksel (default 520).",
                  parametersJSON: #"{"type":"object","properties":{"direction":{"type":"string"},"amount":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
@@ -205,10 +205,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_chat_turn", label: "Browser: Satu Putaran Chat AI",
                  description: "MACRO 1 iterasi untuk diskusi situs chat AI (Gemini/ChatGPT/Claude dll): analisis state, ketik pesan, submit idempoten (anti pesan ganda), tunggu streaming selesai multi-sinyal, ekstrak teks balasan nyata, verifikasi balasan berubah dari baseline. Gagal = hipotesis sebab + strategi alternatif otomatis (ref snapshot, wait ulang) tanpa kirim ulang. Hasil memuat keputusan+alasan+bukti dan REPLY. Pakai ini untuk tiap putaran diskusi, bukan browser_type+browser_wait+browser_read_dom terpisah.",
-                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"goal":{"type":"string"},"timeout_seconds":{"type":"number"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"goal":{"type":"string"},"timeout_seconds":{"type":"number"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: true),
         ToolSpec(name: "browser_tabs", label: "Browser: Kelola Tab",
                  description: "Kelola multi-tab browser. action: list | new | switch | close. tab_id untuk switch/close, url untuk new.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "location_current", label: "Lokasi saat ini",
                  description: "Koordinat GPS iPhone saat ini (butuh izin lokasi).",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
@@ -260,6 +260,69 @@ enum LocalTools {
                  description: "Akses Gmail lewat IMAP/SMTP di PC Ubuntu Daemon (App Password). op: recent | search | send.",
                  parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
     ]
+
+    /// Ronde 29 (A1): konteks izin tool satu pintu. Dipakai merakit
+    /// tawaran (PayloadBuilder.enabledTools), parser fallback, dan
+    /// dicek baris pertama executor AppStore — bukan tiga daftar beda.
+    struct ToolPermissionContext: Sendable {
+        var registryNames: Set<String>
+        var disabledTools: Set<String>
+        var pcTargetMode: String
+        /// Union allowedTools skill restrictTools aktif; nil = tidak
+        /// ada skill pembatas.
+        var skillRestrictedTools: Set<String>?
+        /// nil = bukan sub-agen; non-nil (termasuk kosong) = subset
+        /// sub-agen yang mengikat, kosong berarti 0 tool.
+        var subagentAllowedTools: Set<String>?
+
+        init(settings: AppSettings, activeSkills: [AgentSkill] = [],
+             subagentAllowedTools: Set<String>? = nil) {
+            registryNames = Set(
+                LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+            disabledTools = Set(settings.disabledTools)
+            pcTargetMode = settings.pcTargetMode
+            let restrictingSkills = activeSkills.filter {
+                $0.restrictTools && !$0.allowedTools.isEmpty
+            }
+            skillRestrictedTools = restrictingSkills.isEmpty ? nil
+                : Set(restrictingSkills.flatMap(\.allowedTools))
+            self.subagentAllowedTools = subagentAllowedTools
+        }
+    }
+
+    /// Ronde 29 (A1): registry ∩ !disabledTools ∩ phoneOnly
+    /// (pc_*/vm_* deny) ∩ skill restrictTools ∩ subagent allowed.
+    static func computePermittedToolNames(
+        context: ToolPermissionContext
+    ) -> Set<String> {
+        var names = context.registryNames
+        names.subtract(context.disabledTools)
+        if context.pcTargetMode == "phoneOnly" {
+            names = names.filter { !$0.hasPrefix("pc_") && !$0.hasPrefix("vm_") }
+        }
+        if let skillRestricted = context.skillRestrictedTools {
+            names.formIntersection(skillRestricted)
+        }
+        if let subagentAllowed = context.subagentAllowedTools {
+            names.formIntersection(subagentAllowed)
+        }
+        return names
+    }
+
+    /// Ronde 29 (A4): mutasi dinamis browser_tabs — list/switch
+    /// read-only, open/new/close/reload (dan aksi tak dikenal,
+    /// fail-closed) mutasi. Tool lain mengikuti metadata spec.
+    static func isMutatingTool(name: String, argumentsJSON: String,
+                               settings: AppSettings? = nil) -> Bool {
+        if name == "browser_tabs" {
+            if case .success(let args) = parseArguments(argumentsJSON) {
+                let action = (args["action"] as? String ?? "").lowercased()
+                return !(action == "list" || action == "switch")
+            }
+            return true
+        }
+        return spec(name, settings: settings)?.isMutating ?? false
+    }
 
     static func allAvailableSpecs(settings: AppSettings) -> [ToolSpec] {
         var list = all
@@ -479,9 +542,12 @@ enum LocalTools {
             case "calculator":
                 result = try Calculator.evaluate(str("expression"))
             case "web_fetch":
-                result = try await webFetch(urlString: str("url"), context: context)
+                // Ronde 29 (A6): HTTP non-2xx = isError, body tetap ada.
+                let fetchResult = try await webFetchResult(urlString: str("url"), context: context)
+                return (String(fetchResult.0.prefix(context.outputLimit)), fetchResult.1)
             case "http_request":
-                result = try await httpRequest(args: args, context: context)
+                let httpResult = try await httpRequestResult(args: args, context: context)
+                return (String(httpResult.0.prefix(context.outputLimit)), httpResult.1)
             case "memory":
                 if let v3 = context.memoryV3Handler {
                     result = await v3(args)
@@ -532,14 +598,16 @@ enum LocalTools {
                 let (jobOut, jobIsError) = await jobHandler(name, args)
                 return (String(jobOut.prefix(context.outputLimit)), jobIsError)
             case "connector_request":
-                result = try await connectorRequest(args: args, context: context)
+                let connResult = try await connectorRequestResult(args: args, context: context)
+                return (String(connResult.0.prefix(context.outputLimit)), connResult.1)
             case "mcp_call":
                 // Ronde 28 B6: error MCP terstruktur = isError, bukan sukses.
                 let mcpResult = try await mcpCall(args: args, context: context)
                 return (String(mcpResult.prefix(context.outputLimit)),
                         mcpResultIsError(mcpResult))
             case "web_search":
-                result = try await webSearch(query: str("query"), context: context)
+                let searchResult = try await webSearchResult(query: str("query"), context: context)
+                return (String(searchResult.0.prefix(context.outputLimit)), searchResult.1)
             case "browser_open":
                 let urlString = str("url")
                 guard !urlString.isEmpty else { return ("URL tidak valid.", true) }
@@ -752,7 +820,7 @@ enum LocalTools {
         return (buffer, status, headers)
     }
 
-    static func webFetch(urlString: String, context: ToolContext) async throws -> String {
+    static func webFetchResult(urlString: String, context: ToolContext) async throws -> (String, Bool) {
         guard let url = URL(string: urlString), url.scheme?.lowercased() == "https", let host = url.host else {
             throw NSError(domain: "tool", code: 1, userInfo: [NSLocalizedDescriptionKey: "web_fetch hanya menerima URL https yang valid."])
         }
@@ -770,7 +838,12 @@ enum LocalTools {
         if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
             text = stripHTML(text)
         }
-        return "HTTP \(status) \(url.absoluteString)\n\n\(text)"
+        return ("HTTP \(status) \(url.absoluteString)\n\n\(text)",
+                !(200...299).contains(status))
+    }
+
+    static func webFetch(urlString: String, context: ToolContext) async throws -> String {
+        try await webFetchResult(urlString: urlString, context: context).0
     }
 
     private static func stripHTML(_ html: String) -> String {
@@ -788,7 +861,7 @@ enum LocalTools {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func httpRequest(args: [String: Any], context: ToolContext) async throws -> String {
+    private static func httpRequestResult(args: [String: Any], context: ToolContext) async throws -> (String, Bool) {
         guard let url = URL(string: args["url"] as? String ?? ""),
               let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
               let host = url.host else {
@@ -814,7 +887,8 @@ enum LocalTools {
         let (data, status) = try await fetchLimited(
             req: req, maxKB: context.maxFetchKB,
             blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3)
-        return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+        return ("HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))",
+                !(200...299).contains(status))
     }
 
     // MARK: - Files (sandbox workspace saja)
@@ -864,7 +938,11 @@ enum LocalTools {
     private static func notify(title: String, body: String, delay: Double) async throws -> String {
         let center = UNUserNotificationCenter.current()
         let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-        guard granted else { return "Izin notifikasi ditolak user." }
+        guard granted else {
+            // Ronde 29 (A6): izin ditolak = isError (throw), bukan sukses.
+            throw NSError(domain: "tool", code: 20,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin notifikasi ditolak user."])
+        }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import platform
 import pty
+import re
 import secrets
 import select
 import shutil
@@ -389,10 +390,70 @@ AGENT_PROTECTED_PATH_PREFIXES = [
 ]
 
 
+def canonicalize_pc_exec_command(raw: str) -> str:
+    """Ronde 29 (C8): normalisasi salinan perintah sebelum regex —
+    sama persis dengan PCCommandPolicyGate di iOS. Buka kutip
+    pembungkus, ~/$HOME/${HOME}/"/Users/<u>"/"/home/<u>" menjadi
+    <HOME>, // menjadi /, selesaikan /./ dan /../."""
+    cmd = str(raw).strip()
+    for _ in range(3):
+        if len(cmd) >= 2 and ((cmd[0] == '"' and cmd[-1] == '"')
+                              or (cmd[0] == "'" and cmd[-1] == "'")):
+            cmd = cmd[1:-1].strip()
+        else:
+            break
+    cmd = cmd.replace('"', "").replace("'", "")
+    cmd = cmd.replace("${HOME}", "<HOME>").replace("$HOME", "<HOME>")
+    cmd = re.sub(r"/(?:Users|home)/[^/\s;|&()<>`]+", "<HOME>", cmd)
+    cmd = re.sub(r"(^|[\s=:(])~(?=/|\s|$|[;&|)`])", r"\1<HOME>", cmd)
+    while "//" in cmd:
+        cmd = cmd.replace("//", "/")
+    for _ in range(16):
+        before = cmd
+        cmd = cmd.replace("/./", "/")
+        cmd = re.sub(r"/[^/\s;|&()<>`]+/\.\.(?=/|\s|$|[;&|)`])", "", cmd)
+        if cmd.endswith("/."):
+            cmd = cmd[:-2]
+        if cmd == before:
+            break
+    return cmd
+
+
+def pc_exec_forbidden_target(canonical: str) -> bool:
+    """Target sensitif hard-block PC_EXEC_FORBIDDEN_TARGET:
+    direktori kredensial <HOME> dan rm rekursif / atau <HOME>
+    (termasuk di dalam $(...)/backtick)."""
+    sensitive = (
+        r"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])"
+        r"|<HOME>/\.config/(?:bays-daemon|gcloud)(?:/|\s|$|[;&|)`])"
+        r"|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])"
+    )
+    if re.search(sensitive, canonical, re.IGNORECASE):
+        return True
+    tokens = [t.strip("()`$") for t in re.split(r"[\s;&|]+", canonical)]
+    tokens = [t for t in tokens if t]
+    for idx, tok in enumerate(tokens):
+        if tok.rsplit("/", 1)[-1].lower() == "rm":
+            recursive = False
+            for nxt in tokens[idx + 1:]:
+                if nxt == "--recursive":
+                    recursive = True
+                elif nxt.startswith("-") and len(nxt) > 1 and ("r" in nxt[1:] or "R" in nxt[1:]):
+                    recursive = True
+                elif recursive and nxt in ("/", "/*", "<HOME>", "<HOME>/", "<HOME>/*"):
+                    return True
+    return False
+
+
 def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | None:
     if str(origin).lower() != "agent":
         return None
-    lower_cmd = command.lower().strip()
+    canonical = canonicalize_pc_exec_command(command)
+    if pc_exec_forbidden_target(canonical):
+        return ("PC_EXEC_FORBIDDEN_TARGET: perintah menyentuh target sensitif "
+                "(kredensial <HOME> atau rm rekursif / / <HOME>) dan diblokir "
+                "keras oleh Policy Engine Daemon.")
+    lower_cmd = canonical.lower().strip()
     compact = " ".join(lower_cmd.split())
     for pat in AGENT_BLOCKED_COMMAND_PATTERNS:
         if pat in compact:
