@@ -188,10 +188,65 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var id: String; var name: String; var isFolder: Bool
         var modified: Date?; var md5: String
         var parentID: String = ""; var managedByBays: Bool = false
+        var sizeBytes: Int64 = 0
     }
 
-    private func driveJSON(_ urlString: String, access: String) async throws -> [String: Any] {
-        var req = URLRequest(url: URL(string: urlString)!)
+    // Ronde 18 (Carbon): permukaan remote Drive tidak dipercaya. ID
+    // divalidasi sebelum masuk URL/query, paginasi/rekursi ber-cap,
+    // nama segmen dan tabrakan path fail-closed (abort, bukan skip/
+    // truncate diam-diam) agar orphan-delete tidak menyapu Drive
+    // berdasarkan daftar parsial/tertimpa.
+    private static let maxPagesPerFolder = 250
+    private static let drivePageSize = 1_000
+    private static let maxRemoteDepth = 16
+    private static let maxRemoteItems = 20_000
+    private static let maxRestoreFiles = 20_000
+    private static let maxRestoreTotalBytes: Int64 = 2_147_483_648
+    private static let maxPageTokenBytes = 2_048
+
+    private static func isValidDriveID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 128 && id.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57)
+                || ($0.value >= 65 && $0.value <= 90)
+                || ($0.value >= 97 && $0.value <= 122)
+                || $0.value == 95 || $0.value == 45
+        }
+    }
+
+    private static func driveError(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "bays.google", code: code,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private static func validatedDriveID(_ id: String) throws -> String {
+        guard isValidDriveID(id) else {
+            throw driveError(20, "INVALID_REMOTE_IDENTIFIER: ID Drive remote tidak aman, operasi dibatalkan")
+        }
+        return id
+    }
+
+    /// URL Drive hanya via URLComponents; nilai query mentah (tanpa
+    /// percent-encoding manual) agar tidak double-encode (%2520).
+    private static func driveURL(path: String, query: [URLQueryItem] = []) throws -> URL {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "www.googleapis.com"
+        comps.path = path
+        if !query.isEmpty { comps.queryItems = query }
+        guard let url = comps.url else {
+            throw driveError(19, "MALFORMED_DRIVE_URL: URL Drive tidak valid, operasi dibatalkan")
+        }
+        return url
+    }
+
+    private static func isSafeRemoteSegmentName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 255
+            && !name.contains("/") && !name.contains("\\")
+            && !name.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    private func driveJSON(_ url: URL, access: String) async throws -> [String: Any] {
+        var req = URLRequest(url: url)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
@@ -203,16 +258,32 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     private func listChildren(folderID: String, access: String) async throws -> [DriveItem] {
+        let folderID = try Self.validatedDriveID(folderID)
         var items: [DriveItem] = []
         var pageToken: String?
+        var seenPageTokens = Set<String>()
+        var pages = 0
         repeat {
-            var q = "'\(folderID)' in parents and trashed=false"
-            q = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-            var url = "https://www.googleapis.com/drive/v3/files?q=\(q)&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,parents,appProperties)"
-            if let pageToken { url += "&pageToken=\(pageToken)" }
+            pages += 1
+            guard pages <= Self.maxPagesPerFolder else {
+                throw Self.driveError(21, "DRIVE_PAGINATION_LOOP: halaman Drive melebihi \(Self.maxPagesPerFolder), operasi dibatalkan")
+            }
+            var query: [URLQueryItem] = [
+                .init(name: "q", value: "'\(folderID)' in parents and trashed=false"),
+                .init(name: "pageSize", value: String(Self.drivePageSize)),
+                .init(name: "fields", value: "nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,parents,appProperties,size)"),
+            ]
+            if let pageToken { query.append(.init(name: "pageToken", value: pageToken)) }
+            let url = try Self.driveURL(path: "/drive/v3/files", query: query)
             let list = try await driveJSON(url, access: access)
             for f in (list["files"] as? [[String: Any]] ?? []) {
-                guard let id = f["id"] as? String, let name = f["name"] as? String else { continue }
+                guard let rawID = f["id"] as? String, let name = f["name"] as? String else {
+                    throw Self.driveError(20, "INVALID_REMOTE_IDENTIFIER: item Drive tanpa id/nama, operasi dibatalkan")
+                }
+                let id = try Self.validatedDriveID(rawID)
+                guard Self.isSafeRemoteSegmentName(name) else {
+                    throw Self.driveError(22, "DRIVE_UNSAFE_ITEM_NAME: nama item remote tidak aman (\(name.prefix(80))), operasi dibatalkan")
+                }
                 let props = f["appProperties"] as? [String: Any]
                 items.append(DriveItem(
                     id: id, name: name,
@@ -220,29 +291,62 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     modified: (f["modifiedTime"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
                     md5: f["md5Checksum"] as? String ?? "",
                     parentID: (f["parents"] as? [String])?.first ?? folderID,
-                    managedByBays: (props?["managedBy"] as? String) == "bays.Ai"))
+                    managedByBays: (props?["managedBy"] as? String) == "bays.Ai",
+                    sizeBytes: max(0, Int64(f["size"] as? String ?? "") ?? 0)))
+                guard items.count <= Self.maxRemoteItems else {
+                    throw Self.driveError(23, "DRIVE_TREE_LIMIT_OR_CYCLE: item remote melebihi \(Self.maxRemoteItems), operasi dibatalkan")
+                }
             }
-            pageToken = list["nextPageToken"] as? String
+            if let next = list["nextPageToken"] as? String {
+                guard !next.isEmpty, next.utf8.count <= Self.maxPageTokenBytes,
+                      seenPageTokens.insert(next).inserted else {
+                    throw Self.driveError(21, "DRIVE_PAGINATION_LOOP: pageToken Drive berulang/tidak valid, operasi dibatalkan")
+                }
+                pageToken = next
+            } else {
+                pageToken = nil
+            }
         } while pageToken != nil
         return items
     }
 
     /// Peta path relatif -> item Drive untuk seluruh isi folder backup.
+    /// Fail-closed: siklus folder, kedalaman/jumlah melewati cap, dan
+    /// tabrakan path (termasuk beda huruf besar/kecil, APFS umumnya
+    /// case-insensitive) membatalkan operasi, tidak menimpa diam-diam.
     private func remoteTree(rootID: String, access: String) async throws -> [String: DriveItem] {
         var map: [String: DriveItem] = [:]
-        func walk(folderID: String, prefix: String) async throws {
+        var seenLowerPaths = Set<String>()
+        var visitedFolderIDs = Set<String>()
+        func walk(folderID: String, prefix: String, depth: Int) async throws {
+            guard depth <= Self.maxRemoteDepth else {
+                throw Self.driveError(23, "DRIVE_TREE_LIMIT_OR_CYCLE: kedalaman folder remote melebihi \(Self.maxRemoteDepth), operasi dibatalkan")
+            }
+            guard visitedFolderIDs.insert(folderID).inserted else {
+                throw Self.driveError(23, "DRIVE_TREE_LIMIT_OR_CYCLE: siklus folder remote terdeteksi, operasi dibatalkan")
+            }
             for item in try await listChildren(folderID: folderID, access: access) {
                 let path = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+                guard map[path] == nil,
+                      seenLowerPaths.insert(path.lowercased()).inserted else {
+                    throw Self.driveError(24, "DRIVE_DUPLICATE_PATH: path remote duplikat/tabrak huruf (\(path.prefix(80))), operasi dibatalkan")
+                }
                 map[path] = item
-                if item.isFolder { try await walk(folderID: item.id, prefix: path) }
+                guard map.count <= Self.maxRemoteItems else {
+                    throw Self.driveError(23, "DRIVE_TREE_LIMIT_OR_CYCLE: item remote melebihi \(Self.maxRemoteItems), operasi dibatalkan")
+                }
+                if item.isFolder {
+                    try await walk(folderID: item.id, prefix: path, depth: depth + 1)
+                }
             }
         }
-        try await walk(folderID: rootID, prefix: "")
+        try await walk(folderID: try Self.validatedDriveID(rootID), prefix: "", depth: 0)
         return map
     }
 
     private func createDriveFolder(name: String, parentID: String, access: String) async throws -> String {
-        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files")!)
+        let parentID = try Self.validatedDriveID(parentID)
+        var req = URLRequest(url: try Self.driveURL(path: "/drive/v3/files"))
         req.timeoutInterval = 30
         req.httpMethod = "POST"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
@@ -256,14 +360,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         guard let id = json["id"] as? String else {
             throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
         }
-        return id
+        return try Self.validatedDriveID(id)
     }
 
     private func ensureRootFolder(access: String) async throws -> String {
         let q = "name='\(Self.folderName)' and mimeType='application/vnd.google-apps.folder' and trashed=false"
-        let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-        let list = try await driveJSON("https://www.googleapis.com/drive/v3/files?q=\(encoded)&fields=files(id,name)", access: access)
-        if let files = list["files"] as? [[String: Any]], let id = files.first?["id"] as? String { return id }
+        let url = try Self.driveURL(path: "/drive/v3/files", query: [
+            .init(name: "q", value: q),
+            .init(name: "fields", value: "files(id,name)"),
+        ])
+        let list = try await driveJSON(url, access: access)
+        if let files = list["files"] as? [[String: Any]], let id = files.first?["id"] as? String {
+            return try Self.validatedDriveID(id)
+        }
         return try await createDriveFolder(name: Self.folderName, parentID: "root", access: access)
     }
 
@@ -612,10 +721,15 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         body.append("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
         body.append(data)
         body.append("\r\n--\(boundary)--".data(using: .utf8)!)
-        let urlString = existingID == nil
-            ? "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
-            : "https://www.googleapis.com/upload/drive/v3/files/\(existingID!)?uploadType=multipart"
-        var req = URLRequest(url: URL(string: urlString)!)
+        let uploadPath: String
+        if let existingID {
+            uploadPath = "/upload/drive/v3/files/\(try Self.validatedDriveID(existingID))"
+        } else {
+            _ = try Self.validatedDriveID(parentID)
+            uploadPath = "/upload/drive/v3/files"
+        }
+        var req = URLRequest(url: try Self.driveURL(
+            path: uploadPath, query: [.init(name: "uploadType", value: "multipart")]))
         req.timeoutInterval = 120
         req.httpMethod = existingID == nil ? "POST" : "PATCH"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
@@ -629,7 +743,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     private func deleteDriveItem(id: String, access: String) async -> Bool {
-        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(id)")!)
+        guard Self.isValidDriveID(id),
+              let url = try? Self.driveURL(path: "/drive/v3/files/\(id)") else { return false }
+        var req = URLRequest(url: url)
         req.timeoutInterval = 30
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
@@ -672,14 +788,32 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return try? CappedJSON.decode(RestoreJournal.self, from: data)
     }
 
+    /// Ronde 18: bi-implikasi penuh — manifest kosong tidak pernah
+    /// lolos vakum (restore sah selalu >=1 file diterima), dan file
+    /// reguler ekstra di root di luar manifest menggagalkan verifikasi.
+    /// Pengecualian sempit: .DS_Store dan sidecar SQLite transien yang
+    /// TIDAK ada di manifest diabaikan (metadata sistem bisa muncul
+    /// sesudah swap); bila ada di manifest, tetap wajib cocok persis.
     private func manifestMatches(root: URL, manifest: [String: Int64]) -> Bool {
-        for (path, size) in manifest {
-            let url = root.appendingPathComponent(path)
-            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true,
-                  Int64(vals?.fileSize ?? -1) == size else { return false }
+        guard !manifest.isEmpty, manifest.count <= Self.maxRestoreFiles else { return false }
+        let fm = FileManager.default
+        guard let en = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [], errorHandler: { _, _ in false }) else { return false }
+        var actual: [String: Int64] = [:]
+        while let url = en.nextObject() as? URL {
+            let vals = try? url.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
+            let rel = String(url.path.dropFirst(root.path.count + 1))
+            if manifest[rel] == nil,
+               (url.lastPathComponent == ".DS_Store"
+                   || Self.isTransientSQLiteSidecar(rel)) { continue }
+            actual[rel] = Int64(vals?.fileSize ?? -1)
+            guard actual.count <= Self.maxRestoreFiles else { return false }
         }
-        return true
+        return actual == manifest
     }
 
     /// Pulihkan swap restore yang terputus (kill/crash) sebelum backup/restore.
@@ -712,6 +846,33 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
         if rootExists && !rollbackExists && fm.fileExists(atPath: restoreStagingDir.path) {
             try? fm.removeItem(at: restoreStagingDir)
+            try? fm.removeItem(at: restoreJournalURL)
+            return
+        }
+        if !rootExists && !rollbackExists
+            && (fm.fileExists(atPath: restoreStagingDir.path)
+                || fm.fileExists(atPath: restoreJournalURL.path)) {
+            // Ronde 18: staging yatim tanpa root/rollback tidak boleh
+            // menggantung. Promosikan hanya bila jurnal fase swap dan
+            // staging lolos manifest ketat; selain itu bersihkan.
+            let promotable = ["swapping", "swapped_unverified", "committed"]
+                .contains(journal?.phase ?? "")
+                && manifestMatches(root: restoreStagingDir,
+                                   manifest: journal?.manifest ?? [:])
+            if promotable {
+                try? fm.moveItem(at: restoreStagingDir, to: root)
+                setStatus("Restore terputus dipulihkan dari staging terverifikasi")
+            } else {
+                try? fm.removeItem(at: restoreStagingDir)
+                setStatus("Staging restore yatim tidak terverifikasi dibersihkan")
+            }
+            try? fm.removeItem(at: restoreJournalURL)
+            return
+        }
+        if rootExists && !rollbackExists
+            && !fm.fileExists(atPath: restoreStagingDir.path)
+            && fm.fileExists(atPath: restoreJournalURL.path) {
+            // Jurnal basi (crash sesudah commit, sebelum jurnal dihapus).
             try? fm.removeItem(at: restoreJournalURL)
         }
     }
@@ -896,6 +1057,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             guard !accepted.isEmpty else {
                 setStatus("Backup Drive hanya berisi file yang dikecualikan keamanan"); return
             }
+            guard accepted.count <= Self.maxRestoreFiles else {
+                throw Self.driveError(25, "Restore dibatalkan: file remote melebihi \(Self.maxRestoreFiles)")
+            }
             let remoteNewest = accepted.compactMap { $0.item.modified }.max() ?? .distantPast
             let localNewest = store.chats.map(\.updatedAt).max() ?? .distantPast
             if !force && localNewest > remoteNewest && !store.chats.isEmpty {
@@ -916,6 +1080,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             try? stagingURL.setResourceValues(excluded)
             writeJournal(phase: "staging", manifest: [:])
             var manifest: [String: Int64] = [:]
+            var totalStagedBytes: Int64 = 0
             var clearedFields = 0
             do {
                 // Pertahankan file lokal yang tidak pernah ikut backup
@@ -929,15 +1094,31 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 for file in local where Self.isHiddenPath(file.relative)
                     || Self.secretTier(relativePath: file.relative) != .none
                     || Self.isTransientSQLiteSidecar(file.relative) {
+                    let srcSize = Int64((try? file.url.resourceValues(
+                        forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    guard totalStagedBytes + srcSize <= Self.maxRestoreTotalBytes else {
+                        throw Self.driveError(26, "Restore dibatalkan: total staging melebihi \(Self.maxRestoreTotalBytes / 1024 / 1024)MB")
+                    }
+                    try DiskGuard.requireFree(neededBytes: srcSize)
                     let dest = staging.appendingPathComponent(file.relative)
                     try fm.createDirectory(at: dest.deletingLastPathComponent(),
                                            withIntermediateDirectories: true)
                     try fm.copyItem(at: file.url, to: dest)
                     let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    totalStagedBytes += Int64(size)
                     manifest[file.relative] = Int64(size)
                 }
                 for (path, item) in accepted {
-                    var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(item.id)?alt=media")!)
+                    let expectedBytes = item.sizeBytes > 0
+                        ? min(item.sizeBytes, Int64(CappedNetwork.driveDownloadMaxBytes))
+                        : Int64(CappedNetwork.driveDownloadMaxBytes)
+                    guard totalStagedBytes + expectedBytes <= Self.maxRestoreTotalBytes else {
+                        throw Self.driveError(26, "Restore dibatalkan: total staging melebihi \(Self.maxRestoreTotalBytes / 1024 / 1024)MB")
+                    }
+                    try DiskGuard.requireFree(neededBytes: expectedBytes)
+                    var req = URLRequest(url: try Self.driveURL(
+                        path: "/drive/v3/files/\(try Self.validatedDriveID(item.id))",
+                        query: [.init(name: "alt", value: "media")]))
                     req.timeoutInterval = 120
                     req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
                     let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes)
@@ -985,6 +1166,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         skippedPolicy += 1
                         continue
                     }
+                    guard totalStagedBytes + Int64(finalData.count)
+                            <= Self.maxRestoreTotalBytes else {
+                        throw Self.driveError(26, "Restore dibatalkan: total staging melebihi \(Self.maxRestoreTotalBytes / 1024 / 1024)MB")
+                    }
+                    try DiskGuard.requireFree(neededBytes: Int64(finalData.count))
+                    totalStagedBytes += Int64(finalData.count)
                     let dest = staging.appendingPathComponent(path)
                     let canonicalStaging = staging.standardizedFileURL.path
                     guard dest.standardizedFileURL.path.hasPrefix(canonicalStaging + "/") else {

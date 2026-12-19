@@ -147,7 +147,18 @@ final class JSRuntimeEngine {
                 if let existing = self.replContext {
                     ctx = existing
                 } else {
-                    let created = JSContext()!
+                    guard let created = JSContext() else {
+                        box.lock.lock()
+                        let done = box.finished
+                        box.finished = true
+                        box.lock.unlock()
+                        if !done {
+                            continuation.resume(returning: JSEvalResult(
+                                output: "JS_CONTEXT_ALLOC_FAILED: konteks JavaScript tidak bisa dibuat.",
+                                logs: [], isError: true))
+                        }
+                        return
+                    }
                     Self.installBridge(into: created, collector: logCollector,
                                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: 512)
                     self.replContext = created

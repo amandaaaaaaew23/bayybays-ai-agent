@@ -729,15 +729,42 @@ final class MCPServerService {
             ])
         }
 
-        let rpcID: Any = rpc["id"] ?? NSNull()
-        let hasID = rpc["id"] != nil && !(rpc["id"] is NSNull)
-        guard rpc["jsonrpc"] as? String == "2.0", let method = rpc["method"] as? String else {
+        // Ronde 18 (Carbon): method 1...128 byte; id hanya string
+        // <=128 byte atau integer murni (bukan Bool/Double pecahan/
+        // array/object). Id ilegal tidak pernah di-echo: -32600 id null.
+        let rawID = rpc["id"]
+        let hasID = rawID != nil && !(rawID is NSNull)
+        guard rpc["jsonrpc"] as? String == "2.0",
+              let method = rpc["method"] as? String,
+              !method.isEmpty, method.utf8.count <= 128 else {
             return jsonHTTP(400, "Bad Request", [
                 "jsonrpc": "2.0",
-                "id": rpcID,
-                "error": ["code": -32600, "message": "Invalid Request: jsonrpc harus 2.0 dan method string."],
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid Request: jsonrpc harus 2.0 dan method string 1...128 byte."],
             ])
         }
+        if let rawID, !(rawID is NSNull) {
+            let idOK: Bool
+            if let s = rawID as? String {
+                idOK = s.utf8.count <= 128
+            } else if let num = rawID as? NSNumber {
+                let d = num.doubleValue
+                idOK = CFGetTypeID(num) != CFBooleanGetTypeID()
+                    && d.isFinite && d.rounded() == d
+                    && d >= -9_223_372_036_854_775_808.0
+                    && d < 9_223_372_036_854_775_808.0
+            } else {
+                idOK = false
+            }
+            guard idOK else {
+                return jsonHTTP(400, "Bad Request", [
+                    "jsonrpc": "2.0",
+                    "id": NSNull(),
+                    "error": ["code": -32600, "message": "Invalid Request: id harus string <=128 byte atau integer."],
+                ])
+            }
+        }
+        let rpcID: Any = rawID ?? NSNull()
         let params = rpc["params"] as? [String: Any] ?? [:]
         if method.hasPrefix("notifications/"), hasID {
             return jsonHTTP(400, "Bad Request", [
@@ -747,7 +774,7 @@ final class MCPServerService {
             ])
         }
         if method == "tools/call" {
-            guard hasID, rpc["id"] is String || rpc["id"] is NSNumber else {
+            guard hasID else {
                 return jsonHTTP(400, "Bad Request", [
                     "jsonrpc": "2.0",
                     "id": rpcID,
@@ -766,7 +793,7 @@ final class MCPServerService {
                 return jsonHTTP(200, "OK", [
                     "jsonrpc": "2.0",
                     "id": rpcID,
-                    "error": ["code": -32602, "message": "Invalid params: tool tidak dikenal/diblokir: \(wantedTool)"],
+                    "error": ["code": -32602, "message": "Invalid params: tool tidak dikenal/diblokir: \(PersistenceStore.capUTF8(wantedTool, maxBytes: 64))"],
                 ])
             }
         }
@@ -776,7 +803,7 @@ final class MCPServerService {
             return jsonHTTP(400, "Bad Request", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
-                "error": ["code": -32020, "message": "Header Mcp-Method (\(hdrMethod)) tidak cocok dengan body method (\(method))."],
+                "error": ["code": -32020, "message": "Header Mcp-Method (\(PersistenceStore.capUTF8(hdrMethod, maxBytes: 64))) tidak cocok dengan body method (\(PersistenceStore.capUTF8(method, maxBytes: 64)))."],
             ])
         }
         if method == "tools/call",
@@ -786,7 +813,7 @@ final class MCPServerService {
                 return jsonHTTP(400, "Bad Request", [
                     "jsonrpc": "2.0",
                     "id": rpcID,
-                    "error": ["code": -32020, "message": "Header Mcp-Name (\(hdrName)) tidak cocok dengan tool name (\(bodyName))."],
+                    "error": ["code": -32020, "message": "Header Mcp-Name (\(PersistenceStore.capUTF8(hdrName, maxBytes: 64))) tidak cocok dengan tool name (\(PersistenceStore.capUTF8(bodyName, maxBytes: 64)))."],
                 ])
             }
         }
@@ -870,7 +897,7 @@ final class MCPServerService {
             return jsonHTTP(200, "OK", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
-                "error": ["code": -32601, "message": "Method tidak ditemukan: \(method)"],
+                "error": ["code": -32601, "message": "Method tidak ditemukan: \(PersistenceStore.capUTF8(method, maxBytes: 64))"],
             ])
         }
     }

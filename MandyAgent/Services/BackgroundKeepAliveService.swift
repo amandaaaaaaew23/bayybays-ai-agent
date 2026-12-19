@@ -73,6 +73,7 @@ final class BackgroundKeepAliveService {
     }
 
     private(set) var activeReasons: Set<String> = []
+    private var overflowReasonCount = 0
     private(set) var isSilentAudioPlaying = false
     private(set) var lastBackgroundWake: Date?
     private(set) var lastWakeKind: BackgroundWakeKind?
@@ -96,13 +97,38 @@ final class BackgroundKeepAliveService {
 
     // MARK: - Alasan aktif (ref-count per nama)
 
+    /// Ronde 18 (Carbon): alasan di-cap 64 byte; maks 64 alasan unik,
+    /// selebihnya masuk bucket "__overflow__" ber-refcount agar set
+    /// terbatas (<=65) tanpa membunuh keep-awake tugas sah ke-65.
+    private static func normalizedReason(_ reason: String) -> String {
+        let capped = PersistenceStore.capUTF8(
+            reason.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: 64)
+        return capped.isEmpty ? "unspecified" : capped
+    }
+
     func acquire(reason: String) {
-        activeReasons.insert(reason)
+        let key = Self.normalizedReason(reason)
+        if key != "__overflow__", activeReasons.contains(key) {
+            refreshAudioState()
+            return
+        }
+        if key == "__overflow__" || activeReasons.count >= 64 {
+            overflowReasonCount += 1
+            activeReasons.insert("__overflow__")
+        } else {
+            activeReasons.insert(key)
+        }
         refreshAudioState()
     }
 
     func release(reason: String) {
-        activeReasons.remove(reason)
+        let key = Self.normalizedReason(reason)
+        if key != "__overflow__", activeReasons.contains(key) {
+            activeReasons.remove(key)
+        } else if overflowReasonCount > 0 {
+            overflowReasonCount -= 1
+            if overflowReasonCount == 0 { activeReasons.remove("__overflow__") }
+        }
         refreshAudioState()
     }
 
@@ -258,8 +284,11 @@ final class BackgroundKeepAliveService {
         Task {
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
             let content = UNMutableNotificationContent()
-            content.title = success ? "bays.Ai selesai" : "bays.Ai gagal"
-            content.body = detail.isEmpty ? title : "\(title) — \(detail)"
+            content.title = PersistenceStore.capUTF8(
+                success ? "bays.Ai selesai" : "bays.Ai gagal", maxBytes: 120)
+            let cappedTitle = PersistenceStore.capUTF8(title, maxBytes: 120)
+            let cappedDetail = PersistenceStore.capUTF8(detail, maxBytes: 512)
+            content.body = cappedDetail.isEmpty ? cappedTitle : "\(cappedTitle) — \(cappedDetail)"
             content.sound = .default
             let req = UNNotificationRequest(
                 identifier: "bays-task-\(UUID().uuidString)", content: content, trigger: nil)
@@ -296,10 +325,11 @@ final class LiveActivityManager {
         #if canImport(ActivityKit)
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         end(finishedStatus: nil, isError: false, immediate: true)
-        let title = String(taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+        let title = PersistenceStore.capUTF8(
+            taskTitle.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: 120)
         let attrs = BaysActivityAttributes(
             taskTitle: title.isEmpty ? "Tugas bays.Ai" : title,
-            modelLabel: modelLabel)
+            modelLabel: PersistenceStore.capUTF8(modelLabel, maxBytes: 64))
         let now = Date()
         startedAt = now
         let state = BaysActivityAttributes.ContentState(
@@ -326,8 +356,13 @@ final class LiveActivityManager {
         // Batasi update maks 1x per detik agar tidak membebani sistem.
         guard Date().timeIntervalSince(lastUpdateAt) >= 1 else { return }
         lastUpdateAt = Date()
+        // Ronde 18: clamp langkah + cap byte status (payload ActivityKit
+        // maks 4KB; emoji multi-byte tidak boleh membuat update ditolak).
+        let clampedTotal = min(max(totalSteps, 0), 1_000)
+        let clampedStep = min(max(step, 0), clampedTotal)
         let state = BaysActivityAttributes.ContentState(
-            status: String(status.prefix(80)), step: step, totalSteps: totalSteps,
+            status: PersistenceStore.capUTF8(status, maxBytes: 160),
+            step: clampedStep, totalSteps: clampedTotal,
             startedAt: startedAt, isFinished: false, isError: false)
         Task { await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(3600))) }
         #endif
@@ -337,7 +372,8 @@ final class LiveActivityManager {
         #if canImport(ActivityKit)
         guard let activity, let startedAt else { isActivityRunning = false; return }
         let state = BaysActivityAttributes.ContentState(
-            status: finishedStatus ?? "Selesai", step: 0, totalSteps: 0,
+            status: PersistenceStore.capUTF8(finishedStatus ?? "Selesai", maxBytes: 160),
+            step: 0, totalSteps: 0,
             startedAt: startedAt, isFinished: true, isError: isError)
         let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(Date().addingTimeInterval(20))
         Task { await activity.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: policy) }

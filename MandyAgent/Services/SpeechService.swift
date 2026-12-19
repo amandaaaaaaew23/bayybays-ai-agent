@@ -154,13 +154,15 @@ final class SpeechService: NSObject {
             task = nil
 
             let engine: AVAudioEngine
-            if recreateEngine || audioEngine == nil {
+            if recreateEngine {
                 audioEngine?.stop()
                 audioEngine?.inputNode.removeTap(onBus: 0)
                 engine = AVAudioEngine()
-            } else {
-                engine = audioEngine!
+            } else if let existing = audioEngine {
+                engine = existing
                 engine.inputNode.removeTap(onBus: 0)
+            } else {
+                engine = AVAudioEngine()
             }
 
             let req = SFSpeechAudioBufferRecognitionRequest()
