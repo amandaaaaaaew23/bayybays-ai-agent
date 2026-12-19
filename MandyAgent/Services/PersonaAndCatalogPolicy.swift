@@ -1,0 +1,311 @@
+import Foundation
+
+/// Ronde 25 (Neon memetakan, Carbon memutuskan, Mandy mengaudit kode):
+/// sanitasi persona/SOUL-katalog/skill/CustomJSTool di semua titik masuk.
+/// Boot/restore fallback aman (settings tetap termuat, tidak fail-closed
+/// total); app_control/impor fail-closed berkode. Koreksi audit Mandy atas
+/// asumsi Carbon: tidak ada isTainted/RootApprovalCoordinator di kode —
+/// gate nyata = LocalTools.requiresMandatoryConfirmation untuk
+/// set_persona/set_system_prompt/create_js_tool (sudah ada), dan cap byte
+/// tanpa marker = ModelEndpointPolicy.capUTF8 (PersistenceStore.capUTF8
+/// menambah marker "[truncated]", tidak dipakai di sini).
+enum PersonaAndCatalogPolicy {
+    static let maxPersonas = 16
+    static let maxPersonaNameBytes = 48
+    static let maxEmojiBytes = 64
+    static let maxPromptBytes = 8_192
+    static let maxDefaultSkillIDs = 16
+    static let maxSkills = 64
+    static let maxSkillNameBytes = 64
+    static let maxSkillSummaryBytes = 512
+    static let maxSkillInstructionBytes = 16_384
+    static let maxCustomJSTools = 32
+    static let maxJSToolNameBytes = 64
+    static let maxSanitizedNameBytes = 48
+    static let maxJSToolDescriptionBytes = 512
+    static let maxJSToolCodeBytes = 65_536
+    static let maxJSToolParamsBytes = 8_192
+    static let maxJSToolImportBytes = 524_288
+
+    static func cap(_ s: String, _ maxBytes: Int) -> String {
+        ModelEndpointPolicy.capUTF8(s, maxBytes)
+    }
+
+    /// Buang kontrol ASCII + Bidi; newline/tab dipertahankan hanya bila
+    /// `keepNewlines` (prompt), selain itu jadi spasi (nama satu baris).
+    static func stripControls(_ raw: String, keepNewlines: Bool) -> String {
+        var scalars: [UnicodeScalar] = []
+        for sc in raw.unicodeScalars {
+            let v = sc.value
+            if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { continue }
+            if v == 0x7F { continue }
+            if v < 0x20 {
+                if keepNewlines && (sc == "\n" || sc == "\t") { scalars.append(sc) }
+                else if !keepNewlines { scalars.append(" ") }
+                continue
+            }
+            scalars.append(sc)
+        }
+        var out = ""
+        out.unicodeScalars.append(contentsOf: scalars)
+        return out
+    }
+
+    static func cleanLine(_ raw: String, maxBytes: Int) -> String {
+        cap(stripControls(raw, keepNewlines: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines), maxBytes)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func cleanPrompt(_ raw: String) -> String {
+        cap(stripControls(raw, keepNewlines: true), maxPromptBytes)
+    }
+
+    /// Emoji sah: tepat 1 grapheme, <=64B; selain itu fallback.
+    static func cleanEmoji(_ raw: String, fallback: String = "🤖") -> String {
+        let first = raw.trimmingCharacters(in: .whitespacesAndNewlines).first
+        guard let first, String(first).utf8.count <= maxEmojiBytes else { return fallback }
+        let s = stripControls(String(first), keepNewlines: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? fallback : s
+    }
+
+    /// Nama unik case-insensitive dengan suffix " (2)", " (3)", ... <= cap.
+    static func disambiguated(_ base: String, taken: Set<String>, maxBytes: Int) -> String {
+        if !taken.contains(base.lowercased()) { return base }
+        var n = 2
+        while true {
+            let suffix = " (\(n))"
+            let trimmed = cap(base, max(1, maxBytes - suffix.utf8.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = trimmed + suffix
+            if !taken.contains(candidate.lowercased()) { return candidate }
+            n += 1
+        }
+    }
+
+    // MARK: - Skills + katalog
+
+    /// Sanitasi skills boot/restore. Skill bernama sama dengan katalog
+    /// Hermes (upper-trim) di bawah UUID lain digabung ke UUID katalog
+    /// deterministik; return remap UUID lama -> UUID katalog agar
+    /// activeSkillIDs/defaultSkillIDs bisa diarahkan ulang.
+    static func sanitizedSkills(_ raw: [AgentSkill]) -> (skills: [AgentSkill], remap: [UUID: UUID]) {
+        let catalogByName = Dictionary(
+            HermesSkillCatalog.entries.map { ($0.name.uppercased(), $0.id) },
+            uniquingKeysWith: { first, _ in first })
+        var out: [AgentSkill] = []
+        var seenIDs = Set<UUID>()
+        var seenNames = Set<String>()
+        var remap: [UUID: UUID] = [:]
+        for var skill in raw {
+            skill.name = cleanLine(skill.name, maxBytes: maxSkillNameBytes)
+            if skill.name.isEmpty { skill.name = "Skill" }
+            if let catalogID = catalogByName[skill.name.uppercased()], catalogID != skill.id {
+                remap[skill.id] = catalogID
+                skill.id = catalogID
+            }
+            if seenIDs.contains(skill.id) { continue }
+            skill.name = disambiguated(skill.name, taken: seenNames, maxBytes: maxSkillNameBytes)
+            seenIDs.insert(skill.id)
+            seenNames.insert(skill.name.lowercased())
+            skill.emoji = cleanEmoji(skill.emoji, fallback: "🧩")
+            skill.summary = cleanLine(skill.summary, maxBytes: maxSkillSummaryBytes)
+            skill.instruction = cap(stripControls(skill.instruction, keepNewlines: true),
+                                    maxSkillInstructionBytes)
+            var seenTools = Set<String>()
+            skill.allowedTools = skill.allowedTools.filter {
+                seenTools.insert($0).inserted && !$0.isEmpty && $0.utf8.count <= 64
+            }
+            out.append(skill)
+            if out.count >= maxSkills { break }
+        }
+        return (out, remap)
+    }
+
+    /// Tool katalog/plugin/SOUL yang tidak terdaftar di registry nyata.
+    /// Audit Mandy 19 Des 2026: 0 (57 nama ToolSpec); fungsi ini menjaga
+    /// paritas bila katalog berubah.
+    static func unregisteredCatalogTools(registeredNames: Set<String>) -> [String] {
+        var names = Set<String>()
+        for e in HermesSkillCatalog.entries { names.formUnion(e.allowedTools) }
+        for d in HermesPluginCatalog.definitions { names.formUnion(d.toolNames) }
+        for p in SpecialistProfile.defaults { names.formUnion(p.allowedTools) }
+        return names.subtracting(registeredNames).sorted()
+    }
+
+    // MARK: - Persona
+
+    /// Sanitasi personas + override boot/restore. Urutan: persona aktif
+    /// dipertahankan lebih dulu saat memotong ke 16, lalu urutan asal.
+    static func sanitizedPersonas(_ raw: [Persona], activeID: UUID?,
+                                  validSkillIDs: Set<UUID>,
+                                  remap: [UUID: UUID]) -> (personas: [Persona], activeID: UUID?) {
+        guard !raw.isEmpty else {
+            let defaults = Persona.defaults
+            return (defaults, defaults.first?.id)
+        }
+        var ordered = raw
+        if let activeID, let idx = ordered.firstIndex(where: { $0.id == activeID }), idx > 0 {
+            let active = ordered.remove(at: idx)
+            ordered.insert(active, at: 0)
+        }
+        var out: [Persona] = []
+        var seenIDs = Set<UUID>()
+        var seenNames = Set<String>()
+        for var persona in ordered {
+            if seenIDs.contains(persona.id) { persona.id = UUID() }
+            seenIDs.insert(persona.id)
+            persona.name = cleanLine(persona.name, maxBytes: maxPersonaNameBytes)
+            if persona.name.isEmpty { persona.name = "Persona" }
+            persona.name = disambiguated(persona.name, taken: seenNames,
+                                         maxBytes: maxPersonaNameBytes)
+            seenNames.insert(persona.name.lowercased())
+            persona.emoji = cleanEmoji(persona.emoji)
+            persona.systemPrompt = cleanPrompt(persona.systemPrompt)
+            var seenSkills = Set<UUID>()
+            persona.defaultSkillIDs = persona.defaultSkillIDs.compactMap { id in
+                let mapped = remap[id] ?? id
+                guard validSkillIDs.contains(mapped), seenSkills.insert(mapped).inserted
+                else { return nil }
+                return mapped
+            }
+            if persona.defaultSkillIDs.count > maxDefaultSkillIDs {
+                persona.defaultSkillIDs = Array(persona.defaultSkillIDs.prefix(maxDefaultSkillIDs))
+            }
+            out.append(persona)
+            if out.count >= maxPersonas { break }
+        }
+        let active = out.first(where: { $0.id == activeID })?.id ?? out.first?.id
+        return (out, active)
+    }
+
+    /// Validasi mutasi persona dari app_control/UI. Return kode error/nil.
+    static func validatePersonaMutation(name: String, instruction: String?,
+                                        existingCount: Int, isNew: Bool,
+                                        takenNames: Set<String>) -> String? {
+        let clean = cleanLine(name, maxBytes: maxPersonaNameBytes)
+        if clean.isEmpty || name.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+            > maxPersonaNameBytes { return "PERSONA_NAME_INVALID" }
+        if isNew {
+            if existingCount >= maxPersonas { return "PERSONA_LIMIT_EXCEEDED" }
+            if takenNames.contains(clean.lowercased()) { return "PERSONA_NAME_DUPLICATE" }
+        }
+        if let instruction, instruction.utf8.count > maxPromptBytes {
+            return "PERSONA_PROMPT_TOO_LARGE"
+        }
+        return nil
+    }
+
+    // MARK: - Custom JS tools
+
+    static var reservedToolNames: Set<String> { Set(LocalTools.all.map(\.name)) }
+
+    static func isReserved(_ sanitized: String) -> Bool {
+        reservedToolNames.contains(sanitized) || sanitized.hasPrefix("mcp_")
+    }
+
+    /// sanitizedName sah: ^[a-z][a-z0-9_]{0,47}$
+    static func isValidSanitizedName(_ s: String) -> Bool {
+        guard (1...maxSanitizedNameBytes).contains(s.utf8.count),
+              let first = s.first, first.isLetter, first.isLowercase else { return false }
+        return s.allSatisfy { ($0.isLetter && $0.isLowercase) || $0.isNumber || $0 == "_" }
+    }
+
+    static func clampedTimeout(_ v: Double) -> Double {
+        v.isFinite ? min(max(v, 0.5), 10.0) : 2.0
+    }
+
+    /// Sanitasi customJSTools boot/restore: dedupe id, disambiguasi
+    /// sanitizedName "_2", tabrakan native/mcp_ -> prefix custom_ +
+    /// nonaktif, cap semua field, restore eksternal semua nonaktif.
+    static func sanitizedCustomJSTools(_ raw: [CustomJSTool],
+                                       externalRestore: Bool) -> [CustomJSTool] {
+        var out: [CustomJSTool] = []
+        var seenIDs = Set<UUID>()
+        var seenNames = Set<String>()
+        for var tool in raw {
+            if seenIDs.contains(tool.id) { tool.id = UUID() }
+            seenIDs.insert(tool.id)
+            tool.name = cleanLine(tool.name, maxBytes: maxJSToolNameBytes)
+            tool.label = cleanLine(tool.label, maxBytes: maxJSToolNameBytes)
+            if tool.label.isEmpty { tool.label = tool.name }
+            tool.description = cleanLine(tool.description, maxBytes: maxJSToolDescriptionBytes)
+            var invalid = false
+            if tool.code.utf8.count > maxJSToolCodeBytes {
+                tool.code = cap(tool.code, maxJSToolCodeBytes); invalid = true
+            }
+            if tool.rawSchemaOverride.utf8.count > maxJSToolParamsBytes {
+                tool.rawSchemaOverride = ""; invalid = true
+            }
+            if tool.parameters.count > 16 { tool.parameters = Array(tool.parameters.prefix(16)) }
+            if !tool.timeoutSeconds.isFinite { invalid = true }
+            tool.timeoutSeconds = clampedTimeout(tool.timeoutSeconds)
+            var sanitized = tool.sanitizedName
+            if !isValidSanitizedName(sanitized) {
+                sanitized = "custom_" + sanitized.filter { $0.isLetter || $0.isNumber || $0 == "_" }
+                tool.name = cap(sanitized, maxSanitizedNameBytes); invalid = true
+                sanitized = tool.sanitizedName
+            }
+            if isReserved(sanitized) {
+                tool.name = cap("custom_" + sanitized, maxSanitizedNameBytes)
+                sanitized = tool.sanitizedName
+                invalid = true
+            }
+            if seenNames.contains(sanitized) {
+                var n = 2
+                while seenNames.contains(cap(sanitized, maxSanitizedNameBytes - 3) + "_\(n)") { n += 1 }
+                tool.name = cap(sanitized, maxSanitizedNameBytes - 3) + "_\(n)"
+                sanitized = tool.sanitizedName
+            }
+            seenNames.insert(sanitized)
+            if invalid || externalRestore { tool.enabled = false }
+            out.append(tool)
+            if out.count >= maxCustomJSTools { break }
+        }
+        return out
+    }
+
+    /// Validasi buat/impor satu JS tool (fail-closed). Return kode/nil.
+    static func validateNewJSTool(name: String, code: String,
+                                  existing: [CustomJSTool], isImport: Bool) -> String? {
+        if existing.count >= maxCustomJSTools { return "JSTOOL_LIMIT_EXCEEDED" }
+        let probe = CustomJSTool(name: name, label: name, description: "", code: code)
+        let sanitized = probe.sanitizedName
+        guard name.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+                <= maxJSToolNameBytes, isValidSanitizedName(sanitized) else {
+            return isImport ? "JSTOOL_IMPORT_INVALID" : "JSTOOL_NAME_INVALID"
+        }
+        if isReserved(sanitized) { return "JSTOOL_NAME_RESERVED" }
+        if existing.contains(where: { $0.sanitizedName == sanitized }) {
+            return "JSTOOL_NAME_DUPLICATE"
+        }
+        if code.isEmpty || code.utf8.count > maxJSToolCodeBytes {
+            return isImport ? "JSTOOL_IMPORT_INVALID" : "JSTOOL_CODE_TOO_LARGE"
+        }
+        return nil
+    }
+
+    /// Sanitasi gabungan settings boot/restore (persona+skill+JS tool+
+    /// override). Dipanggil AppStore boot (external=false) dan
+    /// GoogleBackupService restore (external=true).
+    static func sanitizeSettings(_ settings: inout AppSettings, externalRestore: Bool) {
+        let (skills, remap) = sanitizedSkills(settings.skills)
+        settings.skills = skills
+        var seenActive = Set<UUID>()
+        settings.activeSkillIDs = settings.activeSkillIDs.compactMap { id in
+            let mapped = remap[id] ?? id
+            guard skills.contains(where: { $0.id == mapped }),
+                  seenActive.insert(mapped).inserted else { return nil }
+            return mapped
+        }
+        let (personas, activeID) = sanitizedPersonas(
+            settings.personas, activeID: settings.activePersonaID,
+            validSkillIDs: Set(skills.map(\.id)), remap: remap)
+        settings.personas = personas
+        settings.activePersonaID = activeID
+        settings.systemPromptOverride = cleanPrompt(settings.systemPromptOverride)
+        settings.customJSTools = sanitizedCustomJSTools(
+            settings.customJSTools, externalRestore: externalRestore)
+    }
+}

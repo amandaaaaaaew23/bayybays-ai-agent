@@ -324,16 +324,23 @@ final class EvaluationService {
         let p = proposals[idx]
         if p.targetKind == "skill" {
             if let sIdx = settings.skills.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                guard p.proposedText.utf8.count
+                        <= PersonaAndCatalogPolicy.maxSkillInstructionBytes else { return false }
                 proposals[idx].previousSnapshot = settings.skills[sIdx].instruction
-                settings.skills[sIdx].instruction = p.proposedText
+                settings.skills[sIdx].instruction = PersonaAndCatalogPolicy.cap(
+                    PersonaAndCatalogPolicy.stripControls(p.proposedText, keepNewlines: true),
+                    PersonaAndCatalogPolicy.maxSkillInstructionBytes)
                 proposals[idx].status = "applied"
                 PersistenceStore.saveProposals(proposals)
                 return true
             }
         } else {
             if let pIdx = settings.personas.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                guard p.proposedText.utf8.count
+                        <= PersonaAndCatalogPolicy.maxPromptBytes else { return false }
                 proposals[idx].previousSnapshot = settings.personas[pIdx].systemPrompt
-                settings.personas[pIdx].systemPrompt = p.proposedText
+                settings.personas[pIdx].systemPrompt =
+                    PersonaAndCatalogPolicy.cleanPrompt(p.proposedText)
                 proposals[idx].status = "applied"
                 PersistenceStore.saveProposals(proposals)
                 return true

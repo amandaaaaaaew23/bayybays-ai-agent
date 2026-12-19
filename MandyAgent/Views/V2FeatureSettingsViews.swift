@@ -957,6 +957,11 @@ struct JSToolsSettingsView: View {
 
             Section("Tambah & Impor/Ekspor") {
                 Button {
+                    guard store.settings.customJSTools.count
+                            < PersonaAndCatalogPolicy.maxCustomJSTools else {
+                        statusMsg = "JSTOOL_LIMIT_EXCEEDED: maks \(PersonaAndCatalogPolicy.maxCustomJSTools) tool."
+                        return
+                    }
                     let created = CustomJSTool(
                         name: "tool_baru_\(store.settings.customJSTools.count + 1)",
                         label: "Tool JS Baru",
@@ -995,16 +1000,46 @@ struct JSToolsSettingsView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes) else { return }
-            if let arr = try? CappedJSON.decode([CustomJSTool].self, from: data) {
-                store.settings.customJSTools.append(contentsOf: arr)
-                statusMsg = "Berhasil mengimpor \(arr.count) tool JS."
-            } else if let single = try? CappedJSON.decode(CustomJSTool.self, from: data) {
-                store.settings.customJSTools.append(single)
-                statusMsg = "Tool '\(single.label)' diimpor."
-            } else {
-                statusMsg = "File JSON bukan CustomJSTool valid."
+            // Ronde 25: impor cap 512KB, id baru, enabled=false, dedupe
+            // sanitizedName "_2", nama reserved ditolak.
+            guard let data = try? CappedFile.data(
+                at: url, maxBytes: PersonaAndCatalogPolicy.maxJSToolImportBytes) else {
+                statusMsg = "JSTOOL_IMPORT_INVALID: file melebihi 512KB."
+                return
             }
+            let decoded: [CustomJSTool]?
+            if let arr = try? CappedJSON.decode([CustomJSTool].self, from: data) {
+                decoded = arr
+            } else if let single = try? CappedJSON.decode(CustomJSTool.self, from: data) {
+                decoded = [single]
+            } else { decoded = nil }
+            guard let decoded else {
+                statusMsg = "File JSON bukan CustomJSTool valid."
+                return
+            }
+            guard store.settings.customJSTools.count + decoded.count
+                    <= PersonaAndCatalogPolicy.maxCustomJSTools else {
+                statusMsg = "JSTOOL_LIMIT_EXCEEDED: total tool melebihi \(PersonaAndCatalogPolicy.maxCustomJSTools)."
+                return
+            }
+            var imported: [CustomJSTool] = []
+            for var tool in decoded {
+                if PersonaAndCatalogPolicy.isReserved(tool.sanitizedName)
+                    || tool.code.isEmpty
+                    || tool.code.utf8.count > PersonaAndCatalogPolicy.maxJSToolCodeBytes {
+                    statusMsg = "JSTOOL_IMPORT_INVALID: '\(tool.sanitizedName)' ditolak (reserved/kode)."
+                    return
+                }
+                tool.id = UUID()
+                tool.enabled = false
+                tool.timeoutSeconds = PersonaAndCatalogPolicy.clampedTimeout(tool.timeoutSeconds)
+                imported.append(tool)
+            }
+            store.settings.customJSTools = PersonaAndCatalogPolicy.sanitizedCustomJSTools(
+                store.settings.customJSTools + imported, externalRestore: false)
+            // sanitizedCustomJSTools tidak mengaktifkan yang nonaktif;
+            // impor tetap enabled=false dari penetapan di atas.
+            statusMsg = "Berhasil mengimpor \(imported.count) tool JS (nonaktif, aktifkan manual)."
         }
     }
 }

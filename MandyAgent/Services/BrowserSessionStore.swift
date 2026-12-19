@@ -979,6 +979,12 @@ final class BrowserSessionStore {
     var downloads: [BrowserDownloadItem] = []
     var desktopDomains: Set<String> = []
     private var gmStorage: [String: [String: String]] = [:]
+    /// Ronde 25: token GM efemeral per (tab, script); hanya ada di
+    /// closure wrapper userscript, divalidasi di semua op bridge.
+    private var gmTokens: [String: String] = [:]
+    private var gmClipboardHits: [UUID: [Date]] = [:]
+    private var gmOpenTabHits: [UUID: [Date]] = [:]
+    private var gmNotifyHits: [Date] = []
 
     // Konfigurasi tersinkron dari AppSettings
     var homepage: String = "https://duckduckgo.com"
@@ -1372,7 +1378,9 @@ final class BrowserSessionStore {
 
         if userscriptsEnabled {
             for script in userscripts where script.enabled {
-                let wrapped = buildWrappedUserscript(script)
+                let token = UUID().uuidString
+                gmTokens["\(tab.id.uuidString)|\(script.id)"] = token
+                let wrapped = buildWrappedUserscript(script, gmToken: token)
                 let time: WKUserScriptInjectionTime = (script.runAt == "document-start") ? .atDocumentStart : .atDocumentEnd
                 ucc.addUserScript(WKUserScript(
                     source: wrapped,
@@ -1500,39 +1508,93 @@ final class BrowserSessionStore {
     })();
     """#
 
-    private func buildWrappedUserscript(_ script: BrowserUserscript) -> String {
-        let initialStore = gmStorage[script.id] ?? [:]
-        let storeJSON = (try? JSONSerialization.data(withJSONObject: initialStore)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        let matchesJSON = (try? JSONEncoder().encode(script.matches)).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"*://*/*\"]"
-        let excludesJSON = (try? JSONEncoder().encode(script.excludes)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-        let idJSON = (try? JSONEncoder().encode(script.id)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"script\""
-        let nameJSON = (try? JSONEncoder().encode(script.name)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"Userscript\""
+    private func buildWrappedUserscript(_ script: BrowserUserscript, gmToken: String) -> String {
+        // Ronde 25: semua metadata via JSON aman (tanpa interpolasi mentah
+        // version/nama), matcher JS terstruktur identik Swift, token GM
+        // hanya di closure ini.
+        let storeJSON = UserscriptSecurityPolicy.jsJSON(gmStorage[script.id] ?? [:])
+        let matchesJSON = UserscriptSecurityPolicy.jsJSON(script.matches)
+        let excludesJSON = UserscriptSecurityPolicy.jsJSON(script.excludes)
+        let idJSON = UserscriptSecurityPolicy.jsJSON(script.id)
+        let nameJSON = UserscriptSecurityPolicy.jsJSON(script.name)
+        let tokenJSON = UserscriptSecurityPolicy.jsJSON(gmToken)
+        let infoJSON = UserscriptSecurityPolicy.jsJSON([
+            "script": ["name": script.name, "version": script.version,
+                       "namespace": script.namespace],
+            "scriptHandler": "bays.Ai Mises Engine",
+        ] as [String: Any])
 
         return """
         (function() {
           const __scriptID = \(idJSON);
           const __scriptName = \(nameJSON);
+          const __gmToken = \(tokenJSON);
           const __matches = \(matchesJSON);
           const __excludes = \(excludesJSON);
-          const __href = (location.href || '').toLowerCase();
-          function __globMatch(pat) {
-            const p = String(pat || '').trim().toLowerCase();
-            if (!p || p === '*' || p === '*://*/*' || p === '<all_urls>' || p === 'http*://*/*') return true;
-            const reStr = '^' + p.replace(/[.+?^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$';
-            try { return new RegExp(reStr, 'i').test(__href); } catch (_) { return false; }
+          function __wild(pat, val) {
+            let pi = 0, vi = 0, star = -1, retry = 0;
+            while (vi < val.length) {
+              if (pi < pat.length && pat[pi] === val[vi]) { pi++; vi++; }
+              else if (pi < pat.length && pat[pi] === '*') { star = pi; retry = vi; pi++; }
+              else if (star >= 0) { pi = star + 1; retry++; vi = retry; }
+              else return false;
+            }
+            while (pi < pat.length && pat[pi] === '*') pi++;
+            return pi === pat.length;
           }
-          if (__excludes.some(__globMatch)) return;
-          if (!__matches.some(__globMatch)) return;
+          function __patternMatches(raw) {
+            const proto = (location.protocol || '').toLowerCase();
+            if (proto !== 'http:' && proto !== 'https:') return false;
+            const host = (location.hostname || '').toLowerCase();
+            if (!host) return false;
+            const p = String(raw || '').trim().toLowerCase();
+            if (!p || p === '*' || p[0] === '/') return false;
+            if (p === '<all_urls>' || p === '*://*/*' || p === 'http*://*/*') return true;
+            const sep = p.indexOf('://');
+            if (sep < 0) return false;
+            const pScheme = p.slice(0, sep);
+            const scheme = proto.slice(0, -1);
+            if (pScheme !== '*' && pScheme !== 'http*' && pScheme !== scheme) return false;
+            if (['http', 'https', '*', 'http*'].indexOf(pScheme) < 0) return false;
+            const rest = p.slice(sep + 3);
+            const slash = rest.indexOf('/');
+            const hostPort = slash < 0 ? rest : rest.slice(0, slash);
+            const pathPat = slash < 0 ? '/*' : rest.slice(slash);
+            if (!hostPort || hostPort.indexOf('@') >= 0) return false;
+            let pHost = hostPort;
+            const colon = hostPort.lastIndexOf(':');
+            if (colon >= 0) {
+              pHost = hostPort.slice(0, colon);
+              const port = hostPort.slice(colon + 1);
+              if (port !== '*') {
+                const eff = location.port ? parseInt(location.port, 10)
+                  : (scheme === 'https' ? 443 : 80);
+                if (parseInt(port, 10) !== eff) return false;
+              }
+            }
+            let hostOK = false;
+            if (pHost === '*') hostOK = true;
+            else if (pHost.indexOf('*.') === 0) {
+              const domain = pHost.slice(2);
+              hostOK = host === domain || host.endsWith('.' + domain);
+            } else if (pHost.indexOf('*') < 0) hostOK = host === pHost;
+            if (!hostOK) return false;
+            const target = ((location.pathname || '/') + (location.search || '')).toLowerCase();
+            return __wild(pathPat, target);
+          }
+          if (__excludes.some(__patternMatches)) return;
+          if (!__matches.some(__patternMatches)) return;
 
           const __cache = Object.assign({}, \(storeJSON));
           const __bridgePost = function(payload) {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.baysGM) {
-              return window.webkit.messageHandlers.baysGM.postMessage(Object.assign({ scriptId: __scriptID, scriptName: __scriptName }, payload));
+              return window.webkit.messageHandlers.baysGM.postMessage(
+                Object.assign({ scriptId: __scriptID, scriptName: __scriptName, gmToken: __gmToken }, payload));
             }
             return Promise.reject(new Error('GM bridge unavailable'));
           };
 
-          const GM_info = { script: { name: __scriptName, version: '\(script.version)' }, scriptHandler: 'bays.Ai Mises Engine' };
+          const GM_info = Object.freeze(\(infoJSON));
           const unsafeWindow = window;
 
           function GM_getValue(key, defaultValue) {
@@ -1759,7 +1821,7 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "Userscript dinonaktifkan atau bukan main frame.")
                 return
             }
-            await handleGMMessage(dict, tab: tab, reply: reply)
+            await handleGMMessage(dict, tab: tab, verifiedOrigin: verifiedOrigin, reply: reply)
         } else if channel == "baysWeb3" {
             await handleWeb3Message(
                 dict,
@@ -1773,21 +1835,65 @@ final class BrowserSessionStore {
         }
     }
 
-    private func handleGMMessage(_ dict: [String: Any], tab: BrowserTabController, reply: ScriptReplyBox) async {
+    private func gmRateOK(_ hits: inout [Date], limit: Int, window: TimeInterval) -> Bool {
+        let now = Date()
+        hits = hits.filter { now.timeIntervalSince($0) < window }
+        guard hits.count < limit else { return false }
+        hits.append(now)
+        return true
+    }
+
+    /// Ronde 25: SEMUA op GM wajib token per (tab,script) + script
+    /// terdaftar+enabled + URL tab cocok @match/@exclude + origin
+    /// terverifikasi sama host/skema dengan URL tab.
+    private func handleGMMessage(_ dict: [String: Any], tab: BrowserTabController,
+                                 verifiedOrigin: String, reply: ScriptReplyBox) async {
         let scriptID = dict["scriptId"] as? String ?? ""
-        let scriptName = dict["scriptName"] as? String ?? "Userscript"
         let op = dict["op"] as? String ?? ""
+        guard let script = userscripts.first(where: { $0.id == scriptID && $0.enabled }),
+              let expected = gmTokens["\(tab.id.uuidString)|\(scriptID)"],
+              let token = dict["gmToken"] as? String, token == expected,
+              let tabURL = URL(string: tab.urlString),
+              UserscriptSecurityPolicy.scriptMatches(script, url: tabURL) else {
+            reply.resolve(value: nil, error: "GM_UNAUTHORIZED: token/script/origin tidak sah.")
+            return
+        }
+        let originOK: Bool = {
+            guard let o = URL(string: verifiedOrigin),
+                  let oScheme = o.scheme?.lowercased(),
+                  let oHost = o.host?.lowercased(),
+                  let tScheme = tabURL.scheme?.lowercased(),
+                  let tHost = tabURL.host?.lowercased() else { return false }
+            return oScheme == tScheme && oHost == tHost
+        }()
+        guard originOK else {
+            reply.resolve(value: nil, error: "GM_ORIGIN_MISMATCH: origin frame tidak cocok URL tab.")
+            return
+        }
 
         switch op {
         case "setValue":
             let key = dict["key"] as? String ?? ""
             let val = dict["value"] as? String ?? "null"
-            if !scriptID.isEmpty && !key.isEmpty {
-                var sub = gmStorage[scriptID] ?? [:]
-                sub[key] = val
-                gmStorage[scriptID] = sub
-                PersistenceStore.saveBrowserGMStorage(gmStorage)
+            var sub = gmStorage[scriptID] ?? [:]
+            let scriptBytes = sub.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count }
+            let globalBytes = gmStorage.values.reduce(0) {
+                $0 + $1.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count }
             }
+            let oldBytes = sub[key].map { key.utf8.count + $0.utf8.count } ?? 0
+            guard (1...UserscriptSecurityPolicy.maxGMKeyBytes).contains(key.utf8.count),
+                  val.utf8.count <= UserscriptSecurityPolicy.maxGMValueBytes,
+                  sub[key] != nil || sub.count < UserscriptSecurityPolicy.maxGMKeysPerScript,
+                  scriptBytes - oldBytes + key.utf8.count + val.utf8.count
+                    <= UserscriptSecurityPolicy.maxGMBytesPerScript,
+                  globalBytes - oldBytes + key.utf8.count + val.utf8.count
+                    <= UserscriptSecurityPolicy.maxGMBytesGlobal else {
+                reply.resolve(value: nil, error: "GM_STORAGE_LIMIT_EXCEEDED")
+                return
+            }
+            sub[key] = val
+            gmStorage[scriptID] = sub
+            PersistenceStore.saveBrowserGMStorage(gmStorage)
             reply.resolve(value: ["ok": true])
 
         case "deleteValue":
@@ -1797,51 +1903,89 @@ final class BrowserSessionStore {
             reply.resolve(value: ["ok": true])
 
         case "setClipboard":
-            if let text = dict["text"] as? String {
-                UIPasteboard.general.string = text
+            guard tab.id == activeTabID else {
+                reply.resolve(value: nil, error: "GM_UNAUTHORIZED: clipboard hanya tab aktif.")
+                return
             }
+            let text = dict["text"] as? String ?? ""
+            guard text.utf8.count <= 65_536 else {
+                reply.resolve(value: nil, error: "GM_CLIPBOARD_TOO_LARGE")
+                return
+            }
+            var hits = gmClipboardHits[tab.id] ?? []
+            guard gmRateOK(&hits, limit: 2, window: 5) else {
+                gmClipboardHits[tab.id] = hits
+                reply.resolve(value: nil, error: "GM_RATE_LIMITED")
+                return
+            }
+            gmClipboardHits[tab.id] = hits
+            UIPasteboard.general.string = text
             reply.resolve(value: ["ok": true])
 
         case "openInTab":
-            if let urlStr = dict["url"] as? String, !urlStr.isEmpty {
-                openNewTab(urlString: urlStr, isPrivate: tab.isPrivate, makeActive: true)
+            let urlStr = dict["url"] as? String ?? ""
+            guard let url = URL(string: urlStr),
+                  UserscriptSecurityPolicy.isPublicHTTPURL(url) else {
+                reply.resolve(value: nil, error: "GM_TAB_URL_BLOCKED: hanya http/https publik tanpa userinfo.")
+                return
             }
+            var hits = gmOpenTabHits[tab.id] ?? []
+            guard gmRateOK(&hits, limit: 2, window: 10) else {
+                gmOpenTabHits[tab.id] = hits
+                reply.resolve(value: nil, error: "GM_RATE_LIMITED")
+                return
+            }
+            gmOpenTabHits[tab.id] = hits
+            openNewTab(urlString: urlStr, isPrivate: tab.isPrivate, makeActive: true)
             reply.resolve(value: ["ok": true])
 
         case "notify":
-            let title = dict["title"] as? String ?? scriptName
-            let text = dict["text"] as? String ?? ""
+            guard gmRateOK(&gmNotifyHits, limit: 2, window: 10) else {
+                reply.resolve(value: nil, error: "GM_RATE_LIMITED")
+                return
+            }
+            let title = UserscriptSecurityPolicy.cleanLine(
+                dict["title"] as? String ?? script.name, maxBytes: 120)
+            let text = UserscriptSecurityPolicy.cleanLine(
+                dict["text"] as? String ?? "", maxBytes: 512)
             jsAlertMessage = "[\(title)] \(text)"
             reply.resolve(value: ["ok": true])
 
         case "registerMenu":
-            let cmdID = dict["commandId"] as? String ?? UUID().uuidString
-            let title = dict["title"] as? String ?? "Perintah"
-            let item = BrowserGMMenuCommand(scriptID: scriptID, scriptName: scriptName, commandID: cmdID, title: title)
-            if !tab.gmMenuCommands.contains(item) {
-                tab.gmMenuCommands.append(item)
+            let cmdID = UserscriptSecurityPolicy.cleanLine(
+                dict["commandId"] as? String ?? "", maxBytes: 128)
+            let title = UserscriptSecurityPolicy.cleanLine(
+                dict["title"] as? String ?? "Perintah", maxBytes: 64)
+            guard !cmdID.isEmpty, !title.isEmpty else {
+                reply.resolve(value: nil, error: "GM_MENU_LIMIT_EXCEEDED: label kosong.")
+                return
             }
+            let mine = tab.gmMenuCommands.filter { $0.scriptID == scriptID }
+            let item = BrowserGMMenuCommand(scriptID: scriptID, scriptName: script.name,
+                                            commandID: cmdID, title: title)
+            if tab.gmMenuCommands.contains(item) {
+                reply.resolve(value: ["ok": true]); return
+            }
+            guard mine.count < 16 else {
+                reply.resolve(value: nil, error: "GM_MENU_LIMIT_EXCEEDED")
+                return
+            }
+            tab.gmMenuCommands.append(item)
             reply.resolve(value: ["ok": true])
 
         case "xhr":
             let urlStr = dict["url"] as? String ?? ""
             let method = (dict["method"] as? String ?? "GET").uppercased()
-            guard let url = URL(string: urlStr),
-                  let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
-                  let host = url.host else {
-                reply.resolve(value: nil, error: "URL GM_xmlhttpRequest tidak valid.")
+            guard ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(method),
+                  let url = URL(string: urlStr),
+                  let host = url.host,
+                  UserscriptSecurityPolicy.isPublicHTTPURL(url) else {
+                reply.resolve(value: nil, error: "GM_TAB_URL_BLOCKED: URL GM_xmlhttpRequest wajib http/https publik.")
                 return
             }
-            if blockPrivateHosts && LocalTools.isPrivateHost(host) {
-                reply.resolve(value: nil, error: "Host lokal/privat (\(host)) diblokir.")
-                return
-            }
-            guard let script = userscripts.first(where: { $0.id == scriptID }) else {
-                reply.resolve(value: nil, error: "Userscript tidak terdaftar.")
-                return
-            }
-            let sameOriginHost = URL(string: tab.urlString)?.host?.lowercased()
-            if host.lowercased() != sameOriginHost && !script.isDomainAllowedForXHR(host) {
+            let sameOriginHost = tabURL.host?.lowercased()
+            guard UserscriptSecurityPolicy.connectAllows(
+                script.connectDomains, host: host, sameOriginHost: sameOriginHost) else {
                 reply.resolve(value: nil, error: "Domain '\(host)' tidak ada di daftar @connect Userscript '\(script.name)'.")
                 return
             }
@@ -1849,21 +1993,38 @@ final class BrowserSessionStore {
             req.httpMethod = method
             req.timeoutInterval = 20
             if let headers = dict["headers"] as? [String: Any] {
-                for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
+                for (k, v) in headers.prefix(32)
+                where !["host", "cookie", "authorization", "content-length"]
+                    .contains(k.lowercased()) {
+                    req.setValue("\(v)", forHTTPHeaderField: k)
+                }
             }
             if let body = dict["body"] as? String, !body.isEmpty, method != "GET" {
+                guard body.utf8.count <= 524_288 else {
+                    reply.resolve(value: nil, error: "GM_STORAGE_LIMIT_EXCEEDED: body XHR >512KB.")
+                    return
+                }
                 req.httpBody = Data(body.utf8)
             }
             do {
-                let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes)
+                // Redirect privat diblokir CappedNetwork; cap respons
+                // 512KB (lebih ketat dari keputusan Carbon 2MB).
+                let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes,
+                    blockPrivateRedirects: true, maxRedirectHops: 3)
+                if let final = resp.url,
+                   !UserscriptSecurityPolicy.isPublicHTTPURL(final)
+                    || !UserscriptSecurityPolicy.connectAllows(
+                        script.connectDomains, host: final.host ?? "",
+                        sameOriginHost: sameOriginHost) {
+                    reply.resolve(value: nil, error: "GM_ORIGIN_MISMATCH: redirect keluar @connect/host publik.")
+                    return
+                }
                 let http = resp as? HTTPURLResponse
-                let status = http?.statusCode ?? 200
-                let limited = data
-                let text = String(decoding: limited, as: UTF8.self)
                 reply.resolve(value: [
-                    "status": status,
-                    "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
-                    "responseText": text,
+                    "status": http?.statusCode ?? 200,
+                    "statusText": HTTPURLResponse.localizedString(
+                        forStatusCode: http?.statusCode ?? 200),
+                    "responseText": String(decoding: data, as: UTF8.self),
                     "finalUrl": resp.url?.absoluteString ?? urlStr,
                 ])
             } catch {
@@ -2185,21 +2346,57 @@ final class BrowserSessionStore {
                 source: code,
                 fallbackName: url.deletingPathExtension().lastPathComponent
             )
+            if let err = UserscriptSecurityPolicy.validateInstall(
+                parsed, existingCount: userscripts.count, isUpdate: false) {
+                jsAlertMessage = "\(err): userscript dari URL ditolak."
+                return
+            }
             pendingUserscriptInstall = parsed
         } catch {
             jsAlertMessage = "Gagal mengunduh Userscript: \(error.localizedDescription)"
         }
     }
 
-    func installOrUpdateUserscript(_ script: BrowserUserscript) {
-        if let idx = userscripts.firstIndex(where: { $0.id == script.id || ($0.name == script.name && $0.namespace == script.namespace) }) {
-            var updated = script
-            updated.id = userscripts[idx].id
-            userscripts[idx] = updated
-        } else {
-            userscripts.insert(script, at: 0)
+    /// Ronde 25: builtin tidak bisa ditimpa (id/nama+namespace), cap 24,
+    /// @match wajib; update mempertahankan enabled pilihan user.
+    @discardableResult
+    func installOrUpdateUserscript(_ script: BrowserUserscript) -> String? {
+        var candidate = script
+        candidate.isBuiltIn = false
+        let existingIdx = userscripts.firstIndex {
+            !$0.isBuiltIn && ($0.id == candidate.id
+                || ($0.name.lowercased() == candidate.name.lowercased()
+                    && $0.namespace.lowercased() == candidate.namespace.lowercased()))
         }
+        if let err = UserscriptSecurityPolicy.validateInstall(
+            candidate, existingCount: userscripts.count,
+            isUpdate: existingIdx != nil) {
+            jsAlertMessage = "\(err): userscript tidak dipasang."
+            return err
+        }
+        if let idx = existingIdx {
+            candidate.id = userscripts[idx].id
+            candidate.enabled = userscripts[idx].enabled
+            userscripts[idx] = candidate
+        } else {
+            userscripts.insert(candidate, at: 0)
+        }
+        userscripts = UserscriptSecurityPolicy.sanitizedScripts(
+            userscripts, externalRestore: false)
         PersistenceStore.saveBrowserUserscripts(userscripts)
+        refreshAllLiveTabScripts()
+        return nil
+    }
+
+    /// Sesudah restore Drive: muat ulang userscript+GM storage dengan
+    /// aturan restore eksternal (user script nonaktif, orphan dibersihkan).
+    func reloadUserscriptsAfterRestore() {
+        userscripts = PersistenceStore.loadBrowserUserscripts(externalRestore: true)
+        gmStorage = PersistenceStore.loadBrowserGMStorage(
+            validScriptIDs: Set(userscripts.map(\.id)))
+        gmTokens.removeAll()
+        PersistenceStore.saveBrowserUserscripts(userscripts)
+        PersistenceStore.saveBrowserGMStorage(gmStorage)
         refreshAllLiveTabScripts()
     }
 

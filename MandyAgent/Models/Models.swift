@@ -261,6 +261,9 @@ struct AppSettings: Codable, Equatable {
     var web3Wallet: Web3WalletConfig = Web3WalletConfig()
     var browserAdblockEnabled: Bool = true
     var browserUserscriptsEnabled: Bool = true
+    /// Ronde 25: master switch plugin JS; toggle tidak menyentuh
+    /// CustomJSTool.enabled individual.
+    var jsPluginsEnabled: Bool = true
     var browserCustomBlockedDomains: [String] = []
     var egressRedactFreeGateway: Bool = true
     var sideloadLastRefreshedAt: Date? = nil
@@ -370,6 +373,7 @@ struct AppSettings: Codable, Equatable {
         web3Wallet = try c.decodeIfPresent(Web3WalletConfig.self, forKey: .web3Wallet) ?? d.web3Wallet
         browserAdblockEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserAdblockEnabled) ?? d.browserAdblockEnabled
         browserUserscriptsEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserUserscriptsEnabled) ?? d.browserUserscriptsEnabled
+        jsPluginsEnabled = try c.decodeIfPresent(Bool.self, forKey: .jsPluginsEnabled) ?? true
         browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
         egressRedactFreeGateway = try c.decodeIfPresent(Bool.self, forKey: .egressRedactFreeGateway) ?? d.egressRedactFreeGateway
         sideloadLastRefreshedAt = try c.decodeIfPresent(Date.self, forKey: .sideloadLastRefreshedAt)

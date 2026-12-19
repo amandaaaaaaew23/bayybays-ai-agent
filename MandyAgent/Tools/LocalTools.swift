@@ -264,7 +264,7 @@ enum LocalTools {
     static func allAvailableSpecs(settings: AppSettings) -> [ToolSpec] {
         var list = all
         var seen = Set(list.map(\.name))
-        for custom in settings.customJSTools where custom.enabled {
+        for custom in settings.customJSTools where custom.enabled && settings.jsPluginsEnabled {
             let spec = custom.toToolSpec()
             if !seen.contains(spec.name) {
                 list.append(spec)

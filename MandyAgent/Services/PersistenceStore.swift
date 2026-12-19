@@ -504,17 +504,16 @@ enum PersistenceStore {
         }
     }
 
-    static func loadBrowserUserscripts() -> [BrowserUserscript] {
+    /// Ronde 25: builtin kanonik (hanya enabled dari disk), user script
+    /// tersanitasi; restore eksternal memaksa user script nonaktif.
+    static func loadBrowserUserscripts(externalRestore: Bool = false) -> [BrowserUserscript] {
         let url = root.appendingPathComponent("browser_userscripts.json")
-        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              var saved = decodeArrayDefensively(BrowserUserscript.self, from: data) else {
+        guard let data = try? CappedFile.data(at: url, maxBytes: 8 * 1024 * 1024),
+              let saved = decodeArrayDefensively(BrowserUserscript.self, from: data) else {
             return BrowserUserscript.builtInCatalog
         }
-        let existingIDs = Set(saved.map(\.id))
-        for builtIn in BrowserUserscript.builtInCatalog where !existingIDs.contains(builtIn.id) {
-            saved.append(builtIn)
-        }
-        return saved
+        return UserscriptSecurityPolicy.sanitizedScripts(saved,
+                                                         externalRestore: externalRestore)
     }
 
     static func saveBrowserUserscripts(_ list: [BrowserUserscript]) {
@@ -524,11 +523,12 @@ enum PersistenceStore {
         }
     }
 
-    static func loadBrowserGMStorage() -> [String: [String: String]] {
+    static func loadBrowserGMStorage(validScriptIDs: Set<String>? = nil) -> [String: [String: String]] {
         let url = root.appendingPathComponent("browser_gm_storage.json")
-        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
+        guard let data = try? CappedFile.data(at: url, maxBytes: 2 * 1024 * 1024),
               let map = try? decodeState([String: [String: String]].self, from: data) else { return [:] }
-        return map
+        let valid = validScriptIDs ?? Set(loadBrowserUserscripts().map(\.id))
+        return UserscriptSecurityPolicy.sanitizedGMStorage(map, validScriptIDs: valid)
     }
 
     static func saveBrowserGMStorage(_ map: [String: [String: String]]) {

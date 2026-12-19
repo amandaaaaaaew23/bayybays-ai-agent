@@ -1330,7 +1330,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             restoredSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
                 restoredSettings.savedThemes,
                 mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+            // Ronde 25: persona/skill/JS tool restore tersanitasi; JS tool
+            // + userscript user hasil restore eksternal nonaktif.
+            PersonaAndCatalogPolicy.sanitizeSettings(&restoredSettings, externalRestore: true)
             store.settings = restoredSettings
+            store.browser.reloadUserscriptsAfterRestore()
             PersistenceStore.saveSettings(restoredSettings)
             LocalTools.mcpSessions.clearAll()
             store.chats = PersistenceStore.loadChats()

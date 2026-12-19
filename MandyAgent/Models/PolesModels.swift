@@ -263,7 +263,7 @@ struct BrowserUserscript: Identifiable, Codable, Equatable {
         self.namespace = namespace
         self.version = version
         self.summary = summary
-        self.matches = matches.isEmpty ? ["*://*/*"] : matches
+        self.matches = matches
         self.excludes = excludes
         self.runAt = runAt
         self.connectDomains = connectDomains
@@ -279,8 +279,7 @@ struct BrowserUserscript: Identifiable, Codable, Equatable {
         namespace = try c.decodeIfPresent(String.self, forKey: .namespace) ?? "bays.ai"
         version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0"
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
-        let decodedMatches = try c.decodeIfPresent([String].self, forKey: .matches) ?? ["*://*/*"]
-        matches = decodedMatches.isEmpty ? ["*://*/*"] : decodedMatches
+        matches = try c.decodeIfPresent([String].self, forKey: .matches) ?? []
         excludes = try c.decodeIfPresent([String].self, forKey: .excludes) ?? []
         runAt = try c.decodeIfPresent(String.self, forKey: .runAt) ?? "document-end"
         connectDomains = try c.decodeIfPresent([String].self, forKey: .connectDomains) ?? []
@@ -296,48 +295,15 @@ struct BrowserUserscript: Identifiable, Codable, Equatable {
         }
     }
 
+    /// Ronde 25: matching terstruktur linear (UserscriptSecurityPolicy),
+    /// identik dengan wrapper JS; fallback contains-host lama dihapus.
     func matchesURL(_ url: URL) -> Bool {
-        let full = url.absoluteString.lowercased()
-        let host = (url.host ?? "").lowercased()
-        for ex in excludes where Self.wildcardMatch(pattern: ex.lowercased(), url: full, host: host) {
-            return false
-        }
-        for m in matches where Self.wildcardMatch(pattern: m.lowercased(), url: full, host: host) {
-            return true
-        }
-        return false
+        UserscriptSecurityPolicy.scriptMatches(self, url: url)
     }
 
     func isDomainAllowedForXHR(_ host: String) -> Bool {
-        let cleanHost = host.lowercased()
-        if connectDomains.contains("*") { return true }
-        for allowed in connectDomains {
-            let a = allowed.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            if a.isEmpty { continue }
-            if cleanHost == a || cleanHost.hasSuffix("." + a) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func wildcardMatch(pattern: String, url: String, host: String) -> Bool {
-        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        if p == "*" || p == "*://*/*" || p == "<all_urls>" || p == "http*://*/*" {
-            return true
-        }
-        let escaped = NSRegularExpression.escapedPattern(for: p)
-            .replacingOccurrences(of: "\\*", with: ".*")
-        if let regex = try? NSRegularExpression(pattern: "^\(escaped)$", options: [.caseInsensitive]) {
-            let range = NSRange(url.startIndex..<url.endIndex, in: url)
-            if regex.firstMatch(in: url, options: [], range: range) != nil {
-                return true
-            }
-        }
-        if !host.isEmpty && p.contains(host) {
-            return true
-        }
-        return false
+        UserscriptSecurityPolicy.connectAllows(connectDomains, host: host,
+                                               sameOriginHost: nil)
     }
 
     /// Parser header standar Tampermonkey / Greasemonkey `// ==UserScript==`
@@ -385,7 +351,7 @@ struct BrowserUserscript: Identifiable, Codable, Equatable {
             namespace: namespace,
             version: version,
             summary: desc.isEmpty ? "Userscript dipasang user" : desc,
-            matches: matches.isEmpty ? ["*://*/*"] : matches,
+            matches: matches,
             excludes: excludes,
             runAt: runAt,
             connectDomains: connects,

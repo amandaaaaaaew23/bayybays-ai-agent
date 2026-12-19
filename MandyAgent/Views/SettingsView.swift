@@ -292,7 +292,12 @@ struct PersonaSettingsView: View {
                             .tint(store.prominentTint)
                         if store.settings.personas.count > 1 {
                             Button(role: .destructive) {
+                                let wasActive = store.settings.activePersonaID == persona.id
                                 store.settings.personas.removeAll { $0.id == persona.id }
+                                if wasActive {
+                                    store.settings.activePersonaID =
+                                        store.settings.personas.first?.id
+                                }
                             } label: { Text("Hapus") }
                         }
                     }
@@ -326,7 +331,13 @@ struct PersonaSettingsView: View {
 
             Section {
                 Button {
-                    store.settings.personas.append(Persona(name: "Persona baru", emoji: "🤖",
+                    guard store.settings.personas.count
+                            < PersonaAndCatalogPolicy.maxPersonas else { return }
+                    let taken = Set(store.settings.personas.map { $0.name.lowercased() })
+                    let name = PersonaAndCatalogPolicy.disambiguated(
+                        "Persona baru", taken: taken,
+                        maxBytes: PersonaAndCatalogPolicy.maxPersonaNameBytes)
+                    store.settings.personas.append(Persona(name: name, emoji: "🤖",
                                                            systemPrompt: "Kamu adalah asisten AI yang membantu."))
                 } label: { Label("Tambah persona", systemImage: "plus.circle") }
             }

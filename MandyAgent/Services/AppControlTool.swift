@@ -217,26 +217,46 @@ extension AppStore {
             }
             return ("MODEL_NOT_FOUND: model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
         case "set_persona":
+            // Ronde 25: cap fail-closed; mutasi persona sudah wajib
+            // konfirmasi user (requiresMandatoryConfirmation).
             let target = name.isEmpty ? value : name
+            let instr = args["instruction"] as? String
             if let idx = s.personas.firstIndex(where: { $0.name.lowercased() == target.lowercased() }) {
-                s.activePersonaID = s.personas[idx].id
-                if let instr = args["instruction"] as? String, !instr.isEmpty {
-                    s.personas[idx].systemPrompt = instr
+                if let instr, !instr.isEmpty {
+                    if let err = PersonaAndCatalogPolicy.validatePersonaMutation(
+                        name: s.personas[idx].name, instruction: instr,
+                        existingCount: s.personas.count, isNew: false, takenNames: []) {
+                        return ("\(err): persona tidak diubah.", true)
+                    }
+                    s.personas[idx].systemPrompt = PersonaAndCatalogPolicy.cleanPrompt(instr)
                 }
+                s.activePersonaID = s.personas[idx].id
                 return commit("Persona aktif: \(s.personas[idx].name).")
             }
-            let instr = (args["instruction"] as? String) ?? ""
-            guard !target.isEmpty, !instr.isEmpty else {
-                return ("Persona tidak ditemukan. Untuk buat baru isi name + instruction.", true)
+            guard let instr, !target.isEmpty, !instr.isEmpty else {
+                return ("PERSONA_NOT_FOUND: persona tidak ditemukan. Untuk buat baru isi name + instruction.", true)
             }
-            let p = Persona(name: target, emoji: (args["emoji"] as? String) ?? "✨", systemPrompt: instr)
+            if let err = PersonaAndCatalogPolicy.validatePersonaMutation(
+                name: target, instruction: instr, existingCount: s.personas.count,
+                isNew: true,
+                takenNames: Set(s.personas.map { $0.name.lowercased() })) {
+                return ("\(err): persona baru tidak dibuat.", true)
+            }
+            let p = Persona(
+                name: PersonaAndCatalogPolicy.cleanLine(
+                    target, maxBytes: PersonaAndCatalogPolicy.maxPersonaNameBytes),
+                emoji: PersonaAndCatalogPolicy.cleanEmoji((args["emoji"] as? String) ?? "✨"),
+                systemPrompt: PersonaAndCatalogPolicy.cleanPrompt(instr))
             s.personas.append(p); s.activePersonaID = p.id
-            return commit("Persona baru dibuat & diaktifkan: \(target).")
+            return commit("Persona baru dibuat & diaktifkan: \(p.name).")
         case "set_system_prompt":
             let instr = (args["instruction"] as? String) ?? value
             guard !instr.isEmpty else { return ("instruction kosong.", true) }
+            guard instr.utf8.count <= PersonaAndCatalogPolicy.maxPromptBytes else {
+                return ("PERSONA_PROMPT_TOO_LARGE: maks \(PersonaAndCatalogPolicy.maxPromptBytes) byte.", true)
+            }
             if let idx = s.personas.firstIndex(where: { $0.id == s.activePersonaID }) {
-                s.personas[idx].systemPrompt = instr
+                s.personas[idx].systemPrompt = PersonaAndCatalogPolicy.cleanPrompt(instr)
                 return commit("System prompt persona \(s.personas[idx].name) diperbarui (\(instr.count) karakter).")
             }
             return ("Persona aktif tidak ditemukan.", true)
@@ -281,13 +301,22 @@ extension AppStore {
             guard !skillName.isEmpty, !instr.isEmpty else {
                 return ("Isi name + instruction skill.", true)
             }
+            guard instr.utf8.count <= PersonaAndCatalogPolicy.maxSkillInstructionBytes,
+                  skillName.utf8.count <= PersonaAndCatalogPolicy.maxSkillNameBytes else {
+                return ("SKILL_TOO_LARGE: nama/instruksi skill melebihi cap.", true)
+            }
             if let idx = s.skills.firstIndex(where: { $0.name.lowercased() == skillName.lowercased() }) {
-                s.skills[idx].instruction = instr
+                s.skills[idx].instruction = PersonaAndCatalogPolicy.cap(
+                    PersonaAndCatalogPolicy.stripControls(instr, keepNewlines: true),
+                    PersonaAndCatalogPolicy.maxSkillInstructionBytes)
                 if let d = args["description"] as? String { s.skills[idx].summary = d }
                 if !s.activeSkillIDs.contains(s.skills[idx].id) { s.activeSkillIDs.append(s.skills[idx].id) }
                 return commit("Skill diperbarui & diaktifkan: \(skillName).")
             }
-            let skill = AgentSkill(name: skillName, emoji: (args["emoji"] as? String) ?? "🧩",
+            guard s.skills.count < PersonaAndCatalogPolicy.maxSkills else {
+                return ("SKILL_LIMIT_EXCEEDED: maks \(PersonaAndCatalogPolicy.maxSkills) skill.", true)
+            }
+            let skill = AgentSkill(name: skillName, emoji: PersonaAndCatalogPolicy.cleanEmoji((args["emoji"] as? String) ?? "🧩", fallback: "🧩"),
                                    summary: (args["description"] as? String) ?? "",
                                    instruction: instr)
             s.skills.append(skill); s.activeSkillIDs.append(skill.id)
@@ -299,13 +328,24 @@ extension AppStore {
             guard !toolName.isEmpty, !code.isEmpty else {
                 return ("Isi name + code JavaScript.", true)
             }
-            if let idx = s.customJSTools.firstIndex(where: { $0.name == toolName }) {
+            // Ronde 25: nama reserved native/mcp_ + cap fail-closed;
+            // pembuatan sudah wajib konfirmasi user.
+            if let idx = s.customJSTools.firstIndex(where: { $0.sanitizedName == toolName }) {
+                guard code.utf8.count <= PersonaAndCatalogPolicy.maxJSToolCodeBytes else {
+                    return ("JSTOOL_CODE_TOO_LARGE: maks \(PersonaAndCatalogPolicy.maxJSToolCodeBytes) byte.", true)
+                }
                 s.customJSTools[idx].code = code; s.customJSTools[idx].enabled = true
                 return commit("JS tool diperbarui: \(toolName) (export/module dibersihkan otomatis). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
             }
+            if let err = PersonaAndCatalogPolicy.validateNewJSTool(
+                name: toolName, code: code, existing: s.customJSTools, isImport: false) {
+                return ("\(err): JS tool tidak dibuat.", true)
+            }
             s.customJSTools.append(CustomJSTool(
                 name: toolName, label: toolName,
-                description: (args["description"] as? String) ?? "Tool JS buatan agent",
+                description: PersonaAndCatalogPolicy.cleanLine(
+                    (args["description"] as? String) ?? "Tool JS buatan agent",
+                    maxBytes: PersonaAndCatalogPolicy.maxJSToolDescriptionBytes),
                 parameters: [], code: code, enabled: true))
             return commit("JS tool baru dibuat & aktif: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya; jangan suruh user menjalankannya.")
         case "set_voice":

@@ -149,6 +149,8 @@ final class AppStore {
         loadedSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
             loadedSettings.savedThemes,
             mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+        // Ronde 25: sanitasi persona/skill/CustomJSTool/override boot.
+        PersonaAndCatalogPolicy.sanitizeSettings(&loadedSettings, externalRestore: false)
         if loadedSettings.freeModels.isEmpty {
             loadedSettings.freeModels = FreeModelCandidate.defaults
         }
@@ -2598,7 +2600,7 @@ final class AppStore {
             blockPrivateHosts: adv.blockPrivateHosts,
             maxFetchKB: adv.maxFetchKB,
             webUserAgent: adv.webUserAgent,
-            customJSTools: settings.customJSTools,
+            customJSTools: settings.jsPluginsEnabled ? settings.customJSTools : [],
             memoryHandler: { [weak self] action, text in
                 guard let self else { return "Memori tidak tersedia." }
                 return self.handleMemory(action: action, text: text)
