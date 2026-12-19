@@ -509,7 +509,7 @@ final class JSRuntimeEngine {
     private static func boundedFormat(_ value: JSValue?, limit: Int) -> String {
         let budget = min(max(limit, 0), 262_144)
         guard let value, !value.isUndefined, !value.isNull else { return "" }
-        let ctx = value.context
+        guard let ctx = value.context else { return "[Object]" }
         if ctx.objectForKeyedSubscript("__baysBoundedFormat")?.isUndefined ?? true {
             ctx.evaluateScript(boundedFormatJS)
         }
