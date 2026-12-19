@@ -581,6 +581,15 @@ enum PersistenceStore {
         return capped
     }
 
+    /// Ronde 20: audit persisten dari jalur tanpa AppStore
+    /// (RunWorkspaceShellIntent headless, onToolExecution nil).
+    /// Baca-tambah-tulis activity_items.json dengan cap yang sama.
+    nonisolated static func appendActivityItem(_ item: AgentActivityItem) {
+        var items = loadActivityItems()
+        items.insert(item, at: 0)
+        saveActivityItems(items)
+    }
+
     nonisolated static func saveActivityItems(_ items: [AgentActivityItem]) {
         let url = root.appendingPathComponent("activity_items.json")
         var capped = items.prefix(activityMaxItems).map(sanitizedActivityItem)

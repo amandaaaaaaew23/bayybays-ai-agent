@@ -77,13 +77,10 @@ struct MandyAgentApp: App {
                     store.flushStateToDisk()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .mandyShortcutPrompt)) { note in
-                if let prompt = note.object as? String, !prompt.isEmpty {
-                    UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
-                    store.selectedTab = .chat
-                    store.newChat()
-                    store.composerDraft = prompt
-                }
+            .onReceive(NotificationCenter.default.publisher(for: .mandyShortcutPrompt)) { _ in
+                // Ronde 20: objek notifikasi tidak dipercaya; ambil
+                // atomik dari ShortcutPromptStore (cap + hapus kunci).
+                consumePendingShortcutPrompt()
             }
             .onReceive(NotificationCenter.default.publisher(for: .mandyOpenBrowser)) { note in
                 let target = note.object as? String
@@ -184,13 +181,25 @@ struct MandyAgentApp: App {
             }
     }
 
+    @State private var lastShortcutConsumeAt: Date?
+
     private func consumePendingShortcutPrompt() {
-        if let pending = UserDefaults.standard.string(forKey: "bayybays_pending_shortcut_prompt"),
-           !pending.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
-            store.selectedTab = .chat
-            store.newChat()
-            store.composerDraft = pending
+        // Cooldown 1 dtk antar konsumsi Shortcut (ronde 20): dalam
+        // cooldown kunci TIDAK diambil, prompt sah berikutnya tetap
+        // antre untuk konsumsi berikutnya, bukan hilang.
+        if let last = lastShortcutConsumeAt,
+           Date().timeIntervalSince(last) < 1 {
+            return
         }
+        guard let pending = ShortcutPromptStore.take() else { return }
+        lastShortcutConsumeAt = Date()
+        store.selectedTab = .chat
+        // Pakai ulang chat aktif hanya bila benar-benar kosong DAN
+        // draft kosong; draft ketikan user tidak boleh tertimpa.
+        let reuse = store.activeChat.messages.isEmpty
+            && store.composerDraft
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !reuse { store.newChat() }
+        store.composerDraft = pending // tanpa auto-send
     }
 }

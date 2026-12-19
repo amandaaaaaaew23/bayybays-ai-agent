@@ -124,15 +124,51 @@ final class AutomationService {
         return resultText
     }
 
+    /// Ronde 20 (Carbon): judul satu baris maks 120B, body maks
+    /// 512B, kontrol ASCII dibuang (body mempertahankan \n),
+    /// selaras BackgroundKeepAlive.notifyTaskFinished ronde 18.
+    nonisolated static func sanitizedNotification(title: String, body: String)
+        -> (title: String, body: String) {
+        var t = ""
+        var lastWasSpace = true
+        for scalar in title.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" || scalar == "\t" {
+                if !lastWasSpace { t.append(" "); lastWasSpace = true }
+            } else if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            } else {
+                t.unicodeScalars.append(scalar)
+                lastWasSpace = scalar == " "
+            }
+        }
+        let cleanTitle = PersistenceStore.capUTF8(
+            t.trimmingCharacters(in: .whitespaces), maxBytes: 120)
+        var b = ""
+        for scalar in body.unicodeScalars {
+            if scalar == "\r" {
+                if !b.hasSuffix("\n") { b.append("\n") }
+            } else if (scalar.value < 0x20 && scalar != "\n")
+                        || scalar.value == 0x7F {
+                continue
+            } else {
+                b.unicodeScalars.append(scalar)
+            }
+        }
+        let cleanBody = PersistenceStore.capUTF8(b, maxBytes: 512)
+        return (cleanTitle.isEmpty ? "bays.Ai Automation" : cleanTitle,
+                cleanBody.isEmpty ? "Selesai dijalankan." : cleanBody)
+    }
+
     private func sendLocalNotification(title: String, body: String) async {
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         if settings.authorizationStatus == .notDetermined {
             _ = try? await center.requestAuthorization(options: [.alert, .sound])
         }
+        let clean = Self.sanitizedNotification(title: title, body: body)
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body.isEmpty ? "Selesai dijalankan." : body
+        content.title = clean.title
+        content.body = clean.body
         content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         let req = UNNotificationRequest(identifier: "auto-\(UUID().uuidString)", content: content, trigger: trigger)

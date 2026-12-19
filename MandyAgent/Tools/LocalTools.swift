@@ -700,17 +700,22 @@ enum LocalTools {
             : trimmed
     }
 
-    static func fetchLimited(req: URLRequest, maxKB: Int) async throws -> (Data, Int) {
-        let (data, status, _) = try await fetchLimitedWithHeaders(req: req, maxKB: maxKB)
+    static func fetchLimited(req: URLRequest, maxKB: Int,
+                             blockPrivateRedirects: Bool = false) async throws -> (Data, Int) {
+        let (data, status, _) = try await fetchLimitedWithHeaders(
+            req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects)
         return (data, status)
     }
 
-    static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int) async throws -> (Data, Int, [String: String]) {
+    static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int,
+                                        blockPrivateRedirects: Bool = false) async throws -> (Data, Int, [String: String]) {
         // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
         // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
         // bukan byte-by-byte AsyncBytes.
         let limitBytes = min(max(maxKB, 16), 8192) * 1024
-        let (buffer, response) = try await CappedNetwork.truncatedData(for: req, maxBytes: limitBytes)
+        let (buffer, response) = try await CappedNetwork.truncatedData(
+            for: req, maxBytes: limitBytes,
+            blockPrivateRedirects: blockPrivateRedirects)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]

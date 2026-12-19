@@ -1,20 +1,55 @@
 import Foundation
 import AppIntents
 
+/// Ronde 20 (Carbon): satu-satunya jalur baca/tulis prompt Shortcut.
+/// Cap 65.536B UTF-8 di kedua sisi (produsen intent + konsumen app),
+/// ambil atomik: kunci selalu dihapus sebelum nilai dikembalikan,
+/// termasuk nilai kosong/sisa pra-ronde20, jadi onReceive dan
+/// consumePendingShortcutPrompt tidak bisa mengonsumsi dua kali.
+enum ShortcutPromptStore {
+    static let key = "bayybays_pending_shortcut_prompt"
+    static let maxBytes = 65_536
+
+    /// Simpan prompt ter-cap. Kosong sesudah trim = tolak + bersihkan
+    /// kunci lama, tidak menulis apa pun.
+    @discardableResult
+    static func queue(_ prompt: String) -> String? {
+        let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return nil
+        }
+        let capped = PersistenceStore.capUTF8(clean, maxBytes: maxBytes)
+        UserDefaults.standard.set(capped, forKey: key)
+        return capped
+    }
+
+    /// Ambil + hapus atomik, cap ulang di sisi konsumen.
+    static func take() -> String? {
+        let raw = UserDefaults.standard.string(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return PersistenceStore.capUTF8(clean, maxBytes: maxBytes)
+    }
+}
+
 struct AskBayybaysIntent: AppIntent {
     static var title: LocalizedStringResource = "Tanya bays.Ai"
     static var description = IntentDescription("Buka bays.Ai dan isi pertanyaan ke kolom chat.")
     static var openAppWhenRun: Bool = true
+    // Ronde 20: perform() tidak boleh mengantre prompt dari layar
+    // terkunci sebelum transisi foreground selesai.
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Pertanyaan")
     var prompt: String
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty {
-            UserDefaults.standard.set(clean, forKey: "bayybays_pending_shortcut_prompt")
-            NotificationCenter.default.post(name: .mandyShortcutPrompt, object: clean)
+        if let capped = ShortcutPromptStore.queue(prompt) {
+            NotificationCenter.default.post(name: .mandyShortcutPrompt, object: capped)
         }
         return .result(dialog: "Membuka bays.Ai…")
     }
@@ -24,16 +59,71 @@ struct RunWorkspaceShellIntent: AppIntent {
     static var title: LocalizedStringResource = "Jalankan Perintah Shell Workspace"
     static var description = IntentDescription("Jalankan perintah mini-shell di sandbox workspace bays.Ai tanpa keluar dari Pintasan.")
     static var openAppWhenRun: Bool = false
+    // Ronde 20 (Carbon): pertahankan intent, tapi wajib autentikasi +
+    // konfirmasi untuk SEMUA perintah (termasuk baca: ReturnsValue
+    // cat/grep bisa dieksfiltrasi Shortcut lain), agent/curl/js
+    // diblokir mode headless, audit persisten walau onToolExecution nil.
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
 
     @Parameter(title: "Perintah Shell")
     var command: String
 
+    static let maxCommandBytes = 4_096
+    static let maxOutputBytes = 65_536
+    static let maxDialogBytes = 240
+    static let maxPreviewBytes = 160
+
+    static func cappedOutput(_ output: String) -> String {
+        guard output.utf8.count > maxOutputBytes else { return output }
+        let tail = "\n...[truncated]"
+        var cut = PersistenceStore.capUTF8(
+            output, maxBytes: maxOutputBytes - tail.utf8.count)
+        if cut.hasSuffix("\u{2026}[truncated]") {
+            cut = String(cut.dropLast("\u{2026}[truncated]".count))
+        }
+        return cut + tail
+    }
+
+    private func audit(status: String, summary: String, detail: String) {
+        PersistenceStore.appendActivityItem(AgentActivityItem(
+            kind: .terminal,
+            title: "Shell Shortcut",
+            summary: PersistenceStore.capUTF8(summary, maxBytes: 300),
+            detailText: PersistenceStore.capUTF8(detail, maxBytes: 4_096),
+            argumentsText: PersistenceStore.capUTF8(command, maxBytes: 4_096),
+            status: status))
+    }
+
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let engine = MiniShellEngine()
-        let (output, _) = await engine.executeForTool(command)
-        let summary = output.isEmpty ? "(selesai)" : String(output.prefix(240))
-        return .result(value: output, dialog: "\(summary)")
+        let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Fail-closed, tidak pernah dipotong: memotong perintah shell
+        // di tengah path/argumen bisa mengeksekusi hal tak dimaksud.
+        guard !clean.isEmpty, clean.utf8.count <= Self.maxCommandBytes else {
+            audit(status: "denied", summary: "SHELL_INTENT_COMMAND_INVALID",
+                  detail: "Perintah kosong atau >\(Self.maxCommandBytes)B ditolak sebelum konfirmasi/eksekusi.")
+            return .result(value: "SHELL_INTENT_COMMAND_INVALID",
+                           dialog: "Perintah kosong atau terlalu panjang, ditolak.")
+        }
+        let preview = PersistenceStore.capUTF8(clean, maxBytes: Self.maxPreviewBytes)
+        do {
+            try await requestConfirmation(
+                dialog: IntentDialog("Jalankan perintah shell workspace ini?\n\(preview)"))
+        } catch {
+            audit(status: "denied", summary: "Konfirmasi shell Shortcut ditolak",
+                  detail: preview)
+            return .result(value: "", dialog: "Dibatalkan.")
+        }
+        let engine = MiniShellEngine(headlessIntentMode: true)
+        let (output, isError) = await engine.executeForTool(clean)
+        let capped = Self.cappedOutput(output)
+        audit(status: isError ? "error" : "done",
+              summary: preview,
+              detail: PersistenceStore.capUTF8(capped, maxBytes: 4_096))
+        let dialogText = capped.isEmpty
+            ? "(selesai)"
+            : PersistenceStore.capUTF8(capped, maxBytes: Self.maxDialogBytes)
+        return .result(value: capped, dialog: IntentDialog(stringLiteral: dialogText))
     }
 }
 

@@ -209,7 +209,13 @@ final class MiniShellEngine {
         return cwd.isEmpty ? "workspace$" : "workspace/\(cwd)$"
     }
 
-    init() {
+    /// Ronde 20: mode intent headless (Shortcuts tanpa buka app).
+    /// agent/curl/js diblokir di semua segmen sebelum eksekusi apa
+    /// pun, agar tidak melewati ToolPolicyGate/Sentinel.
+    let headlessIntentMode: Bool
+
+    init(headlessIntentMode: Bool = false) {
+        self.headlessIntentMode = headlessIntentMode
         entries.append(TerminalEntry(
             prompt: "system",
             command: "",
@@ -285,8 +291,53 @@ final class MiniShellEngine {
         }
     }
 
+    /// Perintah terlarang mode headless + kode penolakannya.
+    nonisolated static func headlessBlockedCode(in line: String) -> String? {
+        // Pisah segmen pada ; && || | dan newline di luar kutip,
+        // periksa token pertama tiap segmen (termasuk sesudah pipe).
+        var segments: [String] = []
+        var cur = ""
+        var inSingle = false
+        var inDouble = false
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == "'" && !inDouble { inSingle.toggle(); cur.append(c); i += 1; continue }
+            if c == "\"" && !inSingle { inDouble.toggle(); cur.append(c); i += 1; continue }
+            if !inSingle && !inDouble {
+                if c == ";" || c == "|" || c == "\n" {
+                    if c == "|" && i + 1 < chars.count && chars[i + 1] == "|" { i += 1 }
+                    segments.append(cur); cur = ""; i += 1; continue
+                }
+                if c == "&" && i + 1 < chars.count && chars[i + 1] == "&" {
+                    segments.append(cur); cur = ""; i += 2; continue
+                }
+            }
+            cur.append(c); i += 1
+        }
+        segments.append(cur)
+        for seg in segments {
+            let first = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: { $0.isWhitespace }).first
+                .map(String.init)?.lowercased() ?? ""
+            switch first {
+            case "agent": return "UNSUPPORTED_IN_HEADLESS_INTENT"
+            case "curl": return "NETWORK_BLOCKED_IN_HEADLESS_INTENT"
+            case "js": return "JS_BLOCKED_IN_HEADLESS_INTENT"
+            default: continue
+            }
+        }
+        return nil
+    }
+
     /// Dipakai oleh tool agent `shell_exec` maupun automation.
     func executeForTool(_ commandLine: String) async -> (String, Bool) {
+        if headlessIntentMode,
+           let code = Self.headlessBlockedCode(in: commandLine) {
+            onToolExecution?(commandLine, code, true)
+            return (code, true)
+        }
         let (out, isErr, _) = await executeLine(commandLine)
         onToolExecution?(commandLine, out, isErr)
         return (Self.stripANSI(out), isErr)
@@ -1188,7 +1239,11 @@ final class MiniShellEngine {
         }
 
         do {
-            let (data, status) = try await LocalTools.fetchLimited(req: req, maxKB: 512)
+            // Ronde 20: redirect 302 ke host privat ikut diblokir,
+            // bukan hanya host awal.
+            let (data, status) = try await LocalTools.fetchLimited(
+                req: req, maxKB: 512,
+                blockPrivateRedirects: blockPrivateHostsProvider?() ?? true)
             let text = String(decoding: data, as: UTF8.self)
             if includeHeaders {
                 return ("HTTP \(status)\n\n\(text)", false)

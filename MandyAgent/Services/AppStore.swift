@@ -3789,8 +3789,10 @@ final class AppStore {
         case "chat":
             guard let q = singleValue("q") ?? nil else {
                 if items.contains(where: { $0.name == "q" }) { return }
+                // Ronde 20: baysai://chat polos (widgetURL Live
+                // Activity) hanya fokus tab Chat; draft/chat aktif
+                // user tidak diganggu, tidak ada chat kosong baru.
                 selectedTab = .chat
-                newChat()
                 return
             }
             selectedTab = .chat

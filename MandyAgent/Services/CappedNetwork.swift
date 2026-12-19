@@ -51,8 +51,10 @@ enum CappedNetwork {
     }
 
     /// Mode truncating: kembalikan prefix `maxBytes` pertama.
-    static func truncatedData(for req: URLRequest, maxBytes: Int) async throws -> (Data, URLResponse) {
-        try await run(req: req, maxBytes: max(1, maxBytes), truncating: true)
+    static func truncatedData(for req: URLRequest, maxBytes: Int,
+                              blockPrivateRedirects: Bool = false) async throws -> (Data, URLResponse) {
+        try await run(req: req, maxBytes: max(1, maxBytes), truncating: true,
+                      blockPrivateRedirects: blockPrivateRedirects)
     }
 
 
@@ -122,11 +124,14 @@ enum CappedNetwork {
     }
 
     private static func run(req: URLRequest, maxBytes: Int,
-                            truncating: Bool) async throws -> (Data, URLResponse) {
+                            truncating: Bool,
+                            blockPrivateRedirects: Bool = false) async throws -> (Data, URLResponse) {
         let box = CappedTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, URLResponse), Error>) in
-                let delegate = CappedDataDelegate(maxBytes: maxBytes, truncating: truncating) { result in
+                let delegate = CappedDataDelegate(
+                    maxBytes: maxBytes, truncating: truncating,
+                    blockPrivateRedirects: blockPrivateRedirects) { result in
                     cont.resume(with: result)
                 }
                 let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
@@ -168,6 +173,7 @@ private final class CappedTaskBox: @unchecked Sendable {
 private final class CappedDataDelegate: NSObject, URLSessionDataDelegate {
     private let maxBytes: Int
     private let truncating: Bool
+    private let blockPrivateRedirects: Bool
     private let finish: (Result<(Data, URLResponse), Error>) -> Void
     var session: URLSession?
 
@@ -176,10 +182,28 @@ private final class CappedDataDelegate: NSObject, URLSessionDataDelegate {
     private var finished = false
 
     init(maxBytes: Int, truncating: Bool,
+         blockPrivateRedirects: Bool = false,
          finish: @escaping (Result<(Data, URLResponse), Error>) -> Void) {
         self.maxBytes = maxBytes
         self.truncating = truncating
+        self.blockPrivateRedirects = blockPrivateRedirects
         self.finish = finish
+    }
+
+    /// Ronde 20: redirect ke host privat/LAN/loopback ditolak bila
+    /// pemanggil meminta (curl mini-shell); respons 3xx diteruskan
+    /// apa adanya, body tujuan privat tidak pernah diambil.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if blockPrivateRedirects,
+           let host = request.url?.host,
+           LocalTools.isPrivateHost(host) {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 
     private func complete(_ result: Result<(Data, URLResponse), Error>) {
