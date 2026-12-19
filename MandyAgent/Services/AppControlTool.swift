@@ -66,6 +66,10 @@ extension AppStore {
             return (msg, false)
         }
         switch action {
+        case let act where act.contains("connector"):
+            // Ronde 23: agent/sub-agen tidak boleh membuat/mengaktifkan/
+            // mengimpor konektor; hanya user lewat UI.
+            return ("CONNECTOR_MUTATION_FORBIDDEN_FOR_AGENT: mutasi konektor hanya oleh user di Atur > Konektor.", true)
         case "get_state", "self_analyze":
             let persona = s.activePersona
             let connectorStatus = s.connectors.isEmpty

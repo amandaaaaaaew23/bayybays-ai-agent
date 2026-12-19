@@ -425,7 +425,7 @@ enum MCPClientHub {
         let result = rpcObj["result"] as? [String: Any] ?? rpcObj
         let rawTools = result["tools"] as? [[String: Any]] ?? []
 
-        return rawTools.compactMap { item -> MCPDiscoveredTool? in
+        let discovered = rawTools.compactMap { item -> MCPDiscoveredTool? in
             guard let tName = item["name"] as? String, !tName.isEmpty else { return nil }
             let desc = item["description"] as? String ?? ""
             let schemaObj = (item["inputSchema"] as? [String: Any])
@@ -441,6 +441,9 @@ enum MCPClientHub {
                 enabled: true
             )
         }
+        // Ronde 23: cap 64/konektor, nama/schema tervalidasi.
+        return ConnectorSecurityPolicy.sanitizeDiscoveredTools(
+            discovered, connectorID: connector.id, connectorName: connector.name)
     }
 
     static func parseJSONRPCFromHTTPResponse(_ raw: String) -> [String: Any]? {

@@ -13,6 +13,7 @@ import Photos
 
 struct ConnectorSettingsView: View {
     @Environment(AppStore.self) private var store
+    @State private var banner: String?
 
     var body: some View {
         List {
@@ -33,8 +34,17 @@ struct ConnectorSettingsView: View {
                             Toggle("", isOn: Binding(
                                 get: { connector.enabled },
                                 set: { on in
-                                    if let i = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) {
-                                        store.settings.connectors[i].enabled = on
+                                    guard let i = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) else { return }
+                                    // Ronde 23: aktif hanya bila URL/token nyata.
+                                    if on, !connector.isConfigured(
+                                        token: KeychainStore.load(
+                                            account: connector.keychainAccount)) {
+                                        banner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu sebelum mengaktifkan \(connector.name)."
+                                        return
+                                    }
+                                    store.settings.connectors[i].enabled = on
+                                    if !on {
+                                        LocalTools.mcpSessions.clearConnector(connector.id)
                                     }
                                 }))
                                 .labelsHidden()
@@ -43,6 +53,7 @@ struct ConnectorSettingsView: View {
                     .swipeActions {
                         Button(role: .destructive) {
                             KeychainStore.delete(account: connector.keychainAccount)
+                            LocalTools.mcpSessions.clearConnector(connector.id)
                             store.settings.connectors.removeAll { $0.id == connector.id }
                         } label: { Text("Hapus") }
                     }
@@ -50,166 +61,31 @@ struct ConnectorSettingsView: View {
             } header: { Text("Konektor agent") }
             footer: { Text("Agent memanggil konektor lewat tool connector_request / mcp_call. Token hanya di Keychain. Contoh perintah: \"pakai konektor GitHub, GET /user/repos\".") }
 
+            if let banner {
+                Section { Text(banner).font(.caption).foregroundStyle(.secondary) }
+            }
+            ConnectorImportExportBar()
             Section("Tambah konektor") {
                 ForEach(ConnectorKind.allCases) { kind in
                     Button {
+                        guard store.settings.connectors.count
+                                < ConnectorLimits.maxConnectors else {
+                            banner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+                            return
+                        }
+                        let name = ConnectorSecurityPolicy.disambiguatedName(
+                            "\(kind.label) baru",
+                            taken: Set(store.settings.connectors.map {
+                                $0.name.lowercased()
+                            }))
                         store.settings.connectors.append(
-                            ConnectorProfile(name: "\(kind.label) baru", kind: kind, baseURL: "https://"))
+                            ConnectorProfile(name: name, kind: kind,
+                                             baseURL: "https://", enabled: false))
                     } label: { Label(kind.label, systemImage: "plus.circle") }
                 }
             }
         }
         .navigationTitle("Konektor")
-    }
-}
-
-struct ConnectorEditorView: View {
-    let connectorID: UUID
-    @Environment(AppStore.self) private var store
-    @State private var token = ""
-    @State private var showToken = false
-    @State private var testStatus: String?
-    @State private var busy = false
-
-    private var currentKind: ConnectorKind {
-        store.settings.connectors.first(where: { $0.id == connectorID })?.kind ?? .http
-    }
-
-    private var testButtonLabel: String {
-        switch currentKind {
-        case .http: return "Tes konektor (GET /)"
-        case .mcp: return "Tes MCP (POST tools/list)"
-        case .webhook: return "Verifikasi URL webhook"
-        }
-    }
-
-    private func binding<T>(_ keyPath: WritableKeyPath<ConnectorProfile, T>, fallback: T) -> Binding<T> {
-        Binding(
-            get: { store.settings.connectors.first(where: { $0.id == connectorID })?[keyPath: keyPath] ?? fallback },
-            set: { newValue in
-                if let i = store.settings.connectors.firstIndex(where: { $0.id == connectorID }) {
-                    store.settings.connectors[i][keyPath: keyPath] = newValue
-                }
-            })
-    }
-
-    var body: some View {
-        Form {
-            Section("Konektor") {
-                TextField("Nama", text: binding(\.name, fallback: ""))
-                Picker("Jenis", selection: binding(\.kind, fallback: .http)) {
-                    ForEach(ConnectorKind.allCases) { kind in Text(kind.label).tag(kind) }
-                }
-                Toggle("Aktif", isOn: binding(\.enabled, fallback: true))
-            }
-            Section("Endpoint") {
-                TextField("Base URL", text: binding(\.baseURL, fallback: ""))
-                    .autocapitalization(.none).autocorrectionDisabled()
-                    .keyboardType(.URL).font(.callout.monospaced())
-                TextField("Catatan (path contoh, dll)", text: binding(\.notes, fallback: ""), axis: .vertical)
-            }
-            Section("Auth") {
-                Picker("Jenis auth", selection: binding(\.auth, fallback: .bearer)) {
-                    ForEach(ConnectorAuth.allCases) { auth in Text(auth.label).tag(auth) }
-                }
-                TextField("Nama header API key", text: binding(\.authHeaderName, fallback: "X-API-Key"))
-                    .autocapitalization(.none).autocorrectionDisabled()
-                HStack {
-                    if showToken {
-                        TextField("Token / API key", text: $token)
-                            .autocapitalization(.none).autocorrectionDisabled()
-                    } else {
-                        SecureField("Token / API key", text: $token)
-                    }
-                    Button { showToken.toggle() } label: {
-                        Image(systemName: showToken ? "eye.slash" : "eye")
-                    }
-                }
-                .onChange(of: token) { _, newValue in
-                    if let c = store.settings.connectors.first(where: { $0.id == connectorID }) {
-                        KeychainStore.save(newValue, account: c.keychainAccount)
-                    }
-                }
-                Text(token.isEmpty ? "Belum ada token." : "Token di Keychain (\(token.count) karakter).")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Header tambahan (JSON)") {
-                TextEditor(text: binding(\.headersJSON, fallback: "{}"))
-                    .frame(height: 80).font(.callout.monospaced())
-                    .autocapitalization(.none).autocorrectionDisabled()
-            }
-            Section {
-                Button {
-                    Task { await test() }
-                } label: {
-                    if busy {
-                        ProgressView()
-                    } else {
-                        Label(testButtonLabel, systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-                .disabled(busy)
-                if let testStatus {
-                    Text(testStatus).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .navigationTitle("Edit konektor")
-        .onAppear {
-            if let c = store.settings.connectors.first(where: { $0.id == connectorID }) {
-                token = KeychainStore.load(account: c.keychainAccount)
-            }
-        }
-    }
-
-    private func test() async {
-        guard var connector = store.settings.connectors.first(where: { $0.id == connectorID }) else { return }
-        connector.enabled = true
-        busy = true
-        testStatus = nil
-
-        let adv = store.settings.advanced
-        let context = ToolContext(
-            outputLimit: 2000,
-            timeoutSeconds: 20,
-            connectors: [connector],
-            searchEngine: adv.searchEngine,
-            searchEndpoint: adv.searchEndpoint,
-            blockPrivateHosts: adv.blockPrivateHosts,
-            maxFetchKB: adv.maxFetchKB,
-            webUserAgent: adv.webUserAgent
-        )
-
-        switch connector.kind {
-        case .webhook:
-            let base = connector.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            if let url = URL(string: base),
-               let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
-               let host = url.host, !host.isEmpty {
-                testStatus = "✅ URL webhook valid (\(host)). Webhook tidak diuji dengan GET / agar tidak gagal 405 atau mengirim pesan kosong ke channel; gunakan langsung lewat chat agent."
-            } else {
-                testStatus = "⚠️ Format Base URL webhook belum valid."
-            }
-        case .mcp:
-            do {
-                let result = try await LocalTools.mcpCall(
-                    args: ["connector": connector.name, "method": "tools/list", "params": [String: Any]()],
-                    context: context)
-                testStatus = String(result.prefix(500))
-            } catch {
-                testStatus = "Gagal MCP: \(error.localizedDescription)"
-            }
-        case .http:
-            do {
-                let result = try await LocalTools.connectorRequest(
-                    args: ["connector": connector.name, "method": "GET", "path": "/"],
-                    context: context)
-                testStatus = String(result.prefix(400))
-            } catch {
-                testStatus = "Gagal: \(error.localizedDescription)"
-            }
-        }
-        busy = false
     }
 }
 

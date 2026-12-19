@@ -586,9 +586,15 @@ struct ConnectorsHubView: View {
                             Toggle("", isOn: Binding(
                                 get: { conn.enabled },
                                 set: { on in
-                                    if let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) {
-                                        store.settings.connectors[i].enabled = on
+                                    guard let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) else { return }
+                                    if on, !conn.isConfigured(
+                                        token: KeychainStore.load(
+                                            account: conn.keychainAccount)) {
+                                        statusBanner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu."
+                                        return
                                     }
+                                    store.settings.connectors[i].enabled = on
+                                    if !on { LocalTools.mcpSessions.clearConnector(conn.id) }
                                 }
                             ))
                             .labelsHidden()
@@ -612,6 +618,7 @@ struct ConnectorsHubView: View {
                                 set: { val in
                                     if let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) {
                                         store.settings.connectors[i].exposeMCPToolsToAgent = val
+                                        if !val { LocalTools.mcpSessions.clearConnector(conn.id) }
                                     }
                                 }
                             ))
@@ -726,7 +733,14 @@ struct ConnectorsHubView: View {
             let tools = try await MCPClientHub.discoverTools(connector: connector)
             if let idx = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) {
                 store.settings.connectors[idx].discoveredTools = tools
-                store.settings.connectors[idx].enabled = true
+                // Ronde 23: discovery sukses user = boleh aktif hanya bila
+                // terkonfigurasi nyata (URL/token), bukan paksa enabled.
+                var probe = store.settings.connectors[idx]
+                probe.enabled = true
+                if probe.isConfigured(token: KeychainStore.load(
+                    account: probe.keychainAccount)) {
+                    store.settings.connectors[idx].enabled = true
+                }
             }
             statusBanner = "✅ Server MCP '\(connector.name)' mengekspos \(tools.count) tool ke agent."
         } catch {
@@ -736,9 +750,19 @@ struct ConnectorsHubView: View {
     }
 
     private func addCustomMCPServer() {
-        let name = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "MCP Custom" : newMCPName
+        guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+            statusBanner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+            return
+        }
+        let rawName = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "MCP Custom" : newMCPName
+        let name = ConnectorSecurityPolicy.disambiguatedName(
+            rawName, taken: Set(store.settings.connectors.map { $0.name.lowercased() }))
         let url = newMCPURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let tok = newMCPToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ronde 23: preset "mcp" hanya satu; server tambahan = custom.
+        let presetTaken = store.settings.connectors.contains {
+            $0.servicePreset == "mcp"
+        }
         let conn = ConnectorProfile(
             name: name,
             kind: .mcp,
@@ -746,8 +770,15 @@ struct ConnectorsHubView: View {
             auth: tok.isEmpty ? .none : .bearer,
             enabled: true,
             notes: "Server MCP HTTP",
-            servicePreset: "mcp"
+            servicePreset: presetTaken ? "custom" : "mcp"
         )
+        do {
+            _ = try ConnectorSecurityPolicy.validateDraftForSave(
+                conn, existing: store.settings.connectors, pendingToken: tok)
+        } catch {
+            statusBanner = "⚠️ \(error.localizedDescription)"
+            return
+        }
         if !tok.isEmpty {
             KeychainStore.save(tok, account: conn.keychainAccount)
         }
@@ -759,14 +790,23 @@ struct ConnectorsHubView: View {
     }
 
     private func addPCDaemonMCPServer(pc: PCProfile) {
+        guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+            statusBanner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+            return
+        }
+        let presetTaken = store.settings.connectors.contains {
+            $0.servicePreset == "mcp"
+        }
         let conn = ConnectorProfile(
-            name: "PCHub-\(pc.name)",
+            name: ConnectorSecurityPolicy.disambiguatedName(
+                "PCHub-\(pc.name)",
+                taken: Set(store.settings.connectors.map { $0.name.lowercased() })),
             kind: .mcp,
             baseURL: "\(pc.baseHTTPURL)/mcp",
             auth: .bearer,
             enabled: true,
             notes: "MCP Hub dari PC Ubuntu Daemon",
-            servicePreset: "mcp"
+            servicePreset: presetTaken ? "custom" : "mcp"
         )
         KeychainStore.save(store.pcService.token(for: pc), account: conn.keychainAccount)
         store.settings.connectors.append(conn)
@@ -873,6 +913,11 @@ struct OneClickConnectorSetupSheet: View {
         if let idx = store.settings.connectors.firstIndex(where: { $0.servicePreset == presetKey }) {
             conn = store.settings.connectors[idx]
         } else {
+            guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+                testing = false
+                testStatus = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+                return
+            }
             conn = ConnectorProfile.presets.first(where: { $0.servicePreset == presetKey })
                 ?? ConnectorProfile(name: presetTitle, baseURL: "https://", servicePreset: presetKey)
             store.settings.connectors.append(conn)
@@ -887,6 +932,12 @@ struct OneClickConnectorSetupSheet: View {
         conn.defaultTarget = extraTarget.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let cleanTok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTok.utf8.count > ConnectorLimits.tokenMaxBytes
+            || cleanTok.contains("\r") || cleanTok.contains("\n") {
+            testing = false
+            testStatus = "CONNECTOR_HEADER_VALUE_INVALID: token terlalu panjang/berisi CR-LF."
+            return
+        }
         if !cleanTok.isEmpty {
             let formattedTok = (presetKey == "discord" && !cleanTok.lowercased().hasPrefix("bot ") && conn.kind != .webhook)
                 ? "Bot \(cleanTok)" : cleanTok

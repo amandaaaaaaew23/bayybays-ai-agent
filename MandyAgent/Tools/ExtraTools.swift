@@ -23,10 +23,18 @@ extension LocalTools {
 
     static func connectorRequestDetailed(args: [String: Any], context: ToolContext,
                                          extraHeaders: [String: String] = [:]) async throws -> (String, Int, [String: String]) {
-        let name = args["connector"] as? String ?? ""
-        guard let connector = context.connectors.first(where: {
+        // Ronde 23: lookup deterministik — nama duplikat fail-closed
+        // CONNECTOR_NAME_AMBIGUOUS, bukan first-match diam-diam.
+        let name = (args["connector"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = context.connectors.filter {
             $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
-        }) else {
+        }
+        guard matches.count <= 1 else {
+            throw ConnectorSecurityPolicy.error(
+                "CONNECTOR_NAME_AMBIGUOUS", name)
+        }
+        guard let connector = matches.first else {
             let available = context.connectors
                 .filter(\.isConfiguredWithStoredToken).map(\.name).joined(separator: ", ")
             throw NSError(domain: "connector", code: 1,
@@ -34,160 +42,57 @@ extension LocalTools {
         }
         // Preset belum dikonfigurasi user (tanpa token/URL nyata) TIDAK dipanggil:
         // statusnya "belum diatur", bukan rusak — cegah 401/404 token contoh.
-        guard connector.isConfiguredWithStoredToken else {
-            throw NSError(domain: "connector", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "Konektor \"\(connector.name)\" belum diatur (token/URL nyata belum diisi user), jadi tidak dipanggil. Ini bukan kerusakan. Minta user mengisi di Atur > Katalog Konektor 1-Klik & MCP Hub."])
+        // Token draft editor (override) dihitung sebagai token nyata untuk tes.
+        let key = context.connectorTokenOverrides[connector.id]
+            ?? KeychainStore.load(account: connector.keychainAccount)
+        guard connector.enabled, connector.isConfigured(token: key) else {
+            throw ConnectorSecurityPolicy.error(
+                "CONNECTOR_DISABLED_OR_UNCONFIGURED",
+                "Konektor \"\(connector.name)\" belum diatur (token/URL nyata belum diisi user), jadi tidak dipanggil. Ini bukan kerusakan. Minta user mengisi di Atur > Katalog Konektor 1-Klik & MCP Hub.")
         }
-
-        // Tolak path yang mencoba mengganti skema/host agar kredensial Keychain tidak bocor
-        let rawPath = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerPath = rawPath.lowercased()
-        if lowerPath.hasPrefix("http://") || lowerPath.hasPrefix("https://") ||
-           lowerPath.hasPrefix("http:") || lowerPath.hasPrefix("https:") ||
-           rawPath.contains("://") || rawPath.hasPrefix("//") || rawPath.hasPrefix("@") {
-            throw NSError(domain: "connector", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Path konektor harus relatif dan tidak boleh mengandung skema/host."])
-        }
-
-        let base = connector.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let baseURL = URL(string: base),
-              let baseHost = baseURL.host?.lowercased(),
-              let baseScheme = baseURL.scheme?.lowercased(),
-              (baseScheme == "https" || baseScheme == "http") else {
-            throw NSError(domain: "connector", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Base URL konektor tidak valid: \(connector.baseURL)"])
-        }
-
-        let key = KeychainStore.load(account: connector.keychainAccount)
-        var effectiveRawPath = rawPath
-        if !key.isEmpty {
-            if effectiveRawPath.contains("{token}") {
-                effectiveRawPath = effectiveRawPath.replacingOccurrences(of: "{token}", with: key)
-            } else if connector.servicePreset == "telegram" && !effectiveRawPath.lowercased().hasPrefix("/bot") {
-                let cleanSub = effectiveRawPath.hasPrefix("/") ? String(effectiveRawPath.dropFirst()) : effectiveRawPath
-                effectiveRawPath = "/bot\(key)/\(cleanSub)"
-            }
-        }
-
-        // --- Ronde 11: kredensial tidak boleh jalan plaintext ---
-        // Request ber-kredensial (Bearer/API-key/Basic, token Telegram/{token}
-        // di path, placeholder secret, header Authorization kustom, token
-        // webhook di URL) wajib https; http hanya loopback.
-        let bodyArg = args["body"] as? String ?? ""
-        let headersLower = connector.headersJSON.lowercased()
-        let extraHeaderNamesLower = extraHeaders.keys.map { $0.lowercased() }
-        let hasCredential =
-            (!key.isEmpty && (connector.auth != .none || connector.servicePreset == "telegram"
-                              || rawPath.contains("{token}")))
-            || effectiveRawPath.contains("{{SECRET:")
-            || bodyArg.contains("{{SECRET:")
-            || connector.headersJSON.contains("{{SECRET:")
-            || extraHeaders.values.contains(where: { $0.contains("{{SECRET:") })
-            || headersLower.contains("authorization") || headersLower.contains("api-key")
-            || extraHeaderNamesLower.contains("authorization")
-            || extraHeaderNamesLower.contains(where: { $0.contains("api-key") })
-            || base.lowercased().contains("/webhooks/")
-        if hasCredential, baseScheme != "https", !Self.isLoopbackHost(baseHost) {
-            throw NSError(domain: "connector", code: 7,
-                          userInfo: [NSLocalizedDescriptionKey: "CONNECTOR_PLAINTEXT_BLOCKED: konektor \"\(connector.name)\" membawa kredensial tetapi base URL http non-loopback (\(baseHost)); wajib https (http hanya 127.0.0.1/::1/localhost). Request tidak dikirim."])
-        }
-
-        // --- Ronde 11: resolusi {{SECRET:nama}} fail-closed ---
-        // Hanya https + nama terdaftar di allowlist surrogate Governor.
-        // LocalSentinel (PhaseAEngine) sendiri tidak punya allowlist dan
-        // registry Governor saat ini belum diisi siapa pun, jadi praktis
-        // semua placeholder ditolak sampai ada pendaftaran eksplisit.
-        let sentinelTexts = [effectiveRawPath, bodyArg, connector.headersJSON]
-            + Array(extraHeaders.values)
+        // Ronde 11: resolusi {{SECRET:nama}} fail-closed — hanya nama
+        // terdaftar di allowlist surrogate Governor + secret di Keychain.
+        let sentinelTexts = [(args["path"] as? String ?? ""),
+                             (args["body"] as? String ?? ""),
+                             connector.headersJSON] + Array(extraHeaders.values)
         var sentinelAllowed: Set<String> = []
         if sentinelTexts.contains(where: { $0.contains("{{SECRET:") }) {
-            guard baseScheme == "https" else {
-                throw NSError(domain: "connector", code: 8,
-                              userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: resolusi {{SECRET:...}} hanya lewat https, bukan \(baseScheme). Request tidak dikirim."])
-            }
             sentinelAllowed = await MainActor.run {
                 PhysicalAndSecurityGovernor.shared.registeredSurrogates
             }
-            effectiveRawPath = try Self.resolveSentinelPlaceholders(
-                in: effectiveRawPath, allowed: sentinelAllowed) { value in
-                var set = CharacterSet.urlPathAllowed
-                set.remove(charactersIn: "/?#")
-                return value.addingPercentEncoding(withAllowedCharacters: set) ?? value
-            }
         }
-
-        let relativePath: String
-        if effectiveRawPath.isEmpty {
-            relativePath = ""
-        } else if effectiveRawPath == "/" {
-            relativePath = "/"
-        } else {
-            relativePath = effectiveRawPath.hasPrefix("/") ? effectiveRawPath : "/" + effectiveRawPath
-        }
-        let full = base + relativePath
-        guard let resolvedURL = URL(string: full)?.standardized,
-              resolvedURL.host?.lowercased() == baseHost,
-              resolvedURL.scheme?.lowercased() == baseScheme,
-              resolvedURL.user == nil else {
-            throw NSError(domain: "connector", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "URL hasil resolusi tidak cocok dengan host/skema konektor, ditolak demi keamanan."])
-        }
-
-        var req = URLRequest(url: resolvedURL)
-        req.httpMethod = (args["method"] as? String ?? "GET").uppercased()
-        req.timeoutInterval = context.timeoutSeconds
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
-
-        if !key.isEmpty {
-            switch connector.auth {
-            case .bearer:
-                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            case .apiKeyHeader:
-                req.setValue(key, forHTTPHeaderField: connector.authHeaderName)
-            case .basic:
-                req.setValue("Basic \(Data(key.utf8).base64EncodedString())", forHTTPHeaderField: "Authorization")
-            case .none:
-                break
-            }
-        }
-        if let headersData = connector.headersJSON.data(using: .utf8),
-           let headers = try? CappedJSON.parseObject(with: headersData) as? [String: Any] {
-            for (k, v) in headers {
-                let resolved = try Self.resolveSentinelPlaceholders(
-                    in: "\(v)", allowed: sentinelAllowed) { value in
+        let validated = try ConnectorSecurityPolicy.buildValidatedRequest(
+            profile: connector, token: key,
+            method: args["method"] as? String ?? "GET",
+            path: args["path"] as? String ?? "",
+            body: args["body"] as? String ?? "",
+            extraHeaders: extraHeaders,
+            timeout: context.timeoutSeconds,
+            userAgent: effectiveUserAgent(context.webUserAgent)
+        ) { text, contextKind in
+            try Self.resolveSentinelPlaceholders(
+                in: text, allowed: sentinelAllowed) { value in
+                switch contextKind {
+                case "path":
+                    var set = CharacterSet.urlPathAllowed
+                    set.remove(charactersIn: "/?#")
+                    return value.addingPercentEncoding(withAllowedCharacters: set) ?? value
+                case "header":
                     guard !value.contains("\r"), !value.contains("\n") else {
                         throw NSError(domain: "connector", code: 9,
                                       userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: nilai secret mengandung CR/LF, tidak boleh masuk header."])
                     }
                     return value
+                default: // body: escape sebagai isi string JSON
+                    let encoded = try JSONEncoder().encode(value)
+                    let quoted = String(decoding: encoded, as: UTF8.self)
+                    return String(quoted.dropFirst().dropLast())
                 }
-                req.setValue(resolved, forHTTPHeaderField: k)
             }
         }
-        for (k, v) in extraHeaders {
-            let resolved = try Self.resolveSentinelPlaceholders(
-                in: v, allowed: sentinelAllowed) { value in
-                guard !value.contains("\r"), !value.contains("\n") else {
-                    throw NSError(domain: "connector", code: 9,
-                                  userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: nilai secret mengandung CR/LF, tidak boleh masuk header."])
-                }
-                return value
-            }
-            req.setValue(resolved, forHTTPHeaderField: k)
-        }
-        if !bodyArg.isEmpty {
-            // Placeholder di body diasumsikan di dalam string JSON; nilai
-            // di-escape sebagai isi string JSON (quote/backslash/newline aman).
-            let resolvedBody = try Self.resolveSentinelPlaceholders(
-                in: bodyArg, allowed: sentinelAllowed) { value in
-                let encoded = try JSONEncoder().encode(value)
-                let quoted = String(decoding: encoded, as: UTF8.self)
-                return String(quoted.dropFirst().dropLast())
-            }
-            req.httpBody = Data(resolvedBody.utf8)
-        }
-        let (data, status, respHeaders) = try await fetchLimitedWithHeaders(req: req, maxKB: context.maxFetchKB)
+        let (data, status, respHeaders) = try await fetchLimitedWithHeaders(
+            req: validated.request, maxKB: context.maxFetchKB,
+            maxRedirectHops: validated.maxRedirectHops)
         return (String(decoding: data, as: UTF8.self), status, respHeaders)
     }
 
@@ -331,12 +236,27 @@ extension LocalTools {
         }
 
         let connectorName = args["connector"] as? String ?? ""
-        let sessionKey = connectorName.lowercased()
+        // Ronde 23: sesi MCP keyed UUID + fingerprint endpoint/auth/token.
+        let sessionMatches = context.connectors.filter {
+            $0.name.localizedCaseInsensitiveCompare(connectorName) == .orderedSame
+        }
+        guard sessionMatches.count <= 1 else {
+            throw ConnectorSecurityPolicy.error(
+                "CONNECTOR_NAME_AMBIGUOUS", connectorName)
+        }
+        let sessionProfile = sessionMatches.first
+        let sessionKey = sessionProfile?.id.uuidString ?? connectorName.lowercased()
+        let sessionFingerprint = sessionProfile.map {
+            ConnectorSecurityPolicy.sessionFingerprint(
+                profile: $0,
+                token: context.connectorTokenOverrides[$0.id]
+                    ?? KeychainStore.load(account: $0.keychainAccount))
+        } ?? 
         let isNotification = method.hasPrefix("notifications/")
 
         // Handshake sesi sekali per konektor (fallback stateless bila server menolak).
-        if method != "initialize", !isNotification, mcpSessions.session(for: sessionKey) == nil,
-           !mcpSessions.hasSessionRecord(sessionKey) {
+        if method != "initialize", !isNotification, mcpSessions.session(for: sessionKey, fingerprint: sessionFingerprint) == nil,
+           !mcpSessions.hasSessionRecord(sessionKey, fingerprint: sessionFingerprint) {
             let initId = mcpSessions.nextId()
             let initObj: [String: Any] = [
                 "jsonrpc": "2.0", "id": initId, "method": "initialize",
@@ -348,21 +268,21 @@ extension LocalTools {
                 args: args, context: context, rpcObject: initObj, sessionId: nil),
                initStatus < 400 {
                 let sid = initHeaders["mcp-session-id"] ?? ""
-                mcpSessions.store(sid, for: sessionKey)
+                mcpSessions.store(sid, for: sessionKey, fingerprint: sessionFingerprint)
                 _ = try? await mcpRawSend(
                     args: args, context: context,
                     rpcObject: ["jsonrpc": "2.0", "method": "notifications/initialized"],
                     sessionId: sid.isEmpty ? nil : sid)
             } else {
                 // Server stateless/tanpa handshake: tandai agar tidak dicoba tiap panggilan.
-                mcpSessions.store("", for: sessionKey)
+                mcpSessions.store("", for: sessionKey, fingerprint: sessionFingerprint)
             }
         }
 
         let requestId = mcpSessions.nextId()
         var rpcObject: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": paramsObj]
         if !isNotification { rpcObject["id"] = requestId }
-        let sessionId = mcpSessions.session(for: sessionKey)
+        let sessionId = mcpSessions.session(for: sessionKey, fingerprint: sessionFingerprint)
 
         let body: String
         let status: Int
@@ -379,7 +299,7 @@ extension LocalTools {
         }
 
         if method == "initialize", status < 400 {
-            mcpSessions.store(respHeaders["mcp-session-id"] ?? "", for: sessionKey)
+            mcpSessions.store(respHeaders["mcp-session-id"] ?? "", for: sessionKey, fingerprint: sessionFingerprint)
         }
         if status == 404, sessionId != nil, allowReinit {
             mcpSessions.clear(sessionKey)

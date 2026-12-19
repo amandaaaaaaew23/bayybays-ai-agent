@@ -1314,7 +1314,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 try? fm.removeItem(at: restoreJournalURL)
                 throw error
             }
-            store.settings = PersistenceStore.loadSettings()
+            // Ronde 23: restore eksternal = semua konektor nonaktif +
+            // host-swap UUID sama tidak mewarisi token Keychain lama.
+            let previousConnectors = store.settings.connectors
+            var restoredSettings = PersistenceStore.loadSettings()
+            restoredSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
+                restoredSettings.connectors, isExternalRestore: true,
+                previousLocal: previousConnectors)
+            store.settings = restoredSettings
+            PersistenceStore.saveSettings(restoredSettings)
+            LocalTools.mcpSessions.clearAll()
             store.chats = PersistenceStore.loadChats()
             store.memoriesV3 = PersistenceStore.loadMemoriesV3()
             lastRestoreAt = Date()

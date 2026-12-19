@@ -162,6 +162,7 @@ final class MCPServerService {
         listenerGeneration &+= 1
         resolvePendingApproval(false)
         if isListening {
+            ConnectorSecurityPolicy.activeMCPServerPort = nil
             listener?.cancel()
             listener = nil
             isListening = false
@@ -259,6 +260,7 @@ final class MCPServerService {
                     case .ready:
                         self.isListening = true
                         self.activePort = Int(clampedPort)
+                        ConnectorSecurityPolicy.activeMCPServerPort = Int(clampedPort)
                         let scopeLabel = lanEnabled ? "LAN/Tailscale" : "127.0.0.1"
                         let fallbackNote = retryOffset > 0 ? " (port cadangan)" : ""
                         self.serverStatusText = "Aktif di \(scopeLabel):\(clampedPort)\(fallbackNote)"

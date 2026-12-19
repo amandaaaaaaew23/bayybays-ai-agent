@@ -136,6 +136,10 @@ final class AppStore {
         }
         // Ronde 22: sanitasi kandidat gratis hasil load/restore.
         loadedSettings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(loadedSettings.freeModels)
+        // Ronde 23: sanitasi konektor boot (enabled sah dipertahankan;
+        // duplikat UUID/nama/preset + field raksasa dinetralkan).
+        loadedSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
+            loadedSettings.connectors, isExternalRestore: false)
         if loadedSettings.freeModels.isEmpty {
             loadedSettings.freeModels = FreeModelCandidate.defaults
         }

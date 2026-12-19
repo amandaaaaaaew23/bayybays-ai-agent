@@ -18,6 +18,8 @@ struct ToolContext {
     var outputLimit: Int = 16000
     var timeoutSeconds: Double = 20
     var connectors: [ConnectorProfile] = []
+    /// Ronde 23: token draft editor untuk tes sebelum Simpan (tidak persisten).
+    var connectorTokenOverrides: [UUID: String] = [:]
     var searchEngine: String = "duckduckgo"
     var searchEndpoint: String = ""
     var blockPrivateHosts: Bool = true
@@ -37,37 +39,48 @@ struct ToolContext {
 enum LocalTools {
     // Sesi MCP outbound: cache terbatas per konektor (maks 8, TTL 15 mnt),
     // id monoton, handshake initialize + notifications/initialized.
+    // Ronde 23: key = UUID konektor (bukan nama) + fingerprint
+    // endpoint/auth/token; rename/reuse nama tidak mewarisi sesi lama.
     final class MCPSessionBox: @unchecked Sendable {
         private let lock = NSLock()
         private var seq = 0
-        private var sessions: [String: (sessionId: String, at: Date)] = [:]
+        private var sessions: [String: (sessionId: String, at: Date, fingerprint: String)] = [:]
         func nextId() -> String {
             lock.lock(); defer { lock.unlock() }
             seq += 1
             return "bays-rpc-\(seq)"
         }
-        func session(for key: String) -> String? {
+        func session(for key: String, fingerprint: String) -> String? {
             lock.lock(); defer { lock.unlock() }
-            guard let entry = sessions[key], Date().timeIntervalSince(entry.at) < 900 else {
+            guard let entry = sessions[key], entry.fingerprint == fingerprint,
+                  Date().timeIntervalSince(entry.at) < 900 else {
                 sessions.removeValue(forKey: key)
                 return nil
             }
             return entry.sessionId
         }
-        func store(_ sessionId: String, for key: String) {
+        func store(_ sessionId: String, for key: String, fingerprint: String) {
             lock.lock(); defer { lock.unlock() }
             if sessions.count >= 8, sessions[key] == nil,
                let oldest = sessions.min(by: { $0.value.at < $1.value.at })?.key {
                 sessions.removeValue(forKey: oldest)
             }
-            sessions[key] = (sessionId, Date())
+            sessions[key] = (sessionId, Date(), fingerprint)
         }
         func clear(_ key: String) {
             lock.lock(); sessions.removeValue(forKey: key); lock.unlock()
         }
-        func hasSessionRecord(_ key: String) -> Bool {
+        func clearConnector(_ id: UUID) { clear(id.uuidString) }
+        func clearAll() {
+            lock.lock(); sessions.removeAll(); lock.unlock()
+        }
+        func hasSessionRecord(_ key: String, fingerprint: String) -> Bool {
             lock.lock(); defer { lock.unlock() }
-            return sessions[key] != nil
+            guard let entry = sessions[key], entry.fingerprint == fingerprint else {
+                sessions.removeValue(forKey: key)
+                return false
+            }
+            return true
         }
     }
     static let mcpSessions = MCPSessionBox()
@@ -258,12 +271,15 @@ enum LocalTools {
                 seen.insert(spec.name)
             }
         }
+        var exposedMCP = 0
         for conn in settings.connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
             for mcpTool in conn.discoveredTools where mcpTool.enabled {
+                if exposedMCP >= ConnectorLimits.maxExposedToolsGlobal { break }
                 let spec = mcpTool.toToolSpec()
                 if !seen.contains(spec.name) {
                     list.append(spec)
                     seen.insert(spec.name)
+                    exposedMCP += 1
                 }
             }
         }
@@ -276,8 +292,8 @@ enum LocalTools {
             return custom.toToolSpec()
         }
         if let connectors = settings?.connectors {
-            for conn in connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp {
-                if let found = conn.discoveredTools.first(where: { $0.exposedFunctionName == name }) {
+            for conn in connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+                if let found = conn.discoveredTools.first(where: { $0.enabled && $0.exposedFunctionName == name }) {
                     return found.toToolSpec()
                 }
             }
@@ -708,14 +724,17 @@ enum LocalTools {
     }
 
     static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int,
-                                        blockPrivateRedirects: Bool = false) async throws -> (Data, Int, [String: String]) {
+                                        blockPrivateRedirects: Bool = false,
+                                        maxRedirectHops: Int? = nil) async throws -> (Data, Int, [String: String]) {
         // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
         // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
-        // bukan byte-by-byte AsyncBytes.
+        // bukan byte-by-byte AsyncBytes. Ronde 23: redirect konektor
+        // same-origin maks maxRedirectHops (0 = terkunci) via CappedNetwork.
         let limitBytes = min(max(maxKB, 16), 8192) * 1024
         let (buffer, response) = try await CappedNetwork.truncatedData(
             for: req, maxBytes: limitBytes,
-            blockPrivateRedirects: blockPrivateRedirects)
+            blockPrivateRedirects: blockPrivateRedirects,
+            maxRedirectHops: maxRedirectHops)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]
