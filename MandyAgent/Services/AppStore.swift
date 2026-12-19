@@ -140,6 +140,15 @@ final class AppStore {
         // duplikat UUID/nama/preset + field raksasa dinetralkan).
         loadedSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
             loadedSettings.connectors, isExternalRestore: false)
+        // Ronde 24: sanitasi tema/avatar/preset boot (fallback default,
+        // media lokal sah dipertahankan, traversal dikosongkan).
+        loadedSettings.theme = ThemeSecurityPolicy.sanitizedTheme(
+            loadedSettings.theme, mode: .local,
+            mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+        loadedSettings.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(loadedSettings.avatarConfig)
+        loadedSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
+            loadedSettings.savedThemes,
+            mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
         if loadedSettings.freeModels.isEmpty {
             loadedSettings.freeModels = FreeModelCandidate.defaults
         }

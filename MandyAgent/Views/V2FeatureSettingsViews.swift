@@ -469,7 +469,12 @@ struct ThemeStudioView: View {
                             Text(saved.name)
                             Spacer()
                             Button("Pakai") {
-                                store.settings.theme = saved.theme
+                                store.settings.theme = ThemeSecurityPolicy.sanitizedTheme(
+                                    saved.theme, mode: .local,
+                                    mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+                                if store.settings.theme.hiddenTabs.contains(store.selectedTab.rawValue) {
+                                    store.selectedTab = .chat
+                                }
                                 store.haptic()
                             }
                             .buttonStyle(.bordered)
@@ -484,9 +489,23 @@ struct ThemeStudioView: View {
                 HStack {
                     TextField("Nama tema buatanmu…", text: $newPresetName)
                     Button("Simpan") {
+                        // Ronde 24: cap 24 preset, nama 1-48B unik, tema disanitasi.
                         let clean = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        store.settings.savedThemes.append(SavedThemePreset(name: clean, theme: store.settings.theme))
+                        guard !clean.isEmpty, clean.utf8.count <= ThemeSecurityPolicy.maxPresetNameBytes,
+                              !store.settings.savedThemes.contains(where: {
+                                  $0.name.lowercased() == clean.lowercased() }) else {
+                            statusNote = "⚠️ THEME_PRESET_NAME_INVALID: nama kosong/>48B/duplikat."
+                            return
+                        }
+                        guard store.settings.savedThemes.count < ThemeSecurityPolicy.maxSavedThemes else {
+                            statusNote = "⚠️ THEME_PRESET_LIMIT_EXCEEDED: maks 24 tema tersimpan."
+                            return
+                        }
+                        store.settings.savedThemes.append(SavedThemePreset(
+                            name: clean,
+                            theme: ThemeSecurityPolicy.sanitizedTheme(
+                                store.settings.theme, mode: .local,
+                                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })))
                         newPresetName = ""
                         statusNote = "Tema '\(clean)' disimpan."
                     }
@@ -495,7 +514,10 @@ struct ThemeStudioView: View {
 
                 HStack {
                     Button {
-                        if let data = try? JSONEncoder().encode(store.settings.theme) {
+                        // Ronde 24: ekspor bundle bays.theme.v1 (tema+avatar,
+                        // tanpa nama file lokal/nama persona).
+                        if let data = try? ThemeSecurityPolicy.exportData(
+                            theme: store.settings.theme, avatar: store.settings.avatarConfig) {
                             let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-theme.json")
                             try? data.write(to: url)
                             exportThemeFile = ExportFile(url: url)
@@ -724,12 +746,18 @@ struct ThemeStudioView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes),
-               let imported = try? CappedJSON.decode(ThemeConfig.self, from: data) {
-                store.settings.theme = imported
+            // Ronde 24: impor <=64KB, dual-mode v1/legacy, fail-closed.
+            do {
+                let data = try CappedFile.data(at: url, maxBytes: ThemeSecurityPolicy.maxImportFileBytes)
+                let imported = try ThemeSecurityPolicy.importData(data, currentTheme: store.settings.theme)
+                store.settings.theme = imported.theme
+                if let avatar = imported.avatar { store.settings.avatarConfig = avatar }
+                if store.settings.theme.hiddenTabs.contains(store.selectedTab.rawValue) {
+                    store.selectedTab = .chat
+                }
                 statusNote = "✅ Tema JSON berhasil diimpor."
-            } else {
-                statusNote = "⚠️ File JSON bukan ThemeConfig valid."
+            } catch {
+                statusNote = "⚠️ Impor tema ditolak: \(error.localizedDescription)"
             }
         }
     }

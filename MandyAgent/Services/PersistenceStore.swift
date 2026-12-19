@@ -280,6 +280,11 @@ enum PersistenceStore {
     }
 
     static func saveMediaImage(_ data: Data, fileName: String) -> String? {
+        // Ronde 24: nama satu komponen aman + parent == root (anti traversal).
+        guard ThemeSecurityPolicy.isSafeMediaFileName(fileName),
+              root.appendingPathComponent(fileName).standardizedFileURL
+                  .deletingLastPathComponent().path == root.standardizedFileURL.path
+        else { return nil }
         // Ronde 16: hasil re-encode ber-downsample wajib <=16MB + ruang bebas.
         guard data.count <= DiskGuard.mediaMaxBytes,
               DiskGuard.hasFree(neededBytes: Int64(data.count)) else { return nil }
@@ -298,13 +303,29 @@ enum PersistenceStore {
     }
 
     static func loadMediaImage(fileName: String) -> UIImage? {
-        guard !fileName.isEmpty else { return nil }
+        // Ronde 24: tolak traversal/symlink sebelum decode apa pun.
+        guard ThemeSecurityPolicy.isSafeMediaFileName(fileName) else { return nil }
         let url = root.appendingPathComponent(fileName)
+        guard url.standardizedFileURL.deletingLastPathComponent().path
+                == root.standardizedFileURL.path,
+              (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true
+        else { return nil }
         // Ronde 17: decode langsung dari URL (ImageIO mmap/stream),
         // tanpa memuat file utuh ke Data; cap 32MB + anti-symlink +
         // header bomb sama seperti CappedImage.decode.
         return CappedImage.decodeFile(at: url, maxPixelSize: CappedImage.chatMediaMaxPixel,
                                       maxFileBytes: CappedFile.mediaMaxBytes)
+    }
+
+    /// Ronde 24: file media lokal sah = nama aman + reguler + bukan symlink.
+    static func mediaImageExists(fileName: String) -> Bool {
+        guard ThemeSecurityPolicy.isSafeMediaFileName(fileName) else { return false }
+        let url = root.appendingPathComponent(fileName)
+        guard url.standardizedFileURL.deletingLastPathComponent().path
+                == root.standardizedFileURL.path,
+              let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        else { return false }
+        return v.isRegularFile == true && v.isSymbolicLink != true
     }
 
     static func loadMCPAudit() -> [MCPAuditEntry] {

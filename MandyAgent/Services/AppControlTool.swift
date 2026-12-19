@@ -96,6 +96,13 @@ extension AppStore {
             ]
             return (lines.joined(separator: "\n"), false)
         case "set_theme":
+            // Ronde 24: agent tidak pernah mengatur path media tema.
+            if args["wallpaperFileName"] != nil || args["customAvatarImageFileName"] != nil {
+                return ("THEME_MEDIA_PATH_FORBIDDEN: agent tidak boleh mengatur file wallpaper/avatar.", true)
+            }
+            if !hex.isEmpty, ThemeSecurityPolicy.normalizedHex(hex) == nil {
+                return ("THEME_HEX_INVALID: hex aksen tidak valid.", true)
+            }
             let preset = ((args["preset"] as? String) ?? value).lowercased()
             if preset.contains("elegan") || preset.contains("mewah") || preset.contains("nyaman") {
                 s.theme.useCustomColors = true; s.theme.backgroundHex = "#101014"
@@ -129,6 +136,8 @@ extension AppStore {
             if let fs = (args["number"] as? NSNumber)?.doubleValue, fs >= 12, fs <= 24 {
                 s.theme.fontSize = fs
             }
+            s.theme = ThemeSecurityPolicy.sanitizedTheme(s.theme, mode: .local,
+                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
             return commit("Tema diterapkan: \(preset.isEmpty ? s.theme.accentHex : preset), aksen \(s.theme.accentHex), bg \(s.theme.backgroundHex).")
         case "set_navbar":
             let v = value.lowercased()
@@ -333,6 +342,9 @@ extension AppStore {
             if let en = args["enabled"] as? Bool { s.advanced.autoSpeakReplies = en }
             return commit("Suara diatur: STT=\(s.voiceCallConfig.sttMode) TTS=\(s.voiceCallConfig.ttsMode) bahasa=\(s.voiceCallConfig.language) rate=\(s.voiceCallConfig.rate) pitch=\(s.voiceCallConfig.pitch) autoSpeak=\(s.advanced.autoSpeakReplies).")
         case "set_avatar":
+            if !hex.isEmpty, ThemeSecurityPolicy.normalizedHex(hex) == nil {
+                return ("THEME_HEX_INVALID: hex avatar tidak valid.", true)
+            }
             let v = (value.isEmpty ? name : value).lowercased()
             if let en = args["enabled"] as? Bool { s.avatarConfig.showInChatHeader = en }
             else if v.contains("nyala") || v.contains("tampil") || v == "on" || v.contains("aktifkan") { s.avatarConfig.showInChatHeader = true }
@@ -347,6 +359,7 @@ extension AppStore {
             if let size = (args["number"] as? NSNumber)?.doubleValue {
                 s.avatarConfig.size = min(max(size, 80), 320)
             }
+            s.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(s.avatarConfig)
             return commit("Avatar diatur: tampilDiHeaderChat=\(s.avatarConfig.showInChatHeader) gaya=\(s.avatarConfig.faceStyle) ukuran=\(Int(s.avatarConfig.size)) warna=\(s.avatarConfig.primaryColorHex)/\(s.avatarConfig.secondaryColorHex).")
         case "mcp_enable", "mcp_disable", "mcp_status":
             if action == "mcp_enable" {

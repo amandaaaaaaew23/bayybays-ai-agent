@@ -1321,6 +1321,15 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             restoredSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
                 restoredSettings.connectors, isExternalRestore: true,
                 previousLocal: previousConnectors)
+            // Ronde 24: tema/avatar/preset restore disanitasi; media yang
+            // tidak ada di lokal dikosongkan, wallpaper -> solid.
+            restoredSettings.theme = ThemeSecurityPolicy.sanitizedTheme(
+                restoredSettings.theme, mode: .local,
+                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+            restoredSettings.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(restoredSettings.avatarConfig)
+            restoredSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
+                restoredSettings.savedThemes,
+                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
             store.settings = restoredSettings
             PersistenceStore.saveSettings(restoredSettings)
             LocalTools.mcpSessions.clearAll()
