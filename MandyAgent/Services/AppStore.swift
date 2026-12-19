@@ -134,6 +134,8 @@ final class AppStore {
         if loadedSettings.activePersonaID == nil {
             loadedSettings.activePersonaID = loadedSettings.personas.first?.id
         }
+        // Ronde 22: sanitasi kandidat gratis hasil load/restore.
+        loadedSettings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(loadedSettings.freeModels)
         if loadedSettings.freeModels.isEmpty {
             loadedSettings.freeModels = FreeModelCandidate.defaults
         }
@@ -1550,6 +1552,7 @@ final class AppStore {
                 do {
                     let stream = freeRouter.streamWithFallback(
                         settings: effectiveSettings,
+                        chatPrivacy: initialChat.privacyLevel,
                         systemPrompt: sysPrompt,
                         messages: history,
                         activeSkills: chatSkills,
@@ -2616,6 +2619,12 @@ final class AppStore {
     // MARK: - Headless Ask (untuk Terminal `agent ask` & Automation)
 
     func quickHeadlessAsk(prompt: String) async -> String {
+        // Ronde 22: headless dari chat Secret tidak boleh jatuh ke gratis/
+        // profil tanpa izin Secret.
+        if activeChat.privacyLevel == .secret
+            && (isFreeMode || !settings.activeProfile.canHandleSecretChat) {
+            return "SECRET_ROUTE_UNAVAILABLE: chat Secret tidak punya rute model berizin; permintaan headless ditahan."
+        }
         var tempSettings = settings
         tempSettings.toolsEnabled = false
         tempSettings.maxRetries = 0
@@ -2627,6 +2636,7 @@ final class AppStore {
             if isFreeMode {
                 let stream = freeRouter.streamWithFallback(
                     settings: tempSettings,
+                    chatPrivacy: activeChat.privacyLevel,
                     systemPrompt: sysPrompt,
                     messages: reqMessages,
                     activeSkills: [],
@@ -3517,6 +3527,7 @@ final class AppStore {
             let cand = freeRouter.primaryDisplayCandidate(settings: eff)
             let s = freeRouter.streamWithFallback(
                 settings: eff,
+                chatPrivacy: chatPrivacy,
                 systemPrompt: systemPrompt,
                 messages: messages,
                 activeSkills: [],
@@ -3529,6 +3540,14 @@ final class AppStore {
         }
 
         let prof = settings.activeProfile
+        // Ronde 22: invarian kirim SECRET_ROUTE_UNAVAILABLE, 0 byte keluar.
+        if chatPrivacy == .secret && !prof.canHandleSecretChat {
+            let s = AsyncThrowingStream<StreamEvent, Error> { continuation in
+                continuation.finish(throwing: LLMError(
+                    message: "SECRET_ROUTE_UNAVAILABLE: profil aktif tidak berizin Secret; pengiriman ditahan."))
+            }
+            return (s, "🔒 Secret tertahan")
+        }
         let key = KeychainStore.load(account: prof.keychainAccount)
         let s = LLMClient.stream(settings: customSettings, profile: prof, apiKey: key,
                                  systemPrompt: systemPrompt, messages: messages, onDebugPayload: { _ in })
@@ -4198,6 +4217,7 @@ final class AppStore {
             if useFree {
                 stream = freeRouter.streamWithFallback(
                     settings: synthSettings,
+                    chatPrivacy: currentChat.privacyLevel,
                     systemPrompt: sysPrompt,
                     messages: cleanPriorMessages,
                     activeSkills: [],

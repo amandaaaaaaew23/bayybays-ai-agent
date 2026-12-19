@@ -7,7 +7,9 @@ struct TokenUsage: Equatable {
     var outputTokens: Int = 0
     var totalTokens: Int = 0
     var isEmpty: Bool { inputTokens == 0 && outputTokens == 0 && totalTokens == 0 }
-    var resolvedTotal: Int { totalTokens > 0 ? totalTokens : inputTokens + outputTokens }
+    var resolvedTotal: Int {
+        min(totalTokens > 0 ? totalTokens : inputTokens + outputTokens, 4_000_000)
+    }
 }
 
 /// Statistik penggunaan per provider+model, dicatat dari respons API nyata.
@@ -96,13 +98,50 @@ final class ModelUsageStore {
         }
     }
 
+    // Ronde 22: batas keras store (Carbon): 128 record / 128KB.
+    static let maxRecords = 128
+    static let maxPersistedBytes = 131_072
+    static let maxCumulativeTokens = 1_000_000_000_000
+
     private func persist() {
-        if let data = try? JSONEncoder().encode(records) {
+        records.sort { ($0.lastUsedAt ?? .distantPast) > ($1.lastUsedAt ?? .distantPast) }
+        if records.count > Self.maxRecords {
+            records = Array(records.prefix(Self.maxRecords))
+        }
+        var data = try? JSONEncoder().encode(records)
+        while let d = data, d.count > Self.maxPersistedBytes, records.count > 8 {
+            records.removeLast(8)
+            data = try? JSONEncoder().encode(records)
+        }
+        if let data, data.count <= Self.maxPersistedBytes {
             UserDefaults.standard.set(data, forKey: defaultsKey)
         }
     }
 
-    private func mutate(provider: String, model: String, _ change: (inout ModelUsageRecord) -> Void) {
+    /// Pre-slice 4KB -> strip kontrol -> redaksi secret -> cap UTF-8.
+    static func sanitizedDiagnostic(_ raw: String, maxBytes: Int) -> String {
+        let sliced = ModelEndpointPolicy.capUTF8(raw, 4_096)
+        let stripped = String(sliced.unicodeScalars.filter {
+            $0.value >= 0x20 && $0.value != 0x7F
+        })
+        var out = LocalSentinel.censor(PrivacyGate.redactForDiagnosticExport(stripped))
+        out = out.replacingOccurrences(
+            of: #"(?i)([?&](?:key|api_key|token)=)[^&\s]+"#,
+            with: "$1[REDACTED]", options: .regularExpression)
+        return ModelEndpointPolicy.capUTF8(out, maxBytes)
+    }
+
+    static func saturatingAdd(_ current: Int, _ delta: Int) -> Int {
+        let d = min(max(delta, 0), 2_000_000)
+        let cur = min(max(current, 0), maxCumulativeTokens)
+        return cur + min(maxCumulativeTokens - cur, d)
+    }
+
+    private func mutate(provider rawProvider: String, model rawModel: String,
+                        _ change: (inout ModelUsageRecord) -> Void) {
+        let provider = ModelEndpointPolicy.capUTF8(rawProvider, 64)
+        let model = ModelEndpointPolicy.capUTF8(rawModel, 128)
+        guard !provider.isEmpty, !model.isEmpty else { return }
         let key = "\(provider)|\(model)"
         if let idx = records.firstIndex(where: { $0.id == key }) {
             change(&records[idx])
@@ -123,15 +162,15 @@ final class ModelUsageStore {
             rec.lastUsedAt = Date()
             if let usage, !usage.isEmpty {
                 rec.usageKnownRequests += 1
-                rec.inputTokens += usage.inputTokens
-                rec.outputTokens += usage.outputTokens
-                rec.totalTokens += usage.resolvedTotal
+                rec.inputTokens = Self.saturatingAdd(rec.inputTokens, usage.inputTokens)
+                rec.outputTokens = Self.saturatingAdd(rec.outputTokens, usage.outputTokens)
+                rec.totalTokens = Self.saturatingAdd(rec.totalTokens, usage.resolvedTotal)
             }
             if let limitHeaderInfo, !limitHeaderInfo.isEmpty {
-                rec.limitHeaderInfo = limitHeaderInfo
+                rec.limitHeaderInfo = Self.sanitizedDiagnostic(limitHeaderInfo, maxBytes: 256)
             }
             if let limitResetAt {
-                rec.limitResetAt = limitResetAt
+                rec.limitResetAt = Self.clampedReset(limitResetAt)
             }
             // Sukses sesudah 429 berarti limit sudah lewat.
             if rec.lastStatusCode == 429 {
@@ -148,26 +187,35 @@ final class ModelUsageStore {
             rec.requests += 1
             rec.errors += 1
             rec.lastUsedAt = Date()
-            rec.lastError = String(message.prefix(300))
+            rec.lastError = Self.sanitizedDiagnostic(message, maxBytes: 300)
             rec.lastErrorAt = Date()
             rec.lastStatusCode = statusCode
             if statusCode == 429 {
                 rec.rateLimitHits += 1
-                rec.lastRetryAfterSeconds = retryAfterSeconds
+                let clampedRetry = retryAfterSeconds.map { min(max($0, 0), 3_600) }
+                rec.lastRetryAfterSeconds = clampedRetry
                 if let limitResetAt {
-                    rec.limitResetAt = limitResetAt
-                } else if let retryAfterSeconds, retryAfterSeconds > 0 {
-                    rec.limitResetAt = Date().addingTimeInterval(TimeInterval(retryAfterSeconds))
+                    rec.limitResetAt = Self.clampedReset(limitResetAt)
+                } else if let clampedRetry, clampedRetry > 0 {
+                    rec.limitResetAt = Date().addingTimeInterval(TimeInterval(clampedRetry))
                 }
             }
             if let limitHeaderInfo, !limitHeaderInfo.isEmpty {
-                rec.limitHeaderInfo = limitHeaderInfo
+                rec.limitHeaderInfo = Self.sanitizedDiagnostic(limitHeaderInfo, maxBytes: 256)
             }
         }
     }
 
+    static func clampedReset(_ date: Date) -> Date? {
+        let now = Date()
+        let delta = date.timeIntervalSince(now)
+        guard delta.isFinite, delta > 0 else { return nil }
+        return now.addingTimeInterval(min(delta, 86_400))
+    }
+
     func record(provider: String, model: String) -> ModelUsageRecord? {
-        records.first { $0.id == "\(provider)|\(model)" }
+        let key = "\(ModelEndpointPolicy.capUTF8(provider, 64))|\(ModelEndpointPolicy.capUTF8(model, 128))"
+        return records.first { $0.id == key }
     }
 
     /// Ringkasan 1 baris untuk pil model / get_state agent.
@@ -197,10 +245,14 @@ final class ModelUsageStore {
     }
 
     func reset(provider: String, model: String) {
-        records.removeAll { $0.id == "\(provider)|\(model)" }
+        let key = "\(ModelEndpointPolicy.capUTF8(provider, 64))|\(ModelEndpointPolicy.capUTF8(model, 128))"
+        records.removeAll { $0.id == key }
         persist()
     }
 
     var totalRequests: Int { records.reduce(0) { $0 + $1.requests } }
-    var totalTokens: Int { records.reduce(0) { $0 + $1.totalTokens } }
+    var totalTokens: Int {
+        records.reduce(0) { min($0 + min($1.totalTokens, Self.maxCumulativeTokens),
+                                 Self.maxCumulativeTokens) }
+    }
 }

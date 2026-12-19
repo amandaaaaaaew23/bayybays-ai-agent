@@ -137,24 +137,72 @@ extension AppStore {
             if let preset = args["preset"] as? String, !preset.isEmpty { s.navBar.preset = preset }
             return commit("Nav bar diatur: size=\(s.navBar.sizePreset) height=\(Int(s.navBar.height)) labels=\(s.navBar.showLabels) aktif=\(s.navBar.activeColorHex).")
         case "set_model":
+            // Ronde 22: matcher deterministik (exact ID/nama, lalu prefix
+            // unik >=3 scalar); contains("") lama memilih profil pertama.
+            // Konfirmasi wajib main-loop sudah ada (ronde 11); blok keras
+            // di sini menutup jalur sub-agen/job/headless yang melewatinya.
             let v = (value.isEmpty ? name : value).lowercased()
-            if v.contains("gratis") || v == "free" {
+            guard (1...128).contains(v.utf8.count) else {
+                return ("MODEL_QUERY_INVALID: sebut nama/ID model yang jelas.", true)
+            }
+            let secretChat = activeChat.privacyLevel == .secret
+            func blockedSecret() -> (String, Bool) {
+                ("SECRET_CHAT_MODEL_BLOCKED: chat Secret tidak boleh dialihkan agent ke gateway gratis / profil tanpa izin Secret. User bisa mengganti manual di UI.", true)
+            }
+            if v == "gratis" || v == "free" {
+                if secretChat { return blockedSecret() }
                 s.modelMode = "free"
                 return commit("Model aktif: Gratis (Otomatis).")
             }
-            if v.contains("custom") || v.contains("api") {
+            if v == "custom" || v == "api" {
+                if secretChat && !s.activeProfile.canHandleSecretChat { return blockedSecret() }
                 s.modelMode = "custom"
                 return commit("Model aktif: Use Model API (\(s.activeProfile.name)/\(s.activeProfile.model)).")
             }
-            if let prof = s.profiles.first(where: { $0.name.lowercased().contains(v) || $0.model.lowercased().contains(v) }) {
+            let exactProfiles = s.profiles.filter {
+                $0.id.uuidString.lowercased() == v || $0.model.lowercased() == v
+                    || $0.name.lowercased() == v
+            }
+            let exactFree = ModelEndpointPolicy.sanitizedFreeCandidates(s.freeModels).filter {
+                $0.id.lowercased() == v || $0.model.lowercased() == v
+                    || $0.providerName.lowercased() == v
+            }
+            var prof: ProviderProfile? = exactProfiles.count == 1 ? exactProfiles.first : nil
+            var cand: FreeModelCandidate? = exactFree.count == 1 ? exactFree.first : nil
+            if exactProfiles.count + exactFree.count > 1 {
+                let names = (exactProfiles.map(\.name) + exactFree.map(\.providerName))
+                    .prefix(5).joined(separator: ", ")
+                return ("MODEL_AMBIGUOUS: '\(v)' cocok ke beberapa model (\(names)). Sebut ID persis.", true)
+            }
+            if prof == nil && cand == nil {
+                guard v.unicodeScalars.count >= 3 else {
+                    return ("MODEL_NOT_FOUND: query terlalu pendek untuk prefix unik (min 3 karakter).", true)
+                }
+                let prefProfiles = s.profiles.filter {
+                    $0.name.lowercased().hasPrefix(v) || $0.model.lowercased().hasPrefix(v)
+                }
+                let prefFree = ModelEndpointPolicy.sanitizedFreeCandidates(s.freeModels).filter {
+                    $0.providerName.lowercased().hasPrefix(v) || $0.model.lowercased().hasPrefix(v)
+                }
+                if prefProfiles.count + prefFree.count > 1 {
+                    let names = (prefProfiles.map(\.name) + prefFree.map(\.providerName))
+                        .prefix(5).joined(separator: ", ")
+                    return ("MODEL_AMBIGUOUS: '\(v)' cocok ke beberapa model (\(names)). Sebut ID persis.", true)
+                }
+                prof = prefProfiles.first
+                cand = prefFree.first
+            }
+            if let prof {
+                if secretChat && !prof.canHandleSecretChat { return blockedSecret() }
                 s.activeProfileID = prof.id; s.modelMode = "custom"
                 return commit("Model aktif: \(prof.name)/\(prof.model).")
             }
-            if let cand = s.freeModels.first(where: { $0.providerName.lowercased().contains(v) || $0.model.lowercased().contains(v) }) {
+            if let cand {
+                if secretChat { return blockedSecret() }
                 s.modelMode = "free"; s.pinnedFreeModelID = cand.id
                 return commit("Model gratis dipin: \(cand.providerName).")
             }
-            return ("Model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
+            return ("MODEL_NOT_FOUND: model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
         case "set_persona":
             let target = name.isEmpty ? value : name
             if let idx = s.personas.firstIndex(where: { $0.name.lowercased() == target.lowercased() }) {
@@ -180,14 +228,27 @@ extension AppStore {
             }
             return ("Persona aktif tidak ditemukan.", true)
         case "set_privacy":
+            // Ronde 22: agent hanya boleh MENAIKKAN privasi chat aktif;
+            // penurunan + ubah defaultPrivacyLevel = hak user di UI saja.
             let v = value.lowercased()
-            let level: PrivacyLevel = v.contains("secret") ? .secret
-                : (v.contains("personal") ? .personal : .publicMode)
-            s.defaultPrivacyLevel = level
-            settings = s
+            guard (1...16).contains(v.utf8.count),
+                  let level = PrivacyLevel(rawValue: v) else {
+                return ("PRIVACY_LEVEL_INVALID: pakai public/personal/secret.", true)
+            }
+            func rank(_ l: PrivacyLevel) -> Int {
+                switch l { case .publicMode: return 0; case .personal: return 1; case .secret: return 2 }
+            }
+            let current = activeChat.privacyLevel
+            if rank(level) < rank(current) {
+                return ("PRIVACY_DOWNGRADE_FORBIDDEN_FOR_AGENT: agent tidak boleh menurunkan privasi chat \(current.rawValue) ke \(level.rawValue). User bisa mengubah manual di UI.", true)
+            }
+            if level == .secret && current != .secret
+                && (s.modelMode == "free" || !s.activeProfile.canHandleSecretChat) {
+                return ("SECRET_PROFILE_REQUIRED: naik ke Secret butuh profil custom berizin Secret yang aktif; chat tidak ditinggalkan di rute gratis.", true)
+            }
             setCurrentChatPrivacy(level)
-            logActivity("app_control set_privacy: \(level.rawValue)")
-            return ("Privacy gate chat ini + default: \(level.rawValue).", false)
+            logActivity("app_control set_privacy: \(level.rawValue) (default tidak diubah agent)")
+            return ("Privacy gate chat ini: \(level.rawValue). Default privasi tidak diubah agent.", false)
         case "set_agent_limits":
             if let n = (args["number"] as? NSNumber)?.intValue {
                 s.maxToolIterations = min(max(n, 1), 100)

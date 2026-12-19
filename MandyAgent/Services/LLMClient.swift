@@ -232,12 +232,16 @@ enum PayloadBuilder {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         if !profile.customPath.isEmpty {
             let path = profile.customPath.hasPrefix("/") ? profile.customPath : "/" + profile.customPath
-            return base + path.replacingOccurrences(of: "{model}", with: profile.model)
+            return base + path.replacingOccurrences(
+                of: "{model}", with: ModelEndpointPolicy.encodedModelPath(profile.model))
         }
         switch profile.kind {
         case .openAI: return base + "/chat/completions"
         case .anthropic: return base + "/messages"
-        case .gemini: return base + "/models/\(profile.model):\(stream ? "streamGenerateContent?alt=sse" : "generateContent")"
+        case .gemini:
+            var m = profile.model
+            if m.hasPrefix("models/") { m = String(m.dropFirst(7)) }
+            return base + "/models/\(ModelEndpointPolicy.encodedModelPath(m)):\(stream ? "streamGenerateContent?alt=sse" : "generateContent")"
         }
     }
 
@@ -331,8 +335,22 @@ enum PayloadBuilder {
                              dummyBearerToken: Bool = false,
                              supportsVision: Bool = true,
                              forceDisableTools: Bool = false) throws -> (URLRequest, String) {
+        // Ronde 22: endpoint/model/path divalidasi fail-closed sebelum
+        // body/key apa pun disusun.
+        if let code = ModelEndpointPolicy.validateBaseURL(
+            profile.baseURL, apiKey: isFreeGateway ? "" : apiKey,
+            allowInsecureLocalHTTP: profile.allowInsecureLocalHTTP,
+            freeCandidate: isFreeGateway) {
+            throw LLMError(message: "\(code): endpoint model ditolak policy ronde 22.")
+        }
+        if let code = ModelEndpointPolicy.validateModelID(profile.model, gemini: profile.kind == .gemini) {
+            throw LLMError(message: "\(code): nama model tidak valid.")
+        }
+        if let code = ModelEndpointPolicy.validateCustomPath(profile.customPath) {
+            throw LLMError(message: "\(code): custom path tidak valid.")
+        }
         guard let url = URL(string: endpoint(profile: profile, stream: settings.streamEnabled)) else {
-            throw LLMError(message: "Base URL / endpoint tidak valid.")
+            throw LLMError(message: "ENDPOINT_URL_INVALID: Base URL / endpoint tidak valid.")
         }
         var body: [String: Any]
         switch profile.kind {
@@ -349,7 +367,11 @@ enum PayloadBuilder {
                               messages: messages, activeSkills: activeSkills)
         }
         if !isFreeGateway {
-            for (k, v) in jsonObject(settings.extraBodyJSON) { body[k] = v }
+            let (extra, extraError) = ModelEndpointPolicy.validatedExtraBody(settings.extraBodyJSON)
+            if let extraError {
+                throw LLMError(message: "\(extraError): extra body JSON ditolak policy ronde 22.")
+            }
+            for (k, v) in extra { body[k] = v }
         }
 
         var req = URLRequest(url: url)
@@ -363,7 +385,7 @@ enum PayloadBuilder {
                 req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
         } else {
-            applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+            try applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
         }
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         // Sentinel ronde 11: body LLM TIDAK PERNAH di-inject secret. Placeholder
@@ -386,7 +408,22 @@ enum PayloadBuilder {
     }
 
     static func applyAuthAndCustomHeaders(to req: inout URLRequest, settings: AppSettings,
-                                          profile: ProviderProfile, apiKey: String) {
+                                          profile: ProviderProfile, apiKey: String) throws {
+        // Ronde 22: header kustom tervalidasi & dipasang DULU; header
+        // auth/sistem ditulis sesudahnya dan tidak bisa ditimpa.
+        let (customHeaders, headerError) = ModelEndpointPolicy.validatedCustomHeaders(settings.customHeadersJSON)
+        if let headerError {
+            throw LLMError(message: "\(headerError): header kustom ditolak policy ronde 22.")
+        }
+        let isHTTPS = req.url?.scheme?.lowercased() == "https"
+        for (k, raw) in customHeaders {
+            if raw.contains("{{SECRET:") {
+                guard isHTTPS else { continue }
+                req.setValue(LocalSentinel.inject(into: raw), forHTTPHeaderField: k)
+            } else {
+                req.setValue(raw, forHTTPHeaderField: k)
+            }
+        }
         let adv = settings.advanced
         switch profile.kind {
         case .openAI:
@@ -407,19 +444,6 @@ enum PayloadBuilder {
             if !apiKey.isEmpty {
                 let header = adv.authHeaderName.isEmpty ? "x-goog-api-key" : adv.authHeaderName
                 req.setValue(apiKey, forHTTPHeaderField: header)
-            }
-        }
-        // Header kustom: inject {{SECRET:nama}} HANYA lewat https. Di http
-        // (termasuk LAN/loopback) header ber-placeholder dibuang fail-closed,
-        // nilai Keychain tidak pernah jalan plaintext.
-        let isHTTPS = req.url?.scheme?.lowercased() == "https"
-        for (k, v) in jsonObject(settings.customHeadersJSON) {
-            let raw = "\(v)"
-            if raw.contains("{{SECRET:") {
-                guard isHTTPS else { continue }
-                req.setValue(LocalSentinel.inject(into: raw), forHTTPHeaderField: k)
-            } else {
-                req.setValue(raw, forHTTPHeaderField: k)
             }
         }
     }
@@ -873,9 +897,11 @@ enum LLMClient {
                     let rawLogger: ((String) -> Void)? = settings.showRawStreamLog ? onRawStreamLine : nil
                     if settings.streamEnabled {
                         try await streamRequest(req: req, profile: profile,
+                                                isFreeGateway: isFreeGateway,
                                                 continuation: continuation, onRawLine: rawLogger)
                     } else {
                         try await singleRequest(req: req, profile: profile,
+                                                isFreeGateway: isFreeGateway,
                                                 continuation: continuation, onRawLine: rawLogger)
                     }
                     continuation.finish()
@@ -890,10 +916,13 @@ enum LLMClient {
     }
 
     private static func streamRequest(req: URLRequest, profile: ProviderProfile,
+                                      isFreeGateway: Bool = false,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        // Ronde 22: redirect gratis 0 hop, profil user maks 2 same-origin.
+        let redirectGuard = LLMRedirectGuard(maxHops: isFreeGateway ? 0 : 2)
+        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: redirectGuard)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let limitHeaders = RateLimitHeaders.parse(httpResp)
@@ -955,7 +984,7 @@ enum LLMClient {
                 if kind == .anthropic, var prev = collectedUsage {
                     if u.inputTokens > 0 { prev.inputTokens = u.inputTokens }
                     if u.outputTokens > 0 { prev.outputTokens = u.outputTokens }
-                    prev.totalTokens = prev.inputTokens + prev.outputTokens
+                    prev.totalTokens = min(prev.inputTokens + prev.outputTokens, 4_000_000)
                     collectedUsage = prev
                 } else {
                     collectedUsage = u
@@ -1125,7 +1154,8 @@ enum LLMClient {
 
     private static func parseUsage(obj: [String: Any], kind: ProviderKind) -> TokenUsage? {
         func intVal(_ dict: [String: Any]?, _ key: String) -> Int {
-            (dict?[key] as? NSNumber)?.intValue ?? 0
+            // Ronde 22: delta token per respons di-clamp 0...2.000.000.
+            min(max((dict?[key] as? NSNumber)?.intValue ?? 0, 0), 2_000_000)
         }
         switch kind {
         case .openAI:
@@ -1152,11 +1182,13 @@ enum LLMClient {
     }
 
     private static func singleRequest(req: URLRequest, profile: ProviderProfile,
+                                      isFreeGateway: Bool = false,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
         // Ronde 12: cap 16MB strict, respons raksasa tidak OOM.
-        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.llmResponseMaxBytes)
+        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.llmResponseMaxBytes,
+            maxRedirectHops: isFreeGateway ? 0 : 2)
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let rawText = String(decoding: data, as: UTF8.self)
@@ -1328,12 +1360,19 @@ enum LLMClient {
 
     /// Ambil daftar model dari provider (GET /models).
     static func fetchModels(settings: AppSettings, profile: ProviderProfile, apiKey: String) async throws -> [String] {
+        if let code = ModelEndpointPolicy.validateBaseURL(
+            profile.baseURL, apiKey: apiKey,
+            allowInsecureLocalHTTP: profile.allowInsecureLocalHTTP,
+            freeCandidate: false) {
+            throw LLMError(message: "\(code): endpoint model ditolak policy ronde 22.")
+        }
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: base + "/models") else { throw LLMError(message: "Base URL tidak valid.") }
+        guard let url = URL(string: base + "/models") else { throw LLMError(message: "ENDPOINT_URL_INVALID: Base URL tidak valid.") }
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
-        PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
-        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes)
+        try PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        let (data, response) = try await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152),
+            maxRedirectHops: 2)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw LLMError(message: "HTTP \(status): \(String(String(decoding: data, as: UTF8.self).prefix(500)))",
@@ -1342,11 +1381,16 @@ enum LLMClient {
         guard let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons /models bukan JSON.")
         }
+        // Ronde 22: maks 2.000 ID valid (<=128B) agar UI tidak membeku.
         if let arr = obj["data"] as? [[String: Any]] {
-            return arr.compactMap { $0["id"] as? String }.sorted()
+            return Array(arr.compactMap { $0["id"] as? String }
+                .filter { ModelEndpointPolicy.validateModelID($0, gemini: false) == nil }
+                .sorted().prefix(ModelEndpointPolicy.maxFetchedModels))
         }
         if let arr = obj["models"] as? [[String: Any]] {
-            return arr.compactMap { ($0["name"] as? String)?.replacingOccurrences(of: "models/", with: "") }.sorted()
+            return Array(arr.compactMap { ($0["name"] as? String)?.replacingOccurrences(of: "models/", with: "") }
+                .filter { ModelEndpointPolicy.validateModelID($0, gemini: false) == nil }
+                .sorted().prefix(ModelEndpointPolicy.maxFetchedModels))
         }
         return []
     }

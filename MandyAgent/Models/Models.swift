@@ -41,25 +41,17 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     var customPath: String = ""
     /// Izinkan profil API milik user dipakai pada chat bermode Secret.
     var allowSecretMode: Bool = false
+    /// Ronde 22: opt-in eksplisit user (toggle UI saja) untuk http LAN/
+    /// Tailscale dengan API key nyata. Default false; impor lama = false.
+    var allowInsecureLocalHTTP: Bool = false
     var keychainAccount: String { "profile-\(id.uuidString)" }
 
     var isLocalOrPrivateEndpoint: Bool {
-        // Ronde 11: klasifikasikan dari host hasil parse URL persis, bukan
-        // substring URL utuh (localhost.evil.com / evil.com/10.0.0.1 lolos
-        // sebelumnya dan chat SECRET bisa terkirim ke host publik).
-        guard let host = URL(string: baseURL)?.host?.lowercased() else { return false }
-        var h = host
-        while h.hasSuffix(".") { h.removeLast() }
-        if h == "localhost" || h.hasSuffix(".localhost") || h == "::1"
-            || h.hasSuffix(".ts.net") || h.hasSuffix(".local") { return true }
-        let parts = h.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, h.split(separator: ".").count == 4,
-              parts.allSatisfy({ (0...255).contains($0) }) else { return false }
-        if parts[0] == 127 || parts[0] == 10 { return true }
-        if parts[0] == 192 && parts[1] == 168 { return true }
-        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-        if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
-        return false
+        // Ronde 22: satu classifier ModelEndpointPolicy (di atas
+        // LocalTools.isPrivateHost); parser IPv4-saja lama dibuang agar
+        // 0x7f000001/2130706433/fe80:: tidak lagi terbaca publik.
+        guard let host = URLComponents(string: baseURL)?.host else { return false }
+        return ModelEndpointPolicy.isLocalOrPrivate(host: host)
     }
 
     var canHandleSecretChat: Bool {
@@ -67,7 +59,8 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     }
 
     init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String,
-         customPath: String = "", allowSecretMode: Bool = false) {
+         customPath: String = "", allowSecretMode: Bool = false,
+         allowInsecureLocalHTTP: Bool = false) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -75,6 +68,7 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         self.model = model
         self.customPath = customPath
         self.allowSecretMode = allowSecretMode
+        self.allowInsecureLocalHTTP = allowInsecureLocalHTTP
     }
 
     init(from decoder: Decoder) throws {
@@ -87,6 +81,7 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? kind.defaultModel
         self.customPath = try c.decodeIfPresent(String.self, forKey: .customPath) ?? ""
         self.allowSecretMode = try c.decodeIfPresent(Bool.self, forKey: .allowSecretMode) ?? false
+        self.allowInsecureLocalHTTP = try c.decodeIfPresent(Bool.self, forKey: .allowInsecureLocalHTTP) ?? false
     }
 
     static func preset(_ kind: ProviderKind, name: String? = nil, base: String? = nil, model: String? = nil) -> ProviderProfile {

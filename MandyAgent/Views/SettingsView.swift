@@ -158,6 +158,8 @@ struct ProviderEditorView: View {
                     }
                     Toggle("Izinkan profil ini untuk Chat Mode 🔒 Secret",
                            isOn: profileBinding(\.allowSecretMode, fallback: false))
+                    Toggle("Izinkan http LAN/Tailscale dengan API key (tidak terenkripsi)",
+                           isOn: profileBinding(\.allowInsecureLocalHTTP, fallback: false))
                     Button {
                         store.settings.activeProfileID = profileID
                         store.settings.modelMode = "custom"

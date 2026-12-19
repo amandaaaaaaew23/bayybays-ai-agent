@@ -46,18 +46,21 @@ final class FreeModelRouter {
 
     /// Health probe ringan untuk Provider Health Dashboard di Pengaturan v3.
     func probeCandidate(_ candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, note: String) {
+        guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
+            return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
+        }
         let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + "/models") else {
-            return (false, 0, "URL tidak valid")
+            return (false, 0, "ENDPOINT_URL_INVALID")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 10
+        req.timeoutInterval = 5
         if candidate.requiresDummyAuth {
             req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
         }
         let start = Date()
         do {
-            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes)
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
@@ -99,8 +102,13 @@ final class FreeModelRouter {
     }
 
     func orderedCandidates(settings: AppSettings, needsVision: Bool, needsTools: Bool = false) -> [FreeModelCandidate] {
-        var base = settings.freeModels.filter(\.enabled)
-        if base.isEmpty { base = FreeModelCandidate.defaults }
+        // Ronde 22: kandidat tidak valid (http/privat/userinfo) dibuang
+        // di sini juga, bukan hanya saat load/import.
+        var base = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
+            .filter(\.enabled)
+        if base.isEmpty {
+            base = ModelEndpointPolicy.sanitizedFreeCandidates(FreeModelCandidate.defaults)
+        }
 
         // Prioritaskan model yang mendukung tool calling saat agent loop aktif
         if needsTools || settings.toolsEnabled {
@@ -183,6 +191,7 @@ final class FreeModelRouter {
     /// Stream dengan TTFT watchdog 15 detik & fallback otomatis sebelum token pertama.
     func streamWithFallback(
         settings: AppSettings,
+        chatPrivacy: PrivacyLevel = .publicMode,
         systemPrompt: String,
         messages: [Message],
         activeSkills: [AgentSkill],
@@ -191,15 +200,25 @@ final class FreeModelRouter {
         onDebugPayload: @escaping (String) -> Void,
         onRawStreamLine: ((String) -> Void)?
     ) -> AsyncThrowingStream<StreamEvent, Error> {
+        // Ronde 22: gerbang keras di pintu router, bukan hanya pemanggil.
+        if chatPrivacy == .secret {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LLMError(
+                    message: "FREE_ROUTER_FORBIDDEN_FOR_SECRET: chat Secret tidak pernah ke gateway gratis."))
+            }
+        }
         let needsVision = messages.contains { msg in
             msg.attachments.contains(where: \.hasImagePayload)
         }
         let hasActiveToolHistory = messages.contains { !$0.toolCalls.isEmpty || $0.role == .tool }
-        let candidates = orderedCandidates(
+        // Ronde 22: maks 4 kandidat non-cooling per giliran; kandidat
+        // cooling tidak memakan jatah percobaan.
+        let candidates = Array(orderedCandidates(
             settings: settings,
             needsVision: needsVision,
             needsTools: settings.toolsEnabled || hasActiveToolHistory
-        )
+        ).filter { cooldownRemaining(for: $0.id) == 0 }
+            .prefix(ModelEndpointPolicy.maxFallbackAttemptsPerTurn))
 
         return AsyncThrowingStream { continuation in
             let outerTask = Task {
@@ -442,7 +461,7 @@ final class FreeModelRouter {
         if let kiloURL = URL(string: "https://api.kilo.ai/api/gateway/v1/models") {
             var req = URLRequest(url: kiloURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes),
+            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0),
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
@@ -481,7 +500,7 @@ final class FreeModelRouter {
         if let ovhURL = URL(string: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models") {
             var req = URLRequest(url: ovhURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes),
+            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0),
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
@@ -513,6 +532,7 @@ final class FreeModelRouter {
             }
         }
 
+        settings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
         catalogStatus = added > 0
             ? "Berhasil memuat \(added) model gratis baru ke katalog."
             : "Katalog sudah mutakhir (\(settings.freeModels.count) model gratis terdaftar)."
@@ -521,18 +541,21 @@ final class FreeModelRouter {
     // MARK: - Health Probe untuk Dashboard Kesehatan Provider (v3)
 
     func probeProviderHealth(candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, detail: String) {
+        guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
+            return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
+        }
         let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + "/models") else {
-            return (false, 0, "URL tidak valid")
+            return (false, 0, "ENDPOINT_URL_INVALID")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 10
+        req.timeoutInterval = 5
         if candidate.requiresDummyAuth {
             req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
         }
         let start = Date()
         do {
-            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes)
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
