@@ -81,7 +81,7 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
                  description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|set_voice|set_avatar|mcp_enable|mcp_disable|mcp_status|open_page|self_analyze. get_state juga mengekspos suara (STT/TTS engine, bahasa) + avatar + status MCP. set_voice: stt_mode onDevice|groqWhisper|geminiAudio, tts_mode onDevice|geminiTTS|openAITTS, language, number=rate, pitch, enabled=autoSpeak. set_avatar: enabled=tampil di header, preset orb|visor|minimal, hex, number=ukuran. mcp_enable menyalakan MCP Server Inbound loopback (token Keychain dibuat bila belum ada, tidak ditampilkan; LAN tetap opt-in manual user). Setelah create_js_tool, panggil tool baru itu sendiri untuk mengujinya. API key/token tidak pernah dibaca.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"},"stt_mode":{"type":"string"},"tts_mode":{"type":"string"},"language":{"type":"string"},"pitch":{"type":"number"},"voice":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"},"stt_mode":{"type":"string"},"tts_mode":{"type":"string"},"language":{"type":"string"},"pitch":{"type":"number"},"voice":{"type":"string"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "agent_plan", label: "Rencana tugas agent",
                  description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
@@ -290,10 +290,19 @@ enum LocalTools {
         if name == "app_control" {
             if case .success(let dict) = parseArguments(argumentsJSON) {
                 let act = (dict["action"] as? String ?? "").lowercased()
-                return ["set_system_prompt", "toggle_tool"].contains(act)
+                // Ronde 11: aksi yang menanam persistensi / menurunkan
+                // privasi / menyalakan server wajib konfirmasi user.
+                return ["set_system_prompt", "toggle_tool", "set_privacy",
+                        "set_persona", "create_skill", "edit_skill",
+                        "create_js_tool", "edit_js_tool", "mcp_enable",
+                        "set_agent_limits", "set_model"].contains(act)
             }
-            return false
+            return true // parse gagal = fail-closed
         }
+        if name == "job_create" || name == "job_delete" {
+            return true
+        }
+        // open_url: skema non-http(s) ditolak total di eksekusi (LocalTools).
         if name == "pc_exec" || name == "vm_action" || name == "vm_sandbox_exec" {
             return true
         }
@@ -461,7 +470,13 @@ enum LocalTools {
                 await MainActor.run { UIPasteboard.general.string = text }
                 result = "Tersalin ke clipboard (\(text.count) karakter)."
             case "open_url":
-                guard let url = URL(string: str("url")), url.scheme != nil else { return ("URL tidak valid.", true) }
+                guard let url = URL(string: str("url")), let scheme = url.scheme?.lowercased() else { return ("URL tidak valid.", true) }
+                // Ronde 11: hanya http/https yang dibuka langsung; skema app
+                // lain (tel/sms/shortcuts/...) wajib konfirmasi mandatory di
+                // gerbang chat, dan ditolak di jalur tanpa konfirmasi.
+                guard scheme == "https" || scheme == "http" else {
+                    return ("OPEN_URL_SCHEME_BLOCKED: skema \(scheme) tidak dibuka tanpa konfirmasi user.", true)
+                }
                 let ok = await UIApplication.shared.open(url)
                 if !ok { return ("Tidak dapat membuka URL: \(url.absoluteString)", true) }
                 result = "Membuka \(url.absoluteString)"
@@ -718,12 +733,9 @@ enum LocalTools {
     // MARK: - Files (sandbox workspace saja)
 
     private static func safeURL(path: String) throws -> URL {
-        let root = PersistenceStore.agentWorkspace.standardizedFileURL
-        let target = root.appendingPathComponent(path).standardizedFileURL
-        guard target.path == root.path || target.path.hasPrefix(root.path + "/") else {
-            throw NSError(domain: "tool", code: 4, userInfo: [NSLocalizedDescriptionKey: "Path keluar dari workspace agent, ditolak."])
-        }
-        return target
+        // Ronde 11: validasi kanonik per komponen (symlink keluar root
+        // ditolak), sama dengan mini-shell — bukan cek leksikal saja.
+        try WorkspaceFS.resolveSafeURL(path)
     }
 
     private static func fileList(path: String) throws -> String {
@@ -739,10 +751,15 @@ enum LocalTools {
 
     private static func fileRead(path: String) throws -> String {
         let url = try safeURL(path: path)
-        return try String(contentsOf: url, encoding: .utf8)
+        let (text, truncated) = try MiniShellEngine.cappedReadText(
+            at: url, maxBytes: MiniShellEngine.maxOutputBytes)
+        return truncated ? text + "\n[...file dipotong pada \(MiniShellEngine.maxOutputBytes / 1024)KB...]" : text
     }
 
     private static func fileWrite(path: String, content: String) throws -> String {
+        guard content.utf8.count <= 2 * 1024 * 1024 else {
+            throw NSError(domain: "tool", code: 5, userInfo: [NSLocalizedDescriptionKey: "file_write melebihi cap 2MB, ditolak."])
+        }
         let url = try safeURL(path: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)

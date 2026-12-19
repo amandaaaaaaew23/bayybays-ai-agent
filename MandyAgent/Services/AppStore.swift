@@ -1934,9 +1934,11 @@ final class AppStore {
 
                 let mandatoryConfirm = LocalTools.requiresMandatoryConfirmation(
                     name: call.name, argumentsJSON: call.argumentsJSON)
+                // job_create/job_delete SENGAJA tidak di sini (ronde 11):
+                // job persisten adalah permukaan eksekusi berulang.
                 let lowRiskSandboxTools: Set<String> = [
                     "file_write", "shell_exec", "js_eval", "memory",
-                    "job_create", "job_delete", "notify", "clipboard_write",
+                    "notify", "clipboard_write",
                 ]
                 let isCustomToolCall = settings.customJSTools.contains {
                     $0.sanitizedName == call.name
@@ -2501,6 +2503,12 @@ final class AppStore {
     }
 
     private func executeSingleToolDirectInternal(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // Ronde 11: tool yang dimatikan user ditolak di executor, bukan
+        // hanya disembunyikan dari daftar spec LLM (automation/sub-agen/
+        // direct call tidak boleh menghidupkannya lagi).
+        if settings.disabledTools.contains(name) {
+            return ("TOOL_DISABLED: tool \(name) dimatikan user di pengaturan; tidak dijalankan.", true)
+        }
         // Guard satu pintu: sesudah user membatalkan, tool berikutnya
         // tidak pernah dieksekusi (anti kiriman/aksi duplikat pasca-batal).
         if Task.isCancelled {
@@ -2795,6 +2803,14 @@ final class AppStore {
 
         case "toolCall":
             let argsJSON = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rule.payload
+            // Ronde 11: automation tanpa user di depan layar tidak boleh
+            // menjalankan tool wajib-konfirmasi (pc_exec/gmail send/app_control
+            // berbahaya/job_create/dll) — persetujuan tidak bisa diwakilkan job.
+            if LocalTools.requiresMandatoryConfirmation(name: rule.toolName, argumentsJSON: argsJSON) {
+                finalOutput = "AUTOMATION_BLOCKED: tool \(rule.toolName) wajib konfirmasi user; job automation tidak boleh menjalankannya tanpa persetujuan."
+                isErr = true
+                break
+            }
             let (out, err) = await executeSingleToolDirect(name: rule.toolName, argumentsJSON: argsJSON)
             isErr = err
             finalOutput = out

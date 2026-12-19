@@ -33,27 +33,105 @@ enum WorkspaceFS {
             throw NSError(domain: "workspace", code: 403,
                           userInfo: [NSLocalizedDescriptionKey: "Akses ditolak: path '\(rawPath)' keluar dari workspace sandbox."])
         }
+        return try canonicalValidatedURL(standardized, root: root)
+    }
 
-        // Cek juga resolusi symlink bila target atau induknya sudah ada di disk
+    /// Validasi kanonik SETIAP komponen leluhur yang ada, kiri-ke-kanan.
+    /// Cek induk langsung saja tidak cukup: `link_luar/subbaru/file` (subbaru
+    /// belum ada) lolos bila hanya induk `link_luar/subbaru` yang dicek karena
+    /// induk itu belum ada di disk. Di sini komponen `link_luar` yang ada
+    /// di-resolve lebih dulu dan ditolak bila targetnya keluar root.
+    /// Symlink dangling juga ditangani: tujuan dibaca manual lalu di-walk
+    /// ulang dari root (resolvingSymlinksInPath tidak andal untuk dangling).
+    static func canonicalValidatedURL(_ standardized: URL, root: URL) throws -> URL {
         let fm = FileManager.default
-        if fm.fileExists(atPath: standardized.path) {
-            let real = standardized.resolvingSymlinksInPath()
-            guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
-                throw NSError(domain: "workspace", code: 403,
-                              userInfo: [NSLocalizedDescriptionKey: "Akses ditolak: symlink keluar dari workspace sandbox."])
-            }
-            return real
-        } else {
-            let parent = standardized.deletingLastPathComponent()
-            if fm.fileExists(atPath: parent.path) {
-                let realParent = parent.resolvingSymlinksInPath()
-                guard realParent.path == root.path || realParent.path.hasPrefix(root.path + "/") else {
-                    throw NSError(domain: "workspace", code: 403,
-                                  userInfo: [NSLocalizedDescriptionKey: "Akses ditolak: direktori induk keluar dari workspace sandbox."])
+        func denied() -> NSError {
+            NSError(domain: "workspace", code: 403,
+                    userInfo: [NSLocalizedDescriptionKey: "Akses ditolak: symlink keluar dari workspace sandbox."])
+        }
+        guard standardized.path == root.path || standardized.path.hasPrefix(root.path + "/") else {
+            throw denied()
+        }
+        if standardized.path == root.path { return root }
+        var pending = standardized.path.dropFirst(root.path.count + 1)
+            .split(separator: "/").map(String.init)
+        var current = root
+        var symlinkHops = 0
+        while !pending.isEmpty {
+            let component = pending.removeFirst()
+            if component == "." { continue }
+            if component == ".." { throw denied() }
+            let next = current.appendingPathComponent(component)
+            if let destination = try? fm.destinationOfSymbolicLink(atPath: next.path) {
+                symlinkHops += 1
+                guard symlinkHops <= 40 else { throw denied() }
+                let destURL = URL(fileURLWithPath: destination,
+                                  relativeTo: next.deletingLastPathComponent())
+                    .standardizedFileURL
+                guard destURL.path == root.path || destURL.path.hasPrefix(root.path + "/") else {
+                    throw denied()
                 }
+                // Walk ulang tujuan dari root: tujuan bisa melewati symlink
+                // lain yang keluar, mis. link -> root/link_luar/sub.
+                let destComponents = destURL.path == root.path
+                    ? [String]()
+                    : destURL.path.dropFirst(root.path.count + 1)
+                        .split(separator: "/").map(String.init)
+                pending = destComponents + pending
+                current = root
+                continue
+            }
+            if fm.fileExists(atPath: next.path) {
+                let real = next.resolvingSymlinksInPath().standardizedFileURL
+                guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
+                    throw denied()
+                }
+                current = real
+            } else {
+                // Belum ada: komponen lebih dalam juga belum ada, tetapi
+                // tetap di-walk agar leluhur yang ada sudah tervalidasi.
+                current = next
             }
         }
-        return standardized
+        return current
+    }
+
+    /// Seperti resolveSafeURL tetapi komponen TERAKHIR dipertahankan apa
+    /// adanya (tidak di-resolve symlink-nya): leluhur divalidasi kanonik,
+    /// sehingga `rm link` menghapus link-nya, bukan targetnya, dan symlink
+    /// dangling tetap bisa dihapus. Target link yang keluar root tidak
+    /// pernah disentuh karena operasi bekerja pada link itu sendiri.
+    static func resolveSafeURLPreservingLastComponent(_ rawPath: String, cwd: String = "") throws -> URL {
+        let resolved = try resolveSafeURL(rawPath, cwd: cwd)
+        let root = rootURL
+        // Bangun ulang path leksikal dari rawPath untuk mengambil nama akhir asli.
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rel = trimmed
+        if rel.hasPrefix("~/") { rel = String(rel.dropFirst(2)) }
+        else if rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
+        let base = cwd.isEmpty ? root : try resolveSafeURL(cwd)
+        let lexical = (rel.isEmpty || rel == "." ? base : base.appendingPathComponent(rel)).standardizedFileURL
+        guard lexical.path != root.path else { return resolved }
+        let parent = lexical.deletingLastPathComponent()
+        let parentResolved = try canonicalValidatedURL(parent, root: root)
+        return parentResolved.appendingPathComponent(lexical.lastPathComponent)
+    }
+
+    /// True bila URL (mis. hasil enumerasi rekursif) kanoniknya di dalam root.
+    /// Entri symlink yang targetnya keluar root mengembalikan false.
+    static func isCanonicalInsideRoot(_ url: URL) -> Bool {
+        let root = rootURL
+        let standardized = url.standardizedFileURL
+        // Enumerator bisa memberi path lewat symlink induk di dalam root;
+        // samakan dulu prefiks leksikalnya terhadap root ter-resolve.
+        guard standardized.path == root.path || standardized.path.hasPrefix(root.path + "/") else {
+            return false
+        }
+        return (try? canonicalValidatedURL(standardized, root: root)) != nil
+    }
+
+    static func isSymlink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
     static func relativeDisplayPath(for url: URL) -> String {
@@ -82,6 +160,32 @@ struct TerminalEntry: Identifiable, Equatable {
 @Observable
 @MainActor
 final class MiniShellEngine {
+    /// Cap output shell/tool (ronde 11): cegah OOM dari cat/grep file raksasa.
+    static let maxOutputBytes = 256 * 1024
+
+    static func cappedOutput(_ text: String) -> String {
+        let bytes = Array(text.utf8)
+        guard bytes.count > maxOutputBytes else { return text }
+        return String(decoding: bytes.prefix(maxOutputBytes), as: UTF8.self)
+            + "\n[...output dipotong pada \(maxOutputBytes / 1024)KB...]"
+    }
+
+    /// Baca teks maks maxBytes byte via FileHandle (tidak memuat file utuh).
+    static func cappedReadText(at url: URL, maxBytes: Int) throws -> (String, Bool) {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let cap = max(0, maxBytes)
+        var data = Data()
+        while data.count <= cap {
+            let chunk = try handle.read(upToCount: min(64 * 1024, cap + 1 - data.count)) ?? Data()
+            if chunk.isEmpty { break }
+            data.append(chunk)
+        }
+        let truncated = data.count > cap
+        if truncated { data = data.prefix(cap) }
+        return (String(decoding: data, as: UTF8.self), truncated)
+    }
+
     var cwd: String = "" // relatif terhadap WorkspaceFS.rootURL
     var envVars: [String: String] = [
         "USER": "bayu",
@@ -487,14 +591,23 @@ final class MiniShellEngine {
             case "cat":
                 let files = args.filter { !$0.hasPrefix("-") }
                 if files.isEmpty {
-                    return (stdin ?? "", false)
+                    return (Self.cappedOutput(stdin ?? ""), false)
                 }
                 var chunks: [String] = []
+                var totalBytes = 0
+                var truncated = false
                 for f in files {
                     let url = try WorkspaceFS.resolveSafeURL(f, cwd: cwd)
-                    chunks.append(try String(contentsOf: url, encoding: .utf8))
+                    let remaining = Self.maxOutputBytes - totalBytes
+                    if remaining <= 0 { truncated = true; break }
+                    let (text, wasTruncated) = try Self.cappedReadText(at: url, maxBytes: remaining)
+                    chunks.append(text)
+                    totalBytes += text.utf8.count
+                    if wasTruncated { truncated = true; break }
                 }
-                return (chunks.joined(separator: "\n"), false)
+                var out = chunks.joined(separator: "\n")
+                if truncated { out += "\n[...output dipotong pada \(Self.maxOutputBytes / 1024)KB...]" }
+                return (out, false)
 
             case "head", "tail":
                 var count = 10
@@ -565,15 +678,39 @@ final class MiniShellEngine {
             case "rm":
                 let targets = args.filter { !$0.hasPrefix("-") }
                 guard !targets.isEmpty else { return ("rm: butuh path target", true) }
+                let recursive = args.contains { $0.hasPrefix("-") && ($0.contains("r") || $0.contains("R")) }
+                let force = args.contains { $0.hasPrefix("-") && $0.contains("f") }
+                let cwdURL = try WorkspaceFS.resolveSafeURL(cwd.isEmpty ? "." : cwd)
+                // Validasi SEMUA target dulu; tidak ada yang terhapus bila
+                // satu target saja tidak valid.
+                var validated: [URL] = []
                 for t in targets {
-                    let url = try WorkspaceFS.resolveSafeURL(t, cwd: cwd)
-                    if url.path == WorkspaceFS.rootURL.path {
-                        return ("rm: dilarang menghapus root workspace", true)
+                    var normalized = t
+                    while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
+                    if ["", ".", "..", "/", "~"].contains(normalized) {
+                        return ("rm: dilarang menghapus '\(t)'", true)
                     }
-                    if fm.fileExists(atPath: url.path) {
-                        try fm.removeItem(at: url)
-                    } else if !args.contains(where: { $0.contains("f") }) {
+                    let url = try WorkspaceFS.resolveSafeURLPreservingLastComponent(t, cwd: cwd)
+                    if url.path == WorkspaceFS.rootURL.path || url.path == cwdURL.path {
+                        return ("rm: dilarang menghapus root/direktori kerja workspace", true)
+                    }
+                    if fm.fileExists(atPath: url.path) || WorkspaceFS.isSymlink(url) {
+                        var isDir: ObjCBool = false
+                        _ = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                        if isDir.boolValue && !recursive && !WorkspaceFS.isSymlink(url) {
+                            return ("rm: '\(t)' adalah direktori (pakai rm -r)", true)
+                        }
+                        if !validated.contains(where: { $0.path == url.path }) {
+                            validated.append(url)
+                        }
+                    } else if !force {
                         return ("rm: tidak ditemukan: \(t)", true)
+                    }
+                }
+                // Terdalam dulu agar target di dalam target lain tidak error.
+                for url in validated.sorted(by: { $0.path.count > $1.path.count }) {
+                    if fm.fileExists(atPath: url.path) || WorkspaceFS.isSymlink(url) {
+                        try fm.removeItem(at: url)
                     }
                 }
                 return ("", false)
@@ -581,20 +718,53 @@ final class MiniShellEngine {
             case "cp", "mv":
                 let paths = args.filter { !$0.hasPrefix("-") }
                 guard paths.count >= 2 else { return ("\(cmd): butuh sumber dan tujuan", true) }
-                let src = try WorkspaceFS.resolveSafeURL(paths[0], cwd: cwd)
+                let src = try WorkspaceFS.resolveSafeURLPreservingLastComponent(paths[0], cwd: cwd)
+                guard fm.fileExists(atPath: src.path) || WorkspaceFS.isSymlink(src) else {
+                    return ("\(cmd): sumber tidak ditemukan: \(paths[0])", true)
+                }
                 var dst = try WorkspaceFS.resolveSafeURL(paths[1], cwd: cwd)
                 var dstIsDir: ObjCBool = false
                 if fm.fileExists(atPath: dst.path, isDirectory: &dstIsDir), dstIsDir.boolValue {
-                    dst = dst.appendingPathComponent(src.lastPathComponent)
+                    dst = try WorkspaceFS.canonicalValidatedURL(
+                        dst.appendingPathComponent(src.lastPathComponent).standardizedFileURL,
+                        root: WorkspaceFS.rootURL)
+                }
+                if src.path == dst.path {
+                    return ("\(cmd): sumber dan tujuan sama, tidak ada yang diubah", true)
+                }
+                var srcIsDir: ObjCBool = false
+                _ = fm.fileExists(atPath: src.path, isDirectory: &srcIsDir)
+                if srcIsDir.boolValue && dst.path.hasPrefix(src.path + "/") {
+                    return ("\(cmd): tidak bisa menyalin direktori ke dalam dirinya sendiri", true)
                 }
                 try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if fm.fileExists(atPath: dst.path) {
-                    try fm.removeItem(at: dst)
-                }
-                if cmd == "cp" {
-                    try fm.copyItem(at: src, to: dst)
-                } else {
+                if cmd == "mv" && !fm.fileExists(atPath: dst.path) {
                     try fm.moveItem(at: src, to: dst)
+                    return ("", false)
+                }
+                // Jangan hapus dst sebelum salinan siap: salin/pindah ke temp
+                // di direktori yang sama, lalu replace atomik-ish.
+                let temp = dst.deletingLastPathComponent()
+                    .appendingPathComponent(".bays-tmp-\(UUID().uuidString)")
+                do {
+                    if cmd == "cp" {
+                        try fm.copyItem(at: src, to: temp)
+                    } else {
+                        try fm.moveItem(at: src, to: temp)
+                    }
+                    if fm.fileExists(atPath: dst.path) {
+                        _ = try fm.replaceItemAt(dst, withItemAt: temp)
+                    } else {
+                        try fm.moveItem(at: temp, to: dst)
+                    }
+                } catch {
+                    // Pulihkan mv bila temp masih ada dan src sudah kosong.
+                    if cmd == "mv" && fm.fileExists(atPath: temp.path) && !fm.fileExists(atPath: src.path) {
+                        try? fm.moveItem(at: temp, to: src)
+                    } else {
+                        try? fm.removeItem(at: temp)
+                    }
+                    throw error
                 }
                 return ("", false)
 
@@ -653,27 +823,60 @@ final class MiniShellEngine {
                 let paths = Array(nonFlags.dropFirst())
                 if paths.isEmpty {
                     let hits = matchLines(in: stdin ?? "")
-                    return (hits.joined(separator: "\n"), false)
+                    return (Self.cappedOutput(hits.joined(separator: "\n")), false)
                 }
                 var allHits: [String] = []
+                var hitsBytes = 0
+                var truncated = false
                 for p in paths {
+                    if truncated { break }
                     let url = try WorkspaceFS.resolveSafeURL(p, cwd: cwd)
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
                         guard recursive else { continue }
-                        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey]) {
+                        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
                             for case let fileURL as URL in enumerator {
-                                if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
-                                    let rel = WorkspaceFS.relativeDisplayPath(for: fileURL)
-                                    allHits.append(contentsOf: matchLines(in: content, prefix: rel))
+                                // Lewati symlink keluar root & jangan turuni
+                                // direktori symlink (siklus/duplikat).
+                                if !WorkspaceFS.isCanonicalInsideRoot(fileURL) {
+                                    enumerator.skipDescendants()
+                                    continue
                                 }
+                                if WorkspaceFS.isSymlink(fileURL) {
+                                    // Symlink ke direktori: jangan dituruni
+                                    // (siklus). Symlink ke file di dalam root
+                                    // tetap dibaca di bawah.
+                                    var linkIsDir: ObjCBool = false
+                                    if fm.fileExists(atPath: fileURL.path, isDirectory: &linkIsDir),
+                                       linkIsDir.boolValue {
+                                        enumerator.skipDescendants()
+                                        continue
+                                    }
+                                }
+                                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+                                guard vals?.isRegularFile == true || WorkspaceFS.isSymlink(fileURL) else { continue }
+                                if let (content, _) = try? Self.cappedReadText(at: fileURL, maxBytes: Self.maxOutputBytes) {
+                                    let rel = WorkspaceFS.relativeDisplayPath(for: fileURL)
+                                    for hit in matchLines(in: content, prefix: rel) {
+                                        hitsBytes += hit.utf8.count + 1
+                                        if hitsBytes > Self.maxOutputBytes { truncated = true; break }
+                                        allHits.append(hit)
+                                    }
+                                }
+                                if truncated { break }
                             }
                         }
-                    } else if let content = try? String(contentsOf: url, encoding: .utf8) {
-                        allHits.append(contentsOf: matchLines(in: content, prefix: paths.count > 1 ? p : ""))
+                    } else if let (content, _) = try? Self.cappedReadText(at: url, maxBytes: Self.maxOutputBytes) {
+                        for hit in matchLines(in: content, prefix: paths.count > 1 ? p : "") {
+                            hitsBytes += hit.utf8.count + 1
+                            if hitsBytes > Self.maxOutputBytes { truncated = true; break }
+                            allHits.append(hit)
+                        }
                     }
                 }
-                return (allHits.joined(separator: "\n"), false)
+                var out = allHits.joined(separator: "\n")
+                if truncated { out += "\n[...output dipotong pada \(Self.maxOutputBytes / 1024)KB...]" }
+                return (out, false)
 
             case "find":
                 let nonFlags = args.filter { !$0.hasPrefix("-") }

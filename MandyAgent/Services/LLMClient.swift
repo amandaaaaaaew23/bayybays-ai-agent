@@ -366,13 +366,13 @@ enum PayloadBuilder {
             applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
         }
         let bodyData = try JSONSerialization.data(withJSONObject: body)
-        // Local Sentinel: placeholder {{SECRET:nama}} diganti nilai Keychain
-        // hanya di salinan request keluar; prompt/chat/log tetap placeholder.
+        // Sentinel ronde 11: body LLM TIDAK PERNAH di-inject secret. Placeholder
+        // {{SECRET:...}} di body = upaya eksfiltrasi ke provider; tolak keras
+        // sebelum kirim, jangan substitusi nilai Keychain apa pun.
         if let bodyText = String(data: bodyData, encoding: .utf8), bodyText.contains("{{SECRET:") {
-            req.httpBody = Data(LocalSentinel.inject(into: bodyText).utf8)
-        } else {
-            req.httpBody = bodyData
+            throw LLMError(message: "SENTINEL_LLM_INJECT_BLOCKED: placeholder {{SECRET:...}} di body request LLM ditolak; secret tidak pernah disuntik ke prompt/body provider.")
         }
+        req.httpBody = bodyData
 
         let debug: String
         if settings.debugShowRawPayload {
@@ -409,8 +409,18 @@ enum PayloadBuilder {
                 req.setValue(apiKey, forHTTPHeaderField: header)
             }
         }
+        // Header kustom: inject {{SECRET:nama}} HANYA lewat https. Di http
+        // (termasuk LAN/loopback) header ber-placeholder dibuang fail-closed,
+        // nilai Keychain tidak pernah jalan plaintext.
+        let isHTTPS = req.url?.scheme?.lowercased() == "https"
         for (k, v) in jsonObject(settings.customHeadersJSON) {
-            req.setValue(LocalSentinel.inject(into: "\(v)"), forHTTPHeaderField: k)
+            let raw = "\(v)"
+            if raw.contains("{{SECRET:") {
+                guard isHTTPS else { continue }
+                req.setValue(LocalSentinel.inject(into: raw), forHTTPHeaderField: k)
+            } else {
+                req.setValue(raw, forHTTPHeaderField: k)
+            }
         }
     }
 

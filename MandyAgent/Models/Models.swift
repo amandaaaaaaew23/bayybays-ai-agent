@@ -44,10 +44,22 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     var keychainAccount: String { "profile-\(id.uuidString)" }
 
     var isLocalOrPrivateEndpoint: Bool {
-        let lower = baseURL.lowercased()
-        return lower.contains("localhost") || lower.contains("127.0.0.1") ||
-            lower.contains("192.168.") || lower.contains("10.") ||
-            lower.contains("100.") || lower.contains(".ts.net") || lower.contains(".local")
+        // Ronde 11: klasifikasikan dari host hasil parse URL persis, bukan
+        // substring URL utuh (localhost.evil.com / evil.com/10.0.0.1 lolos
+        // sebelumnya dan chat SECRET bisa terkirim ke host publik).
+        guard let host = URL(string: baseURL)?.host?.lowercased() else { return false }
+        var h = host
+        while h.hasSuffix(".") { h.removeLast() }
+        if h == "localhost" || h.hasSuffix(".localhost") || h == "::1"
+            || h.hasSuffix(".ts.net") || h.hasSuffix(".local") { return true }
+        let parts = h.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, h.split(separator: ".").count == 4,
+              parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        if parts[0] == 127 || parts[0] == 10 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
+        return false
     }
 
     var canHandleSecretChat: Bool {

@@ -69,6 +69,53 @@ extension LocalTools {
             }
         }
 
+        // --- Ronde 11: kredensial tidak boleh jalan plaintext ---
+        // Request ber-kredensial (Bearer/API-key/Basic, token Telegram/{token}
+        // di path, placeholder secret, header Authorization kustom, token
+        // webhook di URL) wajib https; http hanya loopback.
+        let bodyArg = args["body"] as? String ?? ""
+        let headersLower = connector.headersJSON.lowercased()
+        let extraHeaderNamesLower = extraHeaders.keys.map { $0.lowercased() }
+        let hasCredential =
+            (!key.isEmpty && (connector.auth != .none || connector.servicePreset == "telegram"
+                              || rawPath.contains("{token}")))
+            || effectiveRawPath.contains("{{SECRET:")
+            || bodyArg.contains("{{SECRET:")
+            || connector.headersJSON.contains("{{SECRET:")
+            || extraHeaders.values.contains(where: { $0.contains("{{SECRET:") })
+            || headersLower.contains("authorization") || headersLower.contains("api-key")
+            || extraHeaderNamesLower.contains("authorization")
+            || extraHeaderNamesLower.contains(where: { $0.contains("api-key") })
+            || base.lowercased().contains("/webhooks/")
+        if hasCredential, baseScheme != "https", !Self.isLoopbackHost(baseHost) {
+            throw NSError(domain: "connector", code: 7,
+                          userInfo: [NSLocalizedDescriptionKey: "CONNECTOR_PLAINTEXT_BLOCKED: konektor \"\(connector.name)\" membawa kredensial tetapi base URL http non-loopback (\(baseHost)); wajib https (http hanya 127.0.0.1/::1/localhost). Request tidak dikirim."])
+        }
+
+        // --- Ronde 11: resolusi {{SECRET:nama}} fail-closed ---
+        // Hanya https + nama terdaftar di allowlist surrogate Governor.
+        // LocalSentinel (PhaseAEngine) sendiri tidak punya allowlist dan
+        // registry Governor saat ini belum diisi siapa pun, jadi praktis
+        // semua placeholder ditolak sampai ada pendaftaran eksplisit.
+        let sentinelTexts = [effectiveRawPath, bodyArg, connector.headersJSON]
+            + Array(extraHeaders.values)
+        var sentinelAllowed: Set<String> = []
+        if sentinelTexts.contains(where: { $0.contains("{{SECRET:") }) {
+            guard baseScheme == "https" else {
+                throw NSError(domain: "connector", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: resolusi {{SECRET:...}} hanya lewat https, bukan \(baseScheme). Request tidak dikirim."])
+            }
+            sentinelAllowed = await MainActor.run {
+                PhysicalAndSecurityGovernor.shared.registeredSurrogates
+            }
+            effectiveRawPath = try Self.resolveSentinelPlaceholders(
+                in: effectiveRawPath, allowed: sentinelAllowed) { value in
+                var set = CharacterSet.urlPathAllowed
+                set.remove(charactersIn: "/?#")
+                return value.addingPercentEncoding(withAllowedCharacters: set) ?? value
+            }
+        }
+
         let relativePath: String
         if effectiveRawPath.isEmpty {
             relativePath = ""
@@ -106,16 +153,92 @@ extension LocalTools {
         }
         if let headersData = connector.headersJSON.data(using: .utf8),
            let headers = try? JSONSerialization.jsonObject(with: headersData) as? [String: Any] {
-            for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
+            for (k, v) in headers {
+                let resolved = try Self.resolveSentinelPlaceholders(
+                    in: "\(v)", allowed: sentinelAllowed) { value in
+                    guard !value.contains("\r"), !value.contains("\n") else {
+                        throw NSError(domain: "connector", code: 9,
+                                      userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: nilai secret mengandung CR/LF, tidak boleh masuk header."])
+                    }
+                    return value
+                }
+                req.setValue(resolved, forHTTPHeaderField: k)
+            }
         }
         for (k, v) in extraHeaders {
-            req.setValue(v, forHTTPHeaderField: k)
+            let resolved = try Self.resolveSentinelPlaceholders(
+                in: v, allowed: sentinelAllowed) { value in
+                guard !value.contains("\r"), !value.contains("\n") else {
+                    throw NSError(domain: "connector", code: 9,
+                                  userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: nilai secret mengandung CR/LF, tidak boleh masuk header."])
+                }
+                return value
+            }
+            req.setValue(resolved, forHTTPHeaderField: k)
         }
-        if let body = args["body"] as? String, !body.isEmpty {
-            req.httpBody = Data(body.utf8)
+        if !bodyArg.isEmpty {
+            // Placeholder di body diasumsikan di dalam string JSON; nilai
+            // di-escape sebagai isi string JSON (quote/backslash/newline aman).
+            let resolvedBody = try Self.resolveSentinelPlaceholders(
+                in: bodyArg, allowed: sentinelAllowed) { value in
+                let encoded = try JSONEncoder().encode(value)
+                let quoted = String(decoding: encoded, as: UTF8.self)
+                return String(quoted.dropFirst().dropLast())
+            }
+            req.httpBody = Data(resolvedBody.utf8)
         }
         let (data, status, respHeaders) = try await fetchLimitedWithHeaders(req: req, maxKB: context.maxFetchKB)
         return (String(decoding: data, as: UTF8.self), status, respHeaders)
+    }
+
+    /// Loopback sejati untuk pengecualian http ber-kredensial.
+    static func isLoopbackHost(_ rawHost: String) -> Bool {
+        var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        while h.hasSuffix(".") { h.removeLast() }
+        if h == "localhost" || h.hasSuffix(".localhost") || h == "::1" { return true }
+        let parts = h.split(separator: ".").compactMap { Int($0) }
+        // 127.0.0.0/8 termasuk bentuk pendek 127.1
+        return !parts.isEmpty && parts.count <= 4 && parts[0] == 127
+            && h.split(separator: ".").count == parts.count
+    }
+
+    /// Resolusi {{SECRET:nama}} fail-closed: nama wajib ada di allowlist
+    /// terdaftar dan secret wajib ada di Keychain; selain itu throw.
+    /// `transform` meng-escape nilai sesuai konteks (JSON/header/path).
+    static func resolveSentinelPlaceholders(
+        in text: String, allowed: Set<String>,
+        transform: (String) throws -> String
+    ) throws -> String {
+        guard text.contains("{{SECRET:") else { return text }
+        let pattern = #"\{\{SECRET:([A-Za-z0-9_\-\.]+)\}\}"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            throw NSError(domain: "connector", code: 8,
+                          userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: pola placeholder tidak valid."])
+        }
+        var result = text
+        let ns = result as NSString
+        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+        // Placeholder rusak/tak tertutup ({{SECRET: tanpa }}) juga ditolak.
+        guard matches.count == text.components(separatedBy: "{{SECRET:").count - 1 else {
+            throw NSError(domain: "connector", code: 8,
+                          userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: placeholder {{SECRET:...}} tidak tertutup/valid. Request tidak dikirim."])
+        }
+        for match in matches.reversed() {
+            guard match.numberOfRanges > 1 else { continue }
+            let name = ns.substring(with: match.range(at: 1))
+            guard allowed.contains(name) else {
+                throw NSError(domain: "connector", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: {{SECRET:\(name)}} tidak ada di allowlist surrogate terdaftar. Request tidak dikirim."])
+            }
+            let value = KeychainStore.load(account: LocalSentinel.keychainAccount(for: name))
+            guard !value.isEmpty else {
+                throw NSError(domain: "connector", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: secret \"\(name)\" belum tersimpan di Keychain. Request tidak dikirim."])
+            }
+            result = (result as NSString).replacingCharacters(
+                in: match.range, with: try transform(value))
+        }
+        return result
     }
 
     static func mcpCall(args: [String: Any], context: ToolContext) async throws -> String {
@@ -302,7 +425,14 @@ extension LocalTools {
             req.timeoutInterval = context.timeoutSeconds
             req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
             let key = KeychainStore.load(account: "search-api-key")
-            if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            if !key.isEmpty {
+                // Bearer search key tidak boleh plaintext: https / loopback saja.
+                guard url.scheme?.lowercased() == "https" || isLoopbackHost(host) else {
+                    throw NSError(domain: "search", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "CONNECTOR_PLAINTEXT_BLOCKED: search endpoint http non-loopback membawa Bearer API key; wajib https. Request tidak dikirim."])
+                }
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
             let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
             return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
         }

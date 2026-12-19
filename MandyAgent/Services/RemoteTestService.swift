@@ -1,14 +1,17 @@
 import Foundation
 import Observation
+import CryptoKit
 
 /// Remote Test/Kontrol bays: MQTT 3.1.1 minimal over WebSocket (broker publik),
 /// nol dependensi. Default mati; Bayu menyalakan manual dan memberi kode pairing ke penguji.
-/// Topik: baysai/<kode>/cmd (masuk) dan baysai/<kode>/result (keluar).
+/// Ronde 11: nama topik = SHA-256(kode) terpotong, BUKAN kode itu sendiri —
+/// broker publik bisa di-subscribe wildcard (baysai/#), jadi kode di nama
+/// topik = token bocor ke siapa pun. Kode disimpan di Keychain.
 @Observable
 @MainActor
 final class RemoteTestService {
     private(set) var isEnabled: Bool = UserDefaults.standard.bool(forKey: "remote_test_enabled")
-    private(set) var pairingCode: String = UserDefaults.standard.string(forKey: "remote_test_code") ?? ""
+    private(set) var pairingCode: String = KeychainStore.load(account: "remote-test-pairing-code")
     private(set) var statusLabel: String = "Mati"
     private(set) var isConnected: Bool = false
     private(set) var commandLog: [String] = []
@@ -39,8 +42,11 @@ final class RemoteTestService {
     func attach(store: AppStore) {
         self.store = store
         if pairingCode.count < 16 {
-            pairingCode = Self.makeCode()
-            UserDefaults.standard.set(pairingCode, forKey: "remote_test_code")
+            // Migrasi kode lama dari UserDefaults ke Keychain lalu hapus plaintext.
+            let legacy = UserDefaults.standard.string(forKey: "remote_test_code") ?? ""
+            pairingCode = legacy.count >= 16 ? legacy : Self.makeCode()
+            KeychainStore.save(pairingCode, account: "remote-test-pairing-code")
+            UserDefaults.standard.removeObject(forKey: "remote_test_code")
         }
         if isEnabled { connect(); store.background.acquire(reason: "Remote Test") }
     }
@@ -54,7 +60,8 @@ final class RemoteTestService {
 
     func regenerateCode() {
         pairingCode = Self.makeCode()
-        UserDefaults.standard.set(pairingCode, forKey: "remote_test_code")
+        KeychainStore.save(pairingCode, account: "remote-test-pairing-code")
+        UserDefaults.standard.removeObject(forKey: "remote_test_code")
         log("Kode pairing diganti")
         if isEnabled { disconnect(reason: "Kode diganti"); connect() }
     }
@@ -64,8 +71,22 @@ final class RemoteTestService {
         return String((0..<20).map { _ in chars[Int.random(in: 0..<chars.count)] })
     }
 
-    private var cmdTopic: String { "baysai/\(pairingCode)/cmd" }
-    private var resultTopic: String { "baysai/\(pairingCode)/result" }
+    /// ID topik tak bisa dibalik ke kode pairing (SHA-256, 128 bit pertama).
+    private var topicID: String {
+        SHA256.hash(data: Data(pairingCode.utf8)).prefix(16)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    private var cmdTopic: String { "baysai/\(topicID)/cmd" }
+    private var resultTopic: String { "baysai/\(topicID)/result" }
+
+    static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        var diff = x.count ^ y.count
+        for i in 0..<max(x.count, y.count) {
+            diff |= Int(i < x.count ? x[i] : 0) ^ Int(i < y.count ? y[i] : 0)
+        }
+        return diff == 0
+    }
 
     // MARK: - Koneksi
 
@@ -105,7 +126,7 @@ final class RemoteTestService {
     private func socketDidOpen(gen: Int) {
         guard gen == generation, isEnabled, task != nil, !isSocketOpen else { return }
         isSocketOpen = true
-        sendRaw(Self.connectPacket(clientID: "baysai-\(pairingCode.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
+        sendRaw(Self.connectPacket(clientID: "baysai-\(topicID.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
         receiveLoop(gen: gen)
         startPing(gen: gen)
     }
@@ -262,6 +283,13 @@ final class RemoteTestService {
     /// Parse stream paket dari buffer (bisa terpotong/bergabung antar frame WS).
     private func ingest(_ data: Data) {
         receiveBuffer.append(data)
+        // Cap buffer: paket MQTT tak lengkap/raksasa tidak boleh menahan memori.
+        if receiveBuffer.count > 1_048_576 {
+            receiveBuffer.removeAll()
+            log("Buffer MQTT melebihi 1MB, koneksi diputus")
+            scheduleReconnect(gen: generation)
+            return
+        }
         while true {
             guard receiveBuffer.count >= 2 else { return }
             var idx = 1; var multiplier = 1; var remaining = 0; var complete = false
@@ -304,6 +332,11 @@ final class RemoteTestService {
             var offset = 2 + topicLen
             if qos > 0 { offset += 2 }
             guard body.count >= offset else { return }
+            let topic = String(decoding: body.subdata(in: 2..<(2 + topicLen)), as: UTF8.self)
+            guard topic == cmdTopic else {
+                log("PUBLISH topik asing ditolak")
+                return
+            }
             let payload = body.subdata(in: offset..<body.count)
             handleCommand(payload)
         default:
@@ -336,7 +369,7 @@ final class RemoteTestService {
         }
         let id = obj["id"] as? String ?? UUID().uuidString
         let type = obj["type"] as? String ?? ""
-        guard (obj["token"] as? String) == pairingCode else {
+        guard Self.constantTimeEqual(obj["token"] as? String ?? "", pairingCode) else {
             log("Token salah, perintah \(type) ditolak")
             publishResult(["id": id, "ok": false, "error": "token salah"])
             return
@@ -386,6 +419,9 @@ final class RemoteTestService {
             let newChat = obj["newChat"] as? Bool ?? false
             guard !text.isEmpty else {
                 publishResult(["id": id, "ok": false, "error": "text kosong"]); return
+            }
+            guard text.count <= 20_000 else {
+                publishResult(["id": id, "ok": false, "error": "text melebihi 20000 karakter"]); return
             }
             promptTask?.cancel()
             promptTask = Task { [weak self] in await self?.runPrompt(id: id, text: text, newChat: newChat) }

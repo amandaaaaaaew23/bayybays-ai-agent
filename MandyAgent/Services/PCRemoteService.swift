@@ -76,6 +76,12 @@ final class PCRemoteService {
             throw NSError(domain: "pc", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Alamat PC tidak valid: \(pc.baseHTTPURL)\(path)"])
         }
+        // Ronde 11: token PC tidak pernah jalan plaintext di LAN biasa;
+        // hanya TLS, loopback, atau Tailscale (penjaga yang dulu tak dipakai).
+        guard pc.isSecureOrTailscaleTransport else {
+            throw NSError(domain: "pc", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PC_PLAINTEXT_BLOCKED: transport ke \(pc.host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext. Aktifkan TLS atau pakai alamat Tailscale."])
+        }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
