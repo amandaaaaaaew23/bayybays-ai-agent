@@ -66,7 +66,7 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
     ) {
         let name = message.name
         // Ronde 28 B1: world asal pesan diverifikasi native per script.
-        let worldName = message.world.name
+        let worldName = message.world.name ?? ""
         let isMainFrame = message.frameInfo.isMainFrame
         let secOrigin = message.frameInfo.securityOrigin
         let proto = secOrigin.`protocol`.lowercased()
