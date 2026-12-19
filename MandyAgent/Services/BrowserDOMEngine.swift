@@ -129,8 +129,49 @@ enum BrowserDOMEngine {
           refToEl: new Map(),
           refMeta: new Map(),
           prevLineMap: new Map(),
-          lastAutoDismissedAt: 0
+          lastAutoDismissedAt: 0,
+          // Ronde 29 B4: nonce atribut ref per tab/halaman; atribut
+          // data-bays-ref bawaan halaman bukan bukti identitas.
+          refNonce: (function() {
+            try {
+              const buf = new Uint8Array(8);
+              (window.crypto || {}).getRandomValues
+                ? window.crypto.getRandomValues(buf)
+                : buf.forEach(function(_, i) { buf[i] = Math.floor(Math.random() * 256); });
+              return Array.from(buf).map(b => b.toString(16).padStart(2, '0')).join('');
+            } catch (_) { return String(Date.now()) + Math.floor(Math.random() * 1e9); }
+          })(),
+          lastRefError: ''
         };
+
+        function refAttrName() { return 'data-bays-ref-' + state.refNonce; }
+
+        // Ronde 29 B4: bersihkan atribut data-bays-ref* bawaan halaman
+        // sebelum cap kita dipasang, agar halaman tidak bisa menanam ref.
+        function stripPageRefAttrs(el) {
+          try {
+            Array.from(el.attributes || []).forEach(function(attr) {
+              if (attr.name.indexOf('data-bays-ref') === 0) el.removeAttribute(attr.name);
+            });
+          } catch (_) {}
+        }
+
+        function stampRef(el, ref) {
+          stripPageRefAttrs(el);
+          el.setAttribute(refAttrName(), ref);
+        }
+
+        // Konteks identitas ref untuk self-healing ketat (R29 B4).
+        function refContextOf(el) {
+          const form = el.form || el.closest('form');
+          const landmarkEl = el.closest('nav, header, dialog, [role="dialog"], [aria-modal="true"], form, footer, main');
+          const rowEl = el.closest('tr, li, [role="row"], [role="listitem"]');
+          return {
+            formID: form ? String(form.id || form.getAttribute('name') || '') : '',
+            landmark: landmarkEl ? landmarkEl.tagName.toLowerCase() : '',
+            rowContext: rowEl ? normText(rowEl.innerText || rowEl.textContent || '', 80) : ''
+          };
+        }
 
         function normText(s, maxLen) {
           const clean = String(s || '').replace(/\s+/g, ' ').trim();
@@ -158,12 +199,32 @@ enum BrowserDOMEngine {
 
         function isSensitiveField(el) {
           if (!el) return false;
+          // Ronde 29 B5: union semua sinyal, tanpa short-circuit name:
+          // type + autocomplete + name + id + placeholder + aria-label
+          // + label terkait semuanya diperiksa.
           const rawType = String(el.type || '').toLowerCase();
-          const autoComp = String(el.getAttribute('autocomplete') || '').toLowerCase();
-          const nameAttr = String(el.name || el.id || '').toLowerCase();
           if (rawType === 'password') return true;
-          if (autoComp.includes('password') || autoComp.includes('cc-') || autoComp === 'one-time-code') return true;
-          if (/(^|[_-])(passwd|password|otp|cvv|cvc|pin_code)($|[_-])/.test(nameAttr)) return true;
+          const autoTokens = String(el.getAttribute('autocomplete') || '')
+            .toLowerCase().split(/\s+/).filter(Boolean);
+          if (autoTokens.some(t => t === 'one-time-code'
+              || t === 'current-password' || t === 'new-password'
+              || t.indexOf('cc-') === 0)) return true;
+          let labelText = '';
+          try {
+            if (el.id) {
+              const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+              if (lbl) labelText += ' ' + (lbl.innerText || lbl.textContent || '');
+            }
+            const parentLbl = el.closest('label');
+            if (parentLbl) labelText += ' ' + (parentLbl.innerText || parentLbl.textContent || '');
+          } catch (_) {}
+          const signals = [
+            String(el.name || ''), String(el.id || ''),
+            String(el.getAttribute('placeholder') || ''),
+            String(el.getAttribute('aria-label') || ''),
+            labelText
+          ].join(' ').toLowerCase();
+          if (/(password|passwd|one[-_ ]?time[-_ ]?code|otp|cvv|cvc|credit[-_ ]?card|card[-_ ]?number|cc[-_]|pin[-_ ]?code)/.test(signals)) return true;
           return false;
         }
 
@@ -221,19 +282,28 @@ enum BrowserDOMEngine {
         function getOrAssignRef(el, metaHint) {
           let existing = state.elToRef.get(el);
           if (existing) return existing;
-          // Coba cocokkan elemen hasil re-render SPA dari fingerprint unik di halaman yang sama
+          // Ronde 29 B4: re-render SPA hanya mewarisi ref bila tepat
+          // 1 kandidat cocok (tag, role, accessibleName, href,
+          // formID/landmark, rowContext); 0/>=2 = ref baru.
           if (metaHint && state.lastUrl === (location.href || '')) {
+            const matches = [];
             for (const [oldRef, oldMeta] of state.refMeta.entries()) {
               const oldEl = state.refToEl.get(oldRef);
               if (oldEl && oldEl.isConnected) continue;
               if (oldMeta.tag === metaHint.tag &&
                   oldMeta.role === metaHint.role &&
                   oldMeta.name && oldMeta.name === metaHint.name &&
-                  (oldMeta.href || '') === (metaHint.href || '')) {
-                state.elToRef.set(el, oldRef);
-                state.refToEl.set(oldRef, el);
-                return oldRef;
+                  (oldMeta.href || '') === (metaHint.href || '') &&
+                  (oldMeta.formID || '') === (metaHint.formID || '') &&
+                  (oldMeta.landmark || '') === (metaHint.landmark || '') &&
+                  (oldMeta.rowContext || '') === (metaHint.rowContext || '')) {
+                matches.push(oldRef);
               }
+            }
+            if (matches.length === 1) {
+              state.elToRef.set(el, matches[0]);
+              state.refToEl.set(matches[0], el);
+              return matches[0];
             }
           }
           const assigned = 's' + state.epoch + ':e' + (state.nextRefNum++);
@@ -483,6 +553,8 @@ enum BrowserDOMEngine {
           let line = '  ' + ref + ' ' + meta.role;
           if (meta.name) line += ' "' + meta.name.replace(/"/g, "'") + '"';
           if (meta.sensitive) {
+            // Ronde 29 B5: nilai sensitif selalu [SENSITIVE_MASKED].
+            if (meta.value) line += ' val="[SENSITIVE_MASKED]"';
             line += ' [SENSITIVE/PASSWORD - minta Ambil Alih]';
           } else if (meta.value !== undefined && meta.value !== '') {
             line += ' val="' + normText(meta.value, 42).replace(/"/g, "'") + '"';
@@ -746,17 +818,19 @@ enum BrowserDOMEngine {
             const href = (tag === 'a' && el.href) ? el.href : '';
             const sensitive = isSensitiveField(el);
             let val = '';
-            if (!sensitive && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') {
               if (el.type === 'checkbox' || el.type === 'radio') {
                 val = '';
+              } else if (sensitive) {
+                // Ronde 29 B5: nilai asli tidak pernah masuk snapshot.
+                val = String(el.value || '') ? '[SENSITIVE_MASKED]' : '';
               } else {
                 val = String(el.value || '');
               }
             }
             const checked = (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : (el.getAttribute('aria-checked') === 'true');
             const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
-            const landmarkEl = el.closest('nav, header, dialog, [role="dialog"], form, footer');
-            const landmark = landmarkEl ? landmarkEl.tagName.toLowerCase() : '';
+            const ctx = refContextOf(el);
 
             const meta = {
               tag: tag,
@@ -768,11 +842,13 @@ enum BrowserDOMEngine {
               disabled: disabled,
               sensitive: sensitive,
               inViewport: item.inVP,
-              landmark: landmark
+              landmark: ctx.landmark,
+              formID: ctx.formID,
+              rowContext: ctx.rowContext
             };
             const ref = getOrAssignRef(el, meta);
             state.refMeta.set(ref, meta);
-            el.setAttribute('data-bays-ref', ref);
+            stampRef(el, ref);
             el.setAttribute('data-bays-idx', String(idx));
 
             const line = formatElementLine(ref, meta);
@@ -865,27 +941,44 @@ enum BrowserDOMEngine {
         }
 
         function resolveTargetElement(spec) {
+          state.lastRefError = '';
           const refTok = normalizeRefToken(spec.ref);
           if (refTok) {
             const direct = state.refToEl.get(refTok);
             if (direct && direct.isConnected) return direct;
-            const byAttr = document.querySelector('[data-bays-ref="' + refTok + '"]');
+            // Ronde 29 B4: hanya atribut ber-nonce kita yang dipercaya;
+            // data-bays-ref halaman bukan bukti identitas.
+            const byAttr = document.querySelector('[' + refAttrName() + '="' + refTok + '"]');
             if (byAttr && byAttr.isConnected) {
               state.refToEl.set(refTok, byAttr);
               state.elToRef.set(byAttr, refTok);
               return byAttr;
             }
-            // Self-healing berdasarkan metadata terakhir
+            // Self-healing ketat: tepat 1 kandidat cocok
+            // (tag, role, accessibleName, formID/landmark, rowContext);
+            // 0 atau >=2 = BROWSER_REF_STALE_AMBIGUOUS, jangan menebak.
             const meta = state.refMeta.get(refTok);
             if (meta && meta.name) {
               const all = Array.from(document.querySelectorAll(meta.tag || '*')).filter(isElementVisible);
-              const healed = all.find(c => computeAccessibleName(c).toLowerCase() === meta.name.toLowerCase());
-              if (healed) {
-                state.refToEl.set(refTok, healed);
-                state.elToRef.set(healed, refTok);
-                return healed;
+              const candidates = all.filter(function(c) {
+                if (inferRole(c) !== meta.role) return false;
+                if (computeAccessibleName(c).toLowerCase() !== meta.name.toLowerCase()) return false;
+                const ctx = refContextOf(c);
+                return ctx.formID === (meta.formID || '')
+                  && ctx.landmark === (meta.landmark || '')
+                  && ctx.rowContext === (meta.rowContext || '');
+              });
+              if (candidates.length === 1) {
+                state.refToEl.set(refTok, candidates[0]);
+                state.elToRef.set(candidates[0], refTok);
+                stampRef(candidates[0], refTok);
+                return candidates[0];
               }
+              state.lastRefError = 'BROWSER_REF_STALE_AMBIGUOUS';
+              return null;
             }
+            state.lastRefError = 'BROWSER_REF_STALE_AMBIGUOUS';
+            return null;
           }
           if (spec.index !== null && spec.index !== undefined && spec.index !== '') {
             const idxStr = String(spec.index);
@@ -1014,13 +1107,13 @@ enum BrowserDOMEngine {
             const requestedRef = spec.ref || spec.selector || spec.text || spec.index || '?';
             return {
               ok: false,
-              error_code: 'STALE_REF',
+              error_code: state.lastRefError || 'STALE_REF',
               text: [
                 'ACTION_RESULT:',
                 '  tool: browser_click',
                 '  target: ' + requestedRef,
                 '  ok: false',
-                '  error_code: STALE_REF',
+                '  error_code: ' + (state.lastRefError || 'STALE_REF'),
                 '  detail: "Elemen tidak ditemukan atau DOM sudah berubah. Gunakan ref dari snapshot terbaru di bawah."',
                 '',
                 fresh.text
@@ -1074,11 +1167,24 @@ enum BrowserDOMEngine {
           const targetLabel = (refLabel ? (refLabel + ' ') : '') + '<' + el.tagName.toLowerCase() + '> "' + computeAccessibleName(el) + '"';
 
           if (!hit.ok && hit.code === 'OBSCURED_BY') {
-            // Pemulihan mandiri: tutup overlay aman, geser posisi, klik koordinat, klik langsung.
+            // Ronde 29 B6: overlay recovery hanya kontainer
+            // dialog/modal (role=dialog/aria-modal) dan tombol tutup
+            // non-afirmatif (close/tutup/dismiss/×); ok/accept/setuju
+            // DILARANG — itu persetujuan, bukan penutup.
             const attempts = [];
-            const closeBtns = Array.from(document.querySelectorAll('button, a[role="button"]'))
-              .filter(b => isElementVisible(b) && /^(close|tutup|dismiss|got it|ok|accept|accept all|setuju|terima|×|x)$/i
-                .test(normText(b.getAttribute('aria-label') || b.innerText || '', 30)));
+            const dialogRoots = Array.from(document.querySelectorAll(
+              'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+            )).filter(isElementVisible);
+            const closeBtns = [];
+            for (const root of dialogRoots) {
+              for (const b of Array.from(root.querySelectorAll('button, a[role="button"], input[type="button"]'))) {
+                if (!isElementVisible(b)) continue;
+                const label = normText(
+                  b.getAttribute('aria-label') || b.innerText || b.value || '', 30);
+                if (/^(ok|okay|accept|accept all|agree|i agree|setuju|terima|terima semua|got it|allow|izinkan)$/i.test(label)) continue;
+                if (/^(close|tutup|dismiss|×|x)$/i.test(label)) closeBtns.push(b);
+              }
+            }
             for (const b of closeBtns.slice(0, 3)) {
               try { b.click(); attempts.push('tutup-overlay'); } catch (_) {}
               await new Promise(r => setTimeout(r, 250));
@@ -1191,8 +1297,8 @@ enum BrowserDOMEngine {
             const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
             return {
               ok: false,
-              error_code: 'STALE_REF',
-              text: 'ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  error_code: STALE_REF\n  detail: "Kolom input tidak ditemukan. Pilih ref textbox/searchbox dari snapshot berikut."\n\n' + fresh.text,
+              error_code: state.lastRefError || 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  error_code: ' + (state.lastRefError || 'STALE_REF') + '\n  detail: "Kolom input tidak ditemukan. Pilih ref textbox/searchbox dari snapshot berikut."\n\n' + fresh.text,
               blocker: fresh.blocker,
               rev: fresh.rev,
               scrollBucket: fresh.scrollBucket
@@ -1335,14 +1441,35 @@ enum BrowserDOMEngine {
         }
 
         async function actSelect(spec) {
-          const el = resolveTargetElement(spec);
+          // Ronde 29 B5: value kosong/whitespace ditolak sebelum mutasi.
           const targetVal = String(spec.value || '').trim();
+          if (!targetVal) {
+            return {
+              ok: false,
+              error_code: 'SELECT_VALUE_INVALID',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: SELECT_VALUE_INVALID\n  detail: "Value dropdown kosong/whitespace ditolak."'
+            };
+          }
+          const el = resolveTargetElement(spec);
+          if (el && isSensitiveField(el)) {
+            return {
+              ok: false,
+              error_code: 'AUTH_TAKEOVER_REQUIRED',
+              blocker: 'AUTH_REQUIRED',
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: AUTH_TAKEOVER_REQUIRED\n  detail: "Field sensitif terdeteksi. Minta user Ambil Alih."'
+            };
+          }
           if (!el) {
             const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
             return {
               ok: false,
-              error_code: 'STALE_REF',
-              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: STALE_REF\n  detail: "Elemen dropdown tidak ditemukan."\n\n' + fresh.text,
+              error_code: state.lastRefError || 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: ' + (state.lastRefError || 'STALE_REF') + '\n  detail: "Elemen dropdown tidak ditemukan."\n\n' + fresh.text,
               blocker: fresh.blocker,
               rev: fresh.rev,
               scrollBucket: fresh.scrollBucket
@@ -1430,75 +1557,158 @@ enum BrowserDOMEngine {
             };
           }
 
-          // Tutup banner cookie dulu bila ada agar tidak menutupi form
-          findCookieBannerInfo(true);
-
-          const reports = [];
-          let allOk = true;
-
+          // Ronde 29 B6 FASE 1: validasi SEMUA field (ada, tidak
+          // sensitif, bisa diisi) + target submit, dengan 0 mutasi.
+          // Satu gagal/sensitif = batal semua.
+          const planned = [];
+          const problems = [];
+          let sensitiveRef = '';
           for (const f of fields) {
-            const el = resolveTargetElement({ ref: f.ref, selector: f.selector, text: f.label });
             const fRef = f.ref || f.selector || '?';
-            if (!el) {
-              allOk = false;
-              reports.push('  - ' + fRef + ': GAGAL (STALE_REF / tidak ditemukan)');
+            const el = resolveTargetElement({ ref: f.ref, selector: f.selector, text: f.label });
+            if (!el || !el.isConnected) {
+              problems.push('  - ' + fRef + ': GAGAL (' + (state.lastRefError || 'STALE_REF') + ' / tidak ditemukan)');
               continue;
             }
             if (isSensitiveField(el)) {
-              return {
-                ok: false,
-                error_code: 'AUTH_TAKEOVER_REQUIRED',
-                blocker: 'AUTH_REQUIRED',
-                rev: state.rev,
-                scrollBucket: Math.floor((window.scrollY || 0) / 200),
-                text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: AUTH_TAKEOVER_REQUIRED\n  detail: "Field password/sensitif terdeteksi pada ' + fRef + '. Minta user Ambil Alih."'
-              };
+              sensitiveRef = String(fRef);
+              problems.push('  - ' + fRef + ': SENSITIF');
+              continue;
             }
-            el.scrollIntoView({ block: 'center', behavior: 'instant' });
-            highlightElement(el, String(fRef), '#10B981');
             const tag = el.tagName.toLowerCase();
             const inputType = String(el.type || '').toLowerCase();
             const valStr = String(f.value !== undefined ? f.value : '');
-
+            const fillable = tag === 'select' || tag === 'textarea'
+              || el.isContentEditable
+              || (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'file', 'image'].indexOf(inputType) < 0);
+            if (!fillable || el.disabled || el.getAttribute('aria-disabled') === 'true'
+                || (el.readOnly && inputType !== 'checkbox' && inputType !== 'radio' && tag !== 'select')) {
+              problems.push('  - ' + fRef + ': TIDAK_BISA_DIISI');
+              continue;
+            }
             if (tag === 'select') {
-              const opts = Array.from(el.options || []);
-              const hit = opts.find(o => o.value.toLowerCase() === valStr.toLowerCase() || normText(o.text, 80).toLowerCase().includes(valStr.toLowerCase()));
-              if (hit) {
-                el.value = hit.value;
-                hit.selected = true;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-                reports.push('  - ' + fRef + ' (select): OK -> "' + normText(hit.text, 50) + '"');
-              } else {
-                allOk = false;
-                reports.push('  - ' + fRef + ' (select): GAGAL (opsi "' + valStr + '" tidak ada)');
+              if (!valStr.trim()) {
+                problems.push('  - ' + fRef + ': SELECT_VALUE_INVALID');
+                continue;
               }
-            } else if (inputType === 'checkbox' || inputType === 'radio') {
-              const wantChecked = (f.value === true || valStr.toLowerCase() === 'true' || valStr === '1' || valStr.toLowerCase() === 'yes' || valStr.toLowerCase() === 'checked');
+              const opts = Array.from(el.options || []);
+              const hit = opts.find(o => o.value.toLowerCase() === valStr.toLowerCase()
+                || normText(o.text, 80).toLowerCase() === valStr.toLowerCase());
+              if (!hit) {
+                problems.push('  - ' + fRef + ': GAGAL (opsi "' + valStr + '" tidak ada)');
+                continue;
+              }
+              planned.push({ el: el, fRef: fRef, tag: tag, inputType: inputType, valStr: valStr, option: hit });
+            } else {
+              planned.push({ el: el, fRef: fRef, tag: tag, inputType: inputType, valStr: valStr, rawValue: f.value });
+            }
+          }
+
+          // Target submit divalidasi di fase 1 juga: hanya tombol di
+          // form/landmark yang sama dengan input + unik.
+          let submitEl = null;
+          let submitAmbiguous = false;
+          if (spec.submitRef) {
+            submitEl = resolveTargetElement({ ref: spec.submitRef, selector: spec.submitRef });
+            const containers = planned.map(function(pl) {
+              return pl.el.form || pl.el.closest('form, [role="dialog"], [aria-modal="true"], main, section');
+            });
+            const sameContainer = containers.length > 0
+              && containers.every(c => c && c === containers[0]);
+            const submitTag = submitEl ? submitEl.tagName.toLowerCase() : '';
+            const submitType = submitEl ? String(submitEl.type || '').toLowerCase() : '';
+            const submitLike = !!submitEl && (submitTag === 'button'
+              || (submitTag === 'input' && (submitType === 'submit' || submitType === 'button'))
+              || submitEl.getAttribute('role') === 'button');
+            let unique = false;
+            if (submitLike && sameContainer && containers[0].contains(submitEl)) {
+              const wanted = computeAccessibleName(submitEl).toLowerCase();
+              const peers = Array.from(containers[0].querySelectorAll(
+                'button, input[type="submit"], input[type="button"], [role="button"]'
+              )).filter(b => isElementVisible(b)
+                && computeAccessibleName(b).toLowerCase() === wanted);
+              unique = peers.length === 1 && peers[0] === submitEl;
+            }
+            if (!unique) submitAmbiguous = true;
+          }
+
+          if (sensitiveRef) {
+            return {
+              ok: false,
+              error_code: 'FILL_FORM_SENSITIVE_ABORTED',
+              blocker: 'AUTH_REQUIRED',
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: FILL_FORM_SENSITIVE_ABORTED\n  mutated: false\n  detail: "Field sensitif terdeteksi pada ' + sensitiveRef + '; seluruh form dibatalkan tanpa mutasi. Minta user Ambil Alih."\n  fields_verified:\n' + problems.join('\n')
+            };
+          }
+          if (problems.length) {
+            return {
+              ok: false,
+              error_code: 'FILL_FORM_VALIDATION_ABORTED',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: FILL_FORM_VALIDATION_ABORTED\n  mutated: false\n  detail: "Validasi fase 1 gagal; seluruh form dibatalkan tanpa mutasi."\n  fields_verified:\n' + problems.join('\n')
+            };
+          }
+          if (submitAmbiguous) {
+            return {
+              ok: false,
+              error_code: 'SUBMIT_TARGET_AMBIGUOUS',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: SUBMIT_TARGET_AMBIGUOUS\n  mutated: false\n  detail: "Tombol submit wajib unik di form/landmark yang sama dengan input; form dibatalkan tanpa mutasi."'
+            };
+          }
+
+          // FASE 2: semua valid, baru mutasi.
+          findCookieBannerInfo(true);
+          const reports = [];
+          let allOk = true;
+          for (const pl of planned) {
+            const el = pl.el;
+            if (!el.isConnected || isSensitiveField(el)) {
+              allOk = false;
+              reports.push('  - ' + pl.fRef + ': GAGAL (berubah saat eksekusi)');
+              continue;
+            }
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            highlightElement(el, String(pl.fRef), '#10B981');
+            if (pl.tag === 'select') {
+              el.value = pl.option.value;
+              pl.option.selected = true;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              const verified = (el.value === pl.option.value);
+              if (!verified) allOk = false;
+              reports.push('  - ' + pl.fRef + ' (select): ' + (verified ? 'OK' : 'GAGAL') + ' -> "' + normText(pl.option.text, 50) + '"');
+            } else if (pl.inputType === 'checkbox' || pl.inputType === 'radio') {
+              const wantChecked = (pl.rawValue === true || pl.valStr.toLowerCase() === 'true' || pl.valStr === '1' || pl.valStr.toLowerCase() === 'yes' || pl.valStr.toLowerCase() === 'checked');
               if (Boolean(el.checked) !== wantChecked) {
                 el.click();
               }
               const verified = (Boolean(el.checked) === wantChecked);
               if (!verified) allOk = false;
-              reports.push('  - ' + fRef + ' (' + inputType + '): ' + (verified ? 'OK' : 'GAGAL') + ' (checked=' + Boolean(el.checked) + ')');
+              reports.push('  - ' + pl.fRef + ' (' + pl.inputType + '): ' + (verified ? 'OK' : 'GAGAL') + ' (checked=' + Boolean(el.checked) + ')');
             } else {
               if (el.focus) el.focus({ preventScroll: true });
-              setNativeValue(el, valStr);
-              const verified = (String(el.value || '') === valStr);
+              setNativeValue(el, pl.valStr);
+              const verified = el.isContentEditable
+                ? (String(el.innerText || '').trim() === pl.valStr.trim())
+                : (String(el.value || '') === pl.valStr);
               if (!verified) allOk = false;
-              reports.push('  - ' + fRef + ' (textbox): ' + (verified ? 'OK' : 'PARSIAL') + ' (verified=' + verified + ')');
+              reports.push('  - ' + pl.fRef + ' (textbox): ' + (verified ? 'OK' : 'PARSIAL') + ' (verified=' + verified + ')');
             }
           }
 
           let submitted = false;
           const beforeUrl = location.href || '';
-          if (spec.submitRef && allOk) {
-            const subEl = resolveTargetElement({ ref: spec.submitRef, selector: spec.submitRef });
-            if (subEl) {
-              subEl.scrollIntoView({ block: 'center', behavior: 'instant' });
-              subEl.click();
-              submitted = true;
-            }
+          if (submitEl && allOk && submitEl.isConnected) {
+            submitEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+            submitEl.click();
+            submitted = true;
           }
 
           const settleMs = await waitForReadyAndSettle(submitted ? 480 : 260, submitted ? 2800 : 1200);
@@ -1533,6 +1743,7 @@ enum BrowserDOMEngine {
           };
         }
 
+
         function actFind(spec) {
           const rawQ = String(spec.query || '').trim();
           const roleFilter = String(spec.role || '').toLowerCase().trim();
@@ -1556,6 +1767,7 @@ enum BrowserDOMEngine {
             if (name.toLowerCase().includes(qLower) || href.toLowerCase().includes(qLower) || contextText.toLowerCase().includes(qLower)) {
               const r = el.getBoundingClientRect();
               const inVP = isInViewport(r);
+              const ctx = refContextOf(el);
               const meta = {
                 tag: el.tagName.toLowerCase(),
                 role: role,
@@ -1566,11 +1778,13 @@ enum BrowserDOMEngine {
                 disabled: !!el.disabled,
                 sensitive: isSensitiveField(el),
                 inViewport: inVP,
-                landmark: ''
+                landmark: ctx.landmark,
+                formID: ctx.formID,
+                rowContext: ctx.rowContext
               };
               const ref = getOrAssignRef(el, meta);
               state.refMeta.set(ref, meta);
-              el.setAttribute('data-bays-ref', ref);
+              stampRef(el, ref);
               hits.push('  ' + ref + ' ' + role + ' "' + (name || contextText) + '"' + (href ? (' -> ' + normText(href, 90)) : '') + (inVP ? '' : ' [offscreen]'));
             }
           }
@@ -1815,8 +2029,9 @@ extension BrowserSessionStore {
 
         // Ronde8 B3: gate blocker universal untuk tool langsung yang
         // memutasi halaman — auth/CAPTCHA wall menolak click/type/fill_form,
-        // bukan hanya makro chat_turn.
-        if ["browser_click", "browser_type", "browser_fill_form"].contains(name) {
+        // bukan hanya makro chat_turn. Ronde 29 B5: browser_select
+        // masuk gate yang sama.
+        if ["browser_click", "browser_type", "browser_fill_form", "browser_select"].contains(name) {
             let gateJS = "\(BrowserDOMEngine.bootstrapLibraryJS)\nreturn JSON.stringify({blocker: window.__baysDOM.detectBlockers()});"
             let gateRaw = await tab.callAgentDOMAsyncJS(body: gateJS, timeoutSeconds: 6)
             let gateBlocker = (BrowserDOMEngine.parseEnvelopeJSON(gateRaw)["blocker"] as? String) ?? "none"
@@ -2238,6 +2453,10 @@ extension BrowserSessionStore {
             let ref = (args["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let selector = args["selector"] as? String ?? ""
             let val = (args["value"] as? String) ?? (args["label"] as? String) ?? ""
+            // Ronde 29 B5: value kosong/whitespace ditolak di Swift juga.
+            guard !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ("ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: SELECT_VALUE_INVALID\n  detail: \"Value dropdown kosong/whitespace ditolak.\"", true)
+            }
             currentAgentActionLabel = "Memilih '\(val)' pada \(ref.isEmpty ? "dropdown" : ref)…"
             let specDict: [String: Any] = ["ref": ref, "selector": selector, "value": val]
             let js = """
@@ -2658,6 +2877,11 @@ extension BrowserSessionStore {
                 decisions.append("tujuan putaran: \(turnGoal); penilaian: \(replyVerified ? "balasan nyata diterima, nilai isinya terhadap tujuan sebelum putaran berikut" : "tujuan belum tercapai, ubah strategi/pertanyaan, jangan ulangi pesan identik")")
             }
             recordAgentLog(tool: name, summary: "Chat turn submit=\(submittedVerified) reply=\(reply.count) chars", succeeded: replyVerified)
+            // Ronde 29 (A7): sinyal native untuk verifier; dedupe
+            // skip bukan kiriman baru jadi tidak dihitung.
+            if submittedVerified && !dedupeSkipSend {
+                markNativeSubmittedVerified(tool: name)
+            }
             let header = """
             ACTION_RESULT:
               tool: browser_chat_turn

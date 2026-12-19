@@ -129,10 +129,47 @@ final class AppStore {
     /// Dipanggil saat balasan final selesai dan autoSpeakReplies aktif: (teks, bahasa, rate, messageID)
     var onReplyFinished: ((String, String, Double, UUID) -> Void)?
 
-    // Konfirmasi tool mutasi
+    // Konfirmasi tool mutasi — Ronde 29 (A8) antrean FIFO cap 16,
+    // 1 sheet aktif; pendingToolConfirmation tetap sumber UI aktif.
     var pendingToolConfirmation: ToolCallRecord?
     var pendingToolTargetBanner: String?
-    private var confirmationContinuation: CheckedContinuation<Bool, Never>?
+    private final class PendingToolApproval {
+        let requestID: UUID
+        let call: ToolCallRecord
+        let targetBanner: String?
+        var continuation: CheckedContinuation<Bool, Never>?
+        var timeoutTask: Task<Void, Never>?
+        init(requestID: UUID, call: ToolCallRecord,
+             targetBanner: String?,
+             continuation: CheckedContinuation<Bool, Never>) {
+            self.requestID = requestID
+            self.call = call
+            self.targetBanner = targetBanner
+            self.continuation = continuation
+        }
+    }
+    private var pendingToolApprovals: [PendingToolApproval] = []
+    private var activeApprovalRequestID: UUID?
+    /// Ronde 29 (A1): konteks izin tool aktif (skill/sub-agen) yang
+    /// dicek executor; nil = konteks default chat aktif.
+    @TaskLocal static var toolPermissionContext:
+        LocalTools.ToolPermissionContext? = nil
+    /// Ronde 29 (A4): target diskusi terotorisasi giliran user aktif.
+    private struct AuthorizedDiscussionTarget {
+        var tabID: String
+        var canonicalOrigin: String
+        var chatID: UUID?
+        var turnCount: Int
+    }
+    private var authorizedDiscussionTarget: AuthorizedDiscussionTarget?
+    /// Ronde 29 (A2): run aktif terikat chat+privasi awal+rute.
+    private struct ActivePrivacyRun {
+        var chatID: UUID
+        var boundPrivacy: PrivacyLevel
+        var routeCanHandleSecret: Bool
+    }
+    private var activePrivacyRuns: [UUID: ActivePrivacyRun] = [:]
+    private var secretEscalationAbortChatIDs: Set<UUID> = []
 
     private var generationTask: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -395,7 +432,9 @@ final class AppStore {
             self.settings.automations[idx].lastResultSummary = summary
         }
         automation.executeRuleHandler = { [weak self] rule in
-            guard let self else { return "AppStore tidak tersedia." }
+            guard let self else {
+                return (output: "AppStore tidak tersedia.", isError: true)
+            }
             return await self.executeAutomationRule(rule)
         }
         automation.startForegroundScheduler()
@@ -484,13 +523,20 @@ final class AppStore {
     }
 
     func setCurrentChatPrivacy(_ level: PrivacyLevel) {
+        let targetID: UUID
         if let id = selectedChatID, chat(for: id) != nil {
             mutateChat(id: id) { $0.privacyLevel = level }
             persistChat(id: id)
+            targetID = id
         } else {
             draftChat.privacyLevel = level
+            targetID = draftChat.id
         }
         haptic()
+        // Ronde 29 (A2): naik privasi saat generating memicu cek run
+        // aktif chat itu; rute awal tak mampu Secret = batal
+        // fail-closed RUN_ABORTED_ON_SECRET_ESCALATION, bukan reroute.
+        checkSecretEscalationForActiveRuns(chatID: targetID)
     }
 
     func toggleCurrentChatTeamMode() {
@@ -1017,7 +1063,12 @@ final class AppStore {
                     chatPrivacy: targetChat.privacyLevel,
                     isSendingToFreeGateway: isSendingToFreeGateway,
                     isZeroRetentionFree: isZeroRetentionFree,
-                    maxChars: settings.memoryMaxChars
+                    maxChars: settings.memoryMaxChars,
+                    canHandleSecretChat: routeCanHandleSecret(
+                        decision: PrivacyGate.evaluateRoute(
+                            chatPrivacy: targetChat.privacyLevel,
+                            settings: settings,
+                            pcHasOnlineOllama: pcHasOnlineOllama))
                 )
                 if !memBlock.isEmpty {
                     prompt += memBlock
@@ -1150,7 +1201,7 @@ final class AppStore {
                     + (followUp != nil ? ", instruksi susulan diantrekan" : ""))
                 showToast("Benchmark dibatalkan", icon: "stop.circle")
                 generationTask?.cancel()
-                resolveToolConfirmation(false)
+                cancelAllToolApprovals()
                 browser.finishAgentTurnIfIdle()
                 hapticRigid()
             case .steer:
@@ -1341,7 +1392,7 @@ final class AppStore {
         }
         suppressSteeringFollowUp = true
         generationTask?.cancel()
-        resolveToolConfirmation(false)
+        cancelAllToolApprovals()
         browser.finishAgentTurnIfIdle()
         hapticRigid()
     }
@@ -1363,7 +1414,7 @@ final class AppStore {
         browser.takeOverByUser()
         if isGenerating {
             generationTask?.cancel()
-            resolveToolConfirmation(false)
+            cancelAllToolApprovals()
         }
         hapticRigid()
         showToast("Kendali tab diambil alih oleh kamu", icon: "hand.raised.fill")
@@ -1397,17 +1448,58 @@ final class AppStore {
         }
     }
 
+    /// Ronde 29 (A8): API UI existing — hanya menyelesaikan entri
+    /// AKTIF (sheet yang tampil), antrean belakang tidak terganggu.
     func resolveToolConfirmation(_ approved: Bool) {
-        let continuation = confirmationContinuation
-        confirmationContinuation = nil
-        pendingToolConfirmation = nil
-        pendingToolTargetBanner = nil
+        guard let activeID = activeApprovalRequestID else { return }
+        resolveToolConfirmation(requestID: activeID, approved: approved)
+    }
+
+    /// Ronde 29 (A8): resolve/timeout/cancel hanya entri ber-ID
+    /// cocok; selesai entri aktif memompa berikutnya (jeda 150ms).
+    private func resolveToolConfirmation(requestID: UUID, approved: Bool) {
+        guard let idx = pendingToolApprovals.firstIndex(
+            where: { $0.requestID == requestID }) else { return }
+        let entry = pendingToolApprovals.remove(at: idx)
+        entry.timeoutTask?.cancel()
+        entry.timeoutTask = nil
+        let wasActive = activeApprovalRequestID == requestID
+        if wasActive {
+            activeApprovalRequestID = nil
+            pendingToolConfirmation = nil
+            pendingToolTargetBanner = nil
+        }
+        let continuation = entry.continuation
+        entry.continuation = nil
         continuation?.resume(returning: approved)
+        if wasActive && !pendingToolApprovals.isEmpty {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self?.pumpToolApprovals()
+            }
+        }
+    }
+
+    private func pumpToolApprovals() {
+        guard activeApprovalRequestID == nil,
+              let next = pendingToolApprovals.first else { return }
+        activeApprovalRequestID = next.requestID
+        pendingToolTargetBanner = next.targetBanner
+        pendingToolConfirmation = next.call
+    }
+
+    /// Batalkan semua antrean konfirmasi (Stop/takeover/eskalasi).
+    private func cancelAllToolApprovals() {
+        for requestID in pendingToolApprovals.map(\.requestID) {
+            resolveToolConfirmation(requestID: requestID, approved: false)
+        }
     }
 
     private func runAgentLoop(targetChatID: UUID, promptOverride: String? = nil) {
         isGenerating = true
         generatingChatID = targetChatID
+        // Ronde 29 (A4): otorisasi diskusi hanya giliran user aktif.
+        authorizedDiscussionTarget = nil
         // Tandai benchmark aktif sinkron (sebelum task jalan) agar prompt
         // stop/batalkan benchmark langsung membatalkan, tidak antre.
         let runPrompt = promptOverride
@@ -1588,6 +1680,21 @@ final class AppStore {
         // Ronde 27: apiKey didaftarkan sebelum request keluar agar
         // echo provider tersensor dari output.
         LocalSentinel.registerSecretValue(apiKey)
+        // Ronde 29 (A2): ikat run ke privasi awal + kemampuan rute.
+        let boundPrivacy = initialChat.privacyLevel
+        let runRouteCanHandleSecret: Bool
+        if case .rerouteToPCOllama = routeDecision {
+            runRouteCanHandleSecret = true
+        } else {
+            runRouteCanHandleSecret = !useFree && profile.canHandleSecretChat
+        }
+        let privacyRunID = registerPrivacyRun(
+            chatID: targetChatID, bound: boundPrivacy,
+            routeCanHandleSecret: runRouteCanHandleSecret)
+        defer {
+            unregisterPrivacyRun(privacyRunID)
+            secretEscalationAbortChatIDs.remove(targetChatID)
+        }
 
         let lastUserText = promptOverride
             ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
@@ -1662,6 +1769,21 @@ final class AppStore {
             }
             iteration += 1
             let turnStart = Date()
+            // Ronde 29 (A2): cek eskalasi sebelum steering/request
+            // LLM/tool-loop berikutnya; Secret naik + rute awal tak
+            // mampu = batal fail-closed, bukan hot-reroute.
+            if secretEscalationAborts(
+                bound: boundPrivacy, chatID: targetChatID,
+                routeCanHandleSecret: runRouteCanHandleSecret) {
+                let abortText = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; run dibatalkan fail-closed."
+                mutateChat(id: targetChatID) {
+                    $0.messages.append(Message(
+                        role: .assistant, content: abortText, isError: true))
+                }
+                errorBanner = abortText
+                logActivity(abortText)
+                return
+            }
             guard let existingChat = chat(for: targetChatID) else { return }
 
             let history = await prepareHistory(for: existingChat, targetChatID: targetChatID,
@@ -1697,6 +1819,19 @@ final class AppStore {
                                 step: iteration,
                                 totalSteps: max(settings.maxToolIterations, 1))
             let chatSkills = activeSkills(for: refreshedChat)
+            // Ronde 29 (A2): cek ulang tepat sebelum request LLM
+            // (privasi bisa naik saat prepareHistory/steering).
+            if secretEscalationAborts(
+                bound: boundPrivacy, chatID: targetChatID,
+                routeCanHandleSecret: runRouteCanHandleSecret) {
+                let abortText = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; request tidak dikirim."
+                mutateChat(id: targetChatID) {
+                    $0.messages.append(Message(
+                        role: .assistant, content: abortText, isError: true))
+                }
+                errorBanner = abortText
+                return
+            }
 
             let initialModelBadge = useFree
                 ? "✦ Gratis · \(freeRouter.primaryDisplayCandidate(settings: effectiveSettings).shortName)"
@@ -1790,6 +1925,13 @@ final class AppStore {
                     }
                     succeeded = true
                 } catch is CancellationError {
+                    if secretEscalationAbortChatIDs.contains(targetChatID) {
+                        assistant.isError = true
+                        assistant.content = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; run dibatalkan fail-closed."
+                        errorBanner = assistant.content
+                        updateStreamingMessage(assistant, in: targetChatID)
+                        return
+                    }
                     assistant.isCancelled = true
                     if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                     updateStreamingMessage(assistant, in: targetChatID)
@@ -1806,6 +1948,15 @@ final class AppStore {
                 var attempt = 0
                 while attempt <= settings.maxRetries && !succeeded {
                     attempt += 1
+                    if secretEscalationAborts(
+                        bound: boundPrivacy, chatID: targetChatID,
+                        routeCanHandleSecret: runRouteCanHandleSecret) {
+                        assistant.isError = true
+                        assistant.content = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; retry tidak dikirim."
+                        errorBanner = assistant.content
+                        updateStreamingMessage(assistant, in: targetChatID)
+                        return
+                    }
                     assistant.content = ""
                     assistant.reasoning = nil
                     assistant.thinkingBlocks = nil
@@ -1881,6 +2032,13 @@ final class AppStore {
                         }
                         succeeded = true
                     } catch is CancellationError {
+                        if secretEscalationAbortChatIDs.contains(targetChatID) {
+                            assistant.isError = true
+                            assistant.content = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; run dibatalkan fail-closed."
+                            errorBanner = assistant.content
+                            updateStreamingMessage(assistant, in: targetChatID)
+                            return
+                        }
                         assistant.isCancelled = true
                         if assistant.content.isEmpty { assistant.content = "_(dihentikan)_" }
                         updateStreamingMessage(assistant, in: targetChatID)
@@ -1947,7 +2105,8 @@ final class AppStore {
             }
 
             if toolCalls.isEmpty && settings.toolsEnabled {
-                let validNames = Set(LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+                let validNames = permittedToolNames(
+                    context: toolPermissionContext(chatID: targetChatID))
                 let (cleanedText, parsedCalls) = ToolCallFallbackParser.extractFallbackToolCalls(
                     from: assistant.content, validToolNames: validNames)
                 if !parsedCalls.isEmpty {
@@ -2022,7 +2181,8 @@ final class AppStore {
 
             if toolCalls.isEmpty && settings.toolsEnabled && intent.isActionTask &&
                 !assistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let validNames = Set(LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+                let validNames = permittedToolNames(
+                    context: toolPermissionContext(chatID: targetChatID))
                 let decision = AgentVerifierGate.evaluatePlainTextTurn(
                     assistantText: assistant.content, state: &runState,
                     availableToolNames: validNames)
@@ -2178,6 +2338,22 @@ final class AppStore {
                     continue
                 }
 
+                // Ronde 29 (A2): cek eskalasi sebelum tiap tool.
+                if secretEscalationAborts(
+                    bound: boundPrivacy, chatID: targetChatID,
+                    routeCanHandleSecret: runRouteCanHandleSecret) {
+                    let abortText = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; tool tidak dijalankan."
+                    call.status = "denied"
+                    call.isError = true
+                    call.result = abortText
+                    updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                    results.append(Message(
+                        role: .tool, content: abortText,
+                        toolCallID: call.id, toolName: call.name, isError: true))
+                    appendToolResults(results, to: targetChatID)
+                    errorBanner = abortText
+                    return
+                }
                 let mandatoryConfirm = LocalTools.requiresMandatoryConfirmation(
                     name: call.name, argumentsJSON: call.argumentsJSON)
                 // job_create/job_delete SENGAJA tidak di sini (ronde 11):
@@ -2189,8 +2365,17 @@ final class AppStore {
                 let isCustomToolCall = settings.customJSTools.contains {
                     $0.sanitizedName == call.name
                 }
-                let needsConfirm = mandatoryConfirm
-                    || (settings.confirmMutatingTools && spec?.isMutating == true
+                // Ronde 29 (A4): gate mutasi browser + pengecualian
+                // diskusi terotorisasi (chat_turn/tabs list-switch).
+                let browserGateConfirm = browserMutationNeedsConfirmation(
+                    call, isSubagent: false)
+                let needsConfirm = mandatoryConfirm || browserGateConfirm
+                    || (settings.confirmMutatingTools
+                        && LocalTools.isMutatingTool(
+                            name: call.name,
+                            argumentsJSON: call.argumentsJSON,
+                            settings: settings)
+                        && !isAuthorizedDiscussionCall(call)
                         && !lowRiskSandboxTools.contains(call.name)
                         && !isCustomToolCall)
                 if needsConfirm {
@@ -2224,9 +2409,14 @@ final class AppStore {
                 toolStatus = "Menjalankan \(spec?.label ?? call.name)…"
                 logActivity("Tool \(call.name) jalan")
 
+                noteBrowserChatTurnAllowed(call)
                 let toolStart = Date()
-                let (output, isError) = await executeSingleToolDirect(
-                    name: call.name, argumentsJSON: call.argumentsJSON)
+                // Ronde 29 (A1): executor dicek konteks izin chat ini.
+                let (output, isError) = await Self.$toolPermissionContext
+                    .withValue(toolPermissionContext(chatID: targetChatID)) {
+                        await executeSingleToolDirect(
+                            name: call.name, argumentsJSON: call.argumentsJSON)
+                    }
                 let toolMs = Int(Date().timeIntervalSince(toolStart) * 1000)
                 evalService.recordTool(
                     name: call.name,
@@ -2266,7 +2456,10 @@ final class AppStore {
                 AgentVerifierGate.recordToolOutcome(
                     state: &runState, call: call, output: output, isError: isError,
                     browserURL: browser.activeTab.urlString,
-                    browserRev: browser.domRevisionByTab[browser.activeTab.id] ?? 0)
+                    browserRev: browser.domRevisionByTab[browser.activeTab.id] ?? 0,
+                    signals: AgentVerifierGate.NativeToolSignals(
+                        submittedVerified: browser.consumeNativeSubmittedVerified(tool: call.name),
+                        authTakeoverRequired: browser.needsUserTakeoverPrompt))
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
                 updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
@@ -2357,6 +2550,200 @@ final class AppStore {
         return nil
     }
 
+
+    // MARK: Ronde 29 (A1/A2/A4) — izin tool, eskalasi privasi, browser
+
+    /// A1: konteks izin untuk chat/skills/sub-agen tertentu.
+    private func toolPermissionContext(
+        chatID: UUID? = nil,
+        subagentAllowedTools: Set<String>? = nil
+    ) -> LocalTools.ToolPermissionContext {
+        let targetChat = chatID.flatMap { chat(for: $0) } ?? activeChat
+        return LocalTools.ToolPermissionContext(
+            settings: settings,
+            activeSkills: activeSkills(for: targetChat),
+            subagentAllowedTools: subagentAllowedTools)
+    }
+
+    /// A1: daftar izin yang sama untuk tawaran/parser/executor.
+    private func permittedToolNames(
+        context: LocalTools.ToolPermissionContext? = nil
+    ) -> Set<String> {
+        LocalTools.computePermittedToolNames(
+            context: context ?? Self.toolPermissionContext
+                ?? LocalTools.ToolPermissionContext(settings: settings))
+    }
+
+    private static func maxPrivacy(_ a: PrivacyLevel,
+                                   _ b: PrivacyLevel) -> PrivacyLevel {
+        privacyRank(a) >= privacyRank(b) ? a : b
+    }
+
+    /// A2: effectivePrivacy = max(bound, live chat target).
+    private func effectivePrivacy(bound: PrivacyLevel,
+                                  chatID: UUID) -> PrivacyLevel {
+        let live = chat(for: chatID)?.privacyLevel
+            ?? (draftChat.id == chatID ? draftChat.privacyLevel : nil)
+        guard let live else { return bound }
+        return Self.maxPrivacy(bound, live)
+    }
+
+    /// A2: true = wajib batal fail-closed (Secret naik, rute awal
+    /// tidak canHandleSecretChat; tidak ada hot-reroute).
+    private func secretEscalationAborts(bound: PrivacyLevel,
+                                        chatID: UUID,
+                                        routeCanHandleSecret: Bool) -> Bool {
+        effectivePrivacy(bound: bound, chatID: chatID) == .secret
+            && !routeCanHandleSecret
+    }
+
+    private func routeCanHandleSecret(
+        decision: PrivacyRouteDecision
+    ) -> Bool {
+        switch decision {
+        case .rerouteToPCOllama:
+            return true
+        case .allowStandard:
+            return !isFreeMode && settings.activeProfile.canHandleSecretChat
+        case .blockedSecret:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func registerPrivacyRun(chatID: UUID, bound: PrivacyLevel,
+                                    routeCanHandleSecret: Bool) -> UUID {
+        let runID = UUID()
+        activePrivacyRuns[runID] = ActivePrivacyRun(
+            chatID: chatID, boundPrivacy: bound,
+            routeCanHandleSecret: routeCanHandleSecret)
+        return runID
+    }
+
+    private func unregisterPrivacyRun(_ runID: UUID) {
+        activePrivacyRuns[runID] = nil
+    }
+
+    /// A2: dipicu setCurrentChatPrivacy saat generating; run aktif
+    /// chat itu yang rutenya tak mampu Secret dibatalkan sekarang,
+    /// cek berikutnya di loop mengembalikan kode abort-nya.
+    private func checkSecretEscalationForActiveRuns(chatID: UUID) {
+        let aborting = activePrivacyRuns.values.contains {
+            $0.chatID == chatID && secretEscalationAborts(
+                bound: $0.boundPrivacy, chatID: chatID,
+                routeCanHandleSecret: $0.routeCanHandleSecret)
+        }
+        guard aborting else { return }
+        secretEscalationAbortChatIDs.insert(chatID)
+        errorBanner = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; run dibatalkan fail-closed."
+        logActivity("RUN_ABORTED_ON_SECRET_ESCALATION chat=\(chatID.uuidString)")
+        cancelAllToolApprovals()
+        if generatingChatID == chatID {
+            generationTask?.cancel()
+        }
+    }
+
+    /// A4: target (tabID, canonicalOrigin) panggilan browser.
+    private func browserCallTarget(
+        _ call: ToolCallRecord
+    ) -> (tabID: String, canonicalOrigin: String) {
+        var tabID = browser.activeTab.id.uuidString
+        var urlString = browser.activeTab.urlString
+        if case .success(let args) = LocalTools.parseArguments(call.argumentsJSON),
+           let requested = args["tab_id"] as? String, !requested.isEmpty {
+            tabID = requested
+            if let tab = browser.tabs.first(where: {
+                $0.id.uuidString == requested
+            }) {
+                urlString = tab.urlString
+            }
+        }
+        return (tabID, ConnectorSecurityPolicy.canonicalOrigin(urlString))
+    }
+
+    private func isAuthorizedDiscussionCall(_ call: ToolCallRecord) -> Bool {
+        guard let target = authorizedDiscussionTarget,
+              target.turnCount < 4 else { return false }
+        if call.name == "browser_tabs" {
+            if case .success(let args) = LocalTools.parseArguments(call.argumentsJSON) {
+                let action = (args["action"] as? String ?? "").lowercased()
+                guard action == "list" || action == "switch" else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            guard call.name == "browser_chat_turn" else { return false }
+        }
+        let current = browserCallTarget(call)
+        return current.tabID == target.tabID
+            && current.canonicalOrigin == target.canonicalOrigin
+            && (target.chatID == nil || target.chatID == generatingChatID)
+    }
+
+    /// A4: catat target dari chat_turn pertama yang disetujui user /
+    /// tab diskusi aktif; putaran berikutnya maks 4/giliran user.
+    private func noteBrowserChatTurnAllowed(_ call: ToolCallRecord) {
+        guard call.name == "browser_chat_turn" else { return }
+        let current = browserCallTarget(call)
+        if var target = authorizedDiscussionTarget,
+           target.tabID == current.tabID,
+           target.canonicalOrigin == current.canonicalOrigin {
+            target.turnCount += 1
+            authorizedDiscussionTarget = target
+        } else {
+            authorizedDiscussionTarget = AuthorizedDiscussionTarget(
+                tabID: current.tabID,
+                canonicalOrigin: current.canonicalOrigin,
+                chatID: generatingChatID, turnCount: 1)
+        }
+    }
+
+    /// A4: mutasi browser wajib konfirmasi bila sub-agen / elemen
+    /// sensitif / tainted — kecuali chat_turn (dan tabs list/switch)
+    /// pada authorizedDiscussionTarget giliran user aktif maks 4.
+    /// Pindah origin atau klik/fill saat tainted tetap konfirmasi.
+    private func browserMutationNeedsConfirmation(
+        _ call: ToolCallRecord, isSubagent: Bool
+    ) -> Bool {
+        guard LocalTools.isMutatingTool(
+            name: call.name, argumentsJSON: call.argumentsJSON,
+            settings: settings) else { return false }
+        let browserMutations: Set<String> = [
+            "browser_click", "browser_type", "browser_select",
+            "browser_fill_form", "browser_chat_turn", "browser_tabs",
+        ]
+        guard browserMutations.contains(call.name) else { return false }
+        if isAuthorizedDiscussionCall(call) { return false }
+        let argsLower = call.argumentsJSON.lowercased()
+        let sensitiveMarkers = [
+            "password", "passwd", "otp", "one-time", "payment",
+            "checkout", "transfer", "delete", "hapus", "bayar",
+            "login", "sign-in", "sign in", "pin_code", "cvv",
+        ]
+        let sensitiveElement = sensitiveMarkers.contains {
+            argsLower.contains($0)
+        }
+        return isSubagent || sensitiveElement
+            || PhysicalAndSecurityGovernor.shared.isTainted
+    }
+
+    /// A3: rank izin rute memori untuk chat target saat ini.
+    private func memoryRoutePermissionRank(chatID: UUID? = nil) -> Int {
+        let targetID = chatID ?? generatingChatID ?? selectedChatID
+            ?? draftChat.id
+        let privacy = effectivePrivacy(
+            bound: chat(for: targetID)?.privacyLevel
+                ?? draftChat.privacyLevel,
+            chatID: targetID)
+        let decision = PrivacyGate.evaluateRoute(
+            chatPrivacy: privacy, settings: settings,
+            pcHasOnlineOllama: pcHasOnlineOllama)
+        return MemoryManager.routePermissionRank(
+            chatPrivacy: privacy,
+            canHandleSecretChat: routeCanHandleSecret(decision: decision))
+    }
 
     // MARK: Ronde 28 (A2) — konteks rute eksplisit
 
@@ -2498,7 +2885,11 @@ final class AppStore {
             case .none:
                 tool = "benchmark_core6"
             }
-            let (out, isErr) = await executeSingleToolDirect(name: tool, argumentsJSON: "{}")
+            let (out, isErr) = await Self.$toolPermissionContext.withValue(
+                toolPermissionContext(chatID: chatID,
+                                      subagentAllowedTools: Set(profile.allowedTools))) {
+                await executeSingleToolDirect(name: tool, argumentsJSON: "{}")
+            }
             let clean = LocalSentinel.censor(out.trimmingCharacters(in: .whitespacesAndNewlines))
             // Batal di tengah benchmark: FAILED dengan laporan DIBATALKAN
             // apa adanya, tidak pernah SUCCEEDED/berskor.
@@ -2532,8 +2923,17 @@ final class AppStore {
             workerSettings.toolsEnabled = false
             workerSettings.disabledTools = allNames
         } else {
-            workerSettings.disabledTools = allNames.filter { !offeredTools.contains($0) }
+            // Union dengan disabled user: tawaran sub-agen tidak
+            // menghidupkan tool yang dimatikan user.
+            workerSettings.disabledTools = Array(Set(settings.disabledTools)
+                .union(allNames.filter { !offeredTools.contains($0) }))
         }
+        // Ronde 29 (A2): sub-agen terikat chat target + rute awal.
+        let subRouteCanHandleSecret = routeCanHandleSecret(decision: routeDecision)
+        let subPrivacyRunID = registerPrivacyRun(
+            chatID: chatID, bound: privacyLevel,
+            routeCanHandleSecret: subRouteCanHandleSecret)
+        defer { unregisterPrivacyRun(subPrivacyRunID) }
         let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : offeredTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
         var msgs: [Message] = [Message(role: .user, content: task)]
         var trace: [String] = []
@@ -2547,6 +2947,13 @@ final class AppStore {
             var lastError: Error?
             for attempt in 0...2 {
                 if Task.isCancelled { break }
+                // Ronde 29 (A2): cek eskalasi sebelum tiap request LLM.
+                if secretEscalationAborts(
+                    bound: privacyLevel, chatID: chatID,
+                    routeCanHandleSecret: subRouteCanHandleSecret) {
+                    throw NSError(domain: "bays.privacy", code: 29,
+                                  userInfo: [NSLocalizedDescriptionKey: "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run sub-agen dan rute awal tidak berizin Secret; dibatalkan fail-closed."])
+                }
                 let managed = makeManagedStream(
                     for: routeDecision, chatPrivacy: chatPrivacy, overrideProfileID: nil,
                     customSettings: streamSettings, systemPrompt: soul, messages: messages)
@@ -2632,8 +3039,16 @@ final class AppStore {
                 let isCustomToolCall = settings.customJSTools.contains {
                     $0.sanitizedName == tc.name
                 }
-                let needsConfirm = mandatoryConfirm
-                    || (settings.confirmMutatingTools && spec?.isMutating == true
+                // Ronde 29 (A4): mutasi browser sub-agen wajib
+                // konfirmasi, kecuali diskusi terotorisasi maks 4.
+                let browserGateConfirm = browserMutationNeedsConfirmation(
+                    tc, isSubagent: true)
+                let needsConfirm = mandatoryConfirm || browserGateConfirm
+                    || (settings.confirmMutatingTools
+                        && LocalTools.isMutatingTool(
+                            name: tc.name, argumentsJSON: tc.argumentsJSON,
+                            settings: settings)
+                        && !isAuthorizedDiscussionCall(tc)
                         && !lowRiskSandboxTools.contains(tc.name)
                         && !isCustomToolCall)
                 if needsConfirm {
@@ -2649,7 +3064,25 @@ final class AppStore {
                         continue
                     }
                 }
-                let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                // Ronde 29 (A2): cek eskalasi sebelum tiap tool sub-agen.
+                if secretEscalationAborts(
+                    bound: privacyLevel, chatID: chatID,
+                    routeCanHandleSecret: subRouteCanHandleSecret) {
+                    let denied = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run sub-agen dan rute awal tidak berizin Secret; tool tidak dijalankan."
+                    failedTrace.append(tc.name)
+                    evidenceParts.append("\(tc.name)(gagal): \(denied)")
+                    msgs.append(Message(role: .tool, content: denied,
+                                        toolCallID: tc.id, toolName: tc.name, isError: true))
+                    continue
+                }
+                noteBrowserChatTurnAllowed(tc)
+                let (out, isErr) = await Self.$toolPermissionContext.withValue(
+                    toolPermissionContext(
+                        chatID: chatID,
+                        subagentAllowedTools: toolsDisabled
+                            ? [] : Set(offeredTools))) {
+                    await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                }
                 if isErr { failedTrace.append(tc.name) } else { trace.append(tc.name) }
                 evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(220)))")
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
@@ -2931,6 +3364,12 @@ final class AppStore {
     }
 
     private func executeSingleToolDirectInternal(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // Ronde 29 (A1): sink executor — baris pertama cek daftar
+        // izin computePermittedToolNames konteks aktif; di luar
+        // daftar ditolak TOOL_NOT_PERMITTED_IN_CONTEXT, 0 eksekusi.
+        guard permittedToolNames().contains(name) else {
+            return ("TOOL_NOT_PERMITTED_IN_CONTEXT: tool \(name) tidak diizinkan dalam konteks ini; tidak dijalankan.", true)
+        }
         // Ronde 11: tool yang dimatikan user ditolak di executor, bukan
         // hanya disembunyikan dari daftar spec LLM (automation/sub-agen/
         // direct call tidak boleh menghidupkannya lagi).
@@ -2948,8 +3387,18 @@ final class AppStore {
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
         }
-        if name == "benchmark_core6" { return await runBenchmarkCore6() }
-        if name == "benchmark_apex12" { return await runBenchmarkApex12() }
+        if name == "benchmark_core6" {
+            // Tool internal benchmark memakai konteks default, bukan
+            // subset sub-agen pemanggil benchmark itu sendiri.
+            return await Self.$toolPermissionContext.withValue(nil) {
+                await runBenchmarkCore6()
+            }
+        }
+        if name == "benchmark_apex12" {
+            return await Self.$toolPermissionContext.withValue(nil) {
+                await runBenchmarkApex12()
+            }
+        }
         if name == "task_graph_v3" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else { return ("Argumen task_graph_v3 bukan JSON valid.", true) }
             return await runTaskGraphV3(args: args)
@@ -3023,6 +3472,17 @@ final class AppStore {
     func quickHeadlessAsk(prompt: String,
                           chatID: UUID? = nil,
                           privacyLevel: PrivacyLevel? = nil) async -> String {
+        await quickHeadlessAskDetailed(
+            prompt: prompt, chatID: chatID, privacyLevel: privacyLevel).output
+    }
+
+    /// Ronde 29 (A2/A5): headless terstruktur — error model,
+    /// SECRET_ROUTE_UNAVAILABLE, teks kosong, dan eskalasi Secret
+    /// ditandai isError di sumber, bukan ditebak dari string.
+    func quickHeadlessAskDetailed(prompt: String,
+                                  chatID: UUID? = nil,
+                                  privacyLevel: PrivacyLevel? = nil)
+        async -> (output: String, isError: Bool) {
         // Ronde 28 (A2): rute hanya dari konteks tertangkap saat
         // dijadwalkan; activeChat tidak dibaca untuk rute ini.
         let routeContext = capturedRouteContext(chatID: chatID, privacyLevel: privacyLevel)
@@ -3030,7 +3490,20 @@ final class AppStore {
         // profil tanpa izin Secret (fail-closed).
         if routeContext.privacyLevel == .secret
             && (isFreeMode || !settings.activeProfile.canHandleSecretChat) {
-            return "SECRET_ROUTE_UNAVAILABLE: chat Secret tidak punya rute model berizin; permintaan headless ditahan."
+            return ("SECRET_ROUTE_UNAVAILABLE: chat Secret tidak punya rute model berizin; permintaan headless ditahan.", true)
+        }
+        // Ronde 29 (A2): headless/auto-ringkas terikat chat target;
+        // eskalasi Secret + rute awal tak mampu = abort fail-closed.
+        let headlessCanHandleSecret = !isFreeMode
+            && settings.activeProfile.canHandleSecretChat
+        let headlessRunID = registerPrivacyRun(
+            chatID: routeContext.chatID, bound: routeContext.privacyLevel,
+            routeCanHandleSecret: headlessCanHandleSecret)
+        defer { unregisterPrivacyRun(headlessRunID) }
+        if secretEscalationAborts(
+            bound: routeContext.privacyLevel, chatID: routeContext.chatID,
+            routeCanHandleSecret: headlessCanHandleSecret) {
+            return ("RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret dan rute awal tidak berizin Secret; permintaan headless dibatalkan fail-closed.", true)
         }
         var tempSettings = settings
         tempSettings.toolsEnabled = false
@@ -3079,10 +3552,17 @@ final class AppStore {
                     }
                 }
             }
+            if secretEscalationAborts(
+                bound: routeContext.privacyLevel, chatID: routeContext.chatID,
+                routeCanHandleSecret: headlessCanHandleSecret) {
+                return ("RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; hasil dibuang fail-closed.", true)
+            }
             let clean = collected.trimmingCharacters(in: .whitespacesAndNewlines)
-            return clean.isEmpty ? "(model tidak mengembalikan teks)" : clean
+            return clean.isEmpty
+                ? ("(model tidak mengembalikan teks)", true)
+                : (clean, false)
         } catch {
-            return "Gagal memanggil model: \(error.localizedDescription)"
+            return ("Gagal memanggil model: \(error.localizedDescription)", true)
         }
     }
 
@@ -3226,11 +3706,11 @@ final class AppStore {
 
     // MARK: - Automation Executor
 
-    private func executeAutomationRule(_ rule: AutomationRule) async -> String {
+    private func executeAutomationRule(_ rule: AutomationRule) async -> (output: String, isError: Bool) {
         let gate = await WakeGate.shouldWake(gateJS: rule.wakeGateJS, blockPrivateHosts: settings.advanced.blockPrivateHosts)
         if !gate.wake {
             logActivity("Automation \(rule.name) dilewati: \(gate.detail)")
-            return "Dilewati wakeGate: kondisi belum terpenuhi, LLM tidak dibangunkan."
+            return (output: "Dilewati wakeGate: kondisi belum terpenuhi, LLM tidak dibangunkan.", isError: true)
         }
         logActivity("Automation jalan: \(rule.name) (\(rule.actionKind)) — \(gate.detail)")
         let started = Date()
@@ -3267,8 +3747,13 @@ final class AppStore {
 
         default: // "agentPrompt"
             let prompt = rule.payload.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !prompt.isEmpty else { return "Prompt automation kosong." }
-            let reply = await quickHeadlessAsk(prompt: prompt)
+            guard !prompt.isEmpty else {
+                return (output: "Prompt automation kosong.", isError: true)
+            }
+            // Ronde 29 (A5): isError agentPrompt dari sumber headless.
+            let headless = await quickHeadlessAskDetailed(prompt: prompt)
+            let reply = headless.output
+            isErr = headless.isError
             // Catat hasil ke chat khusus Automation agar user bisa membaca riwayat lengkapnya
             let autoTitle = "⚡ \(rule.name)"
             if let idx = chats.firstIndex(where: { $0.title == autoTitle }) {
@@ -3307,7 +3792,7 @@ final class AppStore {
             ),
             persistNow: true
         )
-        return finalOutput
+        return (output: finalOutput, isError: isErr)
     }
 
     // MARK: - Pemotongan konteks, ringkasan, dan sanitasi histori
@@ -3421,13 +3906,12 @@ final class AppStore {
 
         // A2: ringkasan chat target memakai privasi chat itu, bukan
         // chat yang sedang dilihat saat ringkasan berjalan.
-        let reply = await quickHeadlessAsk(
+        let detailed = await quickHeadlessAskDetailed(
             prompt: prompt, chatID: chatID, privacyLevel: privacyLevel)
-        if reply.hasPrefix("Gagal memanggil model:")
-            || reply.hasPrefix("SECRET_ROUTE_UNAVAILABLE:") || reply == "(model tidak mengembalikan teks)" {
+        if detailed.isError {
             return nil
         }
-        return reply
+        return detailed.output
     }
 
     private static func estimatedCharCount(of m: Message) -> Int {
@@ -3525,6 +4009,9 @@ final class AppStore {
 
     // MARK: - Tool confirmation & memory
 
+    /// Ronde 29 (A8): antrean FIFO cap 16 — entri ke-17 ditolak
+    /// APPROVAL_QUEUE_FULL fail-closed. 1 sheet aktif, tiap entri
+    /// requestID+continuation+banner+timeout 60 dtk fail-closed.
     private func requestToolConfirmation(_ call: ToolCallRecord, targetBanner: String?) async -> Bool {
         // Ronde 19 (Carbon): konfirmasi wajib tanpa UI aktif (background
         // job) gagal tertutup, bukan menggantung menunggu ketukan.
@@ -3532,39 +4019,70 @@ final class AppStore {
             logActivity("Tool \(call.name) ditolak: butuh konfirmasi user tetapi aplikasi tidak aktif")
             return false
         }
-        if let stale = confirmationContinuation {
-            confirmationContinuation = nil
-            stale.resume(returning: false)
-        }
         if Task.isCancelled { return false }
+        guard pendingToolApprovals.count < 16 else {
+            logActivity("APPROVAL_QUEUE_FULL: antrean konfirmasi penuh (16); tool \(call.name) ditolak fail-closed")
+            return false
+        }
+        let requestID = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 if Task.isCancelled {
                     continuation.resume(returning: false)
-                } else {
-                    confirmationContinuation = continuation
-                    pendingToolTargetBanner = targetBanner
-                    pendingToolConfirmation = call
+                    return
                 }
+                let entry = PendingToolApproval(
+                    requestID: requestID, call: call,
+                    targetBanner: targetBanner, continuation: continuation)
+                pendingToolApprovals.append(entry)
+                entry.timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.resolveToolConfirmation(
+                        requestID: requestID, approved: false)
+                }
+                pumpToolApprovals()
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.resolveToolConfirmation(false)
+                self?.resolveToolConfirmation(
+                    requestID: requestID, approved: false)
             }
         }
     }
 
     private func handleMemory(action: String, text: String) -> String {
+        // Ronde 29 (A3): legacy tanpa label = .personal; Secret
+        // tidak pernah disalin ke legacy tanpa label.
+        let chatPrivacy = effectivePrivacy(
+            bound: activeChat.privacyLevel,
+            chatID: generatingChatID ?? activeChat.id)
         switch action {
         case "save":
             guard !text.isEmpty else { return "Teks memori kosong." }
+            if chatPrivacy == .secret {
+                if !memoriesV3.contains(where: {
+                    $0.content.lowercased() == text.lowercased()
+                }) {
+                    memoriesV3.insert(MemoryItem(
+                        category: .fact, content: text,
+                        sensitivity: .secret, sourceRef: "agent"), at: 0)
+                }
+                settings.memories.removeAll {
+                    $0.lowercased() == text.lowercased()
+                }
+                return "Memori Secret tersimpan berlabel. Total \(memoriesV3.count) memori."
+            }
             if !settings.memories.contains(text) {
                 settings.memories.append(text)
             }
             return "Memori tersimpan. Total \(settings.memories.count) memori."
         case "list":
-            return settings.memories.isEmpty ? "(belum ada memori)" :
-                settings.memories.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            let permittedRank = memoryRoutePermissionRank()
+            let visible = MemoryManager.sensitivityRank(.personal)
+                <= permittedRank ? settings.memories : []
+            return visible.isEmpty ? "(belum ada memori)" :
+                visible.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
         case "delete":
             let before = settings.memories.count
             settings.memories.removeAll { $0.localizedCaseInsensitiveContains(text) }
@@ -3630,41 +4148,66 @@ final class AppStore {
         let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let catRaw = (args["category"] as? String ?? "").lowercased()
         let category = MemoryCategory(rawValue: catRaw) ?? .fact
-        let sensRaw = (args["sensitivity"] as? String ?? "").lowercased()
-        let sensitivity = PrivacyLevel(rawValue: sensRaw) ?? .personal
+        // Ronde 29 (A3): tanpa label = .personal, tag korup = .secret.
+        let sensitivity = MemoryManager.sensitivity(
+            fromRawTag: args["sensitivity"] as? String)
+        let chatPrivacy = effectivePrivacy(
+            bound: activeChat.privacyLevel,
+            chatID: generatingChatID ?? activeChat.id)
         let pinned = (args["pinned"] as? Bool) ?? (category == .preference)
 
         switch action {
         case "save", "add":
             guard !text.isEmpty else { return "Teks memori kosong." }
             if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) {
+                // Ronde 29 (A3): ratchet max(existing, baru, privasi
+                // chat) — sensitivitas tidak pernah turun.
+                let ratcheted = Self.maxPrivacy(
+                    Self.maxPrivacy(memoriesV3[existingIdx].sensitivity,
+                                    sensitivity),
+                    chatPrivacy)
                 memoriesV3[existingIdx].category = category
-                memoriesV3[existingIdx].sensitivity = sensitivity
-                memoriesV3[existingIdx].pinned = pinned
+                memoriesV3[existingIdx].sensitivity = ratcheted
+                memoriesV3[existingIdx].pinned =
+                    memoriesV3[existingIdx].pinned || pinned
                 memoriesV3[existingIdx].updatedAt = Date()
+                if ratcheted == .secret {
+                    settings.memories.removeAll {
+                        $0.lowercased() == text.lowercased()
+                    }
+                }
                 return "Memori diperbarui (\(category.label)). Total \(memoriesV3.count) memori."
             }
+            let effectiveSensitivity = Self.maxPrivacy(sensitivity, chatPrivacy)
             memoriesV3.insert(MemoryItem(
                 category: category,
                 content: text,
-                sensitivity: sensitivity,
+                sensitivity: effectiveSensitivity,
                 pinned: pinned,
                 sourceRef: "agent"
             ), at: 0)
-            if !settings.memories.contains(text) {
+            // Ronde 29 (A3): jangan salin Secret ke legacy tanpa label.
+            if effectiveSensitivity != .secret
+                && !settings.memories.contains(text) {
                 settings.memories.append(text)
             }
             return "Memori disimpan ke kategori \(category.label). Total \(memoriesV3.count) memori."
 
         case "search":
-            let hits = MemoryManager.search(items: memoriesV3, query: text, category: MemoryCategory(rawValue: catRaw))
+            let hits = MemoryManager.search(
+                items: memoriesV3, query: text,
+                category: MemoryCategory(rawValue: catRaw),
+                maxSensitivityRank: memoryRoutePermissionRank())
             if hits.isEmpty { return "(tidak ada memori cocok dengan '\(text)')" }
             return hits.prefix(15).enumerated().map { idx, m in
                 "\(idx + 1). [\(m.category.label)]\(m.pinned ? " 📌" : "") \(m.content)"
             }.joined(separator: "\n")
 
         case "list":
-            let list = MemoryManager.search(items: memoriesV3, query: "", category: MemoryCategory(rawValue: catRaw))
+            let list = MemoryManager.search(
+                items: memoriesV3, query: "",
+                category: MemoryCategory(rawValue: catRaw),
+                maxSensitivityRank: memoryRoutePermissionRank())
             if list.isEmpty { return "(belum ada memori tersimpan)" }
             return list.prefix(30).enumerated().map { idx, m in
                 "\(idx + 1). [\(m.category.label)]\(m.pinned ? " 📌" : "") \(m.content)"
@@ -3707,6 +4250,11 @@ final class AppStore {
             return
         }
 
+        // Ronde 29 (A2): tim terikat chat target + rute awal.
+        let teamPrivacyRunID = registerPrivacyRun(
+            chatID: targetChatID, bound: targetChat.privacyLevel,
+            routeCanHandleSecret: routeCanHandleSecret(decision: routeDecision))
+        defer { unregisterPrivacyRun(teamPrivacyRunID) }
         teamProgress = roles.map { r in
             TeamAgentProgressItem(role: r, status: "waiting", stepInfo: "Menunggu jadwal…", modelLabel: "", output: "")
         }
@@ -3853,7 +4401,8 @@ final class AppStore {
             "file_list", "file_read", "device_info", "js_eval",
         ]
         let allNames = LocalTools.allAvailableSpecs(settings: settings).map(\.name)
-        workerSettings.disabledTools = allNames.filter { !safeParallelTools.contains($0) }
+        workerSettings.disabledTools = Array(Set(settings.disabledTools)
+            .union(allNames.filter { !safeParallelTools.contains($0) }))
 
         let roleSystem = baseSystemPrompt + "\n\n=== PERAN SUB-AGENT ===\n" + role.roleInstruction
         var msgs: [Message] = [Message(role: .user, content: userPrompt)]
@@ -3864,6 +4413,13 @@ final class AppStore {
 
         for step in 1...maxSteps {
             if Task.isCancelled { break }
+            // Ronde 29 (A2): sub-agen tim terikat chat target.
+            if secretEscalationAborts(
+                bound: chatPrivacy, chatID: generatingChatID ?? activeChat.id,
+                routeCanHandleSecret: routeCanHandleSecret(decision: routeDecision)) {
+                return (role, usedModelLabel,
+                        "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret di tengah run dan rute awal tidak berizin Secret; dibatalkan fail-closed.")
+            }
             let managed = makeManagedStream(
                 for: routeDecision,
                 chatPrivacy: chatPrivacy,
@@ -3909,7 +4465,12 @@ final class AppStore {
             })
             for tc in teamExecuted {
                 updateTeamProgress(role: role, status: "running", stepInfo: "Tool \(tc.name)…", modelLabel: usedModelLabel, output: finalOutput)
-                let (out, isErr) = await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                let (out, isErr) = await Self.$toolPermissionContext.withValue(
+                    toolPermissionContext(
+                        chatID: generatingChatID,
+                        subagentAllowedTools: safeParallelTools)) {
+                    await executeSingleToolDirect(name: tc.name, argumentsJSON: tc.argumentsJSON)
+                }
                 msgs.append(Message(role: .tool, content: out, toolCallID: tc.id, toolName: tc.name, isError: isErr))
             }
             for tc in stepCalls where !teamExecuted.contains(where: { $0.id == tc.id }) {
@@ -4648,6 +5209,18 @@ final class AppStore {
         apiKey: String
     ) async {
         guard !Task.isCancelled, let currentChat = chat(for: targetChatID) else { return }
+        // Ronde 29 (A2): sintesis akhir tidak mengirim request bila
+        // chat kini Secret dan rute awal tidak berizin Secret.
+        if currentChat.privacyLevel == .secret
+            && (useFree || !profile.canHandleSecretChat) {
+            let abortText = "RUN_ABORTED_ON_SECRET_ESCALATION: privasi chat naik ke Secret dan rute awal tidak berizin Secret; sintesis akhir dibatalkan fail-closed."
+            mutateChat(id: targetChatID) {
+                $0.messages.append(Message(
+                    role: .assistant, content: abortText, isError: true))
+            }
+            errorBanner = abortText
+            return
+        }
         logActivity("Batas iterasi tool (\(maxIterations)) tercapai — menyusun jawaban ringkas dari hasil yang ada")
         toolStatus = "Menyusun jawaban akhir…"
 

@@ -152,6 +152,21 @@ final class PCRemoteService {
 
     func execCommand(pc: PCProfile, command: String, cwd: String = "",
                      timeoutSec: Int = 30, origin: String = "user") async throws -> PCExecResponse {
+        // Ronde 29 (C8): origin agent melewati Policy Gate terkanonik
+        // yang sama (PC_EXEC_FORBIDDEN_TARGET hard-block) sebelum
+        // perintah meninggalkan perangkat; daemon menilai ulang.
+        if origin.lowercased() == "agent" {
+            let argsData = (try? JSONSerialization.data(
+                withJSONObject: ["command": command])) ?? Data()
+            let assessment = PCCommandPolicyGate.evaluateAgentCall(
+                toolName: "pc_exec",
+                argumentsJSON: String(decoding: argsData, as: UTF8.self))
+            if !assessment.allowed {
+                throw NSError(domain: "pc", code: 403,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                  assessment.blockReason ?? "PC_EXEC_FORBIDDEN_TARGET"])
+            }
+        }
         let obj = try await sendJSON(
             pc: pc,
             path: "/exec",
@@ -474,11 +489,45 @@ final class PCPTYSession {
     private var cols: Int = 82
     private var rows: Int = 28
 
+    /// Ronde 29 (C6): validator transport PTY identik HTTP
+    /// (makeRequest/isSecureOrTailscaleTransport). wss:// selalu
+    /// boleh; ws:// hanya loopback atau Tailscale (100.64.0.0/10,
+    /// .ts.net). ws:// host publik/LAN biasa ditolak
+    /// PC_PLAINTEXT_BLOCKED — token tidak pernah jalan plaintext.
+    static func ptyTransportBlockReason(pc: PCProfile) -> String? {
+        guard let comps = URLComponents(string: pc.baseWSURL),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            return "PC_PLAINTEXT_BLOCKED: alamat WebSocket PC tidak valid; koneksi PTY ditolak."
+        }
+        if scheme == "wss" { return nil }
+        guard scheme == "ws" else {
+            return "PC_PLAINTEXT_BLOCKED: skema WebSocket '\(scheme)' tidak diizinkan; pakai wss:// atau alamat Tailscale/loopback."
+        }
+        switch ModelEndpointPolicy.classifyHost(host) {
+        case .loopback, .tailscaleOrCGNAT:
+            return pc.isSecureOrTailscaleTransport ? nil
+                : "PC_PLAINTEXT_BLOCKED: transport PTY ke \(host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext."
+        case .privateLAN, .publicInternet, .specialReserved:
+            return "PC_PLAINTEXT_BLOCKED: ws:// ke host publik/LAN biasa (\(host)) ditolak; token tidak dikirim plaintext. Aktifkan TLS (wss://) atau pakai alamat Tailscale/loopback."
+        }
+    }
+
     func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28, isAutoRetry: Bool = false) {
         stopActiveTasksAndSocket()
         manualDisconnect = false
         if !isAutoRetry {
             autoReconnectAttempts = 0
+        }
+        // Ronde 29 (C6): guard transport SEBELUM socket dibuka dan
+        // sebelum token/snapshot profil disimpan untuk reconnect.
+        if let blockReason = Self.ptyTransportBlockReason(pc: pc) {
+            currentPC = nil
+            currentToken = ""
+            currentTarget = ""
+            isConnected = false
+            statusMessage = blockReason
+            return
         }
         self.currentPC = pc
         self.currentToken = token

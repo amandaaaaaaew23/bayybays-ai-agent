@@ -252,13 +252,20 @@ enum PayloadBuilder {
 
     static func enabledTools(settings: AppSettings, activeSkills: [AgentSkill] = [], focusText: String = "") -> [ToolSpec] {
         guard settings.toolsEnabled else { return [] }
-        let allSpecs = LocalTools.allAvailableSpecs(settings: settings)
-        var filtered = allSpecs.filter { !settings.disabledTools.contains($0.name) }
+        // Ronde 29 (A1): tawaran dirakit dari daftar izin yang sama
+        // dengan yang dicek executor (computePermittedToolNames):
+        // registry ∩ !disabled ∩ phoneOnly ∩ skill restrictTools.
+        // Sub-agen mengikat lewat disabledTools workerSettings +
+        // konteks executor, jadi di sini subagentAllowedTools nil.
+        let permittedNames = LocalTools.computePermittedToolNames(
+            context: LocalTools.ToolPermissionContext(
+                settings: settings, activeSkills: activeSkills))
+        var filtered = LocalTools.allAvailableSpecs(settings: settings)
+            .filter { permittedNames.contains($0.name) }
 
-        // Gate target perangkat deterministik
-        if settings.pcTargetMode == "phoneOnly" {
-            filtered.removeAll { $0.name.hasPrefix("pc_") || $0.name.hasPrefix("vm_") }
-        } else if settings.pcProfiles.isEmpty {
+        // Gate target perangkat deterministik (pruning tawaran saja;
+        // izin executor tidak menyempit karena PC belum terdaftar)
+        if settings.pcTargetMode != "phoneOnly" && settings.pcProfiles.isEmpty {
             filtered.removeAll {
                 ($0.name.hasPrefix("pc_") && $0.name != "pc_list") || $0.name.hasPrefix("vm_")
             }
@@ -298,12 +305,7 @@ enum PayloadBuilder {
             }
         }
 
-        // Pembatasan tool dari skill aktif (bila ada skill dengan restrictTools = true)
-        let restrictingSkills = activeSkills.filter { $0.restrictTools && !$0.allowedTools.isEmpty }
-        if !restrictingSkills.isEmpty {
-            let allowedUnion = Set(restrictingSkills.flatMap(\.allowedTools))
-            filtered = filtered.filter { allowedUnion.contains($0.name) }
-        }
+        // restrictTools skill sudah diterapkan computePermittedToolNames.
         return ToolRouterService.prune(filtered, focus: focusText)
     }
 

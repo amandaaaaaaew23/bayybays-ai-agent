@@ -294,6 +294,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// Ronde 28 B1: nama WKContentWorld per userscript yang handler-nya
     /// terpasang di tab ini; dibersihkan per world saat rebuild/suspend.
     var installedUserscriptWorldNames: Set<String> = []
+    /// Ronde 29 B1/B2: perubahan userscript (disable/delete/update/
+    /// enable) sudah dicabut live tanpa reload; WKUserScript baru
+    /// berlaku navigasi berikut. Chip UI opsional membaca flag ini.
+    var hasPendingUserscriptChanges: Bool = false
 
     weak var owner: BrowserSessionStore?
     private(set) var webViewInstance: WKWebView?
@@ -712,6 +716,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func triggerGMMenuCommand(_ cmd: BrowserGMMenuCommand) {
+        // Ronde 29 B1: revalidasi enabled + revision saat trigger;
+        // menu revisi lama (script di-disable/di-update) tidak jalan.
+        guard let owner, owner.isGMMenuCommandLive(tabID: id, cmd: cmd) else {
+            gmMenuCommands.removeAll { $0.scriptID == cmd.scriptID }
+            return
+        }
         guard let wv = webViewInstance,
               let idData = try? JSONEncoder().encode(cmd.commandID),
               let idJSON = String(data: idData, encoding: .utf8) else { return }
@@ -854,6 +864,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         errorMessage = nil
         gmMenuCommands = []
+        owner?.clearGMMenuCommands(tabID: id)
         syncNavState(loading: true)
         startProgressMonitor()
     }
@@ -877,6 +888,8 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Navigasi selesai: WKUserScript terbaru sudah berlaku.
+        hasPendingUserscriptChanges = false
         syncNavState(loading: false)
         if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
         flushLoadContinuations()
@@ -995,8 +1008,19 @@ final class BrowserSessionStore {
     /// Ronde 28 B1: satu WKContentWorld per userscript, supaya token GM
     /// script A tidak terlihat/tercuri script B (sebelumnya satu world
     /// bersama). Nama world diverifikasi native pada tiap pesan baysGM.
+    /// Ronde 29 B1: nama = "bays.us." + sha256Hex(script.id).prefix(32),
+    /// bukan id mentah (bentrok pasca-sanitasi tidak lagi berbagi world).
     static func userscriptWorldName(scriptID: String) -> String {
-        "bays.us.\(scriptID)"
+        UserscriptSecurityPolicy.worldName(scriptID: scriptID)
+    }
+
+    /// Ronde 29 B1/B2: kunci token/menu eksak per (tab, script,
+    /// revision) — bukan suffix string "tab|script" yang bisa bentrok
+    /// bila id mengandung pemisah.
+    struct GMScopedKey: Hashable {
+        let tabID: UUID
+        let scriptID: String
+        let revision: Int
     }
 
     static func userscriptWorld(scriptID: String) -> WKContentWorld {
@@ -1014,7 +1038,58 @@ final class BrowserSessionStore {
     private var gmStorage: [String: [String: String]] = [:]
     /// Ronde 25: token GM efemeral per (tab, script); hanya ada di
     /// closure wrapper userscript, divalidasi di semua op bridge.
-    private var gmTokens: [String: String] = [:]
+    /// Ronde 29 B1/B2: kunci struct (tabID, scriptID, revision).
+    private var gmTokens: [GMScopedKey: String] = [:]
+    /// Revision aktif per script; naik tiap update yang mengubah
+    /// perilaku, sehingga token/menu revisi lama langsung tidak sah.
+    private var userscriptRevisions: [String: Int] = [:]
+    /// Token yang sudah dicabut (disable/delete/update/restore) agar
+    /// panggilan kode lama dijawab GM_SCRIPT_REVOKED_NEEDS_RELOAD,
+    /// bukan GM_UNAUTHORIZED generik. Cap kasar anti-tumbuh.
+    private var gmRevokedTokens: Set<String> = []
+    /// Registry menu per kunci eksak; tab.gmMenuCommands hanya cermin
+    /// UI, kebenaran revalidasi trigger ada di sini.
+    private var gmMenuCommandIDs: [GMScopedKey: Set<String>] = [:]
+
+    func currentUserscriptRevision(scriptID: String) -> Int {
+        userscriptRevisions[scriptID] ?? 1
+    }
+
+    func isGMMenuCommandLive(tabID: UUID, cmd: BrowserGMMenuCommand) -> Bool {
+        guard userscriptsEnabled,
+              userscripts.contains(where: { $0.id == cmd.scriptID && $0.enabled })
+        else { return false }
+        let key = GMScopedKey(tabID: tabID, scriptID: cmd.scriptID,
+                              revision: currentUserscriptRevision(scriptID: cmd.scriptID))
+        return gmMenuCommandIDs[key]?.contains(cmd.commandID) == true
+    }
+
+    func clearGMMenuCommands(tabID: UUID) {
+        gmMenuCommandIDs = gmMenuCommandIDs.filter { $0.key.tabID != tabID }
+    }
+
+    /// Ronde 29 B1/B2: cabut live satu script di SEMUA tab tanpa
+    /// reload (form/login halaman utuh): token + menu dihapus,
+    /// handler world-nya dilepas, WKUserScript diperbarui pemanggil
+    /// via refreshAllLiveTabScripts() untuk navigasi berikut.
+    private func revokeUserscriptLive(scriptID: String, markPending: Bool = true) {
+        for (key, token) in gmTokens where key.scriptID == scriptID {
+            gmRevokedTokens.insert(token)
+        }
+        if gmRevokedTokens.count > 512 { gmRevokedTokens.removeAll() }
+        gmTokens = gmTokens.filter { $0.key.scriptID != scriptID }
+        gmMenuCommandIDs = gmMenuCommandIDs.filter { $0.key.scriptID != scriptID }
+        let worldName = Self.userscriptWorldName(scriptID: scriptID)
+        for tab in tabs {
+            tab.gmMenuCommands.removeAll { $0.scriptID == scriptID }
+            if let wv = tab.webViewInstance {
+                wv.configuration.userContentController
+                    .removeAllScriptMessageHandlers(from: WKContentWorld.world(name: worldName))
+                tab.installedUserscriptWorldNames.remove(worldName)
+                if markPending { tab.hasPendingUserscriptChanges = true }
+            }
+        }
+    }
     private var gmClipboardHits: [UUID: [Date]] = [:]
     private var gmOpenTabHits: [UUID: [Date]] = [:]
     private var gmNotifyHits: [Date] = []
@@ -1061,6 +1136,17 @@ final class BrowserSessionStore {
     var agentActionLogs: [BrowserAgentActionLog] = []
     var blockerNotice: String? = nil
     var needsUserTakeoverPrompt: Bool = false
+    /// Ronde 29 (A7): sinyal native kiriman terverifikasi dari
+    /// browser_chat_turn, dikonsumsi sekali oleh verifier. Teks
+    /// halaman tidak bisa memalsukannya (bukan substring output).
+    private var nativeSubmittedVerifiedTool: String? = nil
+    func markNativeSubmittedVerified(tool: String) {
+        nativeSubmittedVerifiedTool = tool
+    }
+    func consumeNativeSubmittedVerified(tool: String) -> Bool {
+        defer { nativeSubmittedVerifiedTool = nil }
+        return nativeSubmittedVerifiedTool == tool
+    }
     /// Rencana pause saat Ambil Alih, dikonsumsi tombol Serahkan untuk resume.
     var pausedPlanSummary: String = ""
     var pausedPlanURL: String = ""
@@ -1195,8 +1281,9 @@ final class BrowserSessionStore {
 
     func closeTab(_ id: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        // Ronde 26: token GM tab tertutup dihapus.
-        gmTokens = gmTokens.filter { !$0.key.hasPrefix("\(id.uuidString)|") }
+        // Ronde 26: token GM tab tertutup dihapus (kunci struct R29).
+        gmTokens = gmTokens.filter { $0.key.tabID != id }
+        clearGMMenuCommands(tabID: id)
         tabs[idx].suspendToSaveMemory()
         tabs.remove(at: idx)
         if tabs.isEmpty {
@@ -1218,6 +1305,7 @@ final class BrowserSessionStore {
         }
         for t in tabs { t.suspendToSaveMemory() }
         gmTokens.removeAll() // Ronde 26: semua tab tertutup
+        gmMenuCommandIDs.removeAll()
         let fresh = BrowserTabController(urlString: homepage, title: "Tab Baru", owner: self)
         tabs = [fresh]
         activeTabID = fresh.id
@@ -1421,7 +1509,11 @@ final class BrowserSessionStore {
             for script in userscripts.filter(\.enabled).prefix(UserscriptSecurityPolicy.maxScripts) {
                 // Ronde 26: token stabil per (tab,script) selama tab hidup;
                 // rebuild tidak mematikan GM di halaman yang sudah hidup.
-                let gmKey = "\(tab.id.uuidString)|\(script.id)"
+                // Ronde 29: kunci (tabID,scriptID,revision); revisi baru
+                // = token baru, token lama sudah dicabut saat update.
+                let gmKey = GMScopedKey(
+                    tabID: tab.id, scriptID: script.id,
+                    revision: currentUserscriptRevision(scriptID: script.id))
                 let token = gmTokens[gmKey] ?? UUID().uuidString
                 gmTokens[gmKey] = token
                 let wrapped = buildWrappedUserscript(script, gmToken: token)
@@ -1909,12 +2001,25 @@ final class BrowserSessionStore {
                                  reply: ScriptReplyBox) async {
         let scriptID = dict["scriptId"] as? String ?? ""
         let op = dict["op"] as? String ?? ""
+        // Ronde 29 B1/B2: token revisi lama yang sudah dicabut
+        // (disable/delete/update) ditolak eksplisit; kode lama di
+        // halaman yang belum reload tidak lagi punya akses GM.
+        if let presented = dict["gmToken"] as? String,
+           gmRevokedTokens.contains(presented),
+           worldName == Self.userscriptWorldName(scriptID: scriptID) {
+            reply.resolve(value: nil,
+                          error: "GM_SCRIPT_REVOKED_NEEDS_RELOAD: userscript berubah/dinonaktifkan; muat ulang halaman untuk revisi terbaru.")
+            return
+        }
         // Ronde 28 B1: pesan wajib datang dari world milik script itu
         // sendiri + token constant-time; script lain tidak bisa memakai
         // token/id korban walau tahu nilainya dari world-nya sendiri.
+        let gmKey = GMScopedKey(
+            tabID: tab.id, scriptID: scriptID,
+            revision: currentUserscriptRevision(scriptID: scriptID))
         guard worldName == Self.userscriptWorldName(scriptID: scriptID),
               let script = userscripts.first(where: { $0.id == scriptID && $0.enabled }),
-              let expected = gmTokens["\(tab.id.uuidString)|\(scriptID)"],
+              let expected = gmTokens[gmKey],
               let token = dict["gmToken"] as? String,
               UserscriptSecurityPolicy.constantTimeEquals(token, expected),
               let tabURL = URL(string: tab.urlString),
@@ -2031,6 +2136,8 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "GM_MENU_LIMIT_EXCEEDED")
                 return
             }
+            // Ronde 29 B1: registry kunci eksak (tabID,scriptID,revision).
+            gmMenuCommandIDs[gmKey, default: []].insert(cmdID)
             tab.gmMenuCommands.append(item)
             reply.resolve(value: ["ok": true])
 
@@ -2428,8 +2535,22 @@ final class BrowserSessionStore {
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
             // Ronde 26: unduh .user.js selalu blokir redirect privat.
-            let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.userscriptMaxBytes,
+            // Ronde 29 B3: baca cap+1 (524289) agar overflow terdeteksi
+            // dan ditolak, bukan terpotong diam-diam di 512KB.
+            let (data, resp) = try await CappedNetwork.truncatedData(for: req,
+                maxBytes: UserscriptSecurityPolicy.maxCodeBytes + 1,
                 blockPrivateRedirects: true, maxRedirectHops: 3)
+            // Ronde 29 B3: wajib HTTP 2xx; halaman error tidak diparse.
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                jsAlertMessage = "USERSCRIPT_HTTP_ERROR: unduhan .user.js menjawab HTTP \(code), wajib 2xx."
+                return
+            }
+            if data.count > UserscriptSecurityPolicy.maxCodeBytes {
+                jsAlertMessage = "USERSCRIPT_CODE_TOO_LARGE: .user.js melebihi \(UserscriptSecurityPolicy.maxCodeBytes) byte."
+                return
+            }
             // Ronde 28 B2: URL akhir sesudah redirect juga wajib https publik.
             if let final = resp.url, !UserscriptSecurityPolicy.isPublicHTTPSURL(final) {
                 jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: redirect .user.js keluar dari https publik."
@@ -2447,7 +2568,13 @@ final class BrowserSessionStore {
                 jsAlertMessage = "\(err): userscript dari URL ditolak."
                 return
             }
-            pendingUserscriptInstallSource = url.absoluteString
+            // Ronde 29 B3: sumber menampilkan URL final; redirect
+            // ditampilkan initial -> final agar konsen tidak buta.
+            if let final = resp.url, final.absoluteString != url.absoluteString {
+                pendingUserscriptInstallSource = "\(url.absoluteString) -> \(final.absoluteString)"
+            } else {
+                pendingUserscriptInstallSource = resp.url?.absoluteString ?? url.absoluteString
+            }
             pendingUserscriptInstall = parsed
         } catch {
             jsAlertMessage = "Gagal mengunduh Userscript: \(error.localizedDescription)"
@@ -2494,8 +2621,22 @@ final class BrowserSessionStore {
                 || candidate.connectDomains != old.connectDomains
             candidate.enabled = changed ? explicitEnableConsent : old.enabled
             userscripts[idx] = candidate
+            if changed {
+                // Ronde 29 B2: revision naik + token/menu revisi lama
+                // dicabut seketika di semua tab, TANPA reload; kode
+                // lama ditolak GM_SCRIPT_REVOKED_NEEDS_RELOAD dan
+                // WKUserScript baru berlaku navigasi berikut.
+                userscriptRevisions[old.id] =
+                    currentUserscriptRevision(scriptID: old.id) + 1
+                revokeUserscriptLive(scriptID: old.id)
+            }
         } else {
             userscripts.insert(candidate, at: 0)
+            userscriptRevisions[candidate.id] =
+                currentUserscriptRevision(scriptID: candidate.id)
+            for tab in tabs where tab.webViewInstance != nil {
+                tab.hasPendingUserscriptChanges = true
+            }
         }
         userscripts = UserscriptSecurityPolicy.sanitizedScripts(
             userscripts, externalRestore: false)
@@ -2510,7 +2651,11 @@ final class BrowserSessionStore {
         userscripts = PersistenceStore.loadBrowserUserscripts(externalRestore: true)
         gmStorage = PersistenceStore.loadBrowserGMStorage(
             validScriptIDs: Set(userscripts.map(\.id)))
+        // Ronde 29: restore = semua token lama dicabut live.
+        gmRevokedTokens.formUnion(gmTokens.values)
         gmTokens.removeAll()
+        gmMenuCommandIDs.removeAll()
+        for tab in tabs { tab.gmMenuCommands = [] }
         PersistenceStore.saveBrowserUserscripts(userscripts)
         PersistenceStore.saveBrowserGMStorage(gmStorage)
         refreshAllLiveTabScripts()
@@ -2520,18 +2665,26 @@ final class BrowserSessionStore {
         guard let idx = userscripts.firstIndex(where: { $0.id == id }) else { return }
         userscripts[idx].enabled.toggle()
         if !userscripts[idx].enabled {
-            // Ronde 26: script nonaktif = token GM semua tab dihapus.
-            gmTokens = gmTokens.filter { !$0.key.hasSuffix("|\(id)") }
+            // Ronde 29 B1: disable = cabut token+menu semua tab +
+            // lepas handler world terkait, TANPA webView.reload()
+            // (form/login utuh); refresh hanya memperbarui
+            // WKUserScript untuk navigasi berikut.
+            revokeUserscriptLive(scriptID: id)
+        } else {
+            for tab in tabs where tab.webViewInstance != nil {
+                tab.hasPendingUserscriptChanges = true
+            }
         }
         PersistenceStore.saveBrowserUserscripts(userscripts)
         refreshAllLiveTabScripts()
     }
 
     func deleteUserscript(id: String) {
+        // Ronde 29 B1: delete = revocation live sama seperti disable.
+        revokeUserscriptLive(scriptID: id)
         userscripts.removeAll { $0.id == id && !$0.isBuiltIn }
         gmStorage[id] = nil
-        // Ronde 26: script terhapus = token GM semua tab dihapus.
-        gmTokens = gmTokens.filter { !$0.key.hasSuffix("|\(id)") }
+        userscriptRevisions[id] = nil
         PersistenceStore.saveBrowserUserscripts(userscripts)
         PersistenceStore.saveBrowserGMStorage(gmStorage)
         refreshAllLiveTabScripts()

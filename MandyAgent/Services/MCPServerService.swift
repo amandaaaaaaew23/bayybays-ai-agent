@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -70,7 +71,26 @@ final class MCPServerService {
     private var allowBucketTokens: Double = 20
     private var allowBucketLastRefill = Date()
     private var relayDispatchActive = 0
-    private var relaySeenReqIds: [String: (at: Date, reply: String?)] = [:]
+    /// Ronde 29 B8a: dedupe relay per (authFingerprint, reqId) +
+    /// payloadHash; in-flight tidak pernah di-evict, LRU hanya
+    /// completed. B8b ditunda: lanEnabled tetap false (fail-closed).
+    private struct RelayDedupeKey: Hashable {
+        let authFingerprint: String
+        let reqId: String
+    }
+    private struct RelayDedupeEntry {
+        let payloadHash: String
+        var lastUsedAt: Date
+        var reply: String? // nil = in-flight
+    }
+    private var relaySeenReqIds: [RelayDedupeKey: RelayDedupeEntry] = [:]
+    private static let relayInFlightCap = 32
+    private static let relayCompletedCap = 256
+
+    private static func relaySHA256Hex(_ raw: String) -> String {
+        SHA256.hash(data: Data(raw.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
     private let connectionBox = MCPConnectionBox()
 
     // Outbound Relay
@@ -1220,6 +1240,9 @@ final class MCPServerService {
 
     private func disconnectRelay() {
         relayGeneration &+= 1
+        // Ronde 29 B8a: in-flight generasi lama tidak akan pernah
+        // selesai; buang agar reqId tidak terkunci selamanya.
+        relaySeenReqIds = relaySeenReqIds.filter { $0.value.reply != nil }
         relayLoopTask?.cancel()
         relayLoopTask = nil
         relayTask?.cancel(with: .goingAway, reason: nil)
@@ -1256,10 +1279,52 @@ final class MCPServerService {
                 if let reqId = obj["reqId"] as? String, !reqId.isEmpty {
                     // Mode 1: envelope HTTP tunnel. Header mulai dari kosong:
                     // kredensial client wajib datang di envelope, tidak diinjeksi lokal.
+                    let method = (obj["method"] as? String ?? "POST").uppercased()
+                    let path = obj["path"] as? String ?? "/mcp"
+                    var hdrs: [String: String] = [:]
+                    if let incomingHdrs = obj["headers"] as? [String: Any] {
+                        for (k, v) in incomingHdrs { hdrs[k.lowercased()] = "\(v)" }
+                    }
+                    let bodyStr = obj["body"] as? String ?? "{}"
+                    // Ronde 29 B8a: kunci dedupe (authFingerprint, reqId)
+                    // + payloadHash sha256(method+path+body). reqId sama
+                    // dari kredensial sama tetapi payload beda = konflik,
+                    // bukan replay diam-diam.
+                    let authFingerprint = Self.relaySHA256Hex(
+                        (hdrs["authorization"] ?? "") + "|" + (hdrs["x-api-key"] ?? ""))
+                    let payloadHash = Self.relaySHA256Hex(method + "\n" + path + "\n" + bodyStr)
+                    let dedupeKey = RelayDedupeKey(authFingerprint: authFingerprint,
+                                                   reqId: reqId)
                     let now = Date()
-                    relaySeenReqIds = relaySeenReqIds.filter { now.timeIntervalSince($0.value.at) < 300 }
-                    if let seen = relaySeenReqIds[reqId] {
-                        if let cachedReply = seen.reply {
+                    // Kedaluwarsa hanya completed; in-flight tidak di-evict.
+                    relaySeenReqIds = relaySeenReqIds.filter {
+                        $0.value.reply == nil
+                            || now.timeIntervalSince($0.value.lastUsedAt) < 300
+                    }
+                    func sendRelayError(status: Int, code: Int, message: String) async {
+                        let bodyObj: [String: Any] = [
+                            "jsonrpc": "2.0", "id": NSNull(),
+                            "error": ["code": code, "message": message],
+                        ]
+                        let bodyText = (try? JSONSerialization.data(withJSONObject: bodyObj))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                        let envelope: [String: Any] = [
+                            "reqId": reqId, "status": status,
+                            "headers": ["Content-Type": "application/json"],
+                            "body": bodyText,
+                        ]
+                        if let d = try? JSONSerialization.data(withJSONObject: envelope) {
+                            try? await task.send(.string(String(decoding: d, as: UTF8.self)))
+                        }
+                    }
+                    if var seen = relaySeenReqIds[dedupeKey] {
+                        if seen.payloadHash != payloadHash {
+                            await sendRelayError(
+                                status: 400, code: -32600,
+                                message: "MCP_REQID_PAYLOAD_CONFLICT: reqId sama dengan payload berbeda.")
+                        } else if let cachedReply = seen.reply {
+                            seen.lastUsedAt = now
+                            relaySeenReqIds[dedupeKey] = seen
                             try? await task.send(.string(cachedReply))
                         } else {
                             let busy: [String: Any] = ["reqId": reqId, "status": 409,
@@ -1271,28 +1336,24 @@ final class MCPServerService {
                         }
                         continue
                     }
-                    if relayDispatchActive >= 4 {
-                        let busy: [String: Any] = ["reqId": reqId, "status": 503,
-                            "headers": ["Content-Type": "application/json"],
-                            "body": "{\"error\":\"Relay dispatch penuh (maks 4)\"}"]
-                        if let d = try? JSONSerialization.data(withJSONObject: busy) {
-                            try? await task.send(.string(String(decoding: d, as: UTF8.self)))
-                        }
+                    // In-flight cap 32, tidak pernah di-evict; ke-33 ditolak.
+                    let inFlightCount = relaySeenReqIds.values.filter { $0.reply == nil }.count
+                    if inFlightCount >= Self.relayInFlightCap {
+                        await sendRelayError(
+                            status: 503, code: -32000,
+                            message: "MCP_INFLIGHT_SATURATED: relay in-flight penuh (maks \(Self.relayInFlightCap)).")
                         continue
                     }
-                    if relaySeenReqIds.count >= 256,
-                       let oldest = relaySeenReqIds.min(by: { $0.value.at < $1.value.at })?.key {
+                    // Eviksi LRU hanya completed.
+                    while relaySeenReqIds.count >= Self.relayCompletedCap,
+                          let oldest = relaySeenReqIds
+                            .filter({ $0.value.reply != nil })
+                            .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
                         relaySeenReqIds.removeValue(forKey: oldest)
                     }
-                    relaySeenReqIds[reqId] = (at: now, reply: nil)
+                    relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
+                        payloadHash: payloadHash, lastUsedAt: now, reply: nil)
                     relayDispatchActive += 1
-                    let method = (obj["method"] as? String ?? "POST").uppercased()
-                    let path = obj["path"] as? String ?? "/mcp"
-                    var hdrs: [String: String] = [:]
-                    if let incomingHdrs = obj["headers"] as? [String: Any] {
-                        for (k, v) in incomingHdrs { hdrs[k.lowercased()] = "\(v)" }
-                    }
-                    let bodyStr = obj["body"] as? String ?? "{}"
                     // Dispatch di child task: approval 60 dtk tidak memblokir receive loop.
                     Task { [weak self] in
                         guard let self else { return }
@@ -1309,8 +1370,12 @@ final class MCPServerService {
                         if let replyData = try? JSONSerialization.data(withJSONObject: replyObj) {
                             let replyText = String(decoding: replyData, as: UTF8.self)
                             if generation == self.relayGeneration {
-                                self.relaySeenReqIds[reqId] = (at: Date(), reply: replyText)
+                                self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
+                                    payloadHash: payloadHash, lastUsedAt: Date(),
+                                    reply: replyText)
                                 try? await task.send(.string(replyText))
+                            } else if self.relaySeenReqIds[dedupeKey]?.reply == nil {
+                                self.relaySeenReqIds.removeValue(forKey: dedupeKey)
                             }
                         }
                     }

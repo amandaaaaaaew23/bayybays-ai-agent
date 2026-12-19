@@ -42,8 +42,9 @@ final class AutomationService {
         }
     }
 
-    /// Callback dari AppStore untuk menjalankan rule: (AutomationRule) -> String ringkasan hasil
-    var executeRuleHandler: ((AutomationRule) async -> String)?
+    /// Ronde 29 (A5): callback hasil TERSTRUKTUR (output, isError)
+    /// dari isErr asli handler — bukan heuristik string sentinel.
+    var executeRuleHandler: ((AutomationRule) async -> (output: String, isError: Bool))?
     /// Callback untuk menyimpan pembaruan lastRunAt / lastResultSummary ke AppSettings
     var updateRuleStateHandler: ((UUID, Date, String) -> Void)?
     /// Provider daftar rule saat ini
@@ -170,60 +171,88 @@ final class AutomationService {
         await runRule(rule, respectBackoff: false, now: Date()).text
     }
 
-    /// Ronde 28 (C4): `lastRunAt` HANYA dicap sesudah sukses — claim-
-    /// before-await ronde 7 dibuang; anti-dobel dalam proses dijaga
-    /// `runningRuleIDs` (ticker + BG wake berbagi instance yang sama).
-    /// Gagal: `lastAttemptAt` terpisah + retry backoff >= 60 detik
-    /// (60, 120, 240, ... maks 900), daily tidak hilang hari itu.
-    /// Sinyal gagal dari handler String: handler belum siap, hasil
-    /// kosong, AUTOMATION_BLOCKED, prompt kosong, AppStore tidak
-    /// tersedia, dan dilewati wakeGate (belum tereksekusi). Output
-    /// shell/JS/LLM lain dianggap sukses — handler tidak membawa
-    /// flag error terstruktur.
+    /// Ronde 29 (A5): `lastRunAt` HANYA dicap sesudah sukses.
+    /// Sukses/gagal murni dari isError terstruktur handler: output
+    /// sah berawalan "Error:"/sentinel dengan isError=false adalah
+    /// SUKSES. Satu-satunya pengecualian string: skip wakeGate sah
+    /// (bukan sukses, bukan gagal — cek lagi 60 dtk, lastRunAt utuh).
+    /// Retry maks 3 beruntun backoff 60/300/1800 dtk, lalu berhenti
+    /// sampai jadwal berikut (daily besok / interval berikutnya /
+    /// onLaunch sesi berikut); manual runNow tetap bypass.
     private func runRule(_ rule: AutomationRule, respectBackoff: Bool,
                          now: Date) async -> (text: String, succeeded: Bool) {
         guard !runningRuleIDs.contains(rule.id) else {
             return ("Automation '\(rule.name)' sedang berjalan.", false)
         }
-        if respectBackoff, let retryAt = nextRetryAt[rule.id], now < retryAt {
-            return ("Automation '\(rule.name)' menunggu retry sesudah gagal.", false)
+        if respectBackoff, let retryAt = nextRetryAt[rule.id] {
+            if now < retryAt {
+                return ("Automation '\(rule.name)' menunggu retry sesudah gagal.", false)
+            }
+            // Jadwal berikut tercapai sesudah retry habis: hitungan
+            // kegagalan beruntun direset untuk siklus jadwal baru.
+            if (failureCounts[rule.id] ?? 0) > 3 {
+                failureCounts[rule.id] = nil
+                nextRetryAt[rule.id] = nil
+            }
         }
         runningRuleIDs.insert(rule.id)
         defer { runningRuleIDs.remove(rule.id) }
         lastAttemptAt[rule.id] = now
 
         let resultText: String
-        var succeeded = true
+        let isError: Bool
         if let handler = executeRuleHandler {
-            resultText = await handler(rule)
-            let trimmed = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty
-                || trimmed.hasPrefix("AUTOMATION_BLOCKED")
-                || trimmed.hasPrefix("Dilewati wakeGate:")
-                || trimmed == "Prompt automation kosong."
-                || trimmed == "AppStore tidak tersedia." {
-                succeeded = false
-            }
+            let outcome = await handler(rule)
+            resultText = outcome.output
+            isError = outcome.isError
         } else {
             resultText = "Handler automation belum siap."
-            succeeded = false
+            isError = true
         }
         let summary = String(resultText.replacingOccurrences(of: "\n", with: " ").prefix(220))
 
-        if succeeded {
+        if resultText.hasPrefix("Dilewati wakeGate:") {
+            nextRetryAt[rule.id] = Date().addingTimeInterval(60)
+            return (resultText, false)
+        }
+        if !isError {
             failureCounts[rule.id] = nil
             nextRetryAt[rule.id] = nil
             updateRuleStateHandler?(rule.id, Date(), summary)
             if rule.notifyOnFinish {
                 await sendLocalNotification(title: "Automation: \(rule.name)", body: summary)
             }
-        } else {
-            let failures = (failureCounts[rule.id] ?? 0) + 1
-            failureCounts[rule.id] = failures
-            let backoff = min(60.0 * pow(2.0, Double(min(failures - 1, 4))), 900.0)
-            nextRetryAt[rule.id] = Date().addingTimeInterval(backoff)
+            return (resultText, true)
         }
-        return (resultText, succeeded)
+        let failures = (failureCounts[rule.id] ?? 0) + 1
+        failureCounts[rule.id] = failures
+        let retryBackoffs: [TimeInterval] = [60, 300, 1800]
+        if failures <= retryBackoffs.count {
+            nextRetryAt[rule.id] = Date().addingTimeInterval(
+                retryBackoffs[failures - 1])
+        } else {
+            nextRetryAt[rule.id] = Self.nextScheduleDate(for: rule, from: Date())
+        }
+        return (resultText, false)
+    }
+
+    /// Jadwal berikut sesudah retry habis (A5).
+    static func nextScheduleDate(for rule: AutomationRule,
+                                 from now: Date,
+                                 calendar: Calendar = .current) -> Date {
+        switch rule.triggerKind {
+        case "daily":
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now
+            return calendar.date(
+                bySettingHour: rule.dailyHour, minute: rule.dailyMinute,
+                second: 0, of: tomorrow) ?? tomorrow
+        case "interval":
+            return now.addingTimeInterval(
+                TimeInterval(max(rule.intervalMinutes, 1) * 60))
+        default:
+            // onLaunch/manual: berhenti sesi ini; restart app = siklus baru.
+            return .distantFuture
+        }
     }
 
     /// Ronde 20 (Carbon): judul satu baris maks 120B, body maks

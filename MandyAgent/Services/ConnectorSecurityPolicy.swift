@@ -94,6 +94,33 @@ enum ConnectorSecurityPolicy {
             n += 1
         }
     }
+    /// Ronde 29 B7: template {token} di path/baseURL = kredensial di
+    /// URL; request wajib credentialed (https/loopback, redirect 0).
+    static func hasTokenTemplate(_ raw: String) -> Bool {
+        raw.contains("{token}")
+    }
+
+    /// Ronde 29 B7: percent-encode token sebagai SATU segmen path.
+    /// / ? # % @ dan spasi (plus kontrol/non-ASCII) di-encode; titik
+    /// dua dipertahankan karena token bot Telegram berbentuk
+    /// "<id>:<secret>" dan API-nya menolak %3A.
+    static func percentEncodeTokenSegment(_ token: String) -> String {
+        var out = ""
+        for byte in token.utf8 {
+            let scalar = UnicodeScalar(byte)
+            let unreserved = (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122)
+                || (byte >= 48 && byte <= 57)
+                || "-._~:".unicodeScalars.contains(scalar)
+            if unreserved {
+                out.append(Character(scalar))
+            } else {
+                out += String(format: "%%%02X", byte)
+            }
+        }
+        return out
+    }
+
     static func hasCredentialPath(_ url: String) -> Bool {
         let lower = url.lowercased()
         if lower.contains("/webhooks/") || lower.contains("/services/") { return true }

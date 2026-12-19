@@ -34,13 +34,15 @@ extension ConnectorSecurityPolicy {
         if (method == "GET" || method == "HEAD"), !rawBody.isEmpty {
             throw error("CONNECTOR_BODY_FORBIDDEN", method)
         }
-        // baseURL + token.
-        let comps = try validateBaseURL(profile.baseURL, requireValue: true)!
-        let scheme = comps.scheme!.lowercased()
-        let host = comps.host!
-        let bucket = ModelEndpointPolicy.classifyHost(host)
+        // baseURL + token. Ronde 29 B7: template {token} di path
+        // maupun baseURL membuat request credentialed; token kosong
+        // ditolak, token di-percent-encode sebagai satu segmen.
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if profile.auth != .none || profile.servicePreset == "telegram" {
+        let tokenInPath = hasTokenTemplate(rawPath)
+        let tokenInBaseURL = hasTokenTemplate(profile.baseURL)
+        let tokenTemplate = tokenInPath || tokenInBaseURL
+        if profile.auth != .none || profile.servicePreset == "telegram"
+            || tokenTemplate {
             guard !cleanToken.isEmpty,
                   cleanToken.utf8.count <= ConnectorLimits.tokenMaxBytes,
                   !cleanToken.contains("\r"), !cleanToken.contains("\n"),
@@ -48,6 +50,22 @@ extension ConnectorSecurityPolicy {
                 throw error("CONNECTOR_DISABLED_OR_UNCONFIGURED", profile.name)
             }
         }
+        let encodedToken = percentEncodeTokenSegment(cleanToken)
+        if tokenTemplate, cleanToken.utf8.count >= 8 {
+            // Daftarkan ke Sentinel agar echo token di respons/error
+            // tersensor (bentuk mentah + ter-encode).
+            LocalSentinel.registerSecretValue(cleanToken)
+            if encodedToken != cleanToken {
+                LocalSentinel.registerSecretValue(encodedToken)
+            }
+        }
+        let effectiveBaseURL = tokenInBaseURL
+            ? profile.baseURL.replacingOccurrences(of: "{token}", with: encodedToken)
+            : profile.baseURL
+        let comps = try validateBaseURL(effectiveBaseURL, requireValue: true)!
+        let scheme = comps.scheme!.lowercased()
+        let host = comps.host!
+        let bucket = ModelEndpointPolicy.classifyHost(host)
         // Path: cap, kontrol, fragment, backslash, @, skema/host absolut.
         let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard path.utf8.count <= ConnectorLimits.maxPathBytes,
@@ -62,20 +80,23 @@ extension ConnectorSecurityPolicy {
         if !cleanToken.isEmpty {
             if effectivePath.contains("{token}") {
                 effectivePath = effectivePath.replacingOccurrences(
-                    of: "{token}", with: cleanToken)
+                    of: "{token}", with: encodedToken)
             } else if profile.servicePreset == "telegram",
                       !effectivePath.lowercased().hasPrefix("/bot") {
                 let sub = effectivePath.hasPrefix("/")
                     ? String(effectivePath.dropFirst()) : effectivePath
-                effectivePath = "/bot\(cleanToken)/\(sub)"
+                effectivePath = "/bot\(encodedToken)/\(sub)"
             }
         }
         let headers = try parseHeadersJSON(
             profile.headersJSON, authHeaderName: profile.authHeaderName,
             rejectReserved: true)
+        // Ronde 29 B7: {token} di path/baseURL = credentialed, jadi
+        // plaintext non-loopback ditolak di bawah dan maxRedirect 0.
         let credentialed = profile.auth != .none
             || profile.servicePreset == "telegram"
-            || hasCredentialPath(profile.baseURL)
+            || tokenTemplate
+            || hasCredentialPath(effectiveBaseURL)
             || effectivePath.contains("{{SECRET:")
             || rawBody.contains("{{SECRET:")
             || profile.headersJSON.contains("{{SECRET:")
@@ -103,14 +124,18 @@ extension ConnectorSecurityPolicy {
                                              omittingEmptySubsequences: false)
         let relPath = querySplit.first.map(String.init) ?? ""
         let rawQuery = querySplit.count > 1 ? String(querySplit[1]) : nil
-        let decoded = relPath.removingPercentEncoding ?? relPath
+        // Ronde 29 B7: %2F/%5C hasil encode token adalah isi segmen,
+        // bukan traversal; netralkan sebelum cek segmen ter-encode.
+        let checkPath = encodedToken.isEmpty ? relPath
+            : relPath.replacingOccurrences(of: encodedToken, with: "TOKEN")
+        let decoded = checkPath.removingPercentEncoding ?? checkPath
         for segment in decoded.split(separator: "/", omittingEmptySubsequences: false) {
             if segment == "." || segment == ".."
                 || segment.contains("\\") {
                 throw error("CONNECTOR_PATH_INVALID", "segmen traversal")
             }
         }
-        let lowerRel = relPath.lowercased()
+        let lowerRel = checkPath.lowercased()
         if lowerRel.contains("%2f") || lowerRel.contains("%5c")
             || lowerRel.contains("%2e%2e") {
             throw error("CONNECTOR_PATH_INVALID", "segmen ter-encode")

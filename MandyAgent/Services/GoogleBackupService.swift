@@ -37,7 +37,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var hash: String
         var createdAt: Date
         var skippedPolicy: Int
+        /// Ronde 29 (C1): manifest remote beku (bila backup punya);
+        /// bukan file data, tidak ikut tertulis ke staging/root.
+        var manifestEntry: RestoreSnapshotEntry?
     }
+    /// Nama manifest kelengkapan di root folder backup Drive.
+    private static let remoteManifestName = ".bays-backup-manifest.json"
     private var frozenRestoreSnapshot: RestoreSnapshot?
     private static let restoreSnapshotTTL: TimeInterval = 300
 
@@ -503,15 +508,93 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return try Self.validatedDriveID(id)
     }
 
+    /// Ronde 29 (C2): true bila resolusi root Drive ambigu/gagal scan;
+    /// backup wajib mematikan orphan-delete pada keadaan ini.
+    private(set) var rootScanHadError = false
+
+    /// Ronde 29 (C2): root backup hanya folder bernama eksak langsung
+    /// di root Drive ('root' in parents) — folder bersarang bernama
+    /// sama tidak pernah terpilih. Utamakan appProperties
+    /// managedBy=bays.Ai; tepat 1 legacy root tanpa appProperties
+    /// diadopsi (kompatibel backup lama Bayu) lalu di-PATCH
+    /// appProperties; >1 kandidat sekelas = abort ambigu, tidak
+    /// menebak dan tidak menghapus orphan.
     private func ensureRootFolder(access: String) async throws -> String {
-        let q = "name='\(Self.folderName)' and mimeType='application/vnd.google-apps.folder' and trashed=false"
-        let url = try Self.driveURL(path: "/drive/v3/files", query: [
-            .init(name: "q", value: q),
-            .init(name: "fields", value: "files(id,name)"),
-        ])
-        let list = try await driveJSON(url, access: access)
-        if let files = list["files"] as? [[String: Any]], let id = files.first?["id"] as? String {
-            return try Self.validatedDriveID(id)
+        rootScanHadError = false
+        let q = "'root' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false and name='\(Self.folderName)'"
+        var candidates: [(id: String, managed: Bool)] = []
+        var pageToken: String?
+        var seenPageTokens = Set<String>()
+        var pages = 0
+        repeat {
+            pages += 1
+            guard pages <= Self.maxPagesPerFolder else {
+                rootScanHadError = true
+                throw Self.driveError(21, "DRIVE_PAGINATION_LOOP: halaman root Drive melebihi \(Self.maxPagesPerFolder), operasi dibatalkan")
+            }
+            var query: [URLQueryItem] = [
+                .init(name: "q", value: q),
+                .init(name: "pageSize", value: String(Self.drivePageSize)),
+                .init(name: "fields", value: "nextPageToken,files(id,name,mimeType,trashed,parents,appProperties)"),
+            ]
+            if let pageToken { query.append(.init(name: "pageToken", value: pageToken)) }
+            let url = try Self.driveURL(path: "/drive/v3/files", query: query)
+            let list = try await driveJSON(url, access: access)
+            for f in (list["files"] as? [[String: Any]] ?? []) {
+                // Verifikasi sisi klien: nama eksak, folder, tidak
+                // trashed, dan punya parent (query 'root' in parents
+                // yang menjamin parent-nya root; parents berisi ID
+                // root asli, bukan literal "root").
+                guard (f["name"] as? String) == Self.folderName,
+                      (f["mimeType"] as? String) == "application/vnd.google-apps.folder",
+                      (f["trashed"] as? Bool) != true,
+                      let parents = f["parents"] as? [String], !parents.isEmpty,
+                      let rawID = f["id"] as? String else { continue }
+                let props = f["appProperties"] as? [String: Any]
+                candidates.append((id: try Self.validatedDriveID(rawID),
+                                   managed: (props?["managedBy"] as? String) == "bays.Ai"))
+            }
+            if let next = list["nextPageToken"] as? String {
+                guard !next.isEmpty, next.utf8.count <= Self.maxPageTokenBytes,
+                      seenPageTokens.insert(next).inserted else {
+                    rootScanHadError = true
+                    throw Self.driveError(21, "DRIVE_PAGINATION_LOOP: pageToken root Drive berulang/tidak valid, operasi dibatalkan")
+                }
+                pageToken = next
+            } else {
+                pageToken = nil
+            }
+        } while pageToken != nil
+
+        let managed = candidates.filter { $0.managed }
+        if managed.count == 1 { return managed[0].id }
+        if managed.count > 1 {
+            rootScanHadError = true
+            throw Self.driveError(30, "DRIVE_AMBIGUOUS_ROOT_FOLDER: \(managed.count) folder root '\(Self.folderName)' terkelola bays.Ai; operasi dibatalkan, tidak ada orphan yang dihapus. Sisakan satu folder root bernama itu di Drive.")
+        }
+        // 0 terkelola: adopsi tepat 1 legacy root bernama eksak.
+        if candidates.count == 1 {
+            let legacyID = candidates[0].id
+            var req = URLRequest(url: try Self.driveURL(
+                path: "/drive/v3/files/\(legacyID)",
+                query: [.init(name: "fields", value: "id,appProperties")]))
+            req.timeoutInterval = 30
+            req.httpMethod = "PATCH"
+            req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "appProperties": ["managedBy": "bays.Ai"],
+            ])
+            let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                rootScanHadError = true
+                throw Self.driveError(30, "DRIVE_AMBIGUOUS_ROOT_FOLDER: adopsi folder root legacy '\(Self.folderName)' gagal menandai appProperties (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)); operasi dibatalkan, tidak ada orphan yang dihapus.")
+            }
+            return legacyID
+        }
+        if candidates.count > 1 {
+            rootScanHadError = true
+            throw Self.driveError(30, "DRIVE_AMBIGUOUS_ROOT_FOLDER: \(candidates.count) folder root legacy bernama '\(Self.folderName)'; operasi dibatalkan, tidak ada orphan yang dihapus. Sisakan satu folder root bernama itu di Drive.")
         }
         return try await createDriveFolder(name: Self.folderName, parentID: "root", access: access)
     }
@@ -1112,7 +1195,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             // dan tidak ada upload gagal (kegagalan upload melempar sebelum sini).
             let remoteFileCount = remote.values.filter { !$0.isFolder }.count
             var deletedOrphans = 0
-            if !scanHadError && !(keptPaths.isEmpty && remoteFileCount > 0) {
+            // Ronde 29 (C2): root ambigu (rootScanHadError) = 0 orphan-delete.
+            if !scanHadError && !rootScanHadError && !(keptPaths.isEmpty && remoteFileCount > 0) {
                 var live = remote
                 // File orphan dulu. Tier-2 remote tanpa lokal dipertahankan;
                 // Tier-1 remote hanya dipurge bila terkelola bays.Ai.
@@ -1338,6 +1422,65 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
     }
 
+    /// Ronde 29 (C1): parse manifest kelengkapan remote. Format
+    /// diterima: {"files": {"path": ukuran, ...}},
+    /// {"files": ["path", ...]}, atau objek path->ukuran di root.
+    /// Path wajib lolos verdict restore yang sama; selain itu nil
+    /// (fail-closed, bukan menebak).
+    private static func parseRemoteManifestPaths(_ data: Data) -> Set<String>? {
+        guard let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var paths: [String] = []
+        if let files = obj["files"] as? [String: Any] {
+            paths = Array(files.keys)
+        } else if let files = obj["files"] as? [String] {
+            paths = files
+        } else if obj["files"] == nil {
+            paths = Array(obj.keys)
+        } else {
+            return nil
+        }
+        guard !paths.isEmpty, paths.count <= maxRestoreFiles else { return nil }
+        var out = Set<String>()
+        for path in paths {
+            guard case .ok = restorePathVerdict(path),
+                  out.insert(path).inserted else { return nil }
+        }
+        return out
+    }
+
+    /// Ronde 29 (C1): pra-decode staging/settings.json (AppSettings)
+    /// dan staging/chats/*.json (Chat) yang tertulis dari remote,
+    /// sebelum swap. Return ID chat yang akan termuat (pesan tidak
+    /// kosong), atau nil bila ada yang gagal decode (restore wajib
+    /// abort sebelum swap). File lokal terpertahankan tidak dinilai.
+    private static func preDecodeStagingState(staging: URL,
+                                              writtenPaths: Set<String>) -> Set<UUID>? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if writtenPaths.contains("settings.json") {
+            let settingsURL = staging.appendingPathComponent("settings.json")
+            guard let data = try? CappedFile.data(at: settingsURL,
+                                                  maxBytes: CappedFile.stateJSONMaxBytes),
+                  (try? CappedJSON.decode(AppSettings.self, from: data, using: decoder,
+                                          maxDepth: JSONDepthGuard.persistenceMaxDepth)) != nil
+            else { return nil }
+        }
+        var loadableChatIDs = Set<UUID>()
+        for path in writtenPaths where path.hasPrefix("chats/")
+            && (path as NSString).pathExtension.lowercased() == "json" {
+            let url = staging.appendingPathComponent(path)
+            guard let data = try? CappedFile.data(at: url,
+                                                  maxBytes: CappedFile.stateJSONMaxBytes),
+                  let chat = try? CappedJSON.decode(Chat.self, from: data, using: decoder,
+                                                    maxDepth: JSONDepthGuard.persistenceMaxDepth)
+            else { return nil }
+            if !chat.messages.isEmpty { loadableChatIDs.insert(chat.id) }
+        }
+        return loadableChatIDs
+    }
+
     /// Restore seluruh struktur Drive/data bays.Ai kembali ke Documents/bays.
     /// Path divalidasi sebelum unduh; staging diverifikasi; swap berjurnal
     /// dengan rollback; file lokal yang dikecualikan keamanan dipertahankan.
@@ -1349,6 +1492,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             let access = try await validAccessToken()
             let accepted: [(path: String, item: DriveItem)]
             var skippedPolicy: Int
+            var remoteManifestEntry: RestoreSnapshotEntry?
             if force {
                 // Ronde 27: force HANYA berarti user sudah mengonfirmasi
                 // snapshot beku ini. Tanpa snapshot sah/belum kedaluwarsa,
@@ -1365,6 +1509,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 frozenRestoreSnapshot = nil // snapshot sekali pakai
                 accepted = snapshot.entries.map { (path: $0.path, item: $0.item) }
                 skippedPolicy = snapshot.skippedPolicy
+                remoteManifestEntry = snapshot.manifestEntry
             } else {
                 let rootID = try await ensureRootFolder(access: access)
                 let remote = try await remoteTree(rootID: rootID, access: access)
@@ -1376,7 +1521,14 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 var seenNormalized = Set<String>()
                 var validated: [(path: String, item: DriveItem)] = []
                 var skipped = 0
+                var foundManifest: RestoreSnapshotEntry?
                 for (path, item) in remoteFiles.sorted(by: { $0.key < $1.key }) {
+                    // Ronde 29 (C1): manifest remote ditangkap terpisah
+                    // (hidden -> bukan skipPolicy biasa, bukan data).
+                    if path == Self.remoteManifestName {
+                        foundManifest = RestoreSnapshotEntry(path: path, item: item)
+                        continue
+                    }
                     switch Self.restorePathVerdict(path) {
                     case .abort(let bad):
                         throw NSError(domain: "bays.google", code: 11,
@@ -1416,7 +1568,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 }
                 let snapshot = RestoreSnapshot(
                     entries: entries, hash: Self.snapshotHash(entries),
-                    createdAt: Date(), skippedPolicy: skipped)
+                    createdAt: Date(), skippedPolicy: skipped,
+                    manifestEntry: foundManifest)
                 frozenRestoreSnapshot = snapshot
                 // Konfirmasi wajib bila domain lokal mana pun tidak kosong.
                 let report = localRestoreReport(store: store, entries: entries)
@@ -1433,6 +1586,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 frozenRestoreSnapshot = nil
                 accepted = validated
                 skippedPolicy = skipped
+                remoteManifestEntry = foundManifest
             }
             await SQLiteStoreEngine.shared.checkpoint()
             let fm = FileManager.default
@@ -1448,7 +1602,37 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             var manifest: [String: Int64] = [:]
             var totalStagedBytes: Int64 = 0
             var clearedFields = 0
+            // Ronde 29 (C1): kelengkapan dihitung dari file yang
+            // benar-benar tertulis + terverifikasi di staging
+            // (writtenRegularFiles), bukan dari daftar accepted.
+            var writtenRegularFiles = 0
+            var writtenRemotePaths = Set<String>()
+            let expectedDownloadable = accepted.filter {
+                ($0.path as NSString).lastPathComponent != ".DS_Store"
+            }.count
+            var remoteManifestPaths: Set<String>?
             do {
+                // Manifest remote (bila ada): unduh + parse dulu;
+                // himpunan tertulis wajib cocok 1:1 dengannya.
+                if let manifestEntry = remoteManifestEntry {
+                    try await verifySnapshotEntry(path: manifestEntry.path,
+                                                  item: manifestEntry.item, access: access)
+                    var mReq = URLRequest(url: try Self.driveURL(
+                        path: "/drive/v3/files/\(try Self.validatedDriveID(manifestEntry.item.id))",
+                        query: [.init(name: "alt", value: "media")]))
+                    mReq.timeoutInterval = 60
+                    mReq.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+                    let (mData, mResp) = try await CappedNetwork.data(
+                        for: mReq, maxBytes: CappedNetwork.driveDownloadMaxBytes)
+                    guard (mResp as? HTTPURLResponse)?.statusCode == 200,
+                          Int64(mData.count) == manifestEntry.item.sizeBytes,
+                          manifestEntry.item.md5.isEmpty
+                            || manifestEntry.item.md5 == Self.md5Hex(mData),
+                          let parsed = Self.parseRemoteManifestPaths(mData) else {
+                        throw Self.driveError(31, "RESTORE_STAGING_INCOMPLETE: manifest remote tidak terbaca/tidak cocok snapshot; restore dibatalkan sebelum swap, data lokal utuh")
+                    }
+                    remoteManifestPaths = parsed
+                }
                 // Pertahankan file lokal yang tidak pernah ikut backup
                 // (hidden/secret/sidecar) agar swap tidak menghapusnya.
                 let (local, _, localLimitExceeded) = localFiles()
@@ -1457,9 +1641,15 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                                   userInfo: [NSLocalizedDescriptionKey:
                                       "Restore dibatalkan [BACKUP_FILE_LIMIT_EXCEEDED]: file lokal melebihi \(CappedEnumeration.backupMaxFiles)."])
                 }
-                for file in local where Self.isHiddenPath(file.relative)
+                // Ronde 29 (C1): manifest hidden lokal tidak pernah
+                // disalin ke staging (bukan data, bisa mengklaim
+                // kelengkapan palsu sesudah swap).
+                for file in local where (Self.isHiddenPath(file.relative)
                     || Self.secretTier(relativePath: file.relative) != .none
-                    || Self.isTransientSQLiteSidecar(file.relative) {
+                    || Self.isTransientSQLiteSidecar(file.relative))
+                    && !(Self.isHiddenPath(file.relative)
+                         && (file.relative as NSString).lastPathComponent
+                            .lowercased().contains("manifest")) {
                     let srcSize = Int64((try? file.url.resourceValues(
                         forKeys: [.fileSizeKey]).fileSize) ?? 0)
                     guard totalStagedBytes + srcSize <= Self.maxRestoreTotalBytes else {
@@ -1534,8 +1724,15 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                               let text = String(data: data, encoding: .utf8),
                               data.count <= Self.textByteLimit,
                               Self.secretRule(in: text) != nil {
-                        skippedPolicy += 1
-                        continue
+                        // Ronde 29 (C1): file remote wajib yang
+                        // gagal/ter-skip di luar eksklusi .DS_Store
+                        // membatalkan restore sebelum swap — bukan
+                        // swap parsial yang terlihat sukses.
+                        if (path as NSString).lastPathComponent == ".DS_Store" {
+                            skippedPolicy += 1
+                            continue
+                        }
+                        throw Self.driveError(31, "RESTORE_STAGING_INCOMPLETE: file remote \(path) terdeteksi mengandung secret dan tidak bisa ditulis; restore dibatalkan sebelum swap, data lokal utuh")
                     }
                     guard totalStagedBytes + Int64(finalData.count)
                             <= Self.maxRestoreTotalBytes else {
@@ -1552,6 +1749,18 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     try fm.createDirectory(at: dest.deletingLastPathComponent(),
                                            withIntermediateDirectories: true)
                     try finalData.write(to: dest, options: .atomic)
+                    // Ronde 29 (C1): hitung hanya sesudah tertulis
+                    // dan terverifikasi ulang dari staging (reguler,
+                    // bukan symlink, ukuran persis).
+                    let writtenVals = try? dest.resourceValues(
+                        forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    guard writtenVals?.isRegularFile == true,
+                          writtenVals?.isSymbolicLink != true,
+                          Int64(writtenVals?.fileSize ?? -1) == Int64(finalData.count) else {
+                        throw Self.driveError(31, "RESTORE_STAGING_INCOMPLETE: file \(path) tidak terverifikasi tertulis di staging; restore dibatalkan sebelum swap, data lokal utuh")
+                    }
+                    writtenRegularFiles += 1
+                    writtenRemotePaths.insert(path)
                     manifest[path] = Int64(finalData.count)
                 }
             } catch {
@@ -1566,9 +1775,32 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 throw NSError(domain: "bays.google", code: 17,
                               userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: verifikasi staging gagal"])
             }
+            // Ronde 29 (C1) gerbang kelengkapan sebelum swap:
+            // manifest remote ada -> himpunan tertulis cocok 1:1;
+            // backup lama tanpa manifest -> writtenRegularFiles ==
+            // expectedDownloadable dan >= 1. Lalu pra-decode state.
+            let stagingComplete: Bool
+            if let remoteManifestPaths {
+                stagingComplete = writtenRemotePaths == remoteManifestPaths
+                    && writtenRegularFiles == remoteManifestPaths.count
+            } else {
+                stagingComplete = writtenRegularFiles == expectedDownloadable
+                    && writtenRegularFiles >= 1
+            }
+            guard stagingComplete,
+                  let expectedLoadedChatIDs = Self.preDecodeStagingState(
+                      staging: staging, writtenPaths: writtenRemotePaths) else {
+                try? fm.removeItem(at: staging)
+                try? fm.removeItem(at: restoreJournalURL)
+                throw Self.driveError(31, "RESTORE_STAGING_INCOMPLETE: staging tidak lengkap/terverifikasi (tertulis \(writtenRegularFiles) dari \(expectedDownloadable) file wajib) atau settings/chat staging gagal pra-decode; restore dibatalkan sebelum swap, data lokal utuh")
+            }
             writeJournal(phase: "swapping", manifest: manifest)
             let rollback = restoreRollbackDir
             try? fm.removeItem(at: rollback)
+            // Ronde 29 (C1): rollback hanya dihapus sesudah reload
+            // store pasca-swap terverifikasi. Reload gagal ->
+            // kembalikan rollback (RESTORE_RELOAD_ROLLED_BACK).
+            var restoredSettings: AppSettings?
             do {
                 if fm.fileExists(atPath: root.path) {
                     try fm.moveItem(at: root, to: rollback)
@@ -1591,6 +1823,48 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     throw NSError(domain: "bays.google", code: 18,
                                   userInfo: [NSLocalizedDescriptionKey: "Restore gagal verifikasi, data lokal dipulihkan dari rollback"])
                 }
+                // Reload store dari root hasil swap + verifikasi:
+                // state tertulis wajib ter-decode lagi dan semua chat
+                // tertulis yang loadable wajib termuat di store.
+                let previousConnectors = store.settings.connectors
+                var reloaded = PersistenceStore.loadSettings()
+                let reloadedChats = PersistenceStore.loadChats()
+                let reloadedMemories = PersistenceStore.loadMemoriesV3()
+                guard Self.preDecodeStagingState(staging: root,
+                                                 writtenPaths: writtenRemotePaths) != nil,
+                      expectedLoadedChatIDs.isSubset(of: Set(reloadedChats.map(\.id))) else {
+                    try? fm.removeItem(at: root)
+                    if fm.fileExists(atPath: rollback.path) {
+                        try? fm.moveItem(at: rollback, to: root)
+                    }
+                    // Store kembali ke data lokal sebelum restore.
+                    store.settings = PersistenceStore.loadSettings()
+                    store.chats = PersistenceStore.loadChats()
+                    store.memoriesV3 = PersistenceStore.loadMemoriesV3()
+                    throw Self.driveError(32, "RESTORE_RELOAD_ROLLED_BACK: reload store sesudah swap gagal terverifikasi; data lokal dipulihkan dari rollback")
+                }
+                // Ronde 23: restore eksternal = semua konektor nonaktif +
+                // host-swap UUID sama tidak mewarisi token Keychain lama.
+                reloaded.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
+                    reloaded.connectors, isExternalRestore: true,
+                    previousLocal: previousConnectors)
+                // Ronde 24: tema/avatar/preset restore disanitasi; media yang
+                // tidak ada di lokal dikosongkan, wallpaper -> solid.
+                reloaded.theme = ThemeSecurityPolicy.sanitizedTheme(
+                    reloaded.theme, mode: .local,
+                    mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+                reloaded.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(reloaded.avatarConfig)
+                reloaded.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
+                    reloaded.savedThemes,
+                    mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+                // Ronde 25: persona/skill/JS tool restore tersanitasi; JS tool
+                // + userscript user hasil restore eksternal nonaktif.
+                PersonaAndCatalogPolicy.sanitizeSettings(&reloaded, externalRestore: true)
+                store.settings = reloaded
+                store.chats = reloadedChats
+                store.memoriesV3 = reloadedMemories
+                restoredSettings = reloaded
+                // Reload sukses terverifikasi: baru commit + hapus rollback.
                 writeJournal(phase: "committed", manifest: manifest)
                 try? fm.removeItem(at: rollback)
                 try? fm.removeItem(at: restoreJournalURL)
@@ -1602,34 +1876,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 try? fm.removeItem(at: restoreJournalURL)
                 throw error
             }
-            // Ronde 23: restore eksternal = semua konektor nonaktif +
-            // host-swap UUID sama tidak mewarisi token Keychain lama.
-            let previousConnectors = store.settings.connectors
-            var restoredSettings = PersistenceStore.loadSettings()
-            restoredSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
-                restoredSettings.connectors, isExternalRestore: true,
-                previousLocal: previousConnectors)
-            // Ronde 24: tema/avatar/preset restore disanitasi; media yang
-            // tidak ada di lokal dikosongkan, wallpaper -> solid.
-            restoredSettings.theme = ThemeSecurityPolicy.sanitizedTheme(
-                restoredSettings.theme, mode: .local,
-                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
-            restoredSettings.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(restoredSettings.avatarConfig)
-            restoredSettings.savedThemes = ThemeSecurityPolicy.sanitizedSavedThemes(
-                restoredSettings.savedThemes,
-                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
-            // Ronde 25: persona/skill/JS tool restore tersanitasi; JS tool
-            // + userscript user hasil restore eksternal nonaktif.
-            PersonaAndCatalogPolicy.sanitizeSettings(&restoredSettings, externalRestore: true)
-            store.settings = restoredSettings
-            store.browser.reloadUserscriptsAfterRestore()
-            PersistenceStore.saveSettings(restoredSettings)
-            LocalTools.mcpSessions.clearAll()
-            store.chats = PersistenceStore.loadChats()
-            store.memoriesV3 = PersistenceStore.loadMemoriesV3()
+            if let restoredSettings {
+                store.browser.reloadUserscriptsAfterRestore()
+                PersistenceStore.saveSettings(restoredSettings)
+                LocalTools.mcpSessions.clearAll()
+            }
             lastRestoreAt = Date()
             UserDefaults.standard.set(lastRestoreAt, forKey: "bays_google_last_restore")
-            setStatus("Restore mirror \(accepted.count) file selesai dari Google Drive (\(skippedPolicy) dilewati keamanan, \(clearedFields) field teredaksi dikosongkan)")
+            // Ronde 29 (C1): status melaporkan writtenRegularFiles
+            // (tertulis+terverifikasi), bukan accepted.
+            setStatus("Restore mirror \(writtenRegularFiles) file selesai dari Google Drive (\(skippedPolicy) dilewati keamanan, \(clearedFields) field teredaksi dikosongkan)")
         } catch {
             setStatus("Restore gagal: \(error.localizedDescription)")
         }
