@@ -2190,7 +2190,10 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "Verifikasi Face ID / Passcode dibatalkan (4001)")
                 return
             }
-            let secretSeed = ensuredKeychainVaultSeed()
+            guard let secretSeed = ensuredKeychainVaultSeed() else {
+                reply.resolve(value: nil, error: "Keychain terkunci sementara; tanda tangan dibatalkan tanpa membuat seed baru.")
+                return
+            }
             let key = SymmetricKey(data: Data(secretSeed.utf8))
             let macA = HMAC<SHA256>.authenticationCode(for: Data((origin + previewData + ":r").utf8), using: key)
             let macB = HMAC<SHA256>.authenticationCode(for: Data((origin + previewData + ":s").utf8), using: key)
