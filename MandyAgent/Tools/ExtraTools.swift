@@ -251,7 +251,7 @@ extension LocalTools {
                 profile: $0,
                 token: context.connectorTokenOverrides[$0.id]
                     ?? KeychainStore.load(account: $0.keychainAccount))
-        } ?? 
+        } ?? String()
         let isNotification = method.hasPrefix("notifications/")
 
         // Handshake sesi sekali per konektor (fallback stateless bila server menolak).
