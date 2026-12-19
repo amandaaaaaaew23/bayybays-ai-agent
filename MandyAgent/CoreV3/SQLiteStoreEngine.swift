@@ -184,7 +184,9 @@ actor SQLiteStoreEngine {
         guard let stmt = statement(for: sql) else { return [] }
         bind(stmt, values); var rows: [[String]] = []
         var stepRC: Int32 = SQLITE_ROW
-        while { stepRC = sqlite3_step(stmt); return stepRC == SQLITE_ROW }() {
+        while true {
+            stepRC = sqlite3_step(stmt)
+            if stepRC != SQLITE_ROW { break }
             let cols = sqlite3_column_count(stmt); var row: [String] = []; row.reserveCapacity(Int(cols))
             for c in 0..<cols {
                 if let text = sqlite3_column_text(stmt, c) {
