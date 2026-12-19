@@ -349,7 +349,7 @@ final class MiniShellEngine {
                 let url = try WorkspaceFS.resolveSafeURL(target, cwd: cwd)
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if appendRedirect && FileManager.default.fileExists(atPath: url.path) {
-                    let prev = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                    let prev = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                     let sep = (prev.isEmpty || prev.hasSuffix("\n")) ? "" : "\n"
                     try (prev + sep + cleanOut).write(to: url, atomically: true, encoding: .utf8)
                 } else {
@@ -628,7 +628,7 @@ final class MiniShellEngine {
                 let text: String
                 if let first = fileArgs.first {
                     let url = try WorkspaceFS.resolveSafeURL(first, cwd: cwd)
-                    text = try String(contentsOf: url, encoding: .utf8)
+                    text = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                 } else {
                     text = stdin ?? ""
                 }
@@ -642,7 +642,7 @@ final class MiniShellEngine {
                 let text: String
                 if let f = fileArgs.first {
                     let url = try WorkspaceFS.resolveSafeURL(f, cwd: cwd)
-                    text = try String(contentsOf: url, encoding: .utf8)
+                    text = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                 } else {
                     text = stdin ?? ""
                 }
@@ -780,9 +780,9 @@ final class MiniShellEngine {
             case "diff":
                 let files = args.filter { !$0.hasPrefix("-") }
                 guard files.count >= 2 else { return ("diff: butuh 2 nama file", true) }
-                let a = try String(contentsOf: WorkspaceFS.resolveSafeURL(files[0], cwd: cwd), encoding: .utf8)
+                let a = try CappedFile.text(at: WorkspaceFS.resolveSafeURL(files[0], cwd: cwd), maxBytes: CappedFile.textMaxBytes)
                     .components(separatedBy: "\n")
-                let b = try String(contentsOf: WorkspaceFS.resolveSafeURL(files[1], cwd: cwd), encoding: .utf8)
+                let b = try CappedFile.text(at: WorkspaceFS.resolveSafeURL(files[1], cwd: cwd), maxBytes: CappedFile.textMaxBytes)
                     .components(separatedBy: "\n")
                 if a == b { return ("(identik)", false) }
                 var out: [String] = ["--- \(files[0])", "+++ \(files[1])"]
@@ -923,17 +923,14 @@ final class MiniShellEngine {
                 }
 
             case "sha256":
-                let input: Data
                 if let first = args.first,
                    let fileURL = try? WorkspaceFS.resolveSafeURL(first, cwd: cwd),
-                   fm.fileExists(atPath: fileURL.path),
-                   let fileData = try? Data(contentsOf: fileURL) {
-                    input = fileData
-                } else {
-                    let str = args.isEmpty ? (stdin ?? "") : args.joined(separator: " ")
-                    input = Data(str.utf8)
+                   fm.fileExists(atPath: fileURL.path) {
+                    // Streaming per chunk (ronde 14): file besar tidak dimuat utuh.
+                    return (try CappedFile.sha256Hex(at: fileURL), false)
                 }
-                let digest = SHA256.hash(data: input)
+                let str = args.isEmpty ? (stdin ?? "") : args.joined(separator: " ")
+                let digest = SHA256.hash(data: Data(str.utf8))
                 return (digest.map { String(format: "%02x", $0) }.joined(), false)
 
             case "jq":
@@ -941,7 +938,7 @@ final class MiniShellEngine {
                 let rawJSON: String
                 if args.count >= 2 {
                     let url = try WorkspaceFS.resolveSafeURL(args[1], cwd: cwd)
-                    rawJSON = try String(contentsOf: url, encoding: .utf8)
+                    rawJSON = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                 } else {
                     rawJSON = stdin ?? ""
                 }

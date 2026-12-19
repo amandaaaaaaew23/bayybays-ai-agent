@@ -724,7 +724,13 @@ struct PCFileBrowserView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return }
+            let data: Data
+            do {
+                data = try CappedFile.data(at: url, maxBytes: CappedFile.pcUploadMaxBytes)
+            } catch {
+                statusNote = "Gagal upload: \(error.localizedDescription)"
+                return
+            }
             let target = currentPath.hasSuffix("/") ? (currentPath + url.lastPathComponent) : (currentPath + "/" + url.lastPathComponent)
             Task {
                 do {

@@ -146,7 +146,7 @@ enum PersistenceStore {
            let prevSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            prevSize > 2 {
             let bakURL = url.appendingPathExtension("bak")
-            if let prevData = try? Data(contentsOf: url) {
+            if let prevData = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes) {
                 try? prevData.write(to: bakURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
@@ -178,7 +178,7 @@ enum PersistenceStore {
         let safe = (fileName as NSString).lastPathComponent
         guard !safe.isEmpty, safe != ".", safe != ".." else { return nil }
         let url = chatMediaDir.appendingPathComponent(safe)
-        return try? Data(contentsOf: url)
+        return try? CappedFile.data(at: url, maxBytes: CappedFile.mediaMaxBytes)
     }
 
     private static func externalizeChatImages(_ chat: Chat) -> Chat {
@@ -203,12 +203,12 @@ enum PersistenceStore {
 
     static func loadSettings() -> AppSettings {
         let url = root.appendingPathComponent("settings.json")
-        if let data = try? Data(contentsOf: url),
+        if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
            let s = try? decoder.decode(AppSettings.self, from: data) {
             return s
         }
         let bakURL = url.appendingPathExtension("bak")
-        if let bakData = try? Data(contentsOf: bakURL),
+        if let bakData = try? CappedFile.data(at: bakURL, maxBytes: CappedFile.stateJSONMaxBytes),
            let recovered = try? decoder.decode(AppSettings.self, from: bakData) {
             writeProtectedAtomic(bakData, to: url)
             return recovered
@@ -228,7 +228,7 @@ enum PersistenceStore {
         guard let files = try? fm.contentsOfDirectory(at: chatsDir, includingPropertiesForKeys: nil) else { return [] }
         var chats: [Chat] = []
         for f in files where f.pathExtension == "json" {
-            if let data = try? Data(contentsOf: f),
+            if let data = try? CappedFile.data(at: f, maxBytes: CappedFile.stateJSONMaxBytes),
                let chat = try? decoder.decode(Chat.self, from: data) {
                 if chat.messages.isEmpty {
                     // Migrasi v2: bersihkan chat 0 pesan yang menumpuk di v1
@@ -285,13 +285,13 @@ enum PersistenceStore {
     static func loadMediaImage(fileName: String) -> UIImage? {
         guard !fileName.isEmpty else { return nil }
         let url = root.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.mediaMaxBytes) else { return nil }
         return UIImage(data: data)
     }
 
     static func loadMCPAudit() -> [MCPAuditEntry] {
         let url = root.appendingPathComponent("mcp_audit.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(MCPAuditEntry.self, from: data) else { return [] }
         return list
     }
@@ -307,12 +307,12 @@ enum PersistenceStore {
 
     static func loadMemoriesV3() -> [MemoryItem] {
         let url = root.appendingPathComponent("memories_v3.json")
-        if let data = try? Data(contentsOf: url),
+        if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
            let items = decodeArrayDefensively(MemoryItem.self, from: data) {
             return items
         }
         let bakURL = url.appendingPathExtension("bak")
-        if let bakData = try? Data(contentsOf: bakURL),
+        if let bakData = try? CappedFile.data(at: bakURL, maxBytes: CappedFile.stateJSONMaxBytes),
            let recovered = decodeArrayDefensively(MemoryItem.self, from: bakData) {
             writeProtectedAtomic(bakData, to: url)
             return recovered
@@ -329,7 +329,7 @@ enum PersistenceStore {
 
     static func loadOutbox() -> [OutboxItem] {
         let url = root.appendingPathComponent("outbox.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let items = decodeArrayDefensively(OutboxItem.self, from: data) else { return [] }
         return items
     }
@@ -343,7 +343,7 @@ enum PersistenceStore {
 
     static func loadEvalLogs() -> [EvalLogEntry] {
         let url = root.appendingPathComponent("eval_logs.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(EvalLogEntry.self, from: data) else { return [] }
         return list
     }
@@ -357,7 +357,7 @@ enum PersistenceStore {
 
     static func loadProposals() -> [ImprovementProposal] {
         let url = root.appendingPathComponent("eval_proposals.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(ImprovementProposal.self, from: data) else { return [] }
         return list
     }
@@ -409,7 +409,7 @@ enum PersistenceStore {
 
     static func loadChatDrafts() -> [String: String] {
         let url = root.appendingPathComponent("chat_drafts.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let map = try? decoder.decode([String: String].self, from: data) else { return [:] }
         return map
     }
@@ -423,7 +423,7 @@ enum PersistenceStore {
 
     static func loadBrowserTabs() -> [BrowserTabSnapshotRecord] {
         let url = root.appendingPathComponent("browser_tabs.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(BrowserTabSnapshotRecord.self, from: data) else { return [] }
         return list
     }
@@ -437,7 +437,7 @@ enum PersistenceStore {
 
     static func loadBrowserHistory() -> [BrowserHistoryItem] {
         let url = root.appendingPathComponent("browser_history.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(BrowserHistoryItem.self, from: data) else { return [] }
         return list
     }
@@ -451,7 +451,7 @@ enum PersistenceStore {
 
     static func loadBrowserBookmarks() -> [BrowserBookmarkItem] {
         let url = root.appendingPathComponent("browser_bookmarks.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(BrowserBookmarkItem.self, from: data) else {
             return BrowserBookmarkItem.defaultDAppsAndSites
         }
@@ -467,7 +467,7 @@ enum PersistenceStore {
 
     static func loadBrowserUserscripts() -> [BrowserUserscript] {
         let url = root.appendingPathComponent("browser_userscripts.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               var saved = decodeArrayDefensively(BrowserUserscript.self, from: data) else {
             return BrowserUserscript.builtInCatalog
         }
@@ -487,7 +487,7 @@ enum PersistenceStore {
 
     static func loadBrowserGMStorage() -> [String: [String: String]] {
         let url = root.appendingPathComponent("browser_gm_storage.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let map = try? decoder.decode([String: [String: String]].self, from: data) else { return [:] }
         return map
     }
@@ -501,7 +501,7 @@ enum PersistenceStore {
 
     static func loadBrowserDesktopDomains() -> Set<String> {
         let url = root.appendingPathComponent("browser_desktop_domains.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let arr = try? decoder.decode([String].self, from: data) else { return [] }
         return Set(arr)
     }
@@ -517,7 +517,7 @@ enum PersistenceStore {
 
     nonisolated static func loadActivityItems() -> [AgentActivityItem] {
         let url = root.appendingPathComponent("activity_items.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
         return list
     }

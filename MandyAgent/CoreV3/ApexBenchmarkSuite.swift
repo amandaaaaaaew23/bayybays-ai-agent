@@ -152,7 +152,7 @@ enum ApexBenchmarkSuite {
     }
 
     static func loadHistory() -> [ApexHistoryEntry] {
-        guard let data = try? Data(contentsOf: historyURL) else { return [] }
+        guard let data = try? CappedFile.data(at: historyURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return (try? decoder.decode([ApexHistoryEntry].self, from: data)) ?? []
@@ -387,7 +387,7 @@ enum ApexBenchmarkSuite {
         let checkpoint = dir.appendingPathComponent("checkpoint.json")
         let state = ["node1": "SUCCEEDED", "node2": "SUCCEEDED", "node3": "RUNNING", "node4": "PENDING"]
         guard let data = try? JSONEncoder().encode(state), (try? data.write(to: checkpoint)) != nil,
-              let reread = try? Data(contentsOf: checkpoint), let restored = try? JSONDecoder().decode([String: String].self, from: reread)
+              let reread = try? CappedFile.data(at: checkpoint, maxBytes: CappedFile.smallJSONMaxBytes), let restored = try? JSONDecoder().decode([String: String].self, from: reread)
         else { return Outcome(passed: false) }
         let toResume = restored.filter { $0.value != "SUCCEEDED" } .map(\.key).sorted()
         let skipped = restored.filter { $0.value == "SUCCEEDED" }.count

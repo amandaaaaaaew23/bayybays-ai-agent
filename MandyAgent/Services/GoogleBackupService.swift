@@ -498,7 +498,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             guard size <= Self.jsonByteLimit else {
                 return .excluded(reason: "oversized_json_excluded", retainRemote: true)
             }
-            guard let data = try? Data(contentsOf: url),
+            guard let data = try? CappedFile.data(at: url, maxBytes: Self.jsonByteLimit),
                   let obj = try? JSONSerialization.jsonObject(with: data, options: [.allowFragments]),
                   Self.jsonDepth(obj) <= 64,
                   let cleaned = try? JSONSerialization.data(
@@ -508,10 +508,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             return .upload(cleaned)
         }
         if binaryExts.contains(ext) {
-            guard let data = try? Data(contentsOf: url) else {
+            do {
+                return .upload(try CappedFile.data(at: url, maxBytes: CappedFile.backupBinaryMaxBytes))
+            } catch let e as NSError where e.domain == "bays.file" && e.code == 413 {
+                return .excluded(reason: "oversized_binary_excluded", retainRemote: true)
+            } catch {
                 return .excluded(reason: "read_error", retainRemote: true)
             }
-            return .upload(data)
         }
         // Non-JSON non-biner dikenal: stat dulu, baca header 8 KiB.
         guard let handle = try? FileHandle(forReadingFrom: url) else {
@@ -528,10 +531,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             || header.starts(with: Array("bplist00".utf8))
         if looksBinary {
             if ext == "plist" {
-                guard let data = try? Data(contentsOf: url) else {
+                do {
+                    return .upload(try CappedFile.data(at: url, maxBytes: CappedFile.backupPlistMaxBytes))
+                } catch let e as NSError where e.domain == "bays.file" && e.code == 413 {
+                    return .excluded(reason: "oversized_plist_excluded", retainRemote: true)
+                } catch {
                     return .excluded(reason: "read_error", retainRemote: true)
                 }
-                return .upload(data)
             }
             return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
         }
@@ -545,7 +551,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         guard size <= Self.textByteLimit else {
             return .excluded(reason: "oversized_text_excluded", retainRemote: true)
         }
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? CappedFile.data(at: url, maxBytes: Self.textByteLimit),
               let text = String(data: data, encoding: .utf8) else {
             return .excluded(reason: "unclassified_binary_skipped", retainRemote: true)
         }
@@ -646,7 +652,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     private func readJournal() -> RestoreJournal? {
-        guard let data = try? Data(contentsOf: restoreJournalURL) else { return nil }
+        guard let data = try? CappedFile.data(at: restoreJournalURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return nil }
         return try? JSONDecoder().decode(RestoreJournal.self, from: data)
     }
 
@@ -924,7 +930,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                                           userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: JSON remote rusak (\(path))"])
                         }
                         let localURL = root.appendingPathComponent(path)
-                        let localObj = (try? Data(contentsOf: localURL)).flatMap {
+                        let localObj = (try? CappedFile.data(at: localURL, maxBytes: Self.jsonByteLimit)).flatMap {
                             try? JSONSerialization.jsonObject(with: $0, options: [.allowFragments])
                         }
                         let (merged, cleared) = Self.mergeRedactedJSON(remote: remoteObj, local: localObj)

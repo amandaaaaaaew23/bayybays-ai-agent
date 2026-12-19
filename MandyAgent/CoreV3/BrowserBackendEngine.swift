@@ -305,7 +305,7 @@ final class V3SubmitJournal: ObservableObject {
         save()
     }
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.smallJSONMaxBytes),
               let decoded = try? JSONDecoder().decode([V3SubmitEntry].self, from: data)
         else { return }
         entries = decoded

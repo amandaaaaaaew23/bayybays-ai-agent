@@ -724,7 +724,7 @@ struct ThemeStudioView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url),
+            if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes),
                let imported = try? JSONDecoder().decode(ThemeConfig.self, from: data) {
                 store.settings.theme = imported
                 statusNote = "✅ Tema JSON berhasil diimpor."
@@ -963,7 +963,7 @@ struct JSToolsSettingsView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return }
+            guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes) else { return }
             if let arr = try? JSONDecoder().decode([CustomJSTool].self, from: data) {
                 store.settings.customJSTools.append(contentsOf: arr)
                 statusMsg = "Berhasil mengimpor \(arr.count) tool JS."

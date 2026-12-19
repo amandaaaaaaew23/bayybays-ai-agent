@@ -104,7 +104,7 @@ enum CheckpointStore {
     }
 
     static func load() -> AgentCheckpoint? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        guard let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(AgentCheckpoint.self, from: data)

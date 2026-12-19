@@ -1369,7 +1369,7 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let code = try? String(contentsOf: url, encoding: .utf8) {
+                if let code = try? CappedFile.text(at: url, maxBytes: CappedFile.scriptMaxBytes) {
                     let parsed = BrowserUserscript.parseFromUserJS(
                         source: code,
                         fallbackName: url.deletingPathExtension().lastPathComponent

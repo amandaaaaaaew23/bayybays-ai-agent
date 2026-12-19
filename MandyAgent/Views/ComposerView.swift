@@ -544,7 +544,7 @@ struct ComposerView: View {
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let content = try? String(contentsOf: url, encoding: .utf8) {
+            if let content = try? CappedFile.text(at: url, maxBytes: CappedFile.attachmentTextMaxBytes) {
                 attachments.append(Attachment(kind: "text", fileName: url.lastPathComponent,
                                               textContent: String(content.prefix(200_000))))
             }

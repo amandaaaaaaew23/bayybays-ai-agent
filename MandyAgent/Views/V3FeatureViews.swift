@@ -465,7 +465,7 @@ struct MemoryMarkdownImportSheet: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
+                if let text = try? CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes) {
                     sourceName = url.lastPathComponent
                     markdownText = text
                 }
@@ -1524,7 +1524,7 @@ struct SyncBackupView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let raw = try? Data(contentsOf: url) else { return }
+            guard let raw = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes) else { return }
             importWholeAppData(raw)
         }
     }
@@ -1679,7 +1679,7 @@ struct MarketplaceView: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
+                if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes) {
                     parseIncomingCatalogData(data)
                 }
             }

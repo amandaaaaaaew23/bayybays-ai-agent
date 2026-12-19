@@ -406,7 +406,7 @@ final class JSRuntimeEngine {
                     return jsonEncode(["ok": true, "items": items])
                 case "read":
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    let str = try String(contentsOf: url, encoding: .utf8)
+                    let str = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                     return jsonEncode(["ok": true, "data": str])
                 case "write":
                     let url = try WorkspaceFS.resolveSafeURL(path)
@@ -416,7 +416,8 @@ final class JSRuntimeEngine {
                 case "append":
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                    let existing = FileManager.default.fileExists(atPath: url.path)
+                        ? try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes) : ""
                     try (existing + content).write(to: url, atomically: true, encoding: .utf8)
                     return jsonEncode(["ok": true, "data": "appended \(content.count) chars"])
                 case "exists":

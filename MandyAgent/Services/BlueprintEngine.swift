@@ -98,7 +98,7 @@ struct BenchmarkScore: Codable {
 enum BenchmarkStore {
     private static var url: URL { PersistenceStore.root.appendingPathComponent("benchmark_core6.json") }
     static func load() -> [BenchmarkScore] {
-        guard let d = try? Data(contentsOf: url) else { return [] }
+        guard let d = try? CappedFile.data(at: url, maxBytes: CappedFile.smallJSONMaxBytes) else { return [] }
         return (try? JSONDecoder().decode([BenchmarkScore].self, from: d)) ?? []
     }
     static func record(_ s: BenchmarkScore) {

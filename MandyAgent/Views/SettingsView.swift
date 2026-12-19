@@ -837,7 +837,7 @@ struct DataSettingsView: View {
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url),
+            guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes),
                   let (settings, chats) = PersistenceStore.importAll(data: data) else {
                 status = "File cadangan tidak valid."
                 return

@@ -301,7 +301,7 @@ enum SkillForgeEngine {
     }
 
     static func loadDrafts() -> [V3ForgedSkill] {
-        guard let data = try? Data(contentsOf: draftsURL),
+        guard let data = try? CappedFile.data(at: draftsURL, maxBytes: CappedFile.smallJSONMaxBytes),
               let decoded = try? JSONDecoder().decode([V3ForgedSkill].self,
                                                       from: data)
         else { return [] }

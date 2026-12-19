@@ -1587,7 +1587,7 @@ struct BrowserChatCardView: View {
             }
             if browserCalls.contains(where: { $0.name == "browser_screenshot" && !$0.isError }) {
                 let fileURL = PersistenceStore.agentWorkspace.appendingPathComponent("browser_snapshot.jpg")
-                if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
+                if let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.snapshotMaxBytes), let img = UIImage(data: data) {
                     return img
                 }
             }
