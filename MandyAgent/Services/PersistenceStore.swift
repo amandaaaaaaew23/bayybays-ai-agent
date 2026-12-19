@@ -34,7 +34,8 @@ enum ImageThumbnailCache {
             let url = PersistenceStore.chatMediaDir.appendingPathComponent(safeName)
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary)
-        } else if let b = base64Fallback, let rawData = Data(base64Encoded: b) {
+        } else if let b = base64Fallback,
+                  let rawData = CappedBase64.decode(b, maxDecodedBytes: CappedBase64.mediaMaxBytes) {
             imageSource = CGImageSourceCreateWithData(rawData as CFData, sourceOpts as CFDictionary)
         } else {
             return nil
@@ -188,7 +189,7 @@ enum PersistenceStore {
                 var att = copy.messages[mIdx].attachments[aIdx]
                 if att.kind == "image",
                    let b64 = att.imageBase64, !b64.isEmpty,
-                   let imgData = Data(base64Encoded: b64) {
+                   let imgData = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.mediaMaxBytes) {
                     let saved = saveChatAttachmentImage(imgData)
                     att.mediaFileName = saved.fileName
                     if saved.width > 0 { att.pixelWidth = saved.width }

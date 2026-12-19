@@ -2733,7 +2733,8 @@ final class AppStore {
             if !shot.ok {
                 return "Screenshot PC '\(pc.name)' gagal [\(shot.status)]: \(shot.errorMessage ?? "Layar terkunci atau headless")"
             }
-            if let b64 = shot.imageBase64, let imgData = Data(base64Encoded: b64) {
+            if let b64 = shot.imageBase64,
+               let imgData = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes) {
                 if let stored = MediaVaultHelper.storeLRUScreenshot(rawData: imgData, prefix: "pc_shot") {
                     return "Screenshot PC '\(pc.name)' berhasil diambil (\(stored.kbSize) KB, terkompresi <= 1280px) dan disimpan di workspace: \(stored.aliasName) (arsip LRU: \(stored.relativePath))."
                 }

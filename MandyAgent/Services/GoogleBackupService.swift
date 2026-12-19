@@ -562,7 +562,14 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     }
 
     /// Seluruh file reguler non-symlink Documents/bays + flag error enumerasi.
-    private func localFiles() -> (files: [(relative: String, url: URL)], hadError: Bool) {
+    /// Ronde 15 fail-closed: >backupMaxFiles file = limitExceeded (hadError
+    /// ikut true sehingga orphan-delete Drive nonaktif) dan pemanggil WAJIB
+    /// membatalkan backup/restore — daftar parsial tidak pernah dipakai,
+    /// karena backup parsial yang terlihat sukses lebih berbahaya daripada
+    /// gagal terang-terangan. >20.000 file di sandbox pribadi hampir pasti
+    /// anomali (cache/temp bocor).
+    private func localFiles() -> (files: [(relative: String, url: URL)],
+                                  hadError: Bool, limitExceeded: Bool) {
         let root = PersistenceStore.root
         let fm = FileManager.default
         var hadError = false
@@ -570,15 +577,24 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
                 options: [],
                 errorHandler: { _, _ in hadError = true; return true })
-        else { return ([], true) }
+        else { return ([], true, false) }
         var out: [(String, URL)] = []
-        for case let url as URL in en {
-            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { continue }
-            let rel = String(url.path.dropFirst(root.path.count + 1))
-            out.append((rel, url))
+        var limitExceeded = false
+        while let url = en.nextObject() as? URL {
+            let overLimit: Bool = autoreleasepool {
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { return false }
+                let rel = String(url.path.dropFirst(root.path.count + 1))
+                out.append((rel, url))
+                return out.count > CappedEnumeration.backupMaxFiles
+            }
+            if overLimit {
+                limitExceeded = true
+                hadError = true
+                break
+            }
         }
-        return (out.sorted { $0.0 < $1.0 }, hadError)
+        return (out.sorted { $0.0 < $1.0 }, hadError, limitExceeded)
     }
 
     private static func md5Hex(_ data: Data) -> String {
@@ -710,10 +726,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         recoverInterruptedRestoreIfNeeded()
         await SQLiteStoreEngine.shared.checkpoint()
         do {
+            // Scan lokal dulu: bila limit terlampaui, batal sebelum
+            // menyentuh jaringan/Drive sama sekali.
+            let (files, scanHadError, limitExceeded) = localFiles()
+            if limitExceeded {
+                setStatus("Backup dibatalkan [BACKUP_FILE_LIMIT_EXCEEDED]: file lokal melebihi \(CappedEnumeration.backupMaxFiles); periksa folder bays (cache/temp bocor?) lalu coba lagi. Tidak ada yang diunggah/dihapus di Drive.")
+                return
+            }
             let access = try await validAccessToken()
             let rootID = try await ensureRootFolder(access: access)
             let remote = try await remoteTree(rootID: rootID, access: access)
-            let (files, scanHadError) = localFiles()
             var folderIDs: [String: String] = ["": rootID]
             for (path, item) in remote where item.isFolder { folderIDs[path] = item.id }
 
@@ -898,7 +920,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             do {
                 // Pertahankan file lokal yang tidak pernah ikut backup
                 // (hidden/secret/sidecar) agar swap tidak menghapusnya.
-                let (local, _) = localFiles()
+                let (local, _, localLimitExceeded) = localFiles()
+                if localLimitExceeded {
+                    throw NSError(domain: "bays.google", code: 16,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                      "Restore dibatalkan [BACKUP_FILE_LIMIT_EXCEEDED]: file lokal melebihi \(CappedEnumeration.backupMaxFiles)."])
+                }
                 for file in local where Self.isHiddenPath(file.relative)
                     || Self.secretTier(relativePath: file.relative) != .none
                     || Self.isTransientSQLiteSidecar(file.relative) {

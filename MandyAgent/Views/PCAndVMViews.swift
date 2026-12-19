@@ -856,7 +856,9 @@ struct PCScreenshotSheet: View {
         status = "Meminta screenshot dari daemon…"
         do {
             let res = try await store.pcService.captureScreenshot(pc: pc)
-            if res.ok, let b64 = res.imageBase64, let data = Data(base64Encoded: b64), let ui = UIImage(data: data) {
+            if res.ok, let b64 = res.imageBase64,
+               let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes),
+               let ui = UIImage(data: data) {
                 image = ui
                 status = "Tangkapan layar berhasil (\(data.count / 1024) KB)"
             } else {

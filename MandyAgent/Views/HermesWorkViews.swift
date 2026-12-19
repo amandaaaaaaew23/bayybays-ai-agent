@@ -143,7 +143,8 @@ struct HermesArtifactsView: View {
         let fm = FileManager.default
         for (folder, dir) in [("AgentWorkspace", PersistenceStore.agentWorkspace),
                               ("Downloads", PersistenceStore.downloadsDir)] {
-            let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])) ?? []
+            let urls = (try? CappedEnumeration.shallowList(
+                at: dir, maxItems: CappedEnumeration.shellListMaxItems).items) ?? []
             for url in urls {
                 let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
                 if values?.isDirectory == true { continue }

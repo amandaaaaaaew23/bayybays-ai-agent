@@ -81,3 +81,56 @@ enum CappedFile {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
+
+/// Ronde 15: enumerasi direktori ber-cap jumlah item.
+///
+/// Sebelumnya ls/tree/find/file_list/JS fs.list memuat seluruh isi
+/// direktori (contentsOfDirectory) dan output-nya tanpa batas: folder
+/// hasil restore/unduhan berisi puluhan ribu file bisa memaksa alokasi
+/// array URL + string output raksasa. shallowList memakai enumerator
+/// .skipsSubdirectoryDescendants (hanya anak langsung) dan berhenti
+/// tepat sesudah item ke-(maxItems+1) terlihat (flag truncated), jadi
+/// direktori sebesar apa pun tidak pernah dimuat utuh.
+enum CappedEnumeration {
+    static let shellListMaxItems = 1000     // ls / file_list
+    static let jsListMaxItems = 2000        // JS fs.list
+    static let treeMaxEntriesPerDir = 100
+    static let treeMaxLines = 500
+    static let findMaxScanned = 10000       // entri dikunjungi find
+    static let findMaxResults = 1000        // hasil find ditampilkan
+    static let grepMaxFilesScanned = 5000   // file dipindai grep rekursif
+    static let grepMaxHits = 1000           // baris hit grep
+    static let backupMaxFiles = 20000       // file lokal backup Drive
+
+    /// Anak langsung `dir`, maks `maxItems`; truncated=true bila ada lebih.
+    static func shallowList(at dir: URL, maxItems: Int) throws
+        -> (items: [URL], truncated: Bool) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            throw NSError(domain: "bays.file", code: 404,
+                          userInfo: [NSLocalizedDescriptionKey:
+                              "ENUM_NOT_DIRECTORY: bukan direktori."])
+        }
+        guard let en = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsSubdirectoryDescendants]) else {
+            return ([], false)
+        }
+        var items: [URL] = []
+        items.reserveCapacity(min(maxItems, 256))
+        var truncated = false
+        while let url = en.nextObject() as? URL {
+            // autoreleasepool per iterasi: enumerator ObjC menumpuk
+            // objek temporer pada direktori besar.
+            let keep: Bool = autoreleasepool {
+                if items.count >= maxItems { return false }
+                items.append(url)
+                return true
+            }
+            if !keep { truncated = true; break }
+        }
+        return (items, truncated)
+    }
+}

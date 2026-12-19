@@ -126,14 +126,14 @@ final class NetworkSyncService {
         if let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
            (obj["encrypted"] as? Bool) == true,
            let b64 = obj["ciphertextBase64"] as? String,
-           let combined = Data(base64Encoded: b64) {
+           let combined = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.ciphertextMaxBytes) {
             guard !passphrase.isEmpty else {
                 throw NSError(domain: "crypto", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "Cadangan ini terenkripsi AES-256-GCM. Masukkan passphrase terlebih dahulu."])
             }
             let box = try AES.GCM.SealedBox(combined: combined)
             if let saltB64 = obj["saltBase64"] as? String,
-               let salt = Data(base64Encoded: saltB64) {
+               let salt = CappedBase64.decode(saltB64, maxDecodedBytes: CappedBase64.saltMaxBytes) {
                 let iters = (obj["iterations"] as? NSNumber)?.intValue ?? 25_000
                 let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: min(max(iters, 1000), 300_000))
                 return try AES.GCM.open(box, using: symKey)
@@ -698,7 +698,7 @@ extension PCRemoteService {
     func pullLatestAppBackup(pc: PCProfile) async throws -> Data {
         let obj = try await sendJSON(pc: pc, path: "/sync/latest", timeout: 35)
         guard let b64 = obj["payloadBase64"] as? String,
-              let data = Data(base64Encoded: b64) else {
+              let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes) else {
             throw NSError(domain: "sync", code: 404,
                           userInfo: [NSLocalizedDescriptionKey: "Belum ada cadangan bays.Ai yang tersimpan di PC ini."])
         }

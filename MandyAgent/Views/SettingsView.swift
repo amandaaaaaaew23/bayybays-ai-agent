@@ -1066,7 +1066,9 @@ struct SystemSettingsView: View {
         .navigationTitle("System (full akses)")
         .onAppear {
             let dir = PersistenceStore.agentWorkspace
-            workspaceFiles = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
+            workspaceFiles = ((try? CappedEnumeration.shallowList(
+                at: dir, maxItems: CappedEnumeration.shellListMaxItems).items
+                .map(\.lastPathComponent)) ?? []).sorted()
         }
     }
 }

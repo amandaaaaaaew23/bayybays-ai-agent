@@ -87,11 +87,11 @@ enum MediaVaultHelper {
         let aliasURL = PersistenceStore.agentWorkspace.appendingPathComponent(aliasName)
         PersistenceStore.writeProtectedAtomic(finalJPEG, to: aliasURL)
 
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ), files.count > maxFiles {
+        // Enumerasi ber-cap: yang dihapus hanya file yang terbukti lebih
+        // tua dari maxFiles file lain yang terlihat, jadi daftar parsial
+        // tetap aman (tidak menghapus yang seharusnya dipertahankan).
+        if let (files, _) = try? CappedEnumeration.shallowList(at: dir, maxItems: 5000),
+           files.count > maxFiles {
             let sorted = files.sorted {
                 let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast

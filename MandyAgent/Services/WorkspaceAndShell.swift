@@ -556,7 +556,9 @@ final class MiniShellEngine {
                 if !isDir.boolValue {
                     return (url.lastPathComponent, false)
                 }
-                var items = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+                let (listed, listTruncated) = try CappedEnumeration.shallowList(
+                    at: url, maxItems: CappedEnumeration.shellListMaxItems)
+                var items = listed
                 if !showAll {
                     items.removeAll { $0.lastPathComponent.hasPrefix(".") }
                 }
@@ -579,14 +581,23 @@ final class MiniShellEngine {
                     }
                     return nameDisplay
                 }
-                return (lines.joined(separator: showLong ? "\n" : "  "), false)
+                var out = lines.joined(separator: showLong ? "\n" : "  ")
+                if listTruncated {
+                    out += "\n[TRUNCATED: ls dibatasi \(CappedEnumeration.shellListMaxItems) item pertama]"
+                }
+                return (Self.cappedOutput(out), false)
 
             case "tree":
                 let pathArg = args.first { !$0.hasPrefix("-") } ?? "."
                 let url = try WorkspaceFS.resolveSafeURL(pathArg, cwd: cwd)
                 var out: [String] = ["\u{001B}[36m\(pathArg)\u{001B}[0m"]
-                Self.buildTree(at: url, prefix: "", lines: &out, depth: 0, maxDepth: 4)
-                return (out.joined(separator: "\n"), false)
+                var treeTruncated = false
+                Self.buildTree(at: url, prefix: "", lines: &out, depth: 0, maxDepth: 4,
+                               truncated: &treeTruncated)
+                if treeTruncated {
+                    out.append("[TRUNCATED: tree dibatasi \(CappedEnumeration.treeMaxLines) baris / \(CappedEnumeration.treeMaxEntriesPerDir) entri per direktori]")
+                }
+                return (Self.cappedOutput(out.joined(separator: "\n")), false)
 
             case "cat":
                 let files = args.filter { !$0.hasPrefix("-") }
@@ -828,6 +839,7 @@ final class MiniShellEngine {
                 var allHits: [String] = []
                 var hitsBytes = 0
                 var truncated = false
+                var filesScanned = 0
                 for p in paths {
                     if truncated { break }
                     let url = try WorkspaceFS.resolveSafeURL(p, cwd: cwd)
@@ -855,11 +867,19 @@ final class MiniShellEngine {
                                 }
                                 let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
                                 guard vals?.isRegularFile == true || WorkspaceFS.isSymlink(fileURL) else { continue }
-                                if let (content, _) = try? Self.cappedReadText(at: fileURL, maxBytes: Self.maxOutputBytes) {
+                                filesScanned += 1
+                                if filesScanned > CappedEnumeration.grepMaxFilesScanned {
+                                    truncated = true; break
+                                }
+                                if let (content, _) = try? Self.cappedReadText(at: fileURL, maxBytes: Self.maxOutputBytes),
+                                   !content.contains("\0") {  // skip binary
                                     let rel = WorkspaceFS.relativeDisplayPath(for: fileURL)
                                     for hit in matchLines(in: content, prefix: rel) {
                                         hitsBytes += hit.utf8.count + 1
-                                        if hitsBytes > Self.maxOutputBytes { truncated = true; break }
+                                        if hitsBytes > Self.maxOutputBytes
+                                            || allHits.count >= CappedEnumeration.grepMaxHits {
+                                            truncated = true; break
+                                        }
                                         allHits.append(hit)
                                     }
                                 }
@@ -895,8 +915,23 @@ final class MiniShellEngine {
                 if nameFilter == nil, nonFlags.count >= 2 { nameFilter = nonFlags[1] }
                 let startURL = try WorkspaceFS.resolveSafeURL(startPath, cwd: cwd)
                 var results: [String] = []
-                if let enumerator = fm.enumerator(at: startURL, includingPropertiesForKeys: nil) {
+                var scanned = 0
+                var findTruncated = false
+                if let enumerator = fm.enumerator(at: startURL,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
                     for case let itemURL as URL in enumerator {
+                        // Jangan turuni direktori symlink (siklus/keluar root).
+                        if WorkspaceFS.isSymlink(itemURL) {
+                            var linkIsDir: ObjCBool = false
+                            if fm.fileExists(atPath: itemURL.path, isDirectory: &linkIsDir),
+                               linkIsDir.boolValue {
+                                enumerator.skipDescendants()
+                            }
+                        }
+                        scanned += 1
+                        if scanned > CappedEnumeration.findMaxScanned {
+                            findTruncated = true; break
+                        }
                         let rel = WorkspaceFS.relativeDisplayPath(for: itemURL)
                         if let nf = nameFilter, !nf.isEmpty {
                             if itemURL.lastPathComponent.localizedCaseInsensitiveContains(nf) {
@@ -905,21 +940,35 @@ final class MiniShellEngine {
                         } else {
                             results.append(rel)
                         }
+                        if results.count >= CappedEnumeration.findMaxResults {
+                            findTruncated = true; break
+                        }
                     }
                 }
-                return (results.sorted().joined(separator: "\n"), false)
+                var out = results.sorted().joined(separator: "\n")
+                if findTruncated {
+                    out += "\n[TRUNCATED: find dibatasi \(CappedEnumeration.findMaxResults) hasil / \(CappedEnumeration.findMaxScanned) entri dipindai; hasil parsial, bukan urutan global]"
+                }
+                return (Self.cappedOutput(out), false)
 
             case "base64":
                 let decodeMode = args.contains("-d") || args.contains("--decode") || args.contains("decode")
                 let payloadArgs = args.filter { $0 != "-d" && $0 != "--decode" && $0 != "decode" && $0 != "encode" }
                 let input = payloadArgs.isEmpty ? (stdin ?? "") : payloadArgs.joined(separator: " ")
                 if decodeMode {
-                    guard let d = Data(base64Encoded: input.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    if input.utf8.count > CappedBase64.rawInputMax(maxDecodedBytes: CappedBase64.textMaxBytes) {
+                        return ("base64: input melebihi cap \(CappedBase64.textMaxBytes / 1024 / 1024)MB hasil decode, ditolak", true)
+                    }
+                    guard let d = CappedBase64.decode(input, maxDecodedBytes: CappedBase64.textMaxBytes) else {
                         return ("base64: input bukan base64 valid", true)
                     }
-                    return (String(decoding: d, as: UTF8.self), false)
+                    return (Self.cappedOutput(String(decoding: d, as: UTF8.self)), false)
                 } else {
-                    return (Data(input.utf8).base64EncodedString(), false)
+                    guard let encoded = CappedBase64.encode(
+                        Data(input.utf8), maxInputBytes: CappedBase64.textMaxBytes) else {
+                        return ("base64: input melebihi cap \(CappedBase64.textMaxBytes / 1024 / 1024)MB, ditolak", true)
+                    }
+                    return (encoded, false)
                 }
 
             case "sha256":
@@ -981,13 +1030,20 @@ final class MiniShellEngine {
 
     // MARK: - Helpers (tree, curl, jq, ANSI)
 
-    private static func buildTree(at dir: URL, prefix: String, lines: inout [String], depth: Int, maxDepth: Int) {
+    private static func buildTree(at dir: URL, prefix: String, lines: inout [String],
+                                  depth: Int, maxDepth: Int, truncated: inout Bool) {
         guard depth < maxDepth else { return }
-        let fm = FileManager.default
-        guard let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]))?
-            .filter({ !$0.lastPathComponent.hasPrefix(".") })
-            .sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }) else { return }
+        guard let (listed, dirTruncated) = try? CappedEnumeration.shallowList(
+                at: dir, maxItems: CappedEnumeration.treeMaxEntriesPerDir) else { return }
+        if dirTruncated { truncated = true }
+        let items = listed
+            .filter { !$0.lastPathComponent.hasPrefix(".") }
+            .sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
         for (idx, item) in items.enumerated() {
+            if lines.count >= CappedEnumeration.treeMaxLines {
+                truncated = true
+                return
+            }
             let isLast = idx == items.count - 1
             let branch = isLast ? "└── " : "├── "
             let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -995,7 +1051,8 @@ final class MiniShellEngine {
             lines.append(prefix + branch + label)
             if isDir {
                 buildTree(at: item, prefix: prefix + (isLast ? "    " : "│   "),
-                          lines: &lines, depth: depth + 1, maxDepth: maxDepth)
+                          lines: &lines, depth: depth + 1, maxDepth: maxDepth,
+                          truncated: &truncated)
             }
         }
     }

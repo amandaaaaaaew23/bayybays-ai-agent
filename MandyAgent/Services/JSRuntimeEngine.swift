@@ -321,7 +321,11 @@ final class JSRuntimeEngine {
             list: (p) => {
                 const r = JSON.parse(__native_fs("list", p == null ? "" : String(p), ""));
                 if (!r.ok) throw new Error(r.error);
-                return r.items;
+                const items = r.items;
+                // Metadata terpisah, BUKAN elemen string "[TRUNCATED]"
+                // di array (bisa dikira nama file sungguhan).
+                items.truncated = Boolean(r.truncated);
+                return items;
             },
             read: (p) => {
                 const r = JSON.parse(__native_fs("read", String(p || ""), ""));
@@ -402,23 +406,46 @@ final class JSRuntimeEngine {
                 switch op {
                 case "list":
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    let items = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
-                    return jsonEncode(["ok": true, "items": items])
+                    let (urls, truncated) = try CappedEnumeration.shallowList(
+                        at: url, maxItems: CappedEnumeration.jsListMaxItems)
+                    return jsonEncode(["ok": true,
+                                       "items": urls.map(\.lastPathComponent).sorted(),
+                                       "truncated": truncated])
                 case "read":
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     let str = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                     return jsonEncode(["ok": true, "data": str])
                 case "write":
+                    // Cap byte UTF-8 (bukan String.count): selaras cap baca.
+                    guard content.utf8.count <= CappedFile.textMaxBytes else {
+                        return jsonEncode(["ok": false, "error":
+                            "fs.write melebihi cap \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak."])
+                    }
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try content.write(to: url, atomically: true, encoding: .utf8)
                     return jsonEncode(["ok": true, "data": "written \(content.count) chars"])
                 case "append":
+                    // Append sungguhan via FileHandle (bukan baca-tulis
+                    // ulang seluruh file): ukuran existing dari stat,
+                    // total existing+content wajib <= cap byte UTF-8.
+                    // Penolakan tidak menyentuh file lama sama sekali.
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let existing = FileManager.default.fileExists(atPath: url.path)
-                        ? try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes) : ""
-                    try (existing + content).write(to: url, atomically: true, encoding: .utf8)
+                    if !FileManager.default.fileExists(atPath: url.path) {
+                        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                            return jsonEncode(["ok": false, "error": "fs.append: gagal membuat file."])
+                        }
+                    }
+                    let existingSize = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+                    guard existingSize + content.utf8.count <= CappedFile.textMaxBytes else {
+                        return jsonEncode(["ok": false, "error":
+                            "fs.append melebihi cap total \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak; file lama utuh."])
+                    }
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data(content.utf8))
                     return jsonEncode(["ok": true, "data": "appended \(content.count) chars"])
                 case "exists":
                     let url = try WorkspaceFS.resolveSafeURL(path)
@@ -515,9 +542,11 @@ final class JSRuntimeEngine {
                 let digest = SHA256.hash(data: Data(input.utf8))
                 return digest.map { String(format: "%02x", $0) }.joined()
             case "b64enc":
-                return Data(input.utf8).base64EncodedString()
+                return CappedBase64.encode(Data(input.utf8),
+                                           maxInputBytes: CappedBase64.textMaxBytes) ?? ""
             case "b64dec":
-                guard let d = Data(base64Encoded: input) else { return "" }
+                guard let d = CappedBase64.decode(input, maxDecodedBytes: CappedBase64.textMaxBytes)
+                else { return "" }
                 return String(decoding: d, as: UTF8.self)
             case "uuid":
                 return UUID().uuidString.lowercased()

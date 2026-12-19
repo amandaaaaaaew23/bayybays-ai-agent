@@ -859,7 +859,8 @@ final class VoiceCallEngine: NSObject {
               let parts = content["parts"] as? [[String: Any]],
               let inline = parts.first?["inlineData"] as? [String: Any],
               let b64 = inline["data"] as? String,
-              let rawAudio = Data(base64Encoded: b64) else { return nil }
+              let rawAudio = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.audioMaxBytes)
+        else { return nil }
 
         let mime = (inline["mimeType"] as? String ?? "").lowercased()
         if mime.contains("wav") || rawAudio.starts(with: Data("RIFF".utf8)) {

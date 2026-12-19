@@ -262,7 +262,8 @@ final class PCRemoteService {
             timeout: 45
         )
         let name = obj["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
-        guard let b64 = obj["base64"] as? String, let data = Data(base64Encoded: b64) else {
+        guard let b64 = obj["base64"] as? String,
+              let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes) else {
             throw NSError(domain: "pc", code: 500,
                           userInfo: [NSLocalizedDescriptionKey: "Data unduhan base64 tidak valid."])
         }

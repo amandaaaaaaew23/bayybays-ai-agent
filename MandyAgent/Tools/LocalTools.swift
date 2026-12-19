@@ -737,13 +737,18 @@ enum LocalTools {
 
     private static func fileList(path: String) throws -> String {
         let dir = try safeURL(path: path)
-        let items = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey])
+        let (items, truncated) = try CappedEnumeration.shallowList(
+            at: dir, maxItems: CappedEnumeration.shellListMaxItems)
         if items.isEmpty { return "(workspace kosong)" }
-        return items.map { url in
+        var out = items.map { url in
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
             let isDir = vals?.isDirectory ?? false
             return isDir ? "📁 \(url.lastPathComponent)/" : "📄 \(url.lastPathComponent) (\(vals?.fileSize ?? 0) byte)"
         }.sorted().joined(separator: "\n")
+        if truncated {
+            out += "\n[TRUNCATED: daftar dibatasi \(CappedEnumeration.shellListMaxItems) item pertama]"
+        }
+        return MiniShellEngine.cappedOutput(out)
     }
 
     private static func fileRead(path: String) throws -> String {
