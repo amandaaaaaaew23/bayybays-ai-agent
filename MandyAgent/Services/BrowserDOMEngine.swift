@@ -2393,10 +2393,10 @@ extension BrowserSessionStore {
               return true;
             });
             const cleanTxt = el => String(el.innerText || el.textContent || '')
-              .replace(/\n(Salin|Copy|Bagikan|Share|Suka|Tidak suka|Like|Dislike|Coba lagi|Retry)\s*$/gi, '').trim();
+              .replace(/\\n(Salin|Copy|Bagikan|Share|Suka|Tidak suka|Like|Dislike|Coba lagi|Retry)\\s*$/gi, '').trim();
             const asstTexts = asstAfter.map(cleanTxt).filter(t => t.length >= 2);
             const lastAsst = asstTexts.length ? asstTexts[asstTexts.length - 1] : '';
-            const fallbackAsst = asstTexts.join('\n\n').slice(-6000);
+            const fallbackAsst = asstTexts.join('\\n\\n').slice(-6000);
             const bodyLower = String(document.body ? document.body.innerText : '').toLowerCase();
             const capVisible = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha'))
               .some(el => visBig(el, 50, 50));
