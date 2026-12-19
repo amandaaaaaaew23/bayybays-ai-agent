@@ -503,9 +503,9 @@ struct VoiceAndAvatarTuningSheet: View {
 
     var body: some View {
         @Bindable var store = store
-        let hasGroq = VoiceCallEngine.findGroqAPIKey(settings: store.settings) != nil
-        let hasGemini = VoiceCallEngine.findGeminiAPIKey(settings: store.settings) != nil
-        let hasOpenAI = VoiceCallEngine.findOpenAICompatTTSKey(settings: store.settings) != nil
+        let hasGroq = VoiceCallEngine.findGroqVoiceEndpoint(settings: store.settings) != nil
+        let hasGemini = VoiceCallEngine.findGeminiVoiceEndpoint(settings: store.settings) != nil
+        let hasOpenAI = VoiceCallEngine.findOpenAICompatTTSEndpoint(settings: store.settings) != nil
         let voices = VoiceCallEngine.availableVoices(preferredLanguage: store.settings.voiceCallConfig.language)
 
         NavigationStack {
