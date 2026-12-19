@@ -234,7 +234,7 @@ final class AgentTerminalStore {
 
     static func commandSummary(tool: String, argumentsJSON: String) -> String {
         guard let data = argumentsJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data),
+              let object = try? CappedJSON.parseObject(with: data),
               let dict = object as? [String: Any], !dict.isEmpty else {
             return tool
         }
@@ -313,7 +313,7 @@ final class AgentTerminalStore {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
               let data = trimmed.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else {
+              let object = try? CappedJSON.parseObject(with: data) else {
             return nil
         }
         if let dict = object as? [String: Any] {

@@ -54,4 +54,40 @@ enum CappedImage {
             return UIImage(cgImage: cgThumb, scale: 1.0, orientation: .up)
         }
     }
+
+    /// Ronde 17: varian decode langsung dari file (CGImageSourceCreateWithURL,
+    /// ImageIO mmap/stream tanpa memuat Data utuh). Stat ukuran <=32MB,
+    /// symlink ditolak, cek header 16.384px/64MP + thumbnail sama persis
+    /// dengan decode(_:). autoreleasepool memastikan handle sumber (fd)
+    /// tertutup sebelum kembali agar tidak menahan file saat cleanup Media.
+    static func decodeFile(at url: URL, maxPixelSize: Int,
+                           maxFileBytes: Int = inputMaxBytes) -> UIImage? {
+        guard maxPixelSize > 0,
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey,
+                                                               .isRegularFileKey]),
+              values.isSymbolicLink != true,
+              values.isRegularFile == true,
+              let size = values.fileSize, size > 0, size <= maxFileBytes
+        else { return nil }
+        return autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.int64Value,
+                  let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.int64Value,
+                  width > 0, height > 0,
+                  width <= Int64(maxSidePixels), height <= Int64(maxSidePixels),
+                  width * height <= maxAreaPixels
+            else { return nil }
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, thumbOptions as CFDictionary) else { return nil }
+            return UIImage(cgImage: cgThumb, scale: 1.0, orientation: .up)
+        }
+    }
 }

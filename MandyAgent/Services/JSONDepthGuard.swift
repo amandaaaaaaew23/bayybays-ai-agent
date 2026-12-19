@@ -23,6 +23,9 @@ enum JSONDepthGuard {
     static let settingsMaxBytes = 1 * 1024 * 1024
     static let settingsMaxDepth = 64
     static let internalRecursiveMaxDepth = 128
+    static let networkMaxDepth = 64        // ronde17: jaringan/provider/MCP/file eksternal
+    static let networkMaxBytes = 64 * 1024 * 1024  // selaras cap bundle backup terbesar
+    static let persistenceMaxDepth = 128   // ronde17: file state milik sendiri
 
     /// Pre-scan byte: hitung kedalaman {/[ di luar string. State
     /// string/escape harus persis: \\" menutup string, \" tidak.
@@ -99,5 +102,39 @@ enum JSONDepthGuard {
             }
         }
         return true
+    }
+}
+
+/// Ronde 17: pintu parse JSON terpusat. Semua titik parse jaringan/
+/// provider/MCP/file eksternal wajib lewat sini (pre-scan depth 64
+/// sebelum parser Foundation); file state PersistenceStore memakai
+/// maxDepth 128 lewat helper decodeState. Paritas dijaga grep
+/// emulator: parse mentah Foundation hanya boleh ada di file ini.
+enum CappedJSON {
+    static func parseObject(with data: Data,
+                            options: JSONSerialization.ReadingOptions = [],
+                            maxDepth: Int = JSONDepthGuard.networkMaxDepth) throws -> Any {
+        guard JSONDepthGuard.validateData(data, maxBytes: JSONDepthGuard.networkMaxBytes,
+                                          maxDepth: maxDepth) else {
+            throw NSError(domain: "CappedJSON", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "JSON_DEPTH_OR_SIZE_EXCEEDED"])
+        }
+        return try JSONSerialization.jsonObject(with: data, options: options)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data,
+                                     maxDepth: Int = JSONDepthGuard.networkMaxDepth) throws -> T {
+        try decode(type, from: data, using: JSONDecoder(), maxDepth: maxDepth)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data,
+                                     using decoder: JSONDecoder,
+                                     maxDepth: Int = JSONDepthGuard.networkMaxDepth) throws -> T {
+        guard JSONDepthGuard.validateData(data, maxBytes: JSONDepthGuard.networkMaxBytes,
+                                          maxDepth: maxDepth) else {
+            throw NSError(domain: "CappedJSON", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "JSON_DEPTH_OR_SIZE_EXCEEDED"])
+        }
+        return try decoder.decode(type, from: data)
     }
 }

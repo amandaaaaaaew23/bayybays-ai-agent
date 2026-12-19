@@ -345,7 +345,7 @@ enum LocalTools {
             return .failure(err)
         }
         do {
-            guard let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            guard let parsed = try CappedJSON.parseObject(with: Data(raw.utf8)) as? [String: Any] else {
                 let err = NSError(domain: "tool", code: 10,
                                   userInfo: [NSLocalizedDescriptionKey: "Argumen tool harus berupa JSON object valid."])
                 return .failure(err)
@@ -360,7 +360,7 @@ enum LocalTools {
     static func validateRequiredFields(args: [String: Any], spec: ToolSpec?) -> String? {
         guard let spec,
               let schemaData = spec.parametersJSON.data(using: .utf8),
-              let schema = try? JSONSerialization.jsonObject(with: schemaData) as? [String: Any] else {
+              let schema = try? CappedJSON.parseObject(with: schemaData) as? [String: Any] else {
             return nil
         }
         if let requiredList = schema["required"] as? [String], !requiredList.isEmpty {

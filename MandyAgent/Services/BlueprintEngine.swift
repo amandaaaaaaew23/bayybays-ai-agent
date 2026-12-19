@@ -99,7 +99,7 @@ enum BenchmarkStore {
     private static var url: URL { PersistenceStore.root.appendingPathComponent("benchmark_core6.json") }
     static func load() -> [BenchmarkScore] {
         guard let d = try? CappedFile.data(at: url, maxBytes: CappedFile.smallJSONMaxBytes) else { return [] }
-        return (try? JSONDecoder().decode([BenchmarkScore].self, from: d)) ?? []
+        return (try? CappedJSON.decode([BenchmarkScore].self, from: d)) ?? []
     }
     static func record(_ s: BenchmarkScore) {
         var all = load().filter { $0.caseID != s.caseID }; all.append(s)

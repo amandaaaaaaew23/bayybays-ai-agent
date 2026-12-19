@@ -123,7 +123,7 @@ final class NetworkSyncService {
     }
 
     static func decryptAESGCMIfNeeded(rawData: Data, passphrase: String) throws -> Data {
-        if let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+        if let obj = try? CappedJSON.parseObject(with: rawData) as? [String: Any],
            (obj["encrypted"] as? Bool) == true,
            let b64 = obj["ciphertextBase64"] as? String,
            let combined = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.ciphertextMaxBytes) {
@@ -272,7 +272,7 @@ final class EvaluationService {
     func ingestAgentReviewJSON(_ rawReply: String, settings: AppSettings) -> Int {
         let cleaned = Self.extractJSONString(from: rawReply)
         guard let data = cleaned.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let arr = obj["proposals"] as? [[String: Any]] else {
             return 0
         }
@@ -452,7 +452,7 @@ enum MCPClientHub {
             bodyPart = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let d = bodyPart.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+           let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] {
             return obj
         }
         // Fallback Streamable HTTP SSE: cari baris "data: {...}"
@@ -461,7 +461,7 @@ enum MCPClientHub {
             if trimmed.hasPrefix("data:") {
                 let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 if let d = payload.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] {
                     return obj
                 }
             }
@@ -649,7 +649,7 @@ extension PCRemoteService {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(localItems)
-        let rawArray = (try JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+        let rawArray = (try CappedJSON.parseObject(with: data) as? [[String: Any]]) ?? []
         let obj = try await sendJSON(
             pc: pc,
             path: "/memory/sync",
@@ -661,7 +661,7 @@ extension PCRemoteService {
            let mergedData = try? JSONSerialization.data(withJSONObject: mergedArr) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            if let decoded = try? decoder.decode([MemoryItem].self, from: mergedData) {
+            if let decoded = try? CappedJSON.decode([MemoryItem].self, from: mergedData, using: decoder) {
                 return decoded
             }
         }

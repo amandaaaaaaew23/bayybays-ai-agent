@@ -1731,10 +1731,10 @@ struct MarketplaceView: View {
     }
 
     private func parseIncomingCatalogData(_ data: Data) {
-        if let list = try? JSONDecoder().decode([MarketplacePackage].self, from: data) {
+        if let list = try? CappedJSON.decode([MarketplacePackage].self, from: data) {
             remotePackages = list
             statusBanner = "✅ Ditemukan \(list.count) paket dari katalog."
-        } else if let single = try? JSONDecoder().decode(MarketplacePackage.self, from: data) {
+        } else if let single = try? CappedJSON.decode(MarketplacePackage.self, from: data) {
             pendingInstallPackage = single
         } else {
             statusBanner = "⚠️ JSON bukan format MarketplacePackage yang valid."

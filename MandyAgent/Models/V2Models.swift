@@ -823,7 +823,7 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
         let trimmedRaw = rawSchemaOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedRaw.isEmpty,
            let d = trimmedRaw.data(using: .utf8),
-           (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) != nil {
+           (try? CappedJSON.parseObject(with: d) as? [String: Any]) != nil {
             return trimmedRaw
         }
         var props: [String: Any] = [:]

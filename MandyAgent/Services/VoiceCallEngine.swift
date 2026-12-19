@@ -795,7 +795,7 @@ final class VoiceCallEngine: NSObject {
 
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let text = obj["text"] as? String else { return "" }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -821,7 +821,7 @@ final class VoiceCallEngine: NSObject {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
               let content = cands.first?["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]],
@@ -853,7 +853,7 @@ final class VoiceCallEngine: NSObject {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes)
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
               let content = cands.first?["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]],

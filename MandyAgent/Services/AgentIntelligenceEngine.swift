@@ -302,7 +302,7 @@ enum ToolCallFallbackParser {
                 let fnName = String(rawContent[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard validToolNames.contains(fnName) else { continue }
                 let argsStr = String(rawContent[argsRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) != nil {
+                if (try? CappedJSON.parseObject(with: Data(argsStr.utf8)) as? [String: Any]) != nil {
                     extracted.append(ToolCallRecord(
                         id: "fncall_\(idx)_\(UUID().uuidString.prefix(6))",
                         name: fnName,
@@ -361,7 +361,7 @@ enum ToolCallFallbackParser {
         validToolNames: Set<String>
     ) -> ToolCallRecord? {
         guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             return nil
         }
         let rawName = (obj["name"] as? String)

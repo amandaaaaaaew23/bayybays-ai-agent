@@ -193,7 +193,7 @@ enum ScopedSubagentRunner {
         while let start = raw[searchFrom...].firstIndex(of: "{") {
             if let candidate = extractBalancedJSONObject(raw, from: start),
                let data = candidate.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(TolerantResult.self, from: data),
+               let decoded = try? CappedJSON.decode(TolerantResult.self, from: data),
                normalizeStatus(decoded.status) != nil
                 || decoded.summary != nil || decoded.evidence != nil {
                 return candidate
@@ -251,7 +251,7 @@ enum ScopedSubagentRunner {
         let safeRaw = PhysicalAndSecurityGovernor.redact(raw)
         var decoded: TolerantResult?
         if let json = extractJSONObject(safeRaw), let data = json.data(using: .utf8) {
-            decoded = try? JSONDecoder().decode(TolerantResult.self, from: data)
+            decoded = try? CappedJSON.decode(TolerantResult.self, from: data)
         }
         let trimmed = safeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let blocked = safeRaw.contains("AUTH_WALL") || safeRaw.contains("BLOCKED_AUTH") || safeRaw.contains("Ambil Alih")
@@ -333,7 +333,7 @@ enum ScopedSubagentRunner {
     /// true bila output mentah memuat JSON skema yang bisa di-decode.
 
     static func hasValidSchema(_ raw: String) -> Bool {
-        guard let json = extractJSONObject(raw), let data = json.data(using: .utf8), let decoded = try? JSONDecoder().decode( TolerantResult.self, from: data) else { return false }
+        guard let json = extractJSONObject(raw), let data = json.data(using: .utf8), let decoded = try? CappedJSON.decode( TolerantResult.self, from: data) else { return false }
         return normalizeStatus(decoded.status) != nil || decoded.summary != nil || decoded.evidence != nil
     }
 

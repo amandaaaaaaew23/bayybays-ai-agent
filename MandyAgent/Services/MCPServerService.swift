@@ -713,7 +713,7 @@ final class MCPServerService {
     }
 
     private func handleMCPPost(_ req: ParsedHTTPRequest) async -> HTTPResponsePayload {
-        guard let rawObj = try? JSONSerialization.jsonObject(with: req.body) else {
+        guard let rawObj = try? CappedJSON.parseObject(with: req.body) else {
             return jsonHTTP(400, "Bad Request", [
                 "jsonrpc": "2.0",
                 "id": NSNull(),
@@ -1176,7 +1176,7 @@ final class MCPServerService {
                     continue
                 }
                 guard let data = rawText.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                      let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { continue }
 
                 if let reqId = obj["reqId"] as? String, !reqId.isEmpty {
                     // Mode 1: envelope HTTP tunnel. Header mulai dari kosong:

@@ -267,6 +267,24 @@ final class AppStore {
                 self.activityItems = mergedActs
                 self.backfillActivityItemsFromExistingHistory()
                 self.resumeCheckpointIfNeeded()
+                self.scheduleMediaOrphanCleanup()
+            }
+        }
+    }
+
+    /// Ronde 17: sweep Media yatim 30 detik setelah launch (riwayat
+    /// sudah termuat), maks 1x/24 jam persisten di dalam helper,
+    /// dilewati bila agent sedang generating. Hasil dicatat ke log.
+    private func scheduleMediaOrphanCleanup() {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard let self, !self.isGenerating else { return }
+            let result = await Task.detached(priority: .utility) {
+                MediaOrphanCleanup.runIfDue()
+            }.value
+            if result.deletedFiles > 0 {
+                self.logActivity("Cleanup Media yatim: \(result.deletedFiles) file, "
+                    + "\(result.deletedBytes / 1024) KB dihapus")
             }
         }
     }
@@ -1754,8 +1772,7 @@ final class AppStore {
             let hasValidToolCall = toolCalls.contains { call in
                 !call.name.trimmingCharacters(in: .whitespaces).isEmpty &&
                 (call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                 (try? JSONSerialization.jsonObject(
-                    with: Data(call.argumentsJSON.utf8))) as? [String: Any] != nil)
+                 (try? CappedJSON.parseObject(with: Data(call.argumentsJSON.utf8))) as? [String: Any] != nil)
             }
             if !hasValidToolCall &&
                 assistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2119,7 +2136,7 @@ final class AppStore {
         // JSON skema hanya untuk orkestrator internal. Pemanggil biasa/chat
         // menerima ringkasan manusia, bukan dump mentah.
         if let data = outcome.text.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let object = try? CappedJSON.parseObject(with: data) as? [String: Any],
            let summary = object["summary"] as? String, !summary.isEmpty {
             return (IntentClassifier.cleanFinalAnswer(summary), outcome.isError)
         }

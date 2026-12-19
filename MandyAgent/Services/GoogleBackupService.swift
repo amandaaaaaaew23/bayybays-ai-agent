@@ -139,7 +139,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.httpBody = params.map { "\($0.key)=\($0.value.urlFormEncoded)" }.joined(separator: "&").data(using: .utf8)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let json = try CappedJSON.parseObject(with: data) as? [String: Any] else {
             throw NSError(domain: "bays.google", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self).prefix(200).description])
         }
@@ -165,7 +165,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         profileName = json["name"] as? String ?? ""
         profileEmail = json["email"] as? String ?? ""
         profilePictureURL = json["picture"] as? String ?? ""
@@ -199,7 +199,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             throw NSError(domain: "bays.google", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Drive error \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
         }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        return (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
     }
 
     private func listChildren(folderID: String, access: String) async throws -> [DriveItem] {
@@ -252,7 +252,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             "appProperties": ["managedBy": "bays.Ai"],
         ])
         let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         guard let id = json["id"] as? String else {
             throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
         }
@@ -499,7 +499,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 return .excluded(reason: "oversized_json_excluded", retainRemote: true)
             }
             guard let data = try? CappedFile.data(at: url, maxBytes: Self.jsonByteLimit),
-                  let obj = try? JSONSerialization.jsonObject(with: data, options: [.allowFragments]),
+                  let obj = try? CappedJSON.parseObject(with: data, options: [.allowFragments]),
                   Self.jsonDepth(obj) <= 64,
                   let cleaned = try? JSONSerialization.data(
                     withJSONObject: Self.redactJSONValue(obj, sensitive: false),
@@ -669,7 +669,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
 
     private func readJournal() -> RestoreJournal? {
         guard let data = try? CappedFile.data(at: restoreJournalURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return nil }
-        return try? JSONDecoder().decode(RestoreJournal.self, from: data)
+        return try? CappedJSON.decode(RestoreJournal.self, from: data)
     }
 
     private func manifestMatches(root: URL, manifest: [String: Int64]) -> Bool {
@@ -951,14 +951,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     }
                     var finalData = data
                     if (path as NSString).pathExtension.lowercased() == "json" {
-                        guard let remoteObj = try? JSONSerialization.jsonObject(
-                                with: data, options: [.allowFragments]) else {
+                        guard let remoteObj = try? CappedJSON.parseObject(with: data, options: [.allowFragments]) else {
                             throw NSError(domain: "bays.google", code: 15,
                                           userInfo: [NSLocalizedDescriptionKey: "Restore dibatalkan: JSON remote rusak (\(path))"])
                         }
                         let localURL = root.appendingPathComponent(path)
                         let localObj = (try? CappedFile.data(at: localURL, maxBytes: Self.jsonByteLimit)).flatMap {
-                            try? JSONSerialization.jsonObject(with: $0, options: [.allowFragments])
+                            try? CappedJSON.parseObject(with: $0, options: [.allowFragments])
                         }
                         // Ronde 16: mergeRedactedJSON rekursif; pohon remote
                         // wajib lolos guard iteratif depth<=128 dulu.

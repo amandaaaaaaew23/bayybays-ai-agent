@@ -314,7 +314,7 @@ enum PayloadBuilder {
 
     static func jsonObject(_ string: String) -> [String: Any] {
         guard let data = string.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { return [:] }
         return obj
     }
 
@@ -943,7 +943,7 @@ enum LLMClient {
             let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { break }
             guard let data = payload.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                  let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { continue }
             if let err = obj["error"] as? [String: Any] {
                 let errCode = (err["code"] as? NSNumber)?.intValue
                 throw LLMError(message: "Error dari provider: \(err["message"] as? String ?? "\(err)")",
@@ -1173,7 +1173,7 @@ enum LLMClient {
                            limitHeaderInfo: limitHeaders.info,
                            limitResetAt: limitHeaders.resetAt)
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons bukan JSON valid.")
         }
         if let usage = Self.parseUsage(obj: obj, kind: kind), !usage.isEmpty {
@@ -1299,7 +1299,7 @@ enum LLMClient {
             guard let jsonRange = Range(m.range(at: 1), in: content) else { continue }
             let rawJSON = String(content[jsonRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard let data = rawJSON.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                   let fnName = (obj["name"] as? String) ?? ((obj["function"] as? [String: Any])?["name"] as? String),
                   !fnName.isEmpty else {
                 continue
@@ -1339,7 +1339,7 @@ enum LLMClient {
             throw LLMError(message: "HTTP \(status): \(String(String(decoding: data, as: UTF8.self).prefix(500)))",
                            statusCode: status)
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             throw LLMError(message: "Respons /models bukan JSON.")
         }
         if let arr = obj["data"] as? [[String: Any]] {

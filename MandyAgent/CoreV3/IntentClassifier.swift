@@ -254,7 +254,7 @@ enum IntentClassifier {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"),
            let data = trimmed.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let object = try? CappedJSON.parseObject(with: data) as? [String: Any] {
             for key in ["summary", "message", "answer", "result"] {
                 if let value = object[key] as? String, !value.isEmpty {
                     return cleanFinalAnswer(value)

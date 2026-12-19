@@ -1644,7 +1644,7 @@ enum BrowserDOMEngine {
 
     static func parseEnvelopeJSON(_ rawJSON: String) -> [String: Any] {
         guard let d = rawJSON.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+              let dict = try? CappedJSON.parseObject(with: d) as? [String: Any] else {
             return ["ok": false, "text": rawJSON]
         }
         return dict
@@ -1857,7 +1857,7 @@ extension BrowserSessionStore {
                     timeoutSeconds: 8
                 )
                 if let d = raw.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] { return obj }
                 return [:]
             }
             // Dual-timer: total budget timeoutSec + stall timer 35 detik tanpa
@@ -2155,7 +2155,7 @@ extension BrowserSessionStore {
                 if let arr = args["fields"] as? [[String: Any]] { return arr }
                 if let jsonStr = args["fields"] as? String,
                    let d = jsonStr.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                   let parsed = try? CappedJSON.parseObject(with: d) as? [[String: Any]] {
                     return parsed
                 }
                 return []
@@ -2254,7 +2254,7 @@ extension BrowserSessionStore {
             func chatProbe() async -> [String: Any] {
                 let raw = await tab.callAgentDOMAsyncJS(body: probeJS, timeoutSeconds: 8)
                 if let d = raw.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] { return obj }
                 return [:]
             }
 

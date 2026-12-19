@@ -508,8 +508,17 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 
     func captureSnapshot(width: CGFloat = 280) async -> UIImage? {
         guard let wv = webViewInstance else { return snapshotImage }
+        // Ronde 17 (Carbon): clamp lebar 64...1024pt, rect dibatasi
+        // maks 2048x2048pt dari bounds (layout off-screen bisa setinggi
+        // dokumen penuh; Jetsam terjadi di proses WebContent sebelum
+        // hasil sempat ditolak), bounds belum layout = pakai snapshot lama.
+        let b = wv.bounds
+        guard b.width >= 1, b.height >= 1 else { return snapshotImage }
         let cfg = WKSnapshotConfiguration()
-        cfg.snapshotWidth = NSNumber(value: Double(width))
+        cfg.snapshotWidth = NSNumber(value: Double(min(max(width, 64), 1_024)))
+        cfg.rect = CGRect(x: b.origin.x, y: b.origin.y,
+                          width: min(b.width, 2_048), height: min(b.height, 2_048))
+        cfg.afterScreenUpdates = false
         let existingSnap = snapshotImage
         return await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
             let box = OnceContinuationBox(cont)
@@ -518,10 +527,16 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 box.resumeOnce(with: existingSnap)
             }
             wv.takeSnapshot(with: cfg) { [weak self] img, _ in
-                if let img {
+                // Validasi piksel nyata: <=3072x4096 dan area <=12MP;
+                // hasil melewati batas ditolak, snapshot lama dipertahankan.
+                if let img, let cg = img.cgImage,
+                   cg.width <= 3_072, cg.height <= 4_096,
+                   Int64(cg.width) * Int64(cg.height) <= 12_582_912 {
                     self?.snapshotImage = img
+                    box.resumeOnce(with: img)
+                } else {
+                    box.resumeOnce(with: existingSnap)
                 }
-                box.resumeOnce(with: img)
             }
         }
     }
@@ -571,7 +586,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         """
         let raw = await evalJSString(script)
         if let data = raw.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
             readerTitle = (obj["title"] as? String) ?? title
             readerContent = (obj["content"] as? String) ?? ""
         } else {
@@ -657,7 +672,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         """
         let res = await evalJSString(js)
         if let data = res.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
             findMatchCount = (obj["count"] as? NSNumber)?.intValue ?? 0
             findCurrentIndex = (obj["index"] as? NSNumber)?.intValue ?? 0
         }
@@ -1734,7 +1749,7 @@ final class BrowserSessionStore {
               JSONDepthGuard.validateData(data,
                                           maxBytes: JSONDepthGuard.scriptMessageMaxBytes,
                                           maxDepth: JSONDepthGuard.scriptMessageMaxDepth),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let dict = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             reply.resolve(value: nil, error: "Payload bridge tidak valid.")
             return
         }
@@ -2057,7 +2072,7 @@ final class BrowserSessionStore {
             req.httpBody = try? JSONSerialization.data(withJSONObject: rpcBody)
             do {
                 let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.browserRPCMaxBytes)
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
                     if let errObj = obj["error"] as? [String: Any],
                        let msg = errObj["message"] as? String {
                         reply.resolve(value: nil, error: msg)

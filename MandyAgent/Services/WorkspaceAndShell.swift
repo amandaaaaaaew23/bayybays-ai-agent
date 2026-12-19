@@ -1201,7 +1201,7 @@ final class MiniShellEngine {
 
     private static func evalSimpleJQ(query: String, jsonText: String) -> (String, Bool) {
         guard let data = jsonText.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+              let root = try? CappedJSON.parseObject(with: data, options: [.fragmentsAllowed]) else {
             return ("jq: input bukan JSON valid", true)
         }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)

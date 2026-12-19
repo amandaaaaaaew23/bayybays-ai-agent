@@ -725,7 +725,7 @@ struct ThemeStudioView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes),
-               let imported = try? JSONDecoder().decode(ThemeConfig.self, from: data) {
+               let imported = try? CappedJSON.decode(ThemeConfig.self, from: data) {
                 store.settings.theme = imported
                 statusNote = "✅ Tema JSON berhasil diimpor."
             } else {
@@ -968,10 +968,10 @@ struct JSToolsSettingsView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes) else { return }
-            if let arr = try? JSONDecoder().decode([CustomJSTool].self, from: data) {
+            if let arr = try? CappedJSON.decode([CustomJSTool].self, from: data) {
                 store.settings.customJSTools.append(contentsOf: arr)
                 statusMsg = "Berhasil mengimpor \(arr.count) tool JS."
-            } else if let single = try? JSONDecoder().decode(CustomJSTool.self, from: data) {
+            } else if let single = try? CappedJSON.decode(CustomJSTool.self, from: data) {
                 store.settings.customJSTools.append(single)
                 statusMsg = "Tool '\(single.label)' diimpor."
             } else {

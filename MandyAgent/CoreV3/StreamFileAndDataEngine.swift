@@ -255,7 +255,7 @@ enum StreamFileAndDataEngine {
         try forEachLine(url: url) { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return }
-            guard let data = trimmed.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data),
+            guard let data = trimmed.data(using: .utf8), let object = try? CappedJSON.parseObject(with: data),
                   let dict = object as? [String: Any] else {
                 profile.malformed += 1
                 return
@@ -271,7 +271,7 @@ enum StreamFileAndDataEngine {
     static func forEachJSONLObject(url: URL, _ body: ([String: Any]) -> Bool) throws {
         try forEachLineWhile(url: url) { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data),
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8), let object = try? CappedJSON.parseObject(with: data),
                   let dict = object as? [String: Any] else { return true }
             return body(dict)
         }

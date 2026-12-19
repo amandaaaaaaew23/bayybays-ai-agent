@@ -369,7 +369,7 @@ final class FreeModelRouter {
                 case .toolCall(let call):
                     let args = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
                     let argsValid = args.isEmpty ||
-                        ((try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any]) != nil
+                        ((try? CappedJSON.parseObject(with: Data(args.utf8))) as? [String: Any]) != nil
                     if !call.name.trimmingCharacters(in: .whitespaces).isEmpty && argsValid {
                         flag.markMeaningful()
                     } else {
@@ -444,7 +444,7 @@ final class FreeModelRouter {
             req.timeoutInterval = 15
             if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes),
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }
@@ -483,7 +483,7 @@ final class FreeModelRouter {
             req.timeoutInterval = 15
             if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: CappedNetwork.modelsMaxBytes),
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }

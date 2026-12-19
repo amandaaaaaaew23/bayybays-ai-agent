@@ -538,7 +538,7 @@ struct ParameterSettingsView: View {
         let parsed = JSONDepthGuard.validateData(rawJSON,
                                                  maxBytes: JSONDepthGuard.settingsMaxBytes,
                                                  maxDepth: JSONDepthGuard.settingsMaxDepth)
-            ? try? JSONSerialization.jsonObject(with: rawJSON) : nil
+            ? try? CappedJSON.parseObject(with: rawJSON) : nil
         let valid = parsed as? [String: Any] != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack {

@@ -497,7 +497,7 @@ final class JSRuntimeEngine {
             req.timeoutInterval = min(remaining, 12)
 
             if let pData = payloadJSON.data(using: .utf8),
-               let pObj = try? JSONSerialization.jsonObject(with: pData) as? [String: Any] {
+               let pObj = try? CappedJSON.parseObject(with: pData) as? [String: Any] {
                 if let headers = pObj["headers"] as? [String: Any] {
                     for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
                 }

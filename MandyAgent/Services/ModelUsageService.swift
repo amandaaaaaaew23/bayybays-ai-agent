@@ -91,7 +91,7 @@ final class ModelUsageStore {
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode([ModelUsageRecord].self, from: data) {
+           let decoded = try? CappedJSON.decode([ModelUsageRecord].self, from: data) {
             records = decoded
         }
     }

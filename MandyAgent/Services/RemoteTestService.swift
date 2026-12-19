@@ -29,7 +29,7 @@ final class RemoteTestService {
     private var promptTask: Task<Void, Never>?
     private var lastResultObject: [String: Any]? = {
         guard let data = UserDefaults.standard.data(forKey: "remote_test_last_result"),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { return nil }
         return obj
     }()
     private var generation = 0
@@ -365,7 +365,7 @@ final class RemoteTestService {
     }
 
     private func handleCommand(_ payload: Data) {
-        guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+        guard let obj = try? CappedJSON.parseObject(with: payload) as? [String: Any] else {
             log("Perintah bukan JSON, ditolak"); return
         }
         let id = obj["id"] as? String ?? UUID().uuidString

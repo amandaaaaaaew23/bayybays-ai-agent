@@ -152,7 +152,7 @@ extension LocalTools {
             }
         }
         if let headersData = connector.headersJSON.data(using: .utf8),
-           let headers = try? JSONSerialization.jsonObject(with: headersData) as? [String: Any] {
+           let headers = try? CappedJSON.parseObject(with: headersData) as? [String: Any] {
             for (k, v) in headers {
                 let resolved = try Self.resolveSentinelPlaceholders(
                     in: "\(v)", allowed: sentinelAllowed) { value in
@@ -265,7 +265,7 @@ extension LocalTools {
             return "\(id)" == requestId
         }
         if let d = body.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let obj = try? CappedJSON.parseObject(with: d) as? [String: Any],
            matches(obj) {
             return obj
         }
@@ -274,7 +274,7 @@ extension LocalTools {
             guard trimmed.hasPrefix("data:") else { continue }
             let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if let d = payload.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let obj = try? CappedJSON.parseObject(with: d) as? [String: Any],
                matches(obj) {
                 return obj
             }
@@ -320,7 +320,7 @@ extension LocalTools {
             let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 paramsObj = [String: Any]()
-            } else if let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
+            } else if let parsed = try? CappedJSON.parseObject(with: Data(trimmed.utf8)) {
                 paramsObj = parsed
             } else {
                 throw NSError(domain: "mcp", code: 1,

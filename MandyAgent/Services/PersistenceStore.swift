@@ -120,6 +120,14 @@ enum PersistenceStore {
         return d
     }
 
+    /// Ronde 17: pintu decode file state milik sendiri, depth <=128
+    /// (lebih longgar dari jaringan 64 agar data chat sah tidak
+    /// false-reject, tetap menolak file korup/diedit sangat dalam).
+    private static func decodeState<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try CappedJSON.decode(type, from: data, using: decoder,
+                              maxDepth: JSONDepthGuard.persistenceMaxDepth)
+    }
+
     private struct LossyDecodableItem<Element: Decodable>: Decodable {
         let value: Element?
         init(from decoder: Decoder) throws {
@@ -131,10 +139,13 @@ enum PersistenceStore {
     nonisolated static func decodeArrayDefensively<T: Decodable>(_ type: T.Type, from data: Data) -> [T]? {
         let localDec = JSONDecoder()
         localDec.dateDecodingStrategy = .iso8601
-        if let exact = try? localDec.decode([T].self, from: data) {
+        if let exact = try? CappedJSON.decode([T].self, from: data, using: localDec,
+                                              maxDepth: JSONDepthGuard.persistenceMaxDepth) {
             return exact
         }
-        if let wrapped = try? localDec.decode([LossyDecodableItem<T>].self, from: data) {
+        if let wrapped = try? CappedJSON.decode([LossyDecodableItem<T>].self, from: data,
+                                                using: localDec,
+                                                maxDepth: JSONDepthGuard.persistenceMaxDepth) {
             return wrapped.compactMap(\.value)
         }
         return nil
@@ -205,12 +216,12 @@ enum PersistenceStore {
     static func loadSettings() -> AppSettings {
         let url = root.appendingPathComponent("settings.json")
         if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-           let s = try? decoder.decode(AppSettings.self, from: data) {
+           let s = try? decodeState(AppSettings.self, from: data) {
             return s
         }
         let bakURL = url.appendingPathExtension("bak")
         if let bakData = try? CappedFile.data(at: bakURL, maxBytes: CappedFile.stateJSONMaxBytes),
-           let recovered = try? decoder.decode(AppSettings.self, from: bakData) {
+           let recovered = try? decodeState(AppSettings.self, from: bakData) {
             writeProtectedAtomic(bakData, to: url)
             return recovered
         }
@@ -230,7 +241,7 @@ enum PersistenceStore {
         var chats: [Chat] = []
         for f in files where f.pathExtension == "json" {
             if let data = try? CappedFile.data(at: f, maxBytes: CappedFile.stateJSONMaxBytes),
-               let chat = try? decoder.decode(Chat.self, from: data) {
+               let chat = try? decodeState(Chat.self, from: data) {
                 if chat.messages.isEmpty {
                     // Migrasi v2: bersihkan chat 0 pesan yang menumpuk di v1
                     try? fm.removeItem(at: f)
@@ -289,9 +300,11 @@ enum PersistenceStore {
     static func loadMediaImage(fileName: String) -> UIImage? {
         guard !fileName.isEmpty else { return nil }
         let url = root.appendingPathComponent(fileName)
-        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.mediaMaxBytes) else { return nil }
-        return CappedImage.decode(data, maxPixelSize: CappedImage.chatMediaMaxPixel,
-                                  maxInputBytes: CappedFile.mediaMaxBytes)
+        // Ronde 17: decode langsung dari URL (ImageIO mmap/stream),
+        // tanpa memuat file utuh ke Data; cap 32MB + anti-symlink +
+        // header bomb sama seperti CappedImage.decode.
+        return CappedImage.decodeFile(at: url, maxPixelSize: CappedImage.chatMediaMaxPixel,
+                                      maxFileBytes: CappedFile.mediaMaxBytes)
     }
 
     static func loadMCPAudit() -> [MCPAuditEntry] {
@@ -379,7 +392,7 @@ enum PersistenceStore {
     }
 
     static func importFullBundle(data: Data) -> FullAppBackupBundle? {
-        if let full = try? decoder.decode(FullAppBackupBundle.self, from: data) {
+        if let full = try? decodeState(FullAppBackupBundle.self, from: data) {
             return full
         }
         // Fallback kompatibilitas file backup v1/v2 lama
@@ -406,7 +419,7 @@ enum PersistenceStore {
 
     static func importAll(data: Data) -> (AppSettings, [Chat])? {
         struct Bundle: Codable { var settings: AppSettings; var chats: [Chat]; var exportedAt: Date? }
-        guard let b = try? decoder.decode(Bundle.self, from: data) else { return nil }
+        guard let b = try? decodeState(Bundle.self, from: data) else { return nil }
         return (b.settings, b.chats)
     }
 
@@ -415,7 +428,7 @@ enum PersistenceStore {
     static func loadChatDrafts() -> [String: String] {
         let url = root.appendingPathComponent("chat_drafts.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let map = try? decoder.decode([String: String].self, from: data) else { return [:] }
+              let map = try? decodeState([String: String].self, from: data) else { return [:] }
         return map
     }
 
@@ -493,7 +506,7 @@ enum PersistenceStore {
     static func loadBrowserGMStorage() -> [String: [String: String]] {
         let url = root.appendingPathComponent("browser_gm_storage.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let map = try? decoder.decode([String: [String: String]].self, from: data) else { return [:] }
+              let map = try? decodeState([String: [String: String]].self, from: data) else { return [:] }
         return map
     }
 
@@ -507,7 +520,7 @@ enum PersistenceStore {
     static func loadBrowserDesktopDomains() -> Set<String> {
         let url = root.appendingPathComponent("browser_desktop_domains.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let arr = try? decoder.decode([String].self, from: data) else { return [] }
+              let arr = try? decodeState([String].self, from: data) else { return [] }
         return Set(arr)
     }
 
@@ -520,18 +533,65 @@ enum PersistenceStore {
 
     // MARK: - Log Aktivitas Persisten (Halaman Aktivitas Ala Muse)
 
-    nonisolated static func loadActivityItems() -> [AgentActivityItem] {
-        let url = root.appendingPathComponent("activity_items.json")
-        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
-        return list
+    // Ronde 17 (Carbon): rotasi activity_items — maks 500 item
+    // terbaru (array newest-first: insert di indeks 0) DAN total
+    // encode <=4MB; cap per-field dalam byte UTF-8 agar 500 item
+    // hampir selalu muat sekali encode. activityLogs UI (cap 200)
+    // array terpisah, tidak pernah jadi sumber simpan ini.
+    static let activityMaxItems = 500
+    static let activityMaxBytes = 4 * 1024 * 1024
+
+    nonisolated static func capUTF8(_ s: String, maxBytes: Int) -> String {
+        guard s.utf8.count > maxBytes else { return s }
+        let marker = "\u{2026}[truncated]"
+        let budget = max(0, maxBytes - marker.utf8.count)
+        var out = ""
+        var used = 0
+        for scalar in s.unicodeScalars {
+            let n = String(scalar).utf8.count
+            if used + n > budget { break }
+            out.unicodeScalars.append(scalar)
+            used += n
+        }
+        return out + marker
     }
 
-    static func saveActivityItems(_ items: [AgentActivityItem]) {
+    nonisolated static func sanitizedActivityItem(_ item: AgentActivityItem) -> AgentActivityItem {
+        var c = item
+        c.title = capUTF8(c.title, maxBytes: 300)
+        c.chatTitle = capUTF8(c.chatTitle, maxBytes: 200)
+        c.modelName = capUTF8(c.modelName, maxBytes: 200)
+        c.summary = capUTF8(c.summary, maxBytes: 1_024)
+        c.detailText = capUTF8(c.detailText, maxBytes: 4_096)
+        c.argumentsText = capUTF8(c.argumentsText, maxBytes: 4_096)
+        return c
+    }
+
+    nonisolated static func loadActivityItems() -> [AgentActivityItem] {
         let url = root.appendingPathComponent("activity_items.json")
-        let capped = Array(items.prefix(500))
-        if let data = try? encoder.encode(capped) {
-            writeProtectedAtomic(data, to: url, keepBackup: false)
+        // Cap baca stateJSONMaxBytes (32MB >= 16MB) = jalur penyelamat
+        // file lama pra-ronde17 yang sudah >4MB: tetap termuat sekali,
+        // dipangkas, lalu ditulis balik bersih di bawah.
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
+              let list = decodeArrayDefensively(AgentActivityItem.self, from: data) else { return [] }
+        let capped = list.prefix(activityMaxItems).map(sanitizedActivityItem)
+        if data.count > activityMaxBytes || list.count > activityMaxItems {
+            saveActivityItems(capped)
+        }
+        return capped
+    }
+
+    nonisolated static func saveActivityItems(_ items: [AgentActivityItem]) {
+        let url = root.appendingPathComponent("activity_items.json")
+        var capped = items.prefix(activityMaxItems).map(sanitizedActivityItem)
+        while true {
+            guard let data = try? encoder.encode(capped) else { return }
+            if data.count <= activityMaxBytes || capped.count <= 50 {
+                writeProtectedAtomic(data, to: url, keepBackup: false)
+                return
+            }
+            // Pangkas tertua per batch 50, bukan encode ulang per item.
+            capped = Array(capped.prefix(max(50, capped.count - 50)))
         }
     }
 }

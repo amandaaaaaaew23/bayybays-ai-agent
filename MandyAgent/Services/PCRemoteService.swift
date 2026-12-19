@@ -103,7 +103,7 @@ final class PCRemoteService {
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes)
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
 
         if !(200...299).contains(code) {
             let errText = (obj["error"] as? String) ?? String(decoding: data.prefix(500), as: UTF8.self)
@@ -134,7 +134,7 @@ final class PCRemoteService {
                 lastErrorByPC[pc.id] = "HTTP \(code): \(raw)"
                 return nil
             }
-            let decoded = try JSONDecoder().decode(PCSystemStatus.self, from: data)
+            let decoded = try CappedJSON.decode(PCSystemStatus.self, from: data)
             statusByPC[pc.id] = decoded
             onlineByPC[pc.id] = true
             latencyMsByPC[pc.id] = ms
@@ -276,7 +276,7 @@ final class PCRemoteService {
         let req = try makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
         if code == 401 || code == 403 {
             throw NSError(domain: "pc", code: code,
                           userInfo: [NSLocalizedDescriptionKey: obj["error"] as? String ?? "Akses screenshot ditolak."])
