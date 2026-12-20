@@ -60,6 +60,10 @@ enum LocalTools {
             return entry.sessionId
         }
         func store(_ sessionId: String, for key: String, fingerprint: String) {
+            // RONDE32_C5_MCP_SESSION_ID_VALIDATED: id sesi dari server
+            // tak tepercaya; bentuk tak valid disimpan sebagai ""
+            // (stateless), tidak pernah dikirim balik sebagai header.
+            let sessionId = LocalTools.isValidMCPSessionId(sessionId) ? sessionId : ""
             lock.lock(); defer { lock.unlock() }
             if sessions.count >= 8, sessions[key] == nil,
                let oldest = sessions.min(by: { $0.value.at < $1.value.at })?.key {
@@ -84,6 +88,19 @@ enum LocalTools {
         }
     }
     static let mcpSessions = MCPSessionBox()
+
+    /// RONDE32_C5_MCP_SESSION_ID_VALIDATED: session-id MCP wajib
+    /// 1-256 char visible-ASCII aman header, tanpa "{{"/"}}"/spasi/
+    /// kontrol. Menutup injeksi {{SECRET:...}} lewat Mcp-Session-Id
+    /// yang sebelumnya ikut ter-resolve sebagai sentinel header.
+    static func isValidMCPSessionId(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 256,
+              !raw.contains("{{"), !raw.contains("}}") else { return false }
+        return raw.unicodeScalars.allSatisfy {
+            (0x21...0x7E).contains(Int($0.value))
+                && $0.value != 0x22 && $0.value != 0x5C
+        }
+    }
 
     static let all: [ToolSpec] = [
         ToolSpec(name: "get_datetime", label: "Tanggal & waktu",
@@ -400,8 +417,50 @@ enum LocalTools {
         if name == "pc_file" {
             if case .success(let dict) = parseArguments(argumentsJSON) {
                 let op = (dict["op"] as? String ?? "").lowercased()
-                return op == "write" || op == "delete" || op == "mkdir"
+                if op == "write" || op == "delete" || op == "mkdir" {
+                    return true
+                }
+                // RONDE32_C2_PC_FILE_SENSITIVE_READ_CONFIRM: baca/list/
+                // download path berbau secret wajib konfirmasi user
+                // (daemon tetap menolak untuk origin agent).
+                let path = (dict["path"] as? String ?? "").lowercased()
+                let sensitive = [".ssh", ".aws", ".gnupg", ".kube",
+                                 ".docker", ".azure", "bays-daemon",
+                                 "bayybays-pcd", "google-chrome",
+                                 "chromium", "brave", ".mozilla",
+                                 "keyrings", ".password-store",
+                                 ".git-credentials", ".npmrc", ".env",
+                                 ".netrc", "id_rsa", "id_ed25519",
+                                 "id_ecdsa", ".pem", ".key", ".p12",
+                                 "credentials"]
+                return sensitive.contains(where: { path.contains($0) })
             }
+            return true
+        }
+        // RONDE32_C7_MANDATORY_CONFIRM_NON_GET: screenshot layar PC
+        // bisa memuat secret di layar; http/connector non-GET dan
+        // MCP tools/call (termasuk tool MCP terekspos mcp_*) adalah
+        // mutasi keluar, wajib konfirmasi terlepas toggle umum.
+        if name == "pc_screenshot" {
+            return true
+        }
+        if name == "http_request" || name == "connector_request" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let method = (dict["method"] as? String ?? "GET")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                return method != "GET" && method != "HEAD"
+            }
+            return true
+        }
+        if name == "mcp_call" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let method = (dict["method"] as? String ?? "").lowercased()
+                return method == "tools/call" || method.isEmpty
+            }
+            return true
+        }
+        if name.hasPrefix("mcp_") {
             return true
         }
         return false
@@ -633,7 +692,10 @@ enum LocalTools {
             case "contacts_search":
                 result = try await searchContacts(query: str("query"))
             case "calendar_events":
-                result = try await calendarEvents(days: Int((args["days"] as? NSNumber)?.doubleValue ?? 7))
+                // RONDE32_C10_CLAMP_DAYS: Int(1e30) trap; clamp finite dulu.
+                let rawDays = (args["days"] as? NSNumber)?.doubleValue ?? 7
+                let safeDays = rawDays.isFinite ? Int(min(max(rawDays, 1), 366)) : 7
+                result = try await calendarEvents(days: safeDays)
             case "calendar_create":
                 result = try await createCalendarEvent(args: args)
             case "reminder_create":
@@ -721,31 +783,39 @@ enum LocalTools {
         if h.split(separator: ".").contains(where: { $0.hasPrefix("0x") || ($0.count > 1 && $0.hasPrefix("0") && $0.allSatisfy { $0.isNumber }) }) {
             return true
         }
-        if false {
-            return true
-        }
-        // IPv6 loopback, unspecified, link-local (fe80::/10), unique local (fc00::/7), IPv4-mapped
-        if h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" {
-            return true
-        }
-        if h.hasPrefix("::ffff:") {
-            let rest = String(h.dropFirst(7))
-            if rest.contains(".") { return isPrivateHost(rest) }
-            // IPv4-mapped bentuk hex, mis. ::ffff:7f00:1 = 127.0.0.1.
-            let groups = rest.split(separator: ":").map { UInt32($0, radix: 16) }
-            if groups.count == 2, let hi = groups[0], let lo = groups[1],
-               hi <= 0xFFFF, lo <= 0xFFFF {
-                return isPrivateIPv4(Int(hi >> 8), Int(hi & 0xFF))
-            }
-            return true // bentuk mapped tak dikenal = fail-closed
-        }
+        // RONDE32_C6_SSRF_IPV6_FULL_PARSE: parse IPv6 utuh (bentuk
+        // panjang 0:0:...:ffff:7f00:1, ::127.0.0.1, zone-id, NAT64/
+        // 6to4/Teredo) ke 8 grup, bukan cek prefix string. Sisa:
+        // DNS-rebinding nama host tidak bisa ditutup tuntas di sini
+        // (resolusi URLSession TOCTOU); literal kini lengkap.
         if h.contains(":") {
-            if h.hasPrefix("fe8") || h.hasPrefix("fe9") || h.hasPrefix("fea") || h.hasPrefix("feb") {
-                return true
+            guard let g = parseIPv6Groups(h) else { return true }
+            if g.allSatisfy({ $0 == 0 }) { return true } // ::
+            if g.dropLast().allSatisfy({ $0 == 0 }) && g[7] == 1 {
+                return true // ::1 segala bentuk
             }
-            if h.hasPrefix("fc") || h.hasPrefix("fd") {
-                return true
+            if g[0] & 0xFFC0 == 0xFE80 { return true } // fe80::/10
+            if g[0] & 0xFE00 == 0xFC00 { return true } // fc00::/7
+            if g[0] & 0xFF00 == 0xFF00 { return true } // multicast
+            if g[0] == 0x2001 && g[1] == 0x0DB8 { return true } // doc
+            if g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+                return true // 100::/64 discard-only
             }
+            if g[0] == 0x2001 && g[1] == 0 { return true } // Teredo
+            // IPv4-mapped ::ffff:a.b.c.d + compatible ::a.b.c.d
+            if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+                && g[4] == 0 && (g[5] == 0xFFFF || g[5] == 0) {
+                return isPrivateIPv4(Int(g[6] >> 8), Int(g[6] & 0xFF))
+            }
+            // NAT64 64:ff9b::/96 & 64:ff9b:1::/48: IPv4 di 32 bit akhir
+            if g[0] == 0x0064 && g[1] == 0xFF9B {
+                return isPrivateIPv4(Int(g[6] >> 8), Int(g[6] & 0xFF))
+            }
+            // 6to4 2002::/16: IPv4 relay di grup 1-2
+            if g[0] == 0x2002 {
+                return isPrivateIPv4(Int(g[1] >> 8), Int(g[1] & 0xFF))
+            }
+            return false
         }
         // IPv4 termasuk shorthand inet_aton (127.1 = 127.0.0.1,
         // 192.168.1 = 192.168.0.1) yang diterima browser/URLSession.
@@ -771,6 +841,55 @@ enum LocalTools {
         return false
     }
 
+    /// RONDE32_C6_SSRF_IPV6_FULL_PARSE: ekspansi IPv6 (kompresi ::,
+    /// IPv4 tertanam, zone-id %25/% dibuang) ke 8 grup UInt16;
+    /// nil = bentuk tak valid (caller fail-closed).
+    static func parseIPv6Groups(_ raw: String) -> [UInt16]? {
+        var h = raw
+        if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
+        // IPv4 tertanam di ekor -> dua grup hex
+        if h.contains(".") {
+            guard let colon = h.lastIndex(of: ":") else { return nil }
+            let v4 = String(h[h.index(after: colon)...])
+            let octets = v4.split(separator: ".", omittingEmptySubsequences: false)
+            guard octets.count == 4 else { return nil }
+            var vals: [UInt16] = []
+            for o in octets {
+                guard !o.isEmpty, o.count <= 3,
+                      o.allSatisfy(\.isNumber), let v = UInt16(o), v <= 255
+                else { return nil }
+                vals.append(v)
+            }
+            let hi = String((vals[0] << 8) | vals[1], radix: 16)
+            let lo = String((vals[2] << 8) | vals[3], radix: 16)
+            h = String(h[...colon]) + hi + ":" + lo
+        }
+        func parsePart(_ part: String) -> [UInt16]? {
+            if part.isEmpty { return [] }
+            var out: [UInt16] = []
+            for grp in part.split(separator: ":", omittingEmptySubsequences: false) {
+                guard !grp.isEmpty, grp.count <= 4,
+                      grp.allSatisfy({ $0.isHexDigit }),
+                      let v = UInt16(grp, radix: 16) else { return nil }
+                out.append(v)
+            }
+            return out
+        }
+        if let dbl = h.range(of: "::") {
+            // "::" kedua = tidak valid
+            guard h.range(of: "::", range: dbl.upperBound..<h.endIndex) == nil
+            else { return nil }
+            guard let left = parsePart(String(h[..<dbl.lowerBound])),
+                  let right = parsePart(String(h[dbl.upperBound...])),
+                  left.count + right.count < 8 else { return nil }
+            return left
+                + Array(repeating: 0, count: 8 - left.count - right.count)
+                + right
+        }
+        guard let groups = parsePart(h), groups.count == 8 else { return nil }
+        return groups
+    }
+
     private static func isPrivateIPv4(_ a: Int, _ b: Int) -> Bool {
         if a == 0 || a == 127 || a == 10 { return true }
         if a == 192 && b == 168 { return true }
@@ -778,6 +897,9 @@ enum LocalTools {
         if a == 169 && b == 254 { return true }
         if a == 100 && (64...127).contains(b) { return true }
         if (224...239).contains(a) { return true } // multicast
+        if a >= 240 { return true } // RONDE32_C6: reserved 240/4 + broadcast
+        if a == 198 && (b == 18 || b == 19) { return true } // benchmarking
+        if a == 192 && b == 0 { return true } // 192.0.0.0/24 special
         return false
     }
 
@@ -944,13 +1066,16 @@ enum LocalTools {
                           userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin notifikasi ditolak user."])
         }
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
+        content.title = String(title.prefix(500))
+        content.body = String(body.prefix(2000))
         content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(delay, 1), repeats: false)
+        // RONDE32_C10_CLAMP_NOTIFY_DELAY: delay NaN/inf/1e30 tidak
+        // boleh trap Int() / trigger tak valid; clamp 1 dtk..7 hari.
+        let safeDelay = delay.isFinite ? min(max(delay, 1), 604_800) : 1
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: safeDelay, repeats: false)
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger)
         try await center.add(req)
-        return "Notifikasi dijadwalkan \(Int(max(delay, 1))) detik lagi."
+        return "Notifikasi dijadwalkan \(Int(safeDelay)) detik lagi."
     }
 
     @MainActor private static func deviceInfo() -> String {
@@ -975,6 +1100,11 @@ enum LocalTools {
 
 enum Calculator {
     static func evaluate(_ expression: String) throws -> String {
+        // RONDE32_C10_CALCULATOR_DEPTH_CAP: cap panjang + kedalaman
+        // rekursi parser (kurung/fungsi/unary/power bersarang).
+        guard expression.count <= 2000 else {
+            throw NSError(domain: "calc", code: 9, userInfo: [NSLocalizedDescriptionKey: "Ekspresi melebihi 2000 karakter."])
+        }
         var parser = Parser(text: expression.lowercased().replacingOccurrences(of: ",", with: "."))
         let value = try parser.parseExpression()
         parser.skipSpaces()
@@ -990,6 +1120,13 @@ enum Calculator {
     private struct Parser {
         let chars: [Character]
         var pos = 0
+        var depth = 0
+        mutating func enterDepth() throws {
+            depth += 1
+            if depth > 64 {
+                throw NSError(domain: "calc", code: 10, userInfo: [NSLocalizedDescriptionKey: "Ekspresi terlalu bersarang (kedalaman > 64)."])
+            }
+        }
         init(text: String) { chars = Array(text) }
         var atEnd: Bool { pos >= chars.count }
         mutating func skipSpaces() { while !atEnd && chars[pos] == " " { pos += 1 } }
@@ -1019,13 +1156,22 @@ enum Calculator {
             let base = try parseUnary()
             if peek() == "^" {
                 pos += 1
-                return pow(base, try parsePower())
+                try enterDepth()
+                let exponent = try parsePower()
+                depth -= 1
+                return pow(base, exponent)
             }
             return base
         }
         mutating func parseUnary() throws -> Double {
-            if peek() == "-" { pos += 1; return -(try parseUnary()) }
-            if peek() == "+" { pos += 1; return try parseUnary() }
+            if peek() == "-" || peek() == "+" {
+                let sign: Double = chars[pos] == "-" ? -1 : 1
+                pos += 1
+                try enterDepth()
+                let value = try parseUnary()
+                depth -= 1
+                return sign * value
+            }
             return try parseAtom()
         }
         mutating func parseAtom() throws -> Double {
@@ -1034,7 +1180,9 @@ enum Calculator {
             }
             if c == "(" {
                 pos += 1
+                try enterDepth()
                 let v = try parseExpression()
+                depth -= 1
                 guard peek() == ")" else {
                     throw NSError(domain: "calc", code: 3, userInfo: [NSLocalizedDescriptionKey: "Kurung tutup hilang."])
                 }
@@ -1058,7 +1206,9 @@ enum Calculator {
                     throw NSError(domain: "calc", code: 5, userInfo: [NSLocalizedDescriptionKey: "Fungsi \(name) butuh kurung."])
                 }
                 pos += 1
+                try enterDepth()
                 let arg = try parseExpression()
+                depth -= 1
                 guard peek() == ")" else {
                     throw NSError(domain: "calc", code: 6, userInfo: [NSLocalizedDescriptionKey: "Kurung tutup hilang."])
                 }

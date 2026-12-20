@@ -172,7 +172,8 @@ enum BrowserDOMEngine {
         function stripPageRefAttrs(el) {
           try {
             Array.from(el.attributes || []).forEach(function(attr) {
-              if (attr.name.indexOf('data-bays-ref') === 0) el.removeAttribute(attr.name);
+              if (attr.name.indexOf('data-bays-ref') === 0
+                  || attr.name === 'data-bays-idx') el.removeAttribute(attr.name);
             });
           } catch (_) {}
         }
@@ -865,7 +866,8 @@ enum BrowserDOMEngine {
               inViewport: item.inVP,
               landmark: ctx.landmark,
               formID: ctx.formID,
-              rowContext: ctx.rowContext
+              rowContext: ctx.rowContext,
+              idx: idx
             };
             const ref = getOrAssignRef(el, meta);
             state.refMeta.set(ref, meta);
@@ -961,6 +963,24 @@ enum BrowserDOMEngine {
           return '';
         }
 
+        // Ronde 32 (temuan 5): ronde32-ref-forgery-guard. Atribut
+        // ref/idx di DOM bisa dibaca+ditiru halaman; jalur atribut
+        // hanya sah bila tepat 1 elemen dan cocok penuh refMeta.
+        function refMetaMatchesElement(meta, el) {
+          if (!meta || !el || !el.isConnected) return false;
+          if (el.tagName.toLowerCase() !== meta.tag) return false;
+          if (inferRole(el) !== meta.role) return false;
+          if (meta.name
+              && computeAccessibleName(el).toLowerCase()
+                 !== meta.name.toLowerCase()) return false;
+          const href = (meta.tag === 'a' && el.href) ? el.href : '';
+          if (href !== (meta.href || '')) return false;
+          const ctx = refContextOf(el);
+          return ctx.formID === (meta.formID || '')
+            && ctx.landmark === (meta.landmark || '')
+            && ctx.rowContext === (meta.rowContext || '');
+        }
+
         function resolveTargetElement(spec) {
           state.lastRefError = '';
           const refTok = normalizeRefToken(spec.ref);
@@ -969,11 +989,19 @@ enum BrowserDOMEngine {
             if (direct && direct.isConnected) return direct;
             // Ronde 29 B4: hanya atribut ber-nonce kita yang dipercaya;
             // data-bays-ref halaman bukan bukti identitas.
-            const byAttr = document.querySelector('[' + refAttrName() + '="' + refTok + '"]');
-            if (byAttr && byAttr.isConnected) {
-              state.refToEl.set(refTok, byAttr);
-              state.elToRef.set(byAttr, refTok);
-              return byAttr;
+            const byAttrAll = Array.from(document.querySelectorAll(
+              '[' + refAttrName() + '="' + refTok + '"]'))
+              .filter(function(e) { return e.isConnected; });
+            if (byAttrAll.length > 0) {
+              const meta0 = state.refMeta.get(refTok);
+              if (byAttrAll.length === 1
+                  && refMetaMatchesElement(meta0, byAttrAll[0])) {
+                state.refToEl.set(refTok, byAttrAll[0]);
+                state.elToRef.set(byAttrAll[0], refTok);
+                return byAttrAll[0];
+              }
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
             }
             // Self-healing ketat: tepat 1 kandidat cocok
             // (tag, role, accessibleName, formID/landmark, rowContext);
@@ -1003,8 +1031,20 @@ enum BrowserDOMEngine {
           }
           if (spec.index !== null && spec.index !== undefined && spec.index !== '') {
             const idxStr = String(spec.index);
-            const byIdx = document.querySelector('[data-bays-idx="' + idxStr + '"]');
-            if (byIdx && byIdx.isConnected) return byIdx;
+            const byIdxAll = Array.from(document.querySelectorAll(
+              '[data-bays-idx="' + idxStr + '"]'))
+              .filter(function(e) { return e.isConnected; });
+            if (byIdxAll.length === 1) {
+              const cand = byIdxAll[0];
+              const candRef = state.elToRef.get(cand);
+              const candMeta = candRef ? state.refMeta.get(candRef) : null;
+              if (candMeta && candMeta.idx === Number(idxStr)
+                  && refMetaMatchesElement(candMeta, cand)) return cand;
+            }
+            if (byIdxAll.length > 0) {
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
+            }
             const asRef = state.refToEl.get('e' + idxStr);
             if (asRef && asRef.isConnected) return asRef;
           }
@@ -1014,6 +1054,12 @@ enum BrowserDOMEngine {
             if (maybeRef && state.refToEl.get(maybeRef)) {
               const rEl = state.refToEl.get(maybeRef);
               if (rEl && rEl.isConnected) return rEl;
+            }
+            // Selector tidak boleh memakai atribut identitas kita
+            // untuk mem-bypass guard ref di atas.
+            if (/data-bays-(ref|idx)/i.test(rawSel)) {
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
             }
             try {
               const q = document.querySelector(rawSel);
@@ -1390,11 +1436,31 @@ enum BrowserDOMEngine {
               el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
               el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
             };
+            // Ronde 32 (temuan 10): ronde32-scoped-send-button.
+            // Tombol kirim hanya di form/dialog yang sama, atau
+            // ancestor terdekat berisi tepat 1 kandidat; ambigu
+            // (>1) = jangan klik apa pun (fallback Enter di input).
             const clickSend = () => {
-              const sendBtn = deepQueryAll(document, 'button, [role="button"], input[type="submit"]', 200)
-                .find(b => isElementVisible(b) && !b.disabled &&
-                  /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || '')));
-              if (sendBtn) { sendBtn.click(); return true; }
+              const isSend = b => isElementVisible(b) && !b.disabled &&
+                /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || ''));
+              const inScope = root => deepQueryAll(root,
+                'button, [role="button"], input[type="submit"]', 200).filter(isSend);
+              const formScope = el.form
+                || el.closest('form, [role="dialog"], [aria-modal="true"], dialog');
+              if (formScope) {
+                const cands = inScope(formScope);
+                if (cands.length === 1) { cands[0].click(); return true; }
+                return false;
+              }
+              let node = el.parentElement;
+              for (let depth = 0; node && depth < 8; depth++) {
+                if (node === document.body
+                    || node.tagName.toLowerCase() === 'main') break;
+                const cands = inScope(node);
+                if (cands.length === 1) { cands[0].click(); return true; }
+                if (cands.length > 1) return false;
+                node = node.parentElement;
+              }
               return false;
             };
             // Upaya 1: tombol kirim bila ada, selain itu Enter. BUKAN keduanya.
@@ -1804,8 +1870,15 @@ enum BrowserDOMEngine {
                 rowContext: ctx.rowContext
               };
               const ref = getOrAssignRef(el, meta);
+              const prevMeta = state.refMeta.get(ref);
+              if (prevMeta && typeof prevMeta.idx === 'number') {
+                meta.idx = prevMeta.idx;
+              }
               state.refMeta.set(ref, meta);
               stampRef(el, ref);
+              if (typeof meta.idx === 'number') {
+                el.setAttribute('data-bays-idx', String(meta.idx));
+              }
               hits.push('  ' + ref + ' ' + role + ' "' + (name || contextText) + '"' + (href ? (' -> ' + normText(href, 90)) : '') + (inVP ? '' : ' [offscreen]'));
             }
           }
@@ -2398,9 +2471,31 @@ extension BrowserSessionStore {
             const typed = nowVal.includes(txt.slice(0, Math.min(24, txt.length)));
             let sent = false;
             if (submit === true && typed) {
-              const btns = Array.from(document.querySelectorAll('button')).filter(b => vis(b) && !b.disabled);
-              const sendBtn = btns.find(b => /kirim|send|submit/i.test(
-                String(b.getAttribute('aria-label') || b.textContent || '')));
+              // Ronde 32: ronde32-scoped-send-button (lite). Hanya
+              // form/dialog sama atau ancestor terdekat berkandidat
+              // tunggal; ambigu = Enter di input, bukan klik tebakan.
+              const __isSend = b => vis(b) && !b.disabled
+                && /kirim|send|submit/i.test(
+                  String(b.getAttribute('aria-label') || b.textContent || ''));
+              const __inScope = root => Array.from(root.querySelectorAll(
+                'button, [role="button"], input[type="submit"]')).filter(__isSend);
+              let sendBtn = null;
+              const __formScope = el.form
+                || el.closest('form, [role="dialog"], [aria-modal="true"], dialog');
+              if (__formScope) {
+                const __c = __inScope(__formScope);
+                if (__c.length === 1) sendBtn = __c[0];
+              } else {
+                let __node = el.parentElement;
+                for (let __d = 0; __node && __d < 8; __d++) {
+                  if (__node === document.body
+                      || __node.tagName.toLowerCase() === 'main') break;
+                  const __c = __inScope(__node);
+                  if (__c.length === 1) { sendBtn = __c[0]; break; }
+                  if (__c.length > 1) break;
+                  __node = __node.parentElement;
+                }
+              }
               if (sendBtn) { sendBtn.click(); sent = true; }
               else {
                 for (const type of ['keydown','keypress','keyup']) {

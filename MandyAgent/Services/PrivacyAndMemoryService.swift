@@ -339,6 +339,51 @@ enum PrivacyGate {
         }
     }
 
+    /// Ronde 32 (temuan 9): ronde32-multiline-secret-import-scan.
+    /// Indeks baris yang termasuk blok secret multi-baris: blok PEM
+    /// private key (termasuk tanpa END sampai EOF) dan seed phrase
+    /// yang tersebar antar baris (streak >=12 kata BIP-39 berurutan
+    /// melewati batas baris / daftar bernomor per kata).
+    static func multilineSecretLineIndices(lines: [String]) -> Set<Int> {
+        var marked = Set<Int>()
+        var inPEM = false
+        for (i, line) in lines.enumerated() {
+            let upper = line.uppercased()
+            if upper.contains("-----BEGIN")
+                && upper.contains("PRIVATE KEY-----") {
+                inPEM = true
+            }
+            if inPEM { marked.insert(i) }
+            if inPEM, upper.contains("-----END")
+                && upper.contains("PRIVATE KEY-----") {
+                inPEM = false
+            }
+        }
+        var streakLines: [Int] = []
+        var streak = 0
+        for (i, line) in lines.enumerated() {
+            let words = line.lowercased()
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," })
+                .map { $0.trimmingCharacters(in: .punctuationCharacters) }
+                .filter { !$0.isEmpty }
+            if words.isEmpty { continue }
+            for word in words {
+                if word.count >= 3 && word.count <= 8
+                    && commonBIP39Words.contains(word) {
+                    streak += 1
+                    if streakLines.last != i { streakLines.append(i) }
+                    if streak >= 12 {
+                        marked.formUnion(streakLines)
+                    }
+                } else {
+                    streak = 0
+                    streakLines = []
+                }
+            }
+        }
+        return marked
+    }
+
     /// Menyensor pola secret dari baris teks saat impor Markdown.
     static func redactLine(_ line: String) -> (text: String, hadSecret: Bool) {
         let detected = detectSecrets(in: line)
@@ -659,7 +704,19 @@ enum MemoryManager {
         var secretHits = 0
 
         let rawLines = markdown.components(separatedBy: .newlines)
+        // Ronde 32: scan utuh multi-baris SEBELUM per-baris; blok
+        // PEM/seed dibuang (redact) atau ditandai .secret.
+        let multilineSecretLines =
+            PrivacyGate.multilineSecretLineIndices(lines: rawLines)
+        var countedMultilineBlocks = Set<Int>()
         for (idx, raw) in rawLines.enumerated() {
+            let isMultilineSecret = multilineSecretLines.contains(idx)
+            if isMultilineSecret {
+                if countedMultilineBlocks.insert(idx).inserted {
+                    secretHits += 1
+                }
+                if redactSecrets { continue }
+            }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == "---" || trimmed.hasPrefix("```") { continue }
 
@@ -692,7 +749,8 @@ enum MemoryManager {
             guard content.count >= 4 else { continue }
 
             let detected = PrivacyGate.detectSecrets(in: content)
-            var sensitivity: PrivacyLevel = .personal
+            var sensitivity: PrivacyLevel =
+                isMultilineSecret ? .secret : .personal
             if !detected.isEmpty {
                 secretHits += 1
                 if redactSecrets {

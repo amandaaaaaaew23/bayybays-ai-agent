@@ -131,18 +131,23 @@ enum WakeGate {
     static func shouldWake(gateJS: String, blockPrivateHosts: Bool) async -> (wake: Bool, detail: String) {
         let code = gateJS.trimmingCharacters(in: .whitespacesAndNewlines)
         if code.isEmpty { return (true, "tanpa wakeGate") }
+        // Ronde 32 (temuan 8): bridge read-only (fs tulis/http
+        // mutasi dilarang) + error fail-closed, bukan fail-open.
         let res = await JSRuntimeEngine.shared.evaluateIsolated(
             code: code, timeoutSeconds: 6, outputLimit: 2_000,
-            blockPrivateHosts: blockPrivateHosts)
+            blockPrivateHosts: blockPrivateHosts, readOnlyBridge: true)
         if res.isError {
-            // Gate error tidak boleh mematikan job selamanya: jalan, tapi catat.
-            return (true, "wakeGate error, job tetap jalan: \(res.output.prefix(160))")
+            return (false, "wakeGate error, job tidak jalan (fail-closed): \(res.output.prefix(160))")
         }
         let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if out == "false" || out == "0" || out == "no" || out == "skip" || out.contains("\"wake\":false") || out.contains("\"wake\": false") {
             return (false, "wakeGate=false, LLM tidak dibangunkan")
         }
-        return (true, "wakeGate lolos: \(String(out.prefix(120)))")
+        if out == "true" || out == "1" || out == "yes" || out == "wake"
+            || out.contains("\"wake\":true") || out.contains("\"wake\": true") {
+            return (true, "wakeGate lolos: \(String(out.prefix(120)))")
+        }
+        return (false, "wakeGate output tidak dikenal, fail-closed: \(String(out.prefix(120)))")
     }
 }
 

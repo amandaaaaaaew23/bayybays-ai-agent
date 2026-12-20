@@ -510,7 +510,8 @@ extension PCRemoteService {
         command: String = "",
         tier: String = "auto",
         enabled: Bool = true,
-        notifyOnFinish: Bool = true
+        notifyOnFinish: Bool = true,
+        origin: String = "user"
     ) async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
@@ -525,7 +526,7 @@ extension PCRemoteService {
                 "command": command,
                 "tier": tier,
                 "enabled": enabled,
-                "notifyOnFinish": notifyOnFinish,
+                "notifyOnFinish": notifyOnFinish, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 45
         )
@@ -591,7 +592,7 @@ extension PCRemoteService {
         return cfg
     }
 
-    func saveNotifierConfig(pc: PCProfile, config: PCNotifierConfig) async throws -> String {
+    func saveNotifierConfig(pc: PCProfile, config: PCNotifierConfig, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/notifier/config",
@@ -603,7 +604,7 @@ extension PCRemoteService {
                 "ntfyEnabled": config.ntfyEnabled,
                 "ntfyServerUrl": config.ntfyServerUrl,
                 "ntfyTopic": config.ntfyTopic,
-                "ntfyToken": config.ntfyToken,
+                "ntfyToken": config.ntfyToken, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 15
         )
@@ -611,8 +612,8 @@ extension PCRemoteService {
         return obj["message"] as? String ?? "Konfigurasi notifikasi tersimpan di PC."
     }
 
-    func testNotifier(pc: PCProfile) async throws -> String {
-        let obj = try await sendJSON(pc: pc, path: "/notifier/test", method: "POST", body: [:], timeout: 20)
+    func testNotifier(pc: PCProfile, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(pc: pc, path: "/notifier/test", method: "POST", body: ["origin": origin], timeout: 20)
         return obj["message"] as? String ?? "Notifikasi uji dikirim."
     }
 
@@ -638,12 +639,12 @@ extension PCRemoteService {
         }
     }
 
-    func pullOllamaModel(pc: PCProfile, model: String) async throws -> String {
+    func pullOllamaModel(pc: PCProfile, model: String, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/ollama/pull",
             method: "POST",
-            body: ["model": model],
+            body: ["model": model, "origin": origin], // ronde32-pc-origin-client
             timeout: 25
         )
         _ = await refreshOllamaStatus(for: pc)
@@ -662,7 +663,7 @@ extension PCRemoteService {
 
     // MARK: Memory Sync & Gmail IMAP/SMTP Proxy via PC Daemon
 
-    func syncMemories(pc: PCProfile, localItems: [MemoryItem]) async throws -> [MemoryItem] {
+    func syncMemories(pc: PCProfile, localItems: [MemoryItem], origin: String = "user") async throws -> [MemoryItem] {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(localItems)
@@ -671,7 +672,7 @@ extension PCRemoteService {
             pc: pc,
             path: "/memory/sync",
             method: "POST",
-            body: ["items": rawArray],
+            body: ["items": rawArray, "origin": origin], // ronde32-pc-origin-client
             timeout: 25
         )
         if let mergedArr = obj["items"],
@@ -685,9 +686,10 @@ extension PCRemoteService {
         return localItems
     }
 
-    func gmailProxyRequest(pc: PCProfile, op: String, params: [String: Any] = [:]) async throws -> String {
+    func gmailProxyRequest(pc: PCProfile, op: String, params: [String: Any] = [:], origin: String = "user") async throws -> String {
         var body = params
         body["op"] = op
+        body["origin"] = origin // ronde32-pc-origin-client
         let obj = try await sendJSON(pc: pc, path: "/connectors/gmail", method: "POST", body: body, timeout: 30)
         if let msg = obj["result"] as? String { return msg }
         if let msg = obj["message"] as? String { return msg }
@@ -697,7 +699,7 @@ extension PCRemoteService {
 
     // MARK: Backup & Restore ke PC Daemon
 
-    func pushAppBackup(pc: PCProfile, payloadData: Data, encrypted: Bool) async throws -> String {
+    func pushAppBackup(pc: PCProfile, payloadData: Data, encrypted: Bool, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/sync/backup",
@@ -705,7 +707,7 @@ extension PCRemoteService {
             body: [
                 "encrypted": encrypted,
                 "payloadBase64": payloadData.base64EncodedString(),
-                "appVersion": "3.0",
+                "appVersion": "3.0", "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 45
         )

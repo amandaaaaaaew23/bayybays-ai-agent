@@ -37,6 +37,8 @@ final class RemoteTestService {
         return obj
     }()
     private var generation = 0
+    // Ronde 32: nonce perintah yang sudah diterima (anti-replay).
+    private var seenRemoteNonces: [String: Date] = [:]
     private var isSocketOpen = false
     private var reconnectScheduled = false
     private var socketDelegate: RemoteSocketDelegate?
@@ -129,6 +131,81 @@ final class RemoteTestService {
             diff |= Int(i < x.count ? x[i] : 0) ^ Int(i < y.count ? y[i] : 0)
         }
         return diff == 0
+    }
+
+    // MARK: - Ronde 32: autentikasi + enkripsi broker publik
+    // ronde32-remote-hmac-nonce-replay: kode pairing TIDAK pernah
+    // dikirim; perintah wajib {nonce, ts, mac=HMAC-SHA256(kunci
+    // turunan kode, kanonik nonce+timestamp+payload)}. Token
+    // plaintext legacy ditolak. Replay nonce / ts basi ditolak.
+    // ronde32-remote-answer-aesgcm: hasil (termasuk answer) hanya
+    // keluar sebagai envelope AES-GCM kunci turunan kode.
+    private func remoteDerivedKey(label: String) -> SymmetricKey {
+        let digest = SHA256.hash(
+            data: Data("bays-remote-v2:\(label):\(pairingCode)".utf8))
+        return SymmetricKey(data: Data(digest))
+    }
+
+    private static func remoteCanonicalPayload(_ obj: [String: Any]) -> String? {
+        var parts: [String] = ["bays-remote-v2"]
+        for key in obj.keys.sorted() where key != "mac" && key != "token" {
+            let value = obj[key]!
+            if let str = value as? String {
+                parts.append("\(key)=s:\(str)")
+            } else if let num = value as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    parts.append("\(key)=b:\(num.boolValue)")
+                } else {
+                    parts.append("\(key)=n:\(num.stringValue)")
+                }
+            } else if value is NSNull {
+                parts.append("\(key)=null")
+            } else {
+                return nil // payload bersarang tidak didukung, fail-closed
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func verifyRemoteCommandMAC(_ obj: [String: Any]) -> Bool {
+        guard pairingCode.count >= 16,
+              obj["token"] == nil,
+              let nonce = obj["nonce"] as? String,
+              (16...128).contains(nonce.count),
+              nonce.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+              let ts = (obj["ts"] as? NSNumber)?.doubleValue,
+              abs(Date().timeIntervalSince1970 - ts) <= 120,
+              let macHex = obj["mac"] as? String, macHex.count == 64,
+              let canonical = Self.remoteCanonicalPayload(obj)
+        else { return false }
+        let expected = HMAC<SHA256>.authenticationCode(
+            for: Data(canonical.utf8), using: remoteDerivedKey(label: "hmac"))
+            .map { String(format: "%02x", $0) }.joined()
+        guard Self.constantTimeEqual(macHex.lowercased(), expected) else {
+            return false
+        }
+        let now = Date()
+        seenRemoteNonces = seenRemoteNonces.filter {
+            now.timeIntervalSince($0.value) <= 300
+        }
+        guard seenRemoteNonces[nonce] == nil,
+              seenRemoteNonces.count < 512 else { return false }
+        seenRemoteNonces[nonce] = now
+        return true
+    }
+
+    private func encryptedResultEnvelope(_ obj: [String: Any]) -> Data? {
+        guard pairingCode.count >= 16,
+              let plain = try? JSONSerialization.data(withJSONObject: obj),
+              let sealed = try? AES.GCM.seal(
+                  plain, using: remoteDerivedKey(label: "aes")),
+              let combined = sealed.combined else { return nil }
+        let envelope: [String: Any] = [
+            "id": obj["id"] as? String ?? "",
+            "v": 2, "enc": "aesgcm",
+            "ct": combined.base64EncodedString(),
+        ]
+        return try? JSONSerialization.data(withJSONObject: envelope)
     }
 
     // MARK: - Koneksi
@@ -408,7 +485,11 @@ final class RemoteTestService {
                 UserDefaults.standard.set(data, forKey: "remote_test_last_result")
             }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        // Ronde 32: plaintext hasil tidak pernah ke broker publik.
+        guard let data = encryptedResultEnvelope(obj) else {
+            log("Hasil ditahan: enkripsi AES-GCM gagal")
+            return
+        }
         sendRaw(Self.publishPacket(topic: resultTopic, payload: data))
     }
 
@@ -418,11 +499,11 @@ final class RemoteTestService {
         }
         let id = obj["id"] as? String ?? UUID().uuidString
         let type = obj["type"] as? String ?? ""
-        // Ronde 27: kode kosong/pendek tidak boleh cocok dengan token kosong.
-        guard pairingCode.count >= 16,
-              Self.constantTimeEqual(obj["token"] as? String ?? "", pairingCode) else {
-            log("Token salah, perintah \(type) ditolak")
-            publishResult(["id": id, "ok": false, "error": "token salah"])
+        // Ronde 32: HMAC+nonce+timestamp, tanpa token plaintext.
+        guard verifyRemoteCommandMAC(obj) else {
+            log("MAC/nonce/timestamp tidak valid, perintah \(type) ditolak")
+            publishResult(["id": id, "ok": false,
+                           "error": "autentikasi perintah tidak valid (wajib HMAC v2)"])
             return
         }
         log("Perintah masuk: \(type)")

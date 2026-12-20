@@ -49,7 +49,8 @@ final class JSRuntimeEngine {
         outputLimit: Int = 32_000,
         blockPrivateHosts: Bool = true,
         maxFetchKB: Int = 512,
-        requireOutput: Bool = false
+        requireOutput: Bool = false,
+        readOnlyBridge: Bool = false
     ) async -> JSEvalResult {
         stuckLock.lock()
         let currentStuck = activeStuckWorkers
@@ -82,7 +83,8 @@ final class JSRuntimeEngine {
                     outputLimit: outputLimit,
                     blockPrivateHosts: blockPrivateHosts,
                     maxFetchKB: maxFetchKB,
-                    requireOutput: requireOutput
+                    requireOutput: requireOutput,
+                    readOnlyBridge: readOnlyBridge
                 )
                 var shouldResume = false
                 var wasStuck = false
@@ -272,14 +274,16 @@ final class JSRuntimeEngine {
         outputLimit: Int,
         blockPrivateHosts: Bool,
         maxFetchKB: Int,
-        requireOutput: Bool = false
+        requireOutput: Bool = false,
+        readOnlyBridge: Bool = false
     ) -> JSEvalResult {
         guard let ctx = JSContext() else {
             return JSEvalResult(output: "Error: Gagal membuat JSContext.", logs: [], isError: true)
         }
         let collector = LogCollector(limit: outputLimit, deadline: deadline)
         installBridge(into: ctx, collector: collector,
-                      blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB)
+                      blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
+                      readOnlyBridge: readOnlyBridge)
 
         var jsException: String?
         ctx.exceptionHandler = { _, exc in
@@ -572,9 +576,11 @@ final class JSRuntimeEngine {
     }
 
     private static func installBridge(into ctx: JSContext, collector: LogCollector,
-                                      blockPrivateHosts: Bool, maxFetchKB: Int) {
+                                      blockPrivateHosts: Bool, maxFetchKB: Int,
+                                      readOnlyBridge: Bool = false) {
         updateCollector(in: ctx, collector: collector,
-                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB)
+                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
+                        readOnlyBridge: readOnlyBridge)
 
         // Serializer + cap console dipasang sebelum kode user apa pun.
         ctx.evaluateScript(boundedFormatJS)
@@ -650,7 +656,8 @@ final class JSRuntimeEngine {
     }
 
     private static func updateCollector(in ctx: JSContext, collector: LogCollector,
-                                        blockPrivateHosts: Bool, maxFetchKB: Int) {
+                                        blockPrivateHosts: Bool, maxFetchKB: Int,
+                                        readOnlyBridge: Bool = false) {
         // Ronde 27: reset cap console tiap evaluasi; limit mengikuti
         // collector (<=65536) agar REPL persisten tidak bocor antar run.
         ctx.evaluateScript(boundedFormatJS)
@@ -675,6 +682,12 @@ final class JSRuntimeEngine {
 
         let fsBlock: @convention(block) (String, String, String) -> String = { op, path, content in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            // Ronde 32 (temuan 8): ronde32-wakegate-readonly-bridge.
+            if readOnlyBridge
+                && ["write", "append", "mkdir", "remove"].contains(op) {
+                return jsonEncode(["ok": false, "error":
+                    "WAKEGATE_READ_ONLY: fs.\(op) dilarang di wakeGate"])
+            }
             do {
                 switch op {
                 case "list":
@@ -752,6 +765,11 @@ final class JSRuntimeEngine {
 
         let httpBlock: @convention(block) (String, String, String) -> String = { method, urlStr, payloadJSON in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            if readOnlyBridge
+                && !["GET", "HEAD"].contains(method.uppercased()) {
+                return jsonEncode(["ok": false, "error":
+                    "WAKEGATE_READ_ONLY: http \(method.uppercased()) dilarang di wakeGate, hanya GET/HEAD"])
+            }
             guard let url = URL(string: urlStr),
                   let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
                   let host = url.host else {

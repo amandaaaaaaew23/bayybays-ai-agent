@@ -1124,6 +1124,21 @@ final class BrowserSessionStore {
     // Web3 approval sheet & per-session bridge nonce
     var pendingWeb3Request: Web3PendingRequest? = nil
     private var pendingWeb3Continuation: CheckedContinuation<Bool, Never>?
+    // Ronde 32 (temuan 4): ronde32-web3-approval-queue. Approval
+    // diantre (sheet aktif tidak pernah diganti/dibatalkan diam-diam),
+    // terikat tab aktif + origin + URL (tanpa fragment) + expiry 120
+    // dtk, dan divalidasi ulang saat ditampilkan, saat resolve, dan
+    // sebelum insert/sign oleh pemanggil.
+    private struct Web3ApprovalEntry {
+        var request: Web3PendingRequest
+        var boundTabID: UUID
+        var boundOrigin: String
+        var boundURL: String
+        var expiresAt: Date
+        var continuation: CheckedContinuation<Bool, Never>
+    }
+    private var web3ApprovalQueue: [Web3ApprovalEntry] = []
+    private var activeWeb3Approval: Web3ApprovalEntry?
     private var approvedWeb3Origins: Set<String> = []
     private let web3SessionBridgeNonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
@@ -2299,11 +2314,11 @@ final class BrowserSessionStore {
                 return
             }
             let ok = await requestUserWeb3Approval(
-                origin: origin,
+                tab: tab, origin: origin,
                 method: "Hubungkan Wallet (eth_requestAccounts)",
                 preview: "Origin terverifikasi: \(origin)\nMeminta izin membaca alamat publik walletmu:\n\(addr)"
             )
-            if ok {
+            if ok, web3BindingStillValid(tab: tab, origin: origin) {
                 approvedWeb3Origins.insert(origin)
                 reply.resolve(value: ["result": [addr.lowercased()]])
             } else {
@@ -2325,11 +2340,11 @@ final class BrowserSessionStore {
                 return
             }
             let ok = await requestUserWeb3Approval(
-                origin: origin,
+                tab: tab, origin: origin,
                 method: "Ganti Jaringan ke \(targetChain.name)",
                 preview: "Chain ID: \(targetChain.chainIdHex) (\(targetChain.chainDecimal))\nRPC: \(walletConfig.rpcEndpoint(for: targetChain.chainIdHex))"
             )
-            if ok {
+            if ok, web3BindingStillValid(tab: tab, origin: origin) {
                 walletConfig.activeChainHex = targetChain.chainIdHex
                 reply.resolve(value: ["result": NSNull(), "__newChainId": targetChain.chainIdHex])
             } else {
@@ -2347,7 +2362,7 @@ final class BrowserSessionStore {
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
             let fullPreview = "Origin: \(origin)\nRequest Nonce: #\(nonceTag)\(decodedHint.isEmpty ? "" : "\n\n\(decodedHint)")\n\nPayload Mentah:\n\(String(previewData.prefix(1000)))"
             let ok = await requestUserWeb3Approval(
-                origin: origin,
+                tab: tab, origin: origin,
                 method: "Tanda Tangan Pesan (\(method))",
                 preview: fullPreview
             )
@@ -2360,6 +2375,11 @@ final class BrowserSessionStore {
             )
             guard bioOK else {
                 reply.resolve(value: nil, error: "Verifikasi Face ID / Passcode dibatalkan (4001)")
+                return
+            }
+            // Ronde 32: ikatan tab/origin dicek ulang tepat sebelum sign.
+            guard web3BindingStillValid(tab: tab, origin: origin) else {
+                reply.resolve(value: nil, error: "Konteks tab/origin berubah; tanda tangan dibatalkan (4001)")
                 return
             }
             guard let secretSeed = ensuredKeychainVaultSeed() else {
@@ -2382,7 +2402,7 @@ final class BrowserSessionStore {
             let previewData = (try? JSONSerialization.data(withJSONObject: params, options: [.prettyPrinted]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
             _ = await requestUserWeb3Approval(
-                origin: origin,
+                tab: tab, origin: origin,
                 method: "Permintaan Transaksi On-Chain (eth_sendTransaction)",
                 preview: "\(txDecoded)\n\nPayload Mentah:\n\(String(previewData.prefix(700)))\n\nCatatan Keamanan: Bridge lokal menggunakan vault ringan tanpa broadcast raw private key. Untuk broadcast transaksi mainnet dengan MetaMask/Rabby penuh, gunakan Mode Mises Cloud Chromium PC."
             )
@@ -2511,25 +2531,102 @@ final class BrowserSessionStore {
         }
     }
 
-    private func requestUserWeb3Approval(origin: String, method: String, preview: String) async -> Bool {
-        if let stale = pendingWeb3Continuation {
-            pendingWeb3Continuation = nil
-            stale.resume(returning: false)
+    private static func web3Origin(of urlString: String) -> String {
+        guard let c = URLComponents(string: urlString),
+              let scheme = c.scheme?.lowercased(),
+              let host = c.host?.lowercased(), !host.isEmpty else { return "" }
+        if let port = c.port,
+           !((scheme == "https" && port == 443)
+             || (scheme == "http" && port == 80)) {
+            return "\(scheme)://\(host):\(port)"
         }
-        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            pendingWeb3Continuation = cont
-            pendingWeb3Request = Web3PendingRequest(origin: origin, method: method, paramsPreview: preview)
+        return "\(scheme)://\(host)"
+    }
+
+    private static func web3BoundURL(_ urlString: String) -> String {
+        guard var c = URLComponents(string: urlString) else { return urlString }
+        c.fragment = nil
+        return c.string ?? urlString
+    }
+
+    private func web3BindingStillValid(tab: BrowserTabController,
+                                       origin: String) -> Bool {
+        tab.id == activeTabID
+            && Self.web3Origin(of: tab.urlString) == origin
+    }
+
+    private func web3EntryStillValid(_ entry: Web3ApprovalEntry) -> Bool {
+        guard Date() < entry.expiresAt,
+              entry.boundTabID == activeTabID,
+              let tab = tabs.first(where: { $0.id == entry.boundTabID })
+        else { return false }
+        return Self.web3Origin(of: tab.urlString) == entry.boundOrigin
+            && Self.web3BoundURL(tab.urlString) == entry.boundURL
+    }
+
+    private func pumpWeb3ApprovalQueue() {
+        guard activeWeb3Approval == nil else { return }
+        while !web3ApprovalQueue.isEmpty {
+            let next = web3ApprovalQueue.removeFirst()
+            guard web3EntryStillValid(next) else {
+                next.continuation.resume(returning: false)
+                continue
+            }
+            activeWeb3Approval = next
+            pendingWeb3Continuation = next.continuation
+            pendingWeb3Request = next.request
+            let entryID = next.request.id
+            let delay = max(0, next.expiresAt.timeIntervalSinceNow)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self,
+                      self.activeWeb3Approval?.request.id == entryID
+                else { return }
+                self.resolveWeb3Request(id: entryID, approved: false)
+            }
+            return
+        }
+        pendingWeb3Request = nil
+        pendingWeb3Continuation = nil
+    }
+
+    private func requestUserWeb3Approval(tab: BrowserTabController,
+                                         origin: String, method: String,
+                                         preview: String) async -> Bool {
+        // Hanya tab aktif yang boleh meminta approval; antre maks 4
+        // (1 aktif + 3 antre), selebihnya ditolak fail-closed.
+        guard tab.id == activeTabID,
+              Self.web3Origin(of: tab.urlString) == origin,
+              web3ApprovalQueue.count + (activeWeb3Approval == nil ? 0 : 1) < 4
+        else { return false }
+        let boundURL = Self.web3BoundURL(tab.urlString)
+        return await withCheckedContinuation {
+            (cont: CheckedContinuation<Bool, Never>) in
+            web3ApprovalQueue.append(Web3ApprovalEntry(
+                request: Web3PendingRequest(
+                    origin: origin, method: method, paramsPreview: preview),
+                boundTabID: tab.id, boundOrigin: origin,
+                boundURL: boundURL,
+                expiresAt: Date().addingTimeInterval(120),
+                continuation: cont))
+            pumpWeb3ApprovalQueue()
         }
     }
 
-    /// Ronde 28 B4: hanya request yang dirender sheet (id cocok) yang
-    /// bisa diselesaikan; id basi/pengganti diabaikan.
+    /// Ronde 28 B4 + Ronde 32: hanya request aktif yang dirender
+    /// sheet (id cocok) yang bisa diselesaikan; persetujuan hanya
+    /// berlaku bila ikatan tab/origin/URL/expiry masih valid.
     func resolveWeb3Request(id: UUID, approved: Bool) {
-        guard pendingWeb3Request?.id == id else { return }
-        let cont = pendingWeb3Continuation
+        guard let entry = activeWeb3Approval,
+              entry.request.id == id,
+              pendingWeb3Request?.id == id else { return }
+        activeWeb3Approval = nil
         pendingWeb3Continuation = nil
         pendingWeb3Request = nil
-        cont?.resume(returning: approved)
+        entry.continuation.resume(
+            returning: approved && web3EntryStillValid(entry))
+        pumpWeb3ApprovalQueue()
     }
 
     // MARK: - Userscript CRUD & Installer dari URL / File

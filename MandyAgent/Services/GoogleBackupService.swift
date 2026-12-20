@@ -811,7 +811,68 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return depth
     }
 
-    private static func redactJSONValue(_ value: Any, sensitive: Bool) -> Any {
+
+    // Ronde 32 (temuan 2): denylist field stringified-JSON + URL.
+    // ronde32-backup-denylist-stringified-json: customHeadersJSON /
+    // extraBodyJSON / headersJSON selalu sentinel (isi header/body
+    // bisa membawa kredensial apa pun); string JSON lain di-parse
+    // rekursif dan diredaksi per kunci. ronde32-backup-strip-url-query:
+    // baseURL/searchEndpoint/customRPCByChain dibuang query sensitif,
+    // userinfo, dan fragment sebelum upload Drive.
+    private static func joinedKey(_ key: String) -> String {
+        tokens(of: key).joined()
+    }
+
+    private static func stripURLSecrets(_ raw: String,
+                                        stripAllQuery: Bool) -> String {
+        guard var c = URLComponents(string: raw),
+              let scheme = c.scheme?.lowercased(),
+              ["http", "https", "ws", "wss"].contains(scheme),
+              c.host != nil else { return raw }
+        let sensitiveNames: Set<String> = ["api_key", "apikey", "key",
+            "token", "access_token", "refresh_token", "auth", "secret",
+            "password", "passwd", "client_secret", "signature", "sig"]
+        let items = c.queryItems ?? []
+        let hasSensitive = items.contains {
+            sensitiveNames.contains($0.name.lowercased())
+        }
+        guard stripAllQuery || hasSensitive
+                || c.user != nil || c.password != nil else { return raw }
+        c.user = nil; c.password = nil; c.fragment = nil
+        if stripAllQuery {
+            // Placeholder templat ({query}) tanpa nama sensitif boleh
+            // dipertahankan agar searchEndpoint tetap berfungsi.
+            let kept = items.filter {
+                !sensitiveNames.contains($0.name.lowercased())
+                    && ($0.value ?? "").contains("{")
+            }
+            c.queryItems = kept.isEmpty ? nil : kept
+        } else if hasSensitive {
+            c.queryItems = nil
+        }
+        return c.string ?? redactedSentinel
+    }
+
+    private static func redactStringifiedJSON(_ str: String) -> String? {
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
+              trimmed.utf8.count <= jsonByteLimit,
+              let obj = try? CappedJSON.parseObject(
+                  with: Data(trimmed.utf8), options: [.allowFragments]),
+              jsonDepth(obj) <= 64,
+              let original = try? JSONSerialization.data(
+                  withJSONObject: obj,
+                  options: [.sortedKeys, .withoutEscapingSlashes]),
+              let cleaned = try? JSONSerialization.data(
+                  withJSONObject: redactJSONValue(obj, sensitive: false),
+                  options: [.sortedKeys, .withoutEscapingSlashes])
+        else { return nil }
+        if original == cleaned { return str }
+        return String(decoding: cleaned, as: UTF8.self)
+    }
+
+    private static func redactJSONValue(_ value: Any, sensitive: Bool,
+                                        key: String = "") -> Any {
         if let dict = value as? [String: Any] {
             // Ronde 30 (B1): sibling sensitivity/privacyLevel == "secret"
             // (MemoryItem.sensitivity, Chat.privacyLevel) merambat ke
@@ -828,13 +889,17 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             for (k, v) in dict {
                 let force = secretSibling
                     && k != "sensitivity" && k != "privacyLevel"
+                // Ronde 32: nilai map customRPCByChain = URL per chain.
+                let childKey = (joinedKey(k) == "customrpcbychain"
+                    || key == "customRPCByChain") ? "customRPCByChain" : k
                 out[k] = redactJSONValue(
-                    v, sensitive: sensitive || force || isSensitiveJSONKey(k))
+                    v, sensitive: sensitive || force || isSensitiveJSONKey(k),
+                    key: childKey)
             }
             return out
         }
         if let arr = value as? [Any] {
-            return arr.map { redactJSONValue($0, sensitive: sensitive) }
+            return arr.map { redactJSONValue($0, sensitive: sensitive, key: key) }
         }
         if value is NSNull { return value }
         if let num = value as? NSNumber {
@@ -844,7 +909,18 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         if let str = value as? String {
             if str.isEmpty { return str }
             if sensitive || secretRule(in: str) != nil { return redactedSentinel }
-            return str
+            let joined = joinedKey(key)
+            if ["customheadersjson", "extrabodyjson", "headersjson"]
+                .contains(joined) {
+                return redactedSentinel
+            }
+            if ["baseurl", "searchendpoint", "relaywebsocketurl",
+                "misescloudurl", "custommarketplaceurl", "customrpcbychain"]
+                .contains(joined) {
+                return stripURLSecrets(str, stripAllQuery: true)
+            }
+            if let nested = redactStringifiedJSON(str) { return nested }
+            return stripURLSecrets(str, stripAllQuery: false)
         }
         return value
     }
@@ -927,6 +1003,85 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             }
         }
         return (remote, 0)
+    }
+
+
+    /// Ronde 32 (temuan 3): ronde32-restore-host-swap-guard.
+    /// Profil provider/PC/MCP/free-model hasil restore eksternal
+    /// yang UUID/id-nya sama dengan lokal tetapi origin/host berubah
+    /// TIDAK mewarisi Keychain/izin lokal: UUID baru (akun Keychain
+    /// baru yang kosong), allowSecretMode/allowInsecureLocalHTTP/
+    /// allowAgentTools dicabut, relay MCP dimatikan, sampai user
+    /// mengonfirmasi ulang manual. Profil baru dari restore juga
+    /// tidak membawa izin secret/insecure. Konektor sudah ditangani
+    /// ConnectorSecurityPolicy.sanitizeStoredConnectors.
+    private static func canonicalOrigin(_ raw: String) -> String {
+        guard let c = URLComponents(string: raw),
+              let scheme = c.scheme?.lowercased(),
+              let host = c.host?.lowercased(), !host.isEmpty else {
+            return "invalid:" + raw.lowercased()
+        }
+        let port = c.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)"
+    }
+
+    private static func applyRestoreHostSwapGuard(
+        _ settings: inout AppSettings, previous: AppSettings
+    ) {
+        let prevProfiles = Dictionary(
+            previous.profiles.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for i in settings.profiles.indices {
+            let p = settings.profiles[i]
+            if let prev = prevProfiles[p.id],
+               prev.kind == p.kind,
+               canonicalOrigin(prev.baseURL) == canonicalOrigin(p.baseURL),
+               prev.customPath == p.customPath {
+                continue // identitas+origin sama: izin lokal dipertahankan
+            }
+            settings.profiles[i].allowSecretMode = false
+            settings.profiles[i].allowInsecureLocalHTTP = false
+            if prevProfiles[p.id] != nil {
+                let oldID = p.id
+                settings.profiles[i].id = UUID()
+                if settings.activeProfileID == oldID {
+                    settings.activeProfileID = nil
+                }
+            }
+        }
+        let prevPCs = Dictionary(
+            previous.pcProfiles.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for i in settings.pcProfiles.indices {
+            let pc = settings.pcProfiles[i]
+            if let prev = prevPCs[pc.id],
+               prev.host.lowercased() == pc.host.lowercased(),
+               prev.port == pc.port, prev.useTLS == pc.useTLS {
+                continue
+            }
+            settings.pcProfiles[i].allowAgentTools = false
+            if prevPCs[pc.id] != nil {
+                let oldID = pc.id
+                settings.pcProfiles[i].id = UUID()
+                if settings.activePCID == oldID {
+                    settings.activePCID = nil
+                }
+            }
+        }
+        if canonicalOrigin(settings.mcpServer.relayWebSocketURL)
+            != canonicalOrigin(previous.mcpServer.relayWebSocketURL) {
+            settings.mcpServer.relayEnabled = false
+        }
+        let prevFree = Dictionary(
+            previous.freeModels.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for i in settings.freeModels.indices {
+            let f = settings.freeModels[i]
+            if let prev = prevFree[f.id],
+               canonicalOrigin(prev.baseURL) != canonicalOrigin(f.baseURL) {
+                settings.freeModels[i].enabled = false
+            }
+        }
     }
 
     private func prepareForUpload(relativePath: String, url: URL) -> Prepared {
@@ -1939,6 +2094,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 // state tertulis wajib ter-decode lagi dan semua chat
                 // tertulis yang loadable wajib termuat di store.
                 let previousConnectors = store.settings.connectors
+                let previousSettings = store.settings
                 var reloaded = PersistenceStore.loadSettings()
                 let reloadedChats = PersistenceStore.loadChats()
                 let reloadedMemories = PersistenceStore.loadMemoriesV3()
@@ -1972,6 +2128,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 // Ronde 25: persona/skill/JS tool restore tersanitasi; JS tool
                 // + userscript user hasil restore eksternal nonaktif.
                 PersonaAndCatalogPolicy.sanitizeSettings(&reloaded, externalRestore: true)
+                // Ronde 32: host-swap provider/PC/MCP tidak mewarisi
+                // Keychain + izin secret/insecure lokal.
+                Self.applyRestoreHostSwapGuard(&reloaded,
+                                               previous: previousSettings)
                 store.settings = reloaded
                 store.chats = reloadedChats
                 store.memoriesV3 = reloadedMemories

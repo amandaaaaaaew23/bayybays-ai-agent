@@ -63,9 +63,17 @@ extension LocalTools {
         }
         // Ronde 11: resolusi {{SECRET:nama}} fail-closed — hanya nama
         // terdaftar di allowlist surrogate Governor + secret di Keychain.
+        // RONDE32_C5_INTERNAL_HEADER_NO_SENTINEL: extraHeaders adalah
+        // header internal program (mis. Mcp-Session-Id dari server),
+        // bukan input user; placeholder di dalamnya ditolak, tidak
+        // pernah di-resolve menjadi nilai secret.
+        if extraHeaders.values.contains(where: { $0.contains("{{") }) {
+            throw NSError(domain: "connector", code: 9,
+                          userInfo: [NSLocalizedDescriptionKey: "SENTINEL_CONNECTOR_BLOCKED: placeholder pada header internal ditolak. Request tidak dikirim."])
+        }
         let sentinelTexts = [(args["path"] as? String ?? ""),
                              (args["body"] as? String ?? ""),
-                             connector.headersJSON] + Array(extraHeaders.values)
+                             connector.headersJSON]
         var sentinelAllowed: Set<String> = []
         if sentinelTexts.contains(where: { $0.contains("{{SECRET:") }) {
             sentinelAllowed = await MainActor.run {
@@ -111,7 +119,17 @@ extension LocalTools {
     static func isLoopbackHost(_ rawHost: String) -> Bool {
         var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         while h.hasSuffix(".") { h.removeLast() }
-        if h == "localhost" || h.hasSuffix(".localhost") || h == "::1" { return true }
+        if h == "localhost" || h.hasSuffix(".localhost") { return true }
+        // RONDE32_C6_LOOPBACK_IPV6_FORMS: ::1 bentuk panjang,
+        // ::ffff:127.x, ::127.x juga loopback sejati.
+        if h.contains(":"), let g = parseIPv6Groups(h) {
+            if g.dropLast().allSatisfy({ $0 == 0 }) && g[7] == 1 { return true }
+            if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+                && g[4] == 0 && (g[5] == 0xFFFF || g[5] == 0) {
+                return (g[6] >> 8) == 127
+            }
+            return false
+        }
         let parts = h.split(separator: ".").compactMap { Int($0) }
         // 127.0.0.0/8 termasuk bentuk pendek 127.1
         return !parts.isEmpty && parts.count <= 4 && parts[0] == 127
@@ -241,6 +259,11 @@ extension LocalTools {
             "MCP-Protocol-Version": "2025-03-26",
         ]
         if let sessionId, !sessionId.isEmpty {
+            // RONDE32_C5_MCP_SESSION_ID_VALIDATED (sisi kirim)
+            guard isValidMCPSessionId(sessionId) else {
+                throw NSError(domain: "mcp", code: 6,
+                              userInfo: [NSLocalizedDescriptionKey: "MCP_SESSION_ID_INVALID: session-id server tidak valid, request tidak dikirim."])
+            }
             headers["Mcp-Session-Id"] = sessionId
         }
         return try await connectorRequestDetailed(args: forwarded, context: context,
@@ -539,10 +562,12 @@ extension LocalTools {
                           userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin kalender ditolak."])
         }
         let start = Date()
-        let end = Calendar.current.date(byAdding: .day, value: max(days, 1), to: start) ?? start
+        // RONDE32_C10_CLAMP_DAYS (sisi fungsi)
+        let safeDays = min(max(days, 1), 366)
+        let end = Calendar.current.date(byAdding: .day, value: safeDays, to: start) ?? start
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
         let events = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }
-        if events.isEmpty { return "Tidak ada acara \(days) hari ke depan." }
+        if events.isEmpty { return "Tidak ada acara \(safeDays) hari ke depan." }
         let f = DateFormatter()
         f.locale = Locale(identifier: "id_ID")
         f.dateFormat = "EEE d MMM HH:mm"
@@ -561,7 +586,9 @@ extension LocalTools {
             throw NSError(domain: "calendar", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "start_iso tidak valid, pakai contoh 2026-12-18T09:00:00+07:00 atau 2026-12-18T09:00"])
         }
-        let minutes = (args["duration_minutes"] as? NSNumber)?.doubleValue ?? 60
+        // RONDE32_C10_CLAMP_DURATION: 1e30/NaN tidak boleh jadi endDate liar.
+        let rawMinutes = (args["duration_minutes"] as? NSNumber)?.doubleValue ?? 60
+        let minutes = rawMinutes.isFinite ? min(max(rawMinutes, 1), 10_080) : 60
         let event = EKEvent(eventStore: store)
         event.title = args["title"] as? String ?? "Acara"
         event.startDate = start

@@ -114,9 +114,34 @@ struct RunWorkspaceShellIntent: AppIntent {
             return .result(value: "SHELL_INTENT_CONFIRMATION_UNAVAILABLE",
                            dialog: "Butuh iOS 18+ untuk konfirmasi shell Shortcut.")
         }
+        // Ronde 32 (temuan 6): ronde32-shell-preview-full-chunked.
+        // Konfirmasi menampilkan perintah UTUH (maks 4096B) dalam
+        // potongan <=160B berurutan; tidak ada ekor perintah yang
+        // tersembunyi dari preview. Satu potongan ditolak = batal.
+        var previewChunks: [String] = []
+        var rest = clean[...]
+        while !rest.isEmpty {
+            var used = 0
+            var end = rest.startIndex
+            while end < rest.endIndex {
+                let chBytes = String(rest[end]).utf8.count
+                if used + chBytes > Self.maxPreviewBytes { break }
+                used += chBytes
+                end = rest.index(after: end)
+            }
+            if end == rest.startIndex { end = rest.index(after: end) }
+            previewChunks.append(String(rest[..<end]))
+            rest = rest[end...]
+        }
         do {
-            try await requestConfirmation(
-                dialog: IntentDialog("Jalankan perintah shell workspace ini?\n\(preview)"))
+            for (i, chunk) in previewChunks.enumerated() {
+                let header = previewChunks.count == 1
+                    ? "Jalankan perintah shell workspace ini?"
+                    : "Jalankan perintah shell workspace ini? "
+                        + "Bagian \(i + 1)/\(previewChunks.count):"
+                try await requestConfirmation(
+                    dialog: IntentDialog("\(header)\n\(chunk)"))
+            }
         } catch {
             audit(status: "denied", summary: "Konfirmasi shell Shortcut ditolak",
                   detail: preview)
