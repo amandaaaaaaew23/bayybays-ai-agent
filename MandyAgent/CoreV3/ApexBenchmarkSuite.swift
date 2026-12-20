@@ -58,6 +58,7 @@ struct ApexHistoryEntry: Codable {
 }
 
 enum ApexBenchmarkSuite {
+    static let ronde31Marker = "ronde31-apex-exact-12-set"
     // MARK: Skor & penalti
 
     static let duplicatePenalty = 5.0
@@ -65,36 +66,46 @@ enum ApexBenchmarkSuite {
     static let slowPenalty = 2.0
 
     static func penalty(for result: ApexResult) -> Double {
-        var penalty = Double(result.duplicates) * duplicatePenalty
+        var penalty = Double(max(0, result.duplicates)) * duplicatePenalty
         penalty += Double(max(0, result.iterations - freeIterations))
         if let budget = ApexCase.byID(result.caseID)?.budgetMs, result.ms > budget {
             penalty += slowPenalty
         }
+        if ApexCase.byID(result.caseID) == nil { penalty += duplicatePenalty } // ronde31 ID palsu
         return penalty
     }
 
+    /// ronde31-apex-exact-12-set: denominator = bobot total SELURUH
+    /// 12 kasus (bukan subset yang disetor); ID tak dikenal tak dapat
+    /// bobot dan kena penalti; kasus hilang = 0 untuk kasus itu.
+    static var totalWeight: Double { ApexCase.all.map(\.weight).reduce(0, +) }
     static func score(_ results: [ApexResult]) -> Double {
         let deduped = dedupe(results)
-        guard !deduped.isEmpty else { return 0 }
         var earned = 0.0
-        var possible = 0.0
         var penalties = 0.0
         for result in deduped {
-            let weight = ApexCase.byID(result.caseID)?.weight ?? 1
-            possible += weight
-            if result.passed { earned += weight }
+            if let weight = ApexCase.byID(result.caseID)?.weight, result.passed { earned += weight }
             penalties += penalty(for: result)
         }
-        guard possible > 0 else { return 0 }
-        return min(100, max(0, earned / possible * 100 - penalties))
+        guard totalWeight > 0 else { return 0 }
+        return min(100, max(0, earned / totalWeight * 100 - penalties))
     }
 
+    /// ronde31: rerun tidak menghapus gagal — gabungan ambil terburuk:
+    /// passed hanya bila SEMUA entri lulus, duplikat/iterasi/ms terakumulasi.
     static func dedupe(_ results: [ApexResult]) -> [ApexResult] {
         var byID: [String: ApexResult] = [:]
         var order: [String] = []
         for result in results {
-            if byID[result.caseID] == nil { order.append(result.caseID) }
-            byID[result.caseID] = result
+            if var prev = byID[result.caseID] {
+                prev.passed = prev.passed && result.passed
+                prev.ms = max(prev.ms, result.ms)
+                prev.duplicates = max(0, prev.duplicates) + max(0, result.duplicates) + 1
+                prev.iterations = max(prev.iterations, result.iterations)
+                byID[result.caseID] = prev
+            } else {
+                order.append(result.caseID); byID[result.caseID] = result
+            }
         }
         return order.compactMap { byID[$0] }
     }
@@ -110,9 +121,12 @@ enum ApexBenchmarkSuite {
     }
 
     static func badgeEarned(_ results: [ApexResult], source: String = "agent") -> Bool {
+        // ronde31: badge wajib tepat set A01-A12, tanpa ID palsu/duplikat
+        // entri, dan semua lulus.
+        guard results.count == ApexCase.all.count,
+              Set(results.map(\.caseID)) == Set(ApexCase.all.map(\.id)) else { return false }
         let deduped = dedupe(results)
-        guard deduped.count == ApexCase.all.count else { return false }
-        guard deduped.allSatisfy({ $0.duplicates == 0 }) else { return false }
+        guard deduped.allSatisfy({ $0.passed && $0.duplicates == 0 }) else { return false }
         let current = score(deduped)
         guard current >= 85 else { return false }
         if let previous = loadHistory().last(where: { $0.source == source }) {
@@ -123,27 +137,43 @@ enum ApexBenchmarkSuite {
 
     // MARK: Pencatatan
 
-    static func record(_ result: ApexResult) {
+    static func record(_ result: ApexResult, source: String = "agent",
+                       generation: Int = PersistenceStore.currentRestoreGeneration) {
+        guard ApexCase.byID(result.caseID) != nil else { return } // ronde31 tolak ID palsu
+        // RONDE40_FIRE_FORGET_EPOCH: generation ditangkap sinkron
+        // (parameter/default di pintu masuk), bukan di dalam Task.
         Task {
             await SQLiteStoreEngine.shared.recordBenchmark( caseID: result.caseID, passed: result.passed, ms: result.ms,
-                detail: "dup \(result.duplicates) iter \(result.iterations) "
-                    + "penalti \(String(format: "%.1f", penalty(for: result)))")
+                detail: "source=\(source) dup \(result.duplicates) iter \(result.iterations) "
+                    + "penalti \(String(format: "%.1f", penalty(for: result)))", generation: generation)
         }
-        BenchmarkStore.record(.init(caseID: result.caseID, passed: result.passed, ms: result.ms))
+        BenchmarkStore.record(.init(caseID: result.caseID, passed: result.passed,
+                                    ms: result.ms, source: source))
     }
 
-    static func recordRun(_ results: [ApexResult], source: String) {
+    private static let historyLock = NSLock() // RONDE39_RMW_LOCK
+    @discardableResult
+    static func recordRun(_ results: [ApexResult], source: String) -> Bool {
+        // RONDE40_FIRE_FORGET_EPOCH: satu generasi untuk seluruh run.
+        let generation = PersistenceStore.currentRestoreGeneration
         let deduped = dedupe(results)
+        let cappedSource = PersistenceStore.capUTF8(source, maxBytes: 64)
+        historyLock.lock()
         var history = loadHistory()
-        history.append(ApexHistoryEntry( at: Date(), score: score(deduped), passedCount: deduped.filter(\.passed).count,
-            totalCount: deduped.count, source: source))
+        history.append(ApexHistoryEntry( at: Date(), score: score(results),
+            passedCount: deduped.filter { $0.passed && ApexCase.byID($0.caseID) != nil }.count,
+            totalCount: ApexCase.all.count, source: cappedSource))
         if history.count > 200 { history.removeFirst(history.count - 200) }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(history) {
-            try? data.write(to: historyURL, options: .atomic)
-        }
-        for result in deduped { record(result) }
+        // RONDE39_CAP_TULIS_BACA: encode dipangkas ke cap baca 8MB.
+        let saved = PersistenceStore.encodeCappedArray(
+            history, label: "apex12_history",
+            maxBytes: CappedFile.smallJSONMaxBytes).map {
+            PersistenceStore.saveDataReporting(
+                $0, to: historyURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
+        } ?? false
+        historyLock.unlock()
+        for result in deduped { record(result, source: cappedSource, generation: generation) }
+        return saved
     }
 
     private static var historyURL: URL {
@@ -151,16 +181,21 @@ enum ApexBenchmarkSuite {
     }
 
     static func loadHistory() -> [ApexHistoryEntry] {
-        guard let data = try? Data(contentsOf: historyURL) else { return [] }
+        guard let data = try? CappedFile.data(at: historyURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([ApexHistoryEntry].self, from: data)) ?? []
+        return (try? CappedJSON.decode([ApexHistoryEntry].self, from: data, using: decoder,
+                                maxDepth: JSONDepthGuard.persistenceMaxDepth)) ?? []
     }
 
     static var summary: String {
         let stored = BenchmarkStore.load().filter { ApexCase.byID($0.caseID) != nil }
-        let passed = Set(stored.filter(\.passed).map(\.caseID)).count
-        return "Apex12 \(passed)/12 lulus"
+        // ronde31: hasil terakhir per kasus menentukan, gagal baru tak tertutup lulus lama.
+        var latest: [String: Bool] = [:]
+        for entry in stored.sorted(by: { $0.at < $1.at }) { latest[entry.caseID] = entry.passed }
+        let passed = latest.values.filter { $0 }.count
+        let source = stored.max(by: { $0.at < $1.at })?.source ?? "-"
+        return "Apex12 \(passed)/12 lulus (\(source))"
     }
 
     static func report(_ results: [ApexResult], source: String = "agent") -> String {
@@ -180,11 +215,14 @@ enum ApexBenchmarkSuite {
             }
             lines.append(line)
         }
-        let finalScore = score(deduped)
+        for result in deduped where ApexCase.byID(result.caseID) == nil {
+            lines.append("DITOLAK \(result.caseID) ID tak dikenal (ronde31-apex-exact-12-set)")
+        }
+        let finalScore = score(results)
         lines.append("SKOR Apex12 (\(source)): "
             + "\(String(format: "%.1f", finalScore)) "
             + "grade \(grade(forScore: finalScore)) "
-            + "badge \(badgeEarned(deduped, source: source) ? "LULUS" : "gugur")")
+            + "badge \(badgeEarned(results, source: source) ? "LULUS" : "gugur")")
         return lines.joined(separator: "\n")
     }
 
@@ -193,6 +231,9 @@ enum ApexBenchmarkSuite {
     static func runLoopback() async -> [ApexResult] {
         var results: [ApexResult] = []
         for testCase in ApexCase.all {
+            // Cancel kooperatif antar-kasus: hasil parsial dikembalikan
+            // apa adanya; pemanggil melaporkan DIBATALKAN tanpa skor.
+            if Task.isCancelled { break }
             let start = Date()
             let outcome = await loopbackCheck(testCase.id)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -382,7 +423,7 @@ enum ApexBenchmarkSuite {
         let checkpoint = dir.appendingPathComponent("checkpoint.json")
         let state = ["node1": "SUCCEEDED", "node2": "SUCCEEDED", "node3": "RUNNING", "node4": "PENDING"]
         guard let data = try? JSONEncoder().encode(state), (try? data.write(to: checkpoint)) != nil,
-              let reread = try? Data(contentsOf: checkpoint), let restored = try? JSONDecoder().decode([String: String].self, from: reread)
+              let reread = try? CappedFile.data(at: checkpoint, maxBytes: CappedFile.smallJSONMaxBytes), let restored = try? CappedJSON.decode([String: String].self, from: reread)
         else { return Outcome(passed: false) }
         let toResume = restored.filter { $0.value != "SUCCEEDED" } .map(\.key).sorted()
         let skipped = restored.filter { $0.value == "SUCCEEDED" }.count

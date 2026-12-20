@@ -69,18 +69,21 @@ struct SettingsView: View {
 
 struct ProviderSettingsView: View {
     @Environment(AppStore.self) private var store
+    // ronde33-confirm-delete-secret
+    @State private var pendingDeleteProfile: ProviderProfile?
 
     var body: some View {
         List {
             Section {
                 ForEach(store.settings.profiles) { profile in
-                    let hasKey = profile.isLocalOrPrivateEndpoint || !KeychainStore.load(account: profile.keychainAccount).isEmpty
+                    let keyStatus = KeychainStore.loadStatus(account: profile.keychainAccount)
+                    let hasKey = profile.isLocalOrPrivateEndpoint || !(keyStatus.value ?? "").isEmpty
                     NavigationLink { ProviderEditorView(profileID: profile.id) } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text(profile.name).fontWeight(.semibold)
-                                    Label(hasKey ? "Siap" : "Perlu API Key",
+                                    Label(keyStatus.isTemporarilyUnavailable ? "Keychain terkunci" : (hasKey ? "Siap" : "Perlu API Key"),
                                           systemImage: hasKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(hasKey ? .green : .orange)
@@ -99,7 +102,8 @@ struct ProviderSettingsView: View {
                         Button("Pakai") { store.settings.activeProfileID = profile.id }
                             .tint(store.prominentTint)
                         if store.settings.profiles.count > 1 {
-                            Button(role: .destructive) { delete(profile) } label: { Text("Hapus") }
+                            // ronde33-confirm-delete-secret
+                            Button(role: .destructive) { pendingDeleteProfile = profile } label: { Text("Hapus") }
                         }
                     }
                 }
@@ -116,10 +120,32 @@ struct ProviderSettingsView: View {
             }
         }
         .navigationTitle("Provider & API")
+        .confirmationDialog(
+            "Hapus profil \(pendingDeleteProfile?.name ?? "")?",
+            isPresented: Binding(get: { pendingDeleteProfile != nil },
+                                 set: { if !$0 { pendingDeleteProfile = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Profil & API Key", role: .destructive) {
+                if let profile = pendingDeleteProfile {
+                    pendingDeleteProfile = nil
+                    delete(profile)
+                }
+            }
+            Button("Batal", role: .cancel) { pendingDeleteProfile = nil }
+        } message: {
+            Text("Profil \(pendingDeleteProfile?.name ?? "") beserta API key-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
+        }
     }
 
     private func delete(_ profile: ProviderProfile) {
-        KeychainStore.delete(account: profile.keychainAccount)
+        // RONDE39_KEYCHAIN_BOOL: profil hanya dihapus sesudah API key
+        // terbukti terhapus dari Keychain; gagal = batal + toast error,
+        // tidak ada klaim "terhapus permanen" tanpa bukti.
+        guard KeychainStore.delete(account: profile.keychainAccount) else {
+            store.showToast("API key gagal dihapus dari Keychain; profil dipertahankan. Buka kunci perangkat lalu coba lagi.",
+                            icon: "exclamationmark.triangle.fill", isError: true)
+            return
+        }
         store.settings.profiles.removeAll { $0.id == profile.id }
         if store.settings.activeProfileID == profile.id {
             store.settings.activeProfileID = store.settings.profiles.first?.id
@@ -131,6 +157,15 @@ struct ProviderEditorView: View {
     let profileID: UUID
     @Environment(AppStore.self) private var store
     @State private var apiKey = ""
+    /// Keychain terkunci sementara (perangkat belum dibuka): field API key
+    /// dikunci dan onChange TIDAK boleh menyimpan apa pun — menyimpan
+    /// string kosong saat terkunci akan menghapus item key yang sah.
+    @State private var keychainLocked = false
+    /// Pengisian programatik dari load/reload tidak boleh memicu save.
+    @State private var suppressNextAPIKeySave = false
+    /// RONDE39_KEYCHAIN_BOOL: hasil autosave terakhir; caption hanya
+    /// mengklaim tersimpan bila save terakhir benar-benar sukses.
+    @State private var apiKeySaveFailed = false
     @State private var showKey = false
     @State private var fetchedModels: [String] = []
     @State private var status: String?
@@ -158,6 +193,8 @@ struct ProviderEditorView: View {
                     }
                     Toggle("Izinkan profil ini untuk Chat Mode 🔒 Secret",
                            isOn: profileBinding(\.allowSecretMode, fallback: false))
+                    Toggle("Izinkan http LAN/Tailscale dengan API key (tidak terenkripsi)",
+                           isOn: profileBinding(\.allowInsecureLocalHTTP, fallback: false))
                     Button {
                         store.settings.activeProfileID = profileID
                         store.settings.modelMode = "custom"
@@ -191,13 +228,23 @@ struct ProviderEditorView: View {
                             Image(systemName: showKey ? "eye.slash" : "eye")
                         }
                     }
+                    .disabled(keychainLocked)
                     .onChange(of: apiKey) { _, newValue in
-                        if let p = store.settings.profiles.first(where: { $0.id == profileID }) {
-                            KeychainStore.save(newValue, account: p.keychainAccount)
+                        if suppressNextAPIKeySave {
+                            suppressNextAPIKeySave = false
+                            return
                         }
+                        // Terkunci: jangan simpan (terutama string kosong
+                        // dari load gagal) agar item key tidak terhapus.
+                        guard !keychainLocked,
+                              let p = store.settings.profiles.first(where: { $0.id == profileID })
+                        else { return }
+                        apiKeySaveFailed = !KeychainStore.save(newValue, account: p.keychainAccount)
                     }
-                    Text(apiKey.isEmpty ? "Belum ada key. Ollama lokal biasanya tidak butuh key." :
-                            "Key tersimpan di Keychain (\(apiKey.count) karakter), tidak ikut export.")
+                    Text(keychainLocked ? "Keychain terkunci sementara. Buka kunci perangkat; key dimuat ulang otomatis di layar ini dan key lama tidak diubah." :
+                            apiKeySaveFailed ? "GAGAL menyimpan ke Keychain — key lama masih berlaku. Periksa panjang key (maks 16 KB) / buka kunci perangkat, lalu ketik ulang." :
+                            (apiKey.isEmpty ? "Belum ada key. Ollama lokal biasanya tidak butuh key." :
+                            "Key tersimpan di Keychain (\(apiKey.count) karakter), tidak ikut export."))
                         .font(.caption).foregroundStyle(.secondary)
                 } header: { Text("API key") }
 
@@ -232,10 +279,27 @@ struct ProviderEditorView: View {
             }
         }
         .navigationTitle("Edit provider")
-        .onAppear {
-            if let p = store.settings.profiles.first(where: { $0.id == profileID }) {
-                apiKey = KeychainStore.load(account: p.keychainAccount)
-            }
+        .onAppear { reloadAPIKeyFromKeychain() }
+        // Ronde 28 (C5): sesudah unlock, reload key tanpa harus keluar
+        // layar. Hanya bila sebelumnya terkunci — field nonaktif saat
+        // terkunci, jadi draft pasti belum disentuh user.
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if keychainLocked { reloadAPIKeyFromKeychain() }
+        }
+    }
+
+    private func reloadAPIKeyFromKeychain() {
+        guard let p = store.settings.profiles.first(where: { $0.id == profileID })
+        else { return }
+        let keyStatus = KeychainStore.loadStatus(account: p.keychainAccount)
+        // Set kunci DULU sebelum apiKey agar onChange yang terpicu
+        // oleh pengisian tidak menyimpan string kosong.
+        keychainLocked = keyStatus.isTemporarilyUnavailable
+        let loaded = keyStatus.value ?? ""
+        if loaded != apiKey {
+            suppressNextAPIKeySave = true
+            apiKey = loaded
         }
     }
 
@@ -245,7 +309,7 @@ struct ProviderEditorView: View {
         do {
             fetchedModels = try await LLMClient.fetchModels(
                 settings: store.settings, profile: profile,
-                apiKey: KeychainStore.load(account: profile.keychainAccount))
+                apiKey: KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "")
             status = fetchedModels.isEmpty ? "Provider tidak mengembalikan daftar model. Ketik nama model manual." :
                 "\(fetchedModels.count) model ditemukan."
         } catch {
@@ -275,8 +339,16 @@ struct PersonaSettingsView: View {
                         HStack {
                             Text(persona.emoji).font(.title3)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(persona.name).fontWeight(.semibold)
-                                Text(persona.systemPrompt).font(.caption)
+                                HStack(spacing: 6) {
+                                    Text(persona.name).fontWeight(.semibold)
+                                    if PersonaAndCatalogPolicy.isBuiltinPersona(persona) {
+                                        Text("Bawaan").font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                // ronde31-persona-redacted: pratinjau daftar
+                                // teredaksi; teks utuh hanya di editor persona.
+                                Text(PrivacyGate.redactForDiagnosticExport(persona.systemPrompt)).font(.caption)
                                     .foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
@@ -288,9 +360,17 @@ struct PersonaSettingsView: View {
                     .swipeActions {
                         Button("Pakai") { store.selectPersona(persona.id) }
                             .tint(store.prominentTint)
-                        if store.settings.personas.count > 1 {
+                        // Persona bawaan dilindungi: tidak ada tombol hapus
+                        // (PERSONA_BUILTIN_PROTECTED).
+                        if store.settings.personas.count > 1,
+                           PersonaAndCatalogPolicy.canDeletePersona(persona) {
                             Button(role: .destructive) {
+                                let wasActive = store.settings.activePersonaID == persona.id
                                 store.settings.personas.removeAll { $0.id == persona.id }
+                                if wasActive {
+                                    store.settings.activePersonaID =
+                                        store.settings.personas.first?.id
+                                }
                             } label: { Text("Hapus") }
                         }
                     }
@@ -324,7 +404,13 @@ struct PersonaSettingsView: View {
 
             Section {
                 Button {
-                    store.settings.personas.append(Persona(name: "Persona baru", emoji: "🤖",
+                    guard store.settings.personas.count
+                            < PersonaAndCatalogPolicy.maxPersonas else { return }
+                    let taken = Set(store.settings.personas.map { $0.name.lowercased() })
+                    let name = PersonaAndCatalogPolicy.disambiguated(
+                        "Persona baru", taken: taken,
+                        maxBytes: PersonaAndCatalogPolicy.maxPersonaNameBytes)
+                    store.settings.personas.append(Persona(name: name, emoji: "🤖",
                                                            systemPrompt: "Kamu adalah asisten AI yang membantu."))
                 } label: { Label("Tambah persona", systemImage: "plus.circle") }
             }
@@ -337,25 +423,90 @@ struct PersonaEditorView: View {
     let personaID: UUID
     @Environment(AppStore.self) private var store
 
-    private func personaBinding<T>(_ keyPath: WritableKeyPath<Persona, T>, fallback: T) -> Binding<T> {
-        Binding(
-            get: { store.settings.personas.first(where: { $0.id == personaID })?[keyPath: keyPath] ?? fallback },
-            set: { newValue in
-                if let i = store.settings.personas.firstIndex(where: { $0.id == personaID }) {
-                    store.settings.personas[i][keyPath: keyPath] = newValue
-                }
-            })
+    // Draft lokal: ketikan TIDAK menulis langsung ke
+    // store.settings.personas. Perubahan hanya masuk lewat tombol Simpan
+    // eksplisit sesudah lolos validasi PersonaAndCatalogPolicy.
+    @State private var draftName = ""
+    @State private var draftEmoji = ""
+    @State private var draftPrompt = ""
+    @State private var draftSkillIDs: [UUID] = []
+    @State private var draftLoaded = false
+    @State private var saveError: String?
+    @State private var saveMessage: String?
+
+    private var storedPersona: Persona? {
+        store.settings.personas.first(where: { $0.id == personaID })
+    }
+
+    private var isDirty: Bool {
+        guard let stored = storedPersona else { return false }
+        return draftName != stored.name || draftEmoji != stored.emoji
+            || draftPrompt != stored.systemPrompt
+            || draftSkillIDs != stored.defaultSkillIDs
+    }
+
+    private func loadDraft(from persona: Persona) {
+        draftName = persona.name
+        draftEmoji = persona.emoji
+        draftPrompt = persona.systemPrompt
+        draftSkillIDs = persona.defaultSkillIDs
+        draftLoaded = true
+    }
+
+    /// Simpan draft: tolak dengan kode jelas bila melanggar cap/proteksi,
+    /// nilai sah disimpan lewat jalur pembersihan policy existing.
+    private func saveDraft() {
+        guard let idx = store.settings.personas.firstIndex(where: { $0.id == personaID })
+        else { return }
+        let editing = store.settings.personas[idx]
+        if let code = PersonaAndCatalogPolicy.validatePersonaEdit(
+            draftName: draftName, draftEmoji: draftEmoji,
+            draftPrompt: draftPrompt, draftSkillIDs: draftSkillIDs,
+            editing: editing, existing: store.settings.personas) {
+            saveMessage = nil
+            switch code {
+            case "PERSONA_BUILTIN_PROTECTED":
+                saveError = "PERSONA_BUILTIN_PROTECTED: persona bawaan tidak boleh diganti nama atau dihapus. Prompt, emoji, dan skill tetap boleh diedit."
+            case "PERSONA_NAME_INVALID":
+                saveError = "PERSONA_NAME_INVALID: nama kosong atau lebih dari \(PersonaAndCatalogPolicy.maxPersonaNameBytes) byte UTF-8 sesudah dibersihkan."
+            case "PERSONA_NAME_DUPLICATE":
+                saveError = "PERSONA_NAME_DUPLICATE: nama sudah dipakai persona lain (tidak peka huruf besar/kecil)."
+            case "PERSONA_EMOJI_INVALID":
+                saveError = "PERSONA_EMOJI_INVALID: emoji harus tepat 1 grapheme dan maksimal \(PersonaAndCatalogPolicy.maxEmojiBytes) byte."
+            case "PERSONA_PROMPT_TOO_LARGE":
+                saveError = "PERSONA_PROMPT_TOO_LARGE: system prompt \(draftPrompt.utf8.count) byte, batas \(PersonaAndCatalogPolicy.maxPromptBytes) byte."
+            case "PERSONA_SKILL_LIMIT_EXCEEDED":
+                saveError = "PERSONA_SKILL_LIMIT_EXCEEDED: skill otomatis maksimal \(PersonaAndCatalogPolicy.maxDefaultSkillIDs)."
+            default:
+                saveError = code
+            }
+            return
+        }
+        let saved = PersonaAndCatalogPolicy.applyingPersonaEdit(
+            draftName: draftName, draftEmoji: draftEmoji,
+            draftPrompt: draftPrompt, draftSkillIDs: draftSkillIDs,
+            to: editing)
+        store.settings.personas[idx] = saved
+        // Samakan draft dengan hasil pembersihan agar status kotor akurat.
+        loadDraft(from: saved)
+        saveError = nil
+        saveMessage = "Persona tersimpan."
     }
 
     var body: some View {
         Form {
-            if let idx = store.settings.personas.firstIndex(where: { $0.id == personaID }) {
-                let editingPersona = store.settings.personas[idx]
+            if let stored = storedPersona {
+                let isBuiltin = PersonaAndCatalogPolicy.isBuiltinPersona(stored)
                 Section("Persona") {
                     HStack {
-                        TextField("Emoji", text: personaBinding(\.emoji, fallback: "🤖"))
+                        TextField("Emoji", text: $draftEmoji)
                             .frame(width: 60).multilineTextAlignment(.center)
-                        TextField("Nama", text: personaBinding(\.name, fallback: ""))
+                        TextField("Nama", text: $draftName)
+                            .disabled(isBuiltin)
+                    }
+                    if isBuiltin {
+                        Text("PERSONA_BUILTIN_PROTECTED: persona bawaan tidak boleh diganti nama atau dihapus. Prompt, emoji, dan skill tetap boleh diedit dalam batas.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Button {
                         store.selectPersona(personaID)
@@ -365,21 +516,20 @@ struct PersonaEditorView: View {
                     }
                 }
                 Section {
-                    TextEditor(text: personaBinding(\.systemPrompt, fallback: ""))
+                    TextEditor(text: $draftPrompt)
                         .frame(minHeight: 260)
                         .font(.callout)
-                    Text("\(editingPersona.systemPrompt.count) karakter · ~\(editingPersona.systemPrompt.count / 4) token")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("\(draftPrompt.count) karakter · \(draftPrompt.utf8.count)/\(PersonaAndCatalogPolicy.maxPromptBytes) byte · ~\(draftPrompt.count / 4) token")
+                        .font(.caption)
+                        .foregroundStyle(draftPrompt.utf8.count > PersonaAndCatalogPolicy.maxPromptBytes ? .red : .secondary)
                 } header: { Text("System prompt (full akses)") }
 
-                Section("Skills otomatis untuk persona ini") {
+                Section("Skills otomatis untuk persona ini (maks \(PersonaAndCatalogPolicy.maxDefaultSkillIDs))") {
                     ForEach(store.settings.skills) { sk in
-                        let active = editingPersona.defaultSkillIDs.contains(sk.id)
+                        let active = draftSkillIDs.contains(sk.id)
                         Button {
-                            var ids = editingPersona.defaultSkillIDs
-                            if active { ids.removeAll { $0 == sk.id } }
-                            else { ids.append(sk.id) }
-                            store.settings.personas[idx].defaultSkillIDs = ids
+                            if active { draftSkillIDs.removeAll { $0 == sk.id } }
+                            else { draftSkillIDs.append(sk.id) }
                         } label: {
                             HStack {
                                 Text("\(sk.emoji) \(sk.name)").foregroundStyle(.primary)
@@ -391,13 +541,51 @@ struct PersonaEditorView: View {
                     }
                 }
 
-                Section("Pratinjau untuk persona ini") {
-                    Text(store.assembledSystemPrompt(personaOverride: editingPersona))
+                Section {
+                    Button {
+                        saveDraft()
+                    } label: {
+                        Label(isDirty ? "Simpan perubahan" : "Simpan (belum ada perubahan)",
+                              systemImage: "checkmark.circle.fill")
+                    }
+                    .disabled(!isDirty)
+                    if isDirty {
+                        Button(role: .destructive) {
+                            loadDraft(from: stored)
+                            saveError = nil
+                            saveMessage = nil
+                        } label: { Label("Batalkan perubahan draft", systemImage: "arrow.uturn.backward") }
+                    }
+                    if let saveError {
+                        Text(saveError).font(.caption).foregroundStyle(.red)
+                    }
+                    if let saveMessage {
+                        Text(saveMessage).font(.caption).foregroundStyle(.green)
+                    }
+                } footer: {
+                    Text("Perubahan draft belum tersimpan sampai tombol Simpan ditekan dan lolos validasi.")
+                }
+
+                Section("Pratinjau untuk persona ini (draft)") {
+                    // Pratinjau memakai draft agar terlihat sebelum disimpan;
+                    // persona tersimpan tidak berubah sampai Simpan lolos.
+                    let draftPersona = Persona(id: stored.id, name: draftName,
+                                               emoji: draftEmoji,
+                                               systemPrompt: draftPrompt,
+                                               defaultSkillIDs: draftSkillIDs)
+                    Text(store.assembledSystemPrompt(personaOverride: draftPersona))
                         .font(.caption.monospaced()).textSelection(.enabled)
                 }
+            } else {
+                Text("Persona tidak ditemukan.")
             }
         }
         .navigationTitle("Edit persona")
+        .onAppear {
+            if !draftLoaded, let stored = storedPersona {
+                loadDraft(from: stored)
+            }
+        }
     }
 }
 
@@ -534,7 +722,11 @@ struct ParameterSettingsView: View {
     }
 
     private func jsonEditor(title: String, text: Binding<String>, hint: String) -> some View {
-        let parsed = try? JSONSerialization.jsonObject(with: Data(text.wrappedValue.utf8))
+        let rawJSON = Data(text.wrappedValue.utf8)
+        let parsed = JSONDepthGuard.validateData(rawJSON,
+                                                 maxBytes: JSONDepthGuard.settingsMaxBytes,
+                                                 maxDepth: JSONDepthGuard.settingsMaxDepth)
+            ? try? CappedJSON.parseObject(with: rawJSON) : nil
         let valid = parsed as? [String: Any] != nil
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -796,20 +988,47 @@ struct DataSettingsView: View {
     @State private var status: String?
     @State private var confirmWipe = false
     @State private var confirmReset = false
+    // Ronde31: hasil parse impor ditahan dulu, belum diterapkan.
+    @State private var pendingImportSettings: AppSettings?
+    @State private var pendingImportChats: [Chat] = []
+    @State private var showImportConfirm = false
+
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        // RONDE39_RESTORE_BLOCKED_FENCE: wipe/import/restore tidak
+        // boleh jalan di tengah fence/jurnal (delete-nya di-drop).
+        store.isGenerating || store.pendingToolConfirmation != nil
+            || PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+            || !store.historyLoaded // RONDE50_HISTORY_GATE
+    }
 
     var body: some View {
         Form {
             Section("Cadangan") {
                 Button {
+                    // ronde31-export-checked-settings
                     if let data = PersistenceStore.exportAll(settings: store.settings, chats: store.chats) {
                         let url = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("mandy-agent-backup.json")
-                        try? data.write(to: url)
-                        exportFile = ExportFile(url: url)
+                            .appendingPathComponent("mandy-agent-backup-\(UUID().uuidString).json")
+                        do {
+                            try data.write(to: url, options: .atomic)
+                            exportFile = ExportFile(url: url)
+                        } catch {
+                            status = "Gagal ekspor: \(error.localizedDescription)"
+                        }
+                    } else {
+                        status = "Gagal ekspor: data cadangan tidak dapat dirakit."
                     }
                 } label: { Label("Export settings + semua chat", systemImage: "square.and.arrow.up") }
+                .disabled(restoreBlocked) // RONDE50_HISTORY_GATE: export tanpa chat bila riwayat belum termuat
                 Button { showImporter = true } label: {
                     Label("Import cadangan", systemImage: "square.and.arrow.down")
+                }
+                .disabled(restoreBlocked)
+                if restoreBlocked {
+                    Text("Import / hapus / reset nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
                 }
                 Text("API key tidak ikut export (tetap di Keychain).")
                     .font(.caption).foregroundStyle(.secondary)
@@ -826,45 +1045,118 @@ struct DataSettingsView: View {
                 Button(role: .destructive) { confirmWipe = true } label: {
                     Label("Hapus semua chat", systemImage: "trash")
                 }
+                .disabled(restoreBlocked)
                 Button(role: .destructive) { confirmReset = true } label: {
                     Label("Reset semua pengaturan", systemImage: "arrow.counterclockwise")
                 }
+                .disabled(restoreBlocked)
             }
         }
         .navigationTitle("Data")
         .sheet(item: $exportFile) { file in ShareSheet(items: [file.url]) }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
+            // ronde33-restore-blocked-while-generating
+            guard !restoreBlocked else {
+                status = "Import dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+                return
+            }
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url),
+            guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes),
                   let (settings, chats) = PersistenceStore.importAll(data: data) else {
                 status = "File cadangan tidak valid."
                 return
             }
-            let nonEmptyChats = chats.filter { !$0.messages.isEmpty }
-            store.settings = settings
-            for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
-            store.chats = nonEmptyChats
-            for chat in nonEmptyChats { PersistenceStore.saveChat(chat) }
-            store.sortChats()
-            store.selectedChatID = store.chats.first?.id
-            status = "Import selesai: \(nonEmptyChats.count) chat berisi pesan."
+            // Parse saja dulu; penerapan menunggu konfirmasi user.
+            pendingImportSettings = settings
+            pendingImportChats = chats.filter { !$0.messages.isEmpty }
+            showImportConfirm = true
         }
+        .confirmationDialog("Impor cadangan ini?", isPresented: $showImportConfirm, titleVisibility: .visible) {
+            Button("Impor & Timpa Data Saat Ini", role: .destructive) { applyPendingImport() }
+                .disabled(restoreBlocked)
+            Button("Batal", role: .cancel) {
+                pendingImportSettings = nil
+                pendingImportChats = []
+            }
+        } message: {
+            Text("Cadangan berisi \(pendingImportChats.count) chat (\(pendingImportChats.reduce(0) { $0 + $1.messages.count }) pesan), \(pendingImportSettings?.personas.count ?? 0) persona, \(pendingImportSettings?.profiles.count ?? 0) profil, \(pendingImportSettings?.memories.count ?? 0) memori. Data saat ini (\(store.chats.count) chat) akan ditimpa. API key Keychain tidak berubah.")
+        }
+        .accessibilityIdentifier("ronde31-pending-import")
         .confirmationDialog("Hapus semua chat?", isPresented: $confirmWipe, titleVisibility: .visible) {
             Button("Hapus semua", role: .destructive) {
-                for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
-                store.chats = []
-                store.newChat()
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { return }
+                // RONDE39_SAVE_BOOL: enumerasi dari disk (file yatim
+                // ikut), hanya yang terhapus dibuang dari daftar,
+                // draft yatim dibersihkan, kegagalan dilaporkan.
+                let diskChats = PersistenceStore.loadChats()
+                var failed = 0
+                var deletedIDs: [UUID] = []
+                for chat in diskChats {
+                    if PersistenceStore.deleteChat(id: chat.id) {
+                        deletedIDs.append(chat.id)
+                    } else { failed += 1 }
+                }
+                store.chats.removeAll { deletedIDs.contains($0.id) }
+                store.removeDrafts(forChatIDs: deletedIDs)
+                if failed > 0 {
+                    status = "WIPE_PARTIAL: \(failed) chat gagal dihapus dari disk dan dipertahankan."
+                } else {
+                    store.chatDrafts = [:]
+                    PersistenceStore.saveChatDrafts([:])
+                    store.newChat()
+                }
             }
         }
         .confirmationDialog("Reset semua pengaturan ke bawaan?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Reset", role: .destructive) {
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { return }
                 store.settings = AppSettings()
                 store.settings.activeProfileID = store.settings.profiles.first?.id
                 store.settings.activePersonaID = store.settings.personas.first?.id
             }
         }
+    }
+}
+
+extension DataSettingsView {
+    /// Ronde31: simpan + verifikasi chat baru terbaca dari disk
+    /// SEBELUM chat lama (yang id-nya tidak ada di cadangan) dihapus.
+    fileprivate func applyPendingImport() {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            status = "Import dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
+        guard let settings = pendingImportSettings else { return }
+        let newChats = pendingImportChats
+        pendingImportSettings = nil
+        pendingImportChats = []
+        for chat in newChats { _ = PersistenceStore.saveChat(chat) } // diverifikasi loadChats di bawah
+        let persistedIDs = Set(PersistenceStore.loadChats().map(\.id))
+        guard newChats.allSatisfy({ persistedIDs.contains($0.id) }) else {
+            status = "Impor dibatalkan: chat baru gagal terverifikasi tersimpan; data lama tidak dihapus."
+            return
+        }
+        let newIDs = Set(newChats.map(\.id))
+        var failedDeletes = 0
+        var deletedIDs: [UUID] = []
+        for chat in store.chats where !newIDs.contains(chat.id) {
+            if PersistenceStore.deleteChat(id: chat.id) {
+                deletedIDs.append(chat.id)
+            } else { failedDeletes += 1 }
+        }
+        store.removeDrafts(forChatIDs: deletedIDs)
+        store.settings = settings
+        store.chats = newChats
+        store.sortChats()
+        store.selectedChatID = store.chats.first?.id
+        status = failedDeletes > 0
+            ? "Import selesai: \(newChats.count) chat; \(failedDeletes) chat lama gagal dihapus dari disk (mungkin bangkit sesudah restart)."
+            : "Import selesai: \(newChats.count) chat berisi pesan."
     }
 }
 
@@ -960,6 +1252,7 @@ struct DebugSettingsView: View {
 struct SystemSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var workspaceFiles: [String] = []
+    @State private var revealSystemPrompt = false
 
     var body: some View {
         @Bindable var store = store
@@ -1002,11 +1295,18 @@ struct SystemSettingsView: View {
             footer: { Text("Matikan semuanya kalau mau system prompt persona dikirim apa adanya, tanpa tambahan apa pun. Bila Override system prompt total aktif, pengetahuan bawaan dan konteks otomatis tidak disuntikkan.") }
 
             Section("System prompt yang benar-benar dikirim") {
-                Text(store.assembledSystemPrompt())
+                // ronde31-prompt-redacted: default teredaksi, mentah
+                // hanya sesudah reveal eksplisit; copy selalu teredaksi.
+                let assembled = store.assembledSystemPrompt()
+                Text(revealSystemPrompt ? assembled
+                     : PrivacyGate.redactForDiagnosticExport(assembled))
                     .font(.caption.monospaced()).textSelection(.enabled)
+                Toggle("Tampilkan mentah (bisa berisi memori/rahasia)", isOn: $revealSystemPrompt)
+                    .font(.caption)
                 Button {
-                    UIPasteboard.general.string = store.assembledSystemPrompt()
-                } label: { Label("Copy system prompt final", systemImage: "doc.on.doc") }
+                    UIPasteboard.general.string =
+                        PrivacyGate.redactForDiagnosticExport(assembled)
+                } label: { Label("Copy system prompt (tersensor aman)", systemImage: "doc.on.doc") }
             }
 
             Section("Request & jaringan") {
@@ -1027,8 +1327,9 @@ struct SystemSettingsView: View {
                     HStack {
                         Text(profile.name)
                         Spacer()
-                        let hasKey = !KeychainStore.load(account: profile.keychainAccount).isEmpty
-                        Label(hasKey ? "key tersimpan" : "tanpa key",
+                        let keyStatus = KeychainStore.loadStatus(account: profile.keychainAccount)
+                        let hasKey = !(keyStatus.value ?? "").isEmpty
+                        Label(keyStatus.isTemporarilyUnavailable ? "keychain terkunci" : (hasKey ? "key tersimpan" : "tanpa key"),
                               systemImage: hasKey ? "key.fill" : "key.slash")
                             .font(.caption)
                             .foregroundStyle(hasKey ? .green : .secondary)
@@ -1066,7 +1367,9 @@ struct SystemSettingsView: View {
         .navigationTitle("System (full akses)")
         .onAppear {
             let dir = PersistenceStore.agentWorkspace
-            workspaceFiles = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
+            workspaceFiles = ((try? CappedEnumeration.shallowList(
+                at: dir, maxItems: CappedEnumeration.shellListMaxItems).items
+                .map(\.lastPathComponent)) ?? []).sorted()
         }
     }
 }

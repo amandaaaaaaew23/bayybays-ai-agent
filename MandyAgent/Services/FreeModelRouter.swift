@@ -46,18 +46,23 @@ final class FreeModelRouter {
 
     /// Health probe ringan untuk Provider Health Dashboard di Pengaturan v3.
     func probeCandidate(_ candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, note: String) {
+        guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
+            return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
+        }
         let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + "/models") else {
-            return (false, 0, "URL tidak valid")
+            return (false, 0, "ENDPOINT_URL_INVALID")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 10
+        req.timeoutInterval = 5
         if candidate.requiresDummyAuth {
             req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
         }
         let start = Date()
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            // RONDE33_C13_LLM_BUCKET_MATCH: kandidat gratis publik murni.
+            if let host = url.host { try await LocalTools.assertHostResolvesPublic(host) }
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
@@ -99,8 +104,13 @@ final class FreeModelRouter {
     }
 
     func orderedCandidates(settings: AppSettings, needsVision: Bool, needsTools: Bool = false) -> [FreeModelCandidate] {
-        var base = settings.freeModels.filter(\.enabled)
-        if base.isEmpty { base = FreeModelCandidate.defaults }
+        // Ronde 22: kandidat tidak valid (http/privat/userinfo) dibuang
+        // di sini juga, bukan hanya saat load/import.
+        var base = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
+            .filter(\.enabled)
+        if base.isEmpty {
+            base = ModelEndpointPolicy.sanitizedFreeCandidates(FreeModelCandidate.defaults)
+        }
 
         // Prioritaskan model yang mendukung tool calling saat agent loop aktif
         if needsTools || settings.toolsEnabled {
@@ -183,6 +193,7 @@ final class FreeModelRouter {
     /// Stream dengan TTFT watchdog 15 detik & fallback otomatis sebelum token pertama.
     func streamWithFallback(
         settings: AppSettings,
+        chatPrivacy: PrivacyLevel = .publicMode,
         systemPrompt: String,
         messages: [Message],
         activeSkills: [AgentSkill],
@@ -191,23 +202,43 @@ final class FreeModelRouter {
         onDebugPayload: @escaping (String) -> Void,
         onRawStreamLine: ((String) -> Void)?
     ) -> AsyncThrowingStream<StreamEvent, Error> {
+        // Ronde 22: gerbang keras di pintu router, bukan hanya pemanggil.
+        if chatPrivacy == .secret {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LLMError(
+                    message: "FREE_ROUTER_FORBIDDEN_FOR_SECRET: chat Secret tidak pernah ke gateway gratis."))
+            }
+        }
         let needsVision = messages.contains { msg in
             msg.attachments.contains(where: \.hasImagePayload)
         }
         let hasActiveToolHistory = messages.contains { !$0.toolCalls.isEmpty || $0.role == .tool }
-        let candidates = orderedCandidates(
+        // Ronde 22: maks 4 kandidat non-cooling per giliran; kandidat
+        // cooling tidak memakan jatah percobaan.
+        let candidates = Array(orderedCandidates(
             settings: settings,
             needsVision: needsVision,
             needsTools: settings.toolsEnabled || hasActiveToolHistory
-        )
+        ).filter { cooldownRemaining(for: $0.id) == 0 }
+            .prefix(ModelEndpointPolicy.maxFallbackAttemptsPerTurn))
 
         return AsyncThrowingStream { continuation in
             let outerTask = Task {
                 var lastErr: Error = LLMError(message: "Tidak ada kandidat model gratis yang aktif.")
+                // Ronde 27: kandidat gagal sebelum output bermakna wajib
+                // meng-emit .resetAttempt tepat sekali sebelum percobaan
+                // berikutnya (kandidat lain / retry mode teks) berjalan,
+                // agar konsumen membersihkan sisa kandidat gagal. Bila
+                // tidak ada percobaan berikutnya, tidak di-emit.
+                var needsResetBeforeNextAttempt = false
                 for (index, candidate) in candidates.enumerated() {
                     if Task.isCancelled {
                         continuation.finish(throwing: CancellationError())
                         return
+                    }
+                    if needsResetBeforeNextAttempt {
+                        continuation.yield(.resetAttempt)
+                        needsResetBeforeNextAttempt = false
                     }
                     let isFallback = index > 0
                     await MainActor.run {
@@ -222,6 +253,10 @@ final class FreeModelRouter {
                     var tryNextToolMode = false
                     for disableTools in toolModes {
                         tryNextToolMode = false
+                        if needsResetBeforeNextAttempt {
+                            continuation.yield(.resetAttempt)
+                            needsResetBeforeNextAttempt = false
+                        }
                         let startTime = Date()
                         let result = await Self.runSingleCandidateAttempt(
                             candidate: candidate,
@@ -231,12 +266,6 @@ final class FreeModelRouter {
                             activeSkills: activeSkills,
                             forceDisableTools: disableTools,
                             ttftTimeoutSeconds: 15,
-                            onFirstEvent: {
-                                let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-                                Task { @MainActor in
-                                    self.recordSuccess(for: candidate, latencyMs: ms)
-                                }
-                            },
                             onEvent: { ev in
                                 continuation.yield(ev)
                             },
@@ -244,8 +273,23 @@ final class FreeModelRouter {
                             onRawStreamLine: onRawStreamLine
                         )
 
+                        // Ronde 28 (A6): cancel user menghentikan
+                        // fallback; tidak ada kandidat berikutnya.
+                        if Task.isCancelled {
+                            continuation.finish(throwing: CancellationError())
+                            return
+                        }
                         switch result {
                         case .completed:
+                            // A6: recordSuccess HANYA sesudah output
+                            // bermakna (teks/tool valid) + selesai
+                            // normal. Reasoning/usage kosong dan event
+                            // pertama apa pun tidak dihitung sukses.
+                            // Jawaban pendek valid tetap sukses.
+                            let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                            await MainActor.run {
+                                self.recordSuccess(for: candidate, latencyMs: ms)
+                            }
                             continuation.finish()
                             return
                         case .cancelled:
@@ -256,6 +300,9 @@ final class FreeModelRouter {
                             continuation.finish(throwing: err)
                             return
                         case .failedBeforeFirstToken(let err):
+                            // Semua jalur fallback (error, TTFT, stream
+                            // selesai tanpa output bermakna) lewat sini.
+                            needsResetBeforeNextAttempt = true
                             lastErr = err
                             if !disableTools,
                                let llmErr = err as? LLMError,
@@ -295,7 +342,6 @@ final class FreeModelRouter {
         activeSkills: [AgentSkill],
         forceDisableTools: Bool,
         ttftTimeoutSeconds: Double,
-        onFirstEvent: @escaping @Sendable () -> Void,
         onEvent: @escaping (StreamEvent) -> Void,
         onDebugPayload: @escaping (String) -> Void,
         onRawStreamLine: ((String) -> Void)?
@@ -309,7 +355,6 @@ final class FreeModelRouter {
 
         final class FirstTokenState: @unchecked Sendable {
             private let lock = NSLock()
-            private var _emitted = false
             private var _timedOut = false
             private var _meaningful = false
             private var _invalidToolCall = false
@@ -318,23 +363,16 @@ final class FreeModelRouter {
             func markMeaningful() { lock.lock(); _meaningful = true; lock.unlock() }
             func markInvalidToolCall() { lock.lock(); _invalidToolCall = true; lock.unlock() }
 
-            var emitted: Bool {
-                lock.lock(); defer { lock.unlock() }
-                return _emitted
-            }
-            func markEmitted() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if _emitted { return false }
-                _emitted = true
-                return true
-            }
             var timedOut: Bool {
                 lock.lock(); defer { lock.unlock() }
                 return _timedOut
             }
-            func markTimedOutIfNotEmitted() -> Bool {
+            /// Ronde 30 (C6): watchdog TTFT hanya berhenti oleh event
+            /// bermakna (markMeaningful: teks nyata / tool call valid).
+            /// Event reasoning/usage/kosong tidak lagi mengalahkannya.
+            func markTimedOutIfNotMeaningful() -> Bool {
                 lock.lock(); defer { lock.unlock() }
-                if _emitted { return false }
+                if _meaningful { return false }
                 _timedOut = true
                 return true
             }
@@ -358,6 +396,12 @@ final class FreeModelRouter {
                 onRawStreamLine: onRawStreamLine
             )
             for try await ev in stream {
+                // resetAttempt diteruskan apa adanya; bukan token pertama
+                // dan tidak mengubah status bermakna percobaan ini.
+                if case .resetAttempt = ev {
+                    onEvent(ev)
+                    continue
+                }
                 // Hanya teks nyata / tool call valid yang dihitung berhasil.
                 // Reasoning saja, teks kosong, atau tool call rusak = respons
                 // kosong -> fallback ke model gratis berikutnya.
@@ -369,7 +413,7 @@ final class FreeModelRouter {
                 case .toolCall(let call):
                     let args = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
                     let argsValid = args.isEmpty ||
-                        ((try? JSONSerialization.jsonObject(with: Data(args.utf8))) as? [String: Any]) != nil
+                        ((try? CappedJSON.parseObject(with: Data(args.utf8))) as? [String: Any]) != nil
                     if !call.name.trimmingCharacters(in: .whitespaces).isEmpty && argsValid {
                         flag.markMeaningful()
                     } else {
@@ -378,9 +422,9 @@ final class FreeModelRouter {
                 default:
                     break
                 }
-                if flag.markEmitted() {
-                    onFirstEvent()
-                }
+                // Ronde 30 (C6): event tak bermakna (reasoning/usage/
+                // kosong) diteruskan ke UI tetapi TIDAK menghentikan
+                // watchdog TTFT; hanya markMeaningful di atas yang bisa.
                 onEvent(ev)
             }
         }
@@ -388,7 +432,7 @@ final class FreeModelRouter {
         let watchdogTask = Task {
             let ns = UInt64(max(ttftTimeoutSeconds, 3) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
-            if !Task.isCancelled && flag.markTimedOutIfNotEmitted() {
+            if !Task.isCancelled && flag.markTimedOutIfNotMeaningful() {
                 streamTask.cancel()
             }
         }
@@ -396,7 +440,17 @@ final class FreeModelRouter {
         defer { watchdogTask.cancel() }
 
         do {
-            try await streamTask.value
+            // Ronde 28 (A6): cancel user diteruskan ke streamTask
+            // unstructured di dalam; tanpa ini stream jalan terus dan
+            // fallback bisa lanjut sesudah user menekan Stop.
+            try await withTaskCancellationHandler {
+                try await streamTask.value
+            } onCancel: {
+                streamTask.cancel()
+            }
+            if Task.isCancelled && !flag.timedOut {
+                return .cancelled
+            }
             if !flag.meaningful {
                 let sebab = flag.invalidToolCall
                     ? "tool call tidak valid (nama kosong / argumen bukan JSON object)"
@@ -418,6 +472,11 @@ final class FreeModelRouter {
                 return .failedBeforeFirstToken(
                     LLMError(message: "Timeout TTFT \(Int(ttftTimeoutSeconds)) detik pada \(candidate.shortName).", statusCode: 408)
                 )
+            }
+            // Error non-CancellationError akibat cancel user (mis.
+            // URLError.cancelled) tetap cancelled, bukan fallback.
+            if Task.isCancelled {
+                return .cancelled
             }
             // Event usage/reasoning/kosong bukan token nyata: 502/429/5xx
             // sesudahnya tetap wajib fallback ke kandidat berikutnya.
@@ -442,9 +501,11 @@ final class FreeModelRouter {
         if let kiloURL = URL(string: "https://api.kilo.ai/api/gateway/v1/models") {
             var req = URLRequest(url: kiloURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            if let host = req.url?.host,
+               (try? await LocalTools.assertHostResolvesPublic(host)) != nil,
+               let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0, hostPolicy: .publicOnly), // RONDE33_C13_LLM_BUCKET_MATCH
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }
@@ -481,9 +542,11 @@ final class FreeModelRouter {
         if let ovhURL = URL(string: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models") {
             var req = URLRequest(url: ovhURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            if let host = req.url?.host,
+               (try? await LocalTools.assertHostResolvesPublic(host)) != nil,
+               let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0, hostPolicy: .publicOnly), // RONDE33_C13_LLM_BUCKET_MATCH
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }
@@ -513,6 +576,7 @@ final class FreeModelRouter {
             }
         }
 
+        settings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
         catalogStatus = added > 0
             ? "Berhasil memuat \(added) model gratis baru ke katalog."
             : "Katalog sudah mutakhir (\(settings.freeModels.count) model gratis terdaftar)."
@@ -521,18 +585,23 @@ final class FreeModelRouter {
     // MARK: - Health Probe untuk Dashboard Kesehatan Provider (v3)
 
     func probeProviderHealth(candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, detail: String) {
+        guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
+            return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
+        }
         let base = candidate.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + "/models") else {
-            return (false, 0, "URL tidak valid")
+            return (false, 0, "ENDPOINT_URL_INVALID")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 10
+        req.timeoutInterval = 5
         if candidate.requiresDummyAuth {
             req.setValue("Bearer unused", forHTTPHeaderField: "Authorization")
         }
         let start = Date()
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            // RONDE33_C13_LLM_BUCKET_MATCH: kandidat gratis publik murni.
+            if let host = url.host { try await LocalTools.assertHostResolvesPublic(host) }
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {

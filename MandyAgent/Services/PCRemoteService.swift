@@ -60,12 +60,67 @@ final class PCRemoteService {
         return terminated
     }
 
-    func token(for pc: PCProfile) -> String {
-        KeychainStore.load(account: pc.keychainAccount)
+    /// Ronde 32 (temuan 7): ronde32-pc-host-parse-guard. Host PC
+    /// di-parse ketat di sini (model isSecureOrTailscaleTransport
+    /// hanya cek suffix string): tolak karakter /?#@\\ spasi kontrol,
+    /// userinfo, dan suffix .ts.net palsu; .ts.net hanya label DNS
+    /// valid, IPv4 100.64/10 dicek per-oktet. TLS tetap wajib lolos
+    /// parse host yang sama.
+    static func isValidPCHost(_ raw: String) -> Bool {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host.utf8.count <= 253,
+              host.rangeOfCharacter(
+                from: CharacterSet(charactersIn: "/?#@\\ \t\r\n")) == nil
+        else { return false }
+        let clean = host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[]")).lowercased()
+        if clean == "localhost" || clean == "::1" { return true }
+        // IPv6 literal berkurung siku: hex/titik-dua/titik saja.
+        if host.hasPrefix("["), host.hasSuffix("]"), clean.contains(":") {
+            return clean.allSatisfy {
+                $0.isHexDigit || $0 == ":" || $0 == "."
+            }
+        }
+        let labels = clean.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.allSatisfy({ label in
+            !label.isEmpty && label.count <= 63
+                && label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+                && !label.hasPrefix("-") && !label.hasSuffix("-")
+        }) else { return false }
+        return true
     }
 
-    func saveToken(_ value: String, for pc: PCProfile) {
-        KeychainStore.save(value.trimmingCharacters(in: .whitespacesAndNewlines), account: pc.keychainAccount)
+    static func isSecurePCTransport(_ pc: PCProfile) -> Bool {
+        guard isValidPCHost(pc.host) else { return false }
+        if pc.useTLS { return true }
+        let clean = pc.host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[] ")).lowercased()
+        if clean == "127.0.0.1" || clean == "localhost" || clean == "::1" {
+            return true
+        }
+        if clean.hasSuffix(".ts.net") {
+            // Wajib ada label mesin sebelum .ts.net (bukan ".ts.net"
+            // telanjang / label kosong, sudah dicek isValidPCHost).
+            return clean.count > ".ts.net".count
+        }
+        let parts = clean.split(separator: ".")
+        if parts.count == 4,
+           parts.allSatisfy({ Int($0).map { (0...255).contains($0) } == true
+                             && String(Int($0)!) == String($0) }),
+           let a = Int(parts[0]), let b = Int(parts[1]) {
+            return a == 100 && (64...127).contains(b)
+        }
+        return false
+    }
+
+    func token(for pc: PCProfile) -> String {
+        // Ronde 27: terkunci = kosong untuk turn ini (fail-closed).
+        KeychainStore.loadStatus(account: pc.keychainAccount).value ?? ""
+    }
+
+    /// RONDE39_KEYCHAIN_BOOL: hasil simpan dilaporkan ke pemanggil.
+    func saveToken(_ value: String, for pc: PCProfile) -> Bool {
+        return KeychainStore.save(value.trimmingCharacters(in: .whitespacesAndNewlines), account: pc.keychainAccount)
     }
 
     // MARK: - HTTP Helper
@@ -75,6 +130,24 @@ final class PCRemoteService {
         guard let url = URL(string: pc.baseHTTPURL + path) else {
             throw NSError(domain: "pc", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Alamat PC tidak valid: \(pc.baseHTTPURL)\(path)"])
+        }
+        // Ronde 11: token PC tidak pernah jalan plaintext di LAN biasa;
+        // hanya TLS, loopback, atau Tailscale (penjaga yang dulu tak dipakai).
+        guard Self.isSecurePCTransport(pc) else {
+            throw NSError(domain: "pc", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "PC_PLAINTEXT_BLOCKED: transport ke \(pc.host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext. Aktifkan TLS atau pakai alamat Tailscale."])
+        }
+        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH: bucket hasil
+        // resolusi DNS wajib cocok dengan bucket host yang
+        // dideklarasikan sebelum request HTTP dibuat (token
+        // belum ditempel); .ts.net wajib resolve ke 100.64/10
+        // (ditangani helper klaster B). makeRequest sinkron dan
+        // pemanggilnya banyak, jadi memakai versi Sync.
+        let bucketHost = pc.host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[] ")).lowercased()
+        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
+            throw NSError(domain: "pc", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; request ditolak sebelum token dikirim."])
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -94,10 +167,10 @@ final class PCRemoteService {
                   body: [String: Any]? = nil, timeout: Double = 25) async throws -> [String: Any] {
         let req = try makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
         let start = Date()
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
 
         if !(200...299).contains(code) {
             let errText = (obj["error"] as? String) ?? String(decoding: data.prefix(500), as: UTF8.self)
@@ -119,7 +192,7 @@ final class PCRemoteService {
         do {
             let req = try makeRequest(pc: pc, path: "/status", timeout: 10)
             let start = Date()
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcStatusMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
@@ -128,7 +201,7 @@ final class PCRemoteService {
                 lastErrorByPC[pc.id] = "HTTP \(code): \(raw)"
                 return nil
             }
-            let decoded = try JSONDecoder().decode(PCSystemStatus.self, from: data)
+            let decoded = try CappedJSON.decode(PCSystemStatus.self, from: data)
             statusByPC[pc.id] = decoded
             onlineByPC[pc.id] = true
             latencyMsByPC[pc.id] = ms
@@ -145,6 +218,24 @@ final class PCRemoteService {
 
     func execCommand(pc: PCProfile, command: String, cwd: String = "",
                      timeoutSec: Int = 30, origin: String = "user") async throws -> PCExecResponse {
+        // Ronde 29 (C8): origin agent melewati Policy Gate terkanonik
+        // yang sama (PC_EXEC_FORBIDDEN_TARGET hard-block) sebelum
+        // perintah meninggalkan perangkat; daemon menilai ulang.
+        if origin.lowercased() == "agent" {
+            // RONDE33_C2_SWIFT_CWD_PROTECTED: cwd disertakan ke
+            // JSON gate agar gate bisa menolak cwd sensitif/
+            // ancestor, bukan hanya perintahnya.
+            let argsData = (try? JSONSerialization.data(
+                withJSONObject: ["command": command, "cwd": cwd])) ?? Data()
+            let assessment = PCCommandPolicyGate.evaluateAgentCall(
+                toolName: "pc_exec",
+                argumentsJSON: String(decoding: argsData, as: UTF8.self))
+            if !assessment.allowed {
+                throw NSError(domain: "pc", code: 403,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                  assessment.blockReason ?? "PC_EXEC_FORBIDDEN_TARGET"])
+            }
+        }
         let obj = try await sendJSON(
             pc: pc,
             path: "/exec",
@@ -152,7 +243,7 @@ final class PCRemoteService {
             body: [
                 "command": command,
                 "cwd": cwd,
-                "timeoutSec": timeoutSec,
+                "timeoutSec": timeoutSec, "origin": origin, // ronde32-pc-origin-client
                 "origin": origin,
             ],
             timeout: Double(max(timeoutSec + 8, 15))
@@ -228,7 +319,17 @@ final class PCRemoteService {
         return obj["message"] as? String ?? "Dihapus."
     }
 
-    func uploadSmallFile(pc: PCProfile, targetPath: String, data: Data) async throws -> String {
+    // Ronde 30 (C2): origin wajib eksplisit di kabel (daemon menolak
+    // op file tanpa origin: ORIGIN_REQUIRED). Default "user" menjaga
+    // pemanggil UI lama; jalur agent wajib meneruskan origin: "agent"
+    // agar policy file daemon berlaku, bukan lolos sebagai user.
+    func uploadSmallFile(pc: PCProfile, targetPath: String, data: Data,
+                         origin: String = "user") async throws -> String {
+        let cleanOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanOrigin.isEmpty else {
+            throw NSError(domain: "pc", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "ORIGIN_REQUIRED: origin upload wajib eksplisit."])
+        }
         guard data.count <= 8 * 1024 * 1024 else {
             throw NSError(domain: "pc", code: 413,
                           userInfo: [NSLocalizedDescriptionKey: "Ukuran upload cepat maksimal 8 MB."])
@@ -241,22 +342,30 @@ final class PCRemoteService {
                 "op": "upload",
                 "path": targetPath,
                 "base64": data.base64EncodedString(),
+                "origin": cleanOrigin,
             ],
             timeout: 45
         )
         return obj["message"] as? String ?? "Terunggah."
     }
 
-    func downloadSmallFile(pc: PCProfile, path: String) async throws -> (String, Data) {
+    func downloadSmallFile(pc: PCProfile, path: String,
+                           origin: String = "user") async throws -> (String, Data) {
+        let cleanOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanOrigin.isEmpty else {
+            throw NSError(domain: "pc", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "ORIGIN_REQUIRED: origin download wajib eksplisit."])
+        }
         let obj = try await sendJSON(
             pc: pc,
             path: "/files",
             method: "POST",
-            body: ["op": "download", "path": path],
+            body: ["op": "download", "path": path, "origin": cleanOrigin],
             timeout: 45
         )
         let name = obj["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
-        guard let b64 = obj["base64"] as? String, let data = Data(base64Encoded: b64) else {
+        guard let b64 = obj["base64"] as? String,
+              let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes) else {
             throw NSError(domain: "pc", code: 500,
                           userInfo: [NSLocalizedDescriptionKey: "Data unduhan base64 tidak valid."])
         }
@@ -267,9 +376,9 @@ final class PCRemoteService {
 
     func captureScreenshot(pc: PCProfile, maxWidth: Int = 1280) async throws -> PCScreenshotResponse {
         let req = try makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
         if code == 401 || code == 403 {
             throw NSError(domain: "pc", code: code,
                           userInfo: [NSLocalizedDescriptionKey: obj["error"] as? String ?? "Akses screenshot ditolak."])
@@ -309,7 +418,7 @@ final class PCRemoteService {
 
     func createVM(pc: PCProfile, engine: String, name: String, template: String,
                   customImage: String, cpus: Int, ramMB: Int, diskGB: Int,
-                  networkMode: String, ttlMinutes: Int) async throws -> String {
+                  networkMode: String, ttlMinutes: Int, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/vm/create",
@@ -323,7 +432,7 @@ final class PCRemoteService {
                 "ramMB": ramMB,
                 "diskGB": diskGB,
                 "networkMode": networkMode,
-                "ttlMinutes": ttlMinutes,
+                "ttlMinutes": ttlMinutes, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 120
         )
@@ -331,12 +440,12 @@ final class PCRemoteService {
         return obj["message"] as? String ?? "Instance dibuat."
     }
 
-    func vmAction(pc: PCProfile, engine: String, name: String, action: String) async throws -> String {
+    func vmAction(pc: PCProfile, engine: String, name: String, action: String, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/vm/action",
             method: "POST",
-            body: ["engine": engine, "name": name, "action": action],
+            body: ["engine": engine, "name": name, "action": action, "origin": origin], // ronde32-pc-origin-client
             timeout: 60
         )
         _ = try? await refreshVMs(for: pc)
@@ -344,7 +453,7 @@ final class PCRemoteService {
     }
 
     func vmSnapshots(pc: PCProfile, engine: String, name: String,
-                     op: String = "list", snapshotName: String = "") async throws -> ([VMSnapshotInfo], String) {
+                     op: String = "list", snapshotName: String = "", origin: String = "user") async throws -> ([VMSnapshotInfo], String) {
         let obj = try await sendJSON(
             pc: pc,
             path: "/vm/snapshot",
@@ -353,7 +462,7 @@ final class PCRemoteService {
                 "engine": engine,
                 "name": name,
                 "op": op,
-                "snapshotName": snapshotName,
+                "snapshotName": snapshotName, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 60
         )
@@ -369,7 +478,7 @@ final class PCRemoteService {
 
     func runEphemeralSandbox(pc: PCProfile, engine: String = "auto", template: String = "alpine",
                              command: String, cpus: Int = 1, ramMB: Int = 1024,
-                             airgap: Bool = true, timeoutSec: Int = 45) async throws -> String {
+                             airgap: Bool = true, timeoutSec: Int = 45, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/vm/sandbox",
@@ -407,7 +516,7 @@ final class PCRemoteService {
     }
 
     func mutateCron(pc: PCProfile, op: String, id: String = "", name: String = "",
-                    schedule: String = "", command: String = "", enabled: Bool = true) async throws -> String {
+                    schedule: String = "", command: String = "", enabled: Bool = true, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/cron",
@@ -418,7 +527,7 @@ final class PCRemoteService {
                 "name": name,
                 "schedule": schedule,
                 "command": command,
-                "enabled": enabled,
+                "enabled": enabled, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 35
         )
@@ -466,11 +575,62 @@ final class PCPTYSession {
     private var cols: Int = 82
     private var rows: Int = 28
 
+    /// Ronde 29 (C6): validator transport PTY identik HTTP
+    /// (makeRequest/isSecureOrTailscaleTransport). wss:// selalu
+    /// boleh; ws:// hanya loopback atau Tailscale (100.64.0.0/10,
+    /// .ts.net). ws:// host publik/LAN biasa ditolak
+    /// PC_PLAINTEXT_BLOCKED — token tidak pernah jalan plaintext.
+    static func ptyTransportBlockReason(pc: PCProfile) -> String? {
+        guard PCRemoteService.isValidPCHost(pc.host),
+              let comps = URLComponents(string: pc.baseWSURL),
+              comps.user == nil, comps.password == nil,
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            return "PC_PLAINTEXT_BLOCKED: alamat WebSocket PC tidak valid; koneksi PTY ditolak."
+        }
+        if scheme == "wss" { return nil }
+        guard scheme == "ws" else {
+            return "PC_PLAINTEXT_BLOCKED: skema WebSocket '\(scheme)' tidak diizinkan; pakai wss:// atau alamat Tailscale/loopback."
+        }
+        switch ModelEndpointPolicy.classifyHost(host) {
+        case .loopback, .tailscaleOrCGNAT:
+            return PCRemoteService.isSecurePCTransport(pc) ? nil
+                : "PC_PLAINTEXT_BLOCKED: transport PTY ke \(host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext."
+        case .privateLAN, .publicInternet, .specialReserved:
+            return "PC_PLAINTEXT_BLOCKED: ws:// ke host publik/LAN biasa (\(host)) ditolak; token tidak dikirim plaintext. Aktifkan TLS (wss://) atau pakai alamat Tailscale/loopback."
+        }
+    }
+
     func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28, isAutoRetry: Bool = false) {
         stopActiveTasksAndSocket()
         manualDisconnect = false
         if !isAutoRetry {
             autoReconnectAttempts = 0
+        }
+        // Ronde 29 (C6): guard transport SEBELUM socket dibuka dan
+        // sebelum token/snapshot profil disimpan untuk reconnect.
+        if let blockReason = Self.ptyTransportBlockReason(pc: pc) {
+            currentPC = nil
+            currentToken = ""
+            currentTarget = ""
+            isConnected = false
+            statusMessage = blockReason
+            return
+        }
+        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH: bucket resolusi
+        // DNS wajib cocok sebelum webSocketTask dibuat dan
+        // sebelum token/snapshot profil disimpan (.ts.net wajib
+        // resolve 100.64/10, ditangani helper klaster B). Jalur
+        // connect sinkron, jadi memakai versi Sync.
+        let bucketHost = pc.host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[] ")).lowercased()
+        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
+            currentPC = nil
+            currentToken = ""
+            currentTarget = ""
+            isConnected = false
+            statusMessage = "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; koneksi PTY ditolak sebelum token dikirim."
+            return
         }
         self.currentPC = pc
         self.currentToken = token

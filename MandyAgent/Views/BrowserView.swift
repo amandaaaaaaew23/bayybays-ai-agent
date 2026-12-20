@@ -153,7 +153,10 @@ struct BrowserView: View {
             // Auto-prompt instalasi Userscript (.user.js) seperti Tampermonkey/Mises
             .sheet(item: Binding(
                 get: { browser.pendingUserscriptInstall },
-                set: { browser.pendingUserscriptInstall = $0 }
+                set: {
+                    browser.pendingUserscriptInstall = $0
+                    if $0 == nil { browser.pendingUserscriptInstallSource = nil }
+                }
             )) { candidate in
                 UserscriptInstallConfirmSheet(script: candidate)
                     .environment(store)
@@ -161,18 +164,23 @@ struct BrowserView: View {
             // Persetujuan Native Web3 Wallet (EIP-1193 & EIP-6963)
             .sheet(item: Binding(
                 get: { browser.pendingWeb3Request },
-                set: { if $0 == nil { browser.resolveWeb3Request(approved: false) } }
+                // Ronde 28 B4: setter tanpa id tidak menyelesaikan apa pun;
+                // penolakan lewat onDisappear terikat id request ini.
+                set: { _ in }
             )) { req in
                 Web3RequestApprovalSheet(
                     request: req,
-                    onApprove: { browser.resolveWeb3Request(approved: true) },
-                    onReject: { browser.resolveWeb3Request(approved: false) },
+                    onApprove: { browser.resolveWeb3Request(id: req.id, approved: true) },
+                    onReject: { browser.resolveWeb3Request(id: req.id, approved: false) },
                     onSwitchToMisesCloud: {
-                        browser.resolveWeb3Request(approved: false)
+                        browser.resolveWeb3Request(id: req.id, approved: false)
                         showMisesCloudOverlay = true
                     }
                 )
                 .environment(store)
+                .onDisappear {
+                    browser.resolveWeb3Request(id: req.id, approved: false)
+                }
             }
             .alert("Pesan Halaman", isPresented: Binding(
                 get: { browser.jsAlertMessage != nil },
@@ -512,12 +520,16 @@ struct BrowserView: View {
             // Menu Lengkap Browser
             Menu {
                 Button {
-                    browser.toggleBookmark(title: activeTab.title, urlString: activeTab.urlString)
-                    store.hapticSuccess()
-                    store.showToast(
-                        browser.isBookmarked(activeTab.urlString) ? "Disimpan ke Bookmark" : "Dihapus dari Bookmark",
-                        icon: "star.fill"
-                    )
+                    // RONDE39_SAVE_BOOL: toast hanya bila tertulis.
+                    if browser.toggleBookmark(title: activeTab.title, urlString: activeTab.urlString) {
+                        store.hapticSuccess()
+                        store.showToast(
+                            browser.isBookmarked(activeTab.urlString) ? "Disimpan ke Bookmark" : "Dihapus dari Bookmark",
+                            icon: "star.fill"
+                        )
+                    } else {
+                        store.showToast("Bookmark gagal disimpan ke disk", icon: "exclamationmark.triangle.fill", isError: true)
+                    }
                 } label: {
                     let marked = browser.isBookmarked(activeTab.urlString)
                     Label(marked ? "Hapus Bookmark" : "Simpan Bookmark",
@@ -580,6 +592,7 @@ struct BrowserView: View {
                 } label: {
                     Label("Tanya AI tentang Halaman Ini", systemImage: "sparkles")
                 }
+                .disabled(isAskingAgent)
 
                 Button {
                     showAgentLogsSheet = true
@@ -793,11 +806,15 @@ struct BrowserView: View {
     }
 
     private func askAgentAboutCurrentPage() async {
+        // ronde31-askagent-guard: tap ganda tidak mengirim dua kali;
+        // tab ditangkap sebelum await agar ganti tab tidak mencampur.
+        guard !isAskingAgent else { return }
         isAskingAgent = true
-        await activeTab.refreshReaderArticle()
-        let cleaned = String(activeTab.readerContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
-        let urlStr = activeTab.urlString
-        let titleStr = activeTab.title
+        let tab = activeTab
+        await tab.refreshReaderArticle()
+        let cleaned = String(tab.readerContent.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
+        let urlStr = tab.urlString
+        let titleStr = tab.title
         isAskingAgent = false
 
         let prompt: String
@@ -838,17 +855,100 @@ private struct ActiveTabWebViewContainer: UIViewRepresentable {
 private struct SimpleRemoteWebView: UIViewRepresentable {
     let url: URL
 
+    // RONDE35_A3_SIMPLE_REMOTE_PINNING: coordinator mem-pin host PC
+    // user persis; redirect/klik/JS/window.open ke host lain (LAN
+    // lain, loopback iPhone, publik) dibatalkan. Data store
+    // non-persistent: tidak berbagi cookie sesi browser utama.
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var pinnedHost: String = ""
+        var pinnedScheme44: String = ""
+        var pinnedPort44: Int = 0
+        var currentURL: URL?
+        func pin(_ url: URL) {
+            // RONDE44_SIMPLE_REMOTE_PIN: pin skema+host+port efektif,
+            // bukan host saja (anti lompat ke layanan lain di PC sama).
+            pinnedHost = (url.host ?? "").lowercased()
+            pinnedScheme44 = (url.scheme ?? "").lowercased()
+            pinnedPort44 = url.port ?? (pinnedScheme44 == "https" ? 443 : 80)
+            currentURL = url
+        }
+        func isPinned(_ url: URL) -> Bool {
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "blob" { return true }
+            guard scheme == "http" || scheme == "https",
+                  url.user == nil, url.password == nil,
+                  let host = url.host else { return false }
+            let effectivePort44 = url.port ?? (scheme == "https" ? 443 : 80)
+            return scheme == pinnedScheme44
+                && host.lowercased() == pinnedHost
+                && effectivePort44 == pinnedPort44
+        }
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let target = navigationAction.request.url,
+                  isPinned(target) else { decisionHandler(.cancel); return }
+            decisionHandler(.allow)
+        }
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            guard navigationResponse.canShowMIMEType,
+                  let target = navigationResponse.response.url,
+                  isPinned(target) else { decisionHandler(.cancel); return }
+            decisionHandler(.allow)
+        }
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let target = navigationAction.request.url, isPinned(target) {
+                webView.load(URLRequest(url: target))
+            }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    static func isAllowedInitial(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard (scheme == "http" || scheme == "https"),
+              url.user == nil, url.password == nil,
+              let host = url.host else { return false }
+        return [.loopback, .privateLAN, .tailscaleOrCGNAT]
+            .contains(ModelEndpointPolicy.classifyHost(host))
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = WKWebsiteDataStore.default()
+        cfg.websiteDataStore = WKWebsiteDataStore.nonPersistent()
         cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.scrollView.keyboardDismissMode = .interactive
-        wv.load(URLRequest(url: url))
+        wv.navigationDelegate = context.coordinator
+        wv.uiDelegate = context.coordinator
+        // RONDE33_C10_MISES_CLOUD_HOST_BUCKET + RONDE35_A3: hanya
+        // http/https tanpa userinfo ke bucket PC user, lalu di-pin.
+        if Self.isAllowedInitial(url) {
+            context.coordinator.pin(url)
+            wv.load(URLRequest(url: url))
+        }
         return wv
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        // RONDE35_A3: URL berubah = re-pin + reload, bukan stale.
+        guard context.coordinator.currentURL != url else { return }
+        if Self.isAllowedInitial(url) {
+            context.coordinator.pin(url)
+            uiView.load(URLRequest(url: url))
+        } else {
+            context.coordinator.pin(URL(string: "about:blank")!)
+            uiView.load(URLRequest(url: URL(string: "about:blank")!))
+        }
+    }
 }
 
 // MARK: - Sheet 1: Multi-Tab Grid Switcher (Snapshot Live + Incognito + Suspend Info)
@@ -1033,9 +1133,12 @@ struct BrowserBookmarksAndHistorySheet: View {
                             HStack {
                                 TextField("Folder", text: $newFolder)
                                 Button("Simpan") {
-                                    browser.toggleBookmark(title: newTitle, urlString: newURL, folder: newFolder)
-                                    newTitle = ""
-                                    newURL = ""
+                                    if browser.toggleBookmark(title: newTitle, urlString: newURL, folder: newFolder) {
+                                        newTitle = ""
+                                        newURL = ""
+                                    } else {
+                                        store.showToast("Bookmark gagal disimpan ke disk", icon: "exclamationmark.triangle.fill", isError: true)
+                                    }
                                 }
                                 .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
@@ -1081,7 +1184,9 @@ struct BrowserBookmarksAndHistorySheet: View {
                         if !browser.history.isEmpty {
                             Section {
                                 Button(role: .destructive) {
-                                    browser.clearHistory()
+                                    if !browser.clearHistory() {
+                                        store.showToast("Riwayat bersih di layar tetapi gagal tertulis; mungkin bangkit sesudah restart", icon: "exclamationmark.triangle.fill", isError: true)
+                                    }
                                 } label: {
                                     Label("Bersihkan Seluruh Riwayat", systemImage: "trash")
                                 }
@@ -1172,6 +1277,15 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                             Text("Semua Userscript berjalan di WKContentWorld terisolasi, terpisah penuh dari skrip halaman web & bridge Web3 Wallet.")
                         }
 
+                        if browser.activeTab.hasPendingUserscriptChanges {
+                            Section {
+                                Label("Perubahan userscript berlaku pada navigasi berikutnya; halaman ini tidak dimuat ulang.",
+                                      systemImage: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
                         if !browser.activeTab.gmMenuCommands.isEmpty && store.settings.browserUserscriptsEnabled {
                             Section("Aksi Script di Halaman Ini") {
                                 ForEach(browser.activeTab.gmMenuCommands) { cmd in
@@ -1192,9 +1306,13 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                                     .autocapitalization(.none).autocorrectionDisabled()
                                     .keyboardType(.URL)
                                 Button("Ambil") {
-                                    if let u = URL(string: scriptURLInput.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                    let raw = scriptURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if let u = URL(string: raw),
+                                       UserscriptSecurityPolicy.isPublicHTTPSURL(u) {
                                         scriptURLInput = ""
                                         Task { await browser.fetchAndPromptInstallUserscript(from: u) }
+                                    } else {
+                                        browser.jsAlertMessage = "USERSCRIPT_DOWNLOAD_BLOCKED: URL .user.js wajib https publik (bukan http/file/LAN/loopback/userinfo)."
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1238,11 +1356,12 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                                             .lineLimit(1)
                                     }
                                     Spacer()
+                                    // Ronde 29 B1: toggle mencabut/memasang
+                                    // live tanpa reload (form/login utuh).
                                     Toggle("", isOn: Binding(
                                         get: { sc.enabled },
                                         set: { _ in
                                             browser.toggleUserscript(id: sc.id)
-                                            browser.activeTab.webView.reload()
                                         }
                                     ))
                                     .labelsHidden()
@@ -1369,11 +1488,12 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let code = try? String(contentsOf: url, encoding: .utf8) {
+                if let code = try? CappedFile.text(at: url, maxBytes: CappedFile.scriptMaxBytes) {
                     let parsed = BrowserUserscript.parseFromUserJS(
                         source: code,
                         fallbackName: url.deletingPathExtension().lastPathComponent
                     )
+                    browser.pendingUserscriptInstallSource = "File lokal: \(url.lastPathComponent)"
                     browser.pendingUserscriptInstall = parsed
                 }
             }
@@ -1392,7 +1512,7 @@ struct BrowserExtensionsAndWeb3Sheet: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("Pasang") {
                                     let parsed = BrowserUserscript.parseFromUserJS(source: customScriptDraft)
-                                    browser.installOrUpdateUserscript(parsed)
+                                    browser.installOrUpdateUserscript(parsed, explicitEnableConsent: true)
                                     showNewScriptEditor = false
                                 }
                                 .fontWeight(.semibold)
@@ -1413,6 +1533,52 @@ struct UserscriptInstallConfirmSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var acknowledgeWildcardRisk = false
+    @State private var enableUpdatedScript = false
+    @State private var showFullCode = false
+    // Ronde 29 B3: statistik + chunk kode dihitung SEKALI saat sheet
+    // dibuat, bukan tiap render; seluruh kode bisa diperiksa per
+    // chunk <=4096 byte (LazyVStack monospaced).
+    @State private var codeByteCount: Int
+    @State private var codeLineCount: Int
+    @State private var codeChunks: [String]
+
+    init(script: BrowserUserscript) {
+        self.script = script
+        _codeByteCount = State(initialValue: script.code.utf8.count)
+        _codeLineCount = State(
+            initialValue: script.code.components(separatedBy: .newlines).count)
+        _codeChunks = State(initialValue: Self.chunkCode(script.code, maxBytes: 4_096))
+    }
+
+    private static func chunkCode(_ code: String, maxBytes: Int) -> [String] {
+        var chunks: [String] = []
+        var current = ""
+        var currentBytes = 0
+        for scalar in code.unicodeScalars {
+            let scalarBytes = String(scalar).utf8.count
+            if currentBytes + scalarBytes > maxBytes, !current.isEmpty {
+                chunks.append(current)
+                current = ""
+                currentBytes = 0
+            }
+            current.unicodeScalars.append(scalar)
+            currentBytes += scalarBytes
+        }
+        if !current.isEmpty || chunks.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    /// Ronde 28 B5: script terpasang yang akan digantikan kandidat ini.
+    private var existingScript: BrowserUserscript? {
+        store.browser.existingUserscript(matching: script)
+    }
+
+    private var updateChangesBehavior: Bool {
+        guard let old = existingScript else { return false }
+        return script.code != old.code || script.matches != old.matches
+            || script.excludes != old.excludes
+            || script.connectDomains != old.connectDomains
+    }
 
     private var hasGlobalWildcardMatch: Bool {
         guard !script.isBuiltIn else { return false }
@@ -1444,20 +1610,81 @@ struct UserscriptInstallConfirmSheet: View {
 
                 Section("Metadata Userscript") {
                     LabeledContent("Nama", value: script.name)
+                    LabeledContent("Namespace", value: script.namespace)
                     LabeledContent("Versi", value: script.version)
                     LabeledContent("Injeksi", value: script.runAt)
-                    LabeledContent("Target Domain (@match)", value: script.matches.joined(separator: ", "))
-                    if !script.connectDomains.isEmpty {
-                        LabeledContent("Izin @connect XHR", value: script.connectDomains.joined(separator: ", "))
+                    LabeledContent("Ukuran Kode",
+                                   value: "\(codeByteCount) byte · \(codeLineCount) baris")
+                    if let source = store.browser.pendingUserscriptInstallSource {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sumber").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            Text(source).font(.caption.monospaced()).lineLimit(nil)
+                                .textSelection(.enabled)
+                        }
                     }
                     if !script.summary.isEmpty {
                         Text(script.summary).font(.caption).foregroundStyle(.secondary).lineLimit(nil)
                     }
                 }
-                Section("Pratinjau Kode (\(script.code.count) chars)") {
-                    Text(String(script.code.prefix(4000)))
-                        .font(.caption2.monospaced())
-                        .textSelection(.enabled)
+
+                if let old = existingScript {
+                    Section("Pembaruan Script Terpasang") {
+                        Label("Menggantikan \(old.name) v\(old.version) → v\(script.version)",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold)).lineLimit(nil)
+                        if updateChangesBehavior {
+                            Text("Kode/@match/@connect berubah dari versi terpasang. Demi keamanan versi baru dipasang dalam keadaan NONAKTIF, kecuali kamu mengizinkannya di bawah.")
+                                .font(.caption).lineLimit(nil)
+                            Toggle("Aktifkan langsung versi baru ini", isOn: $enableUpdatedScript)
+                                .font(.caption.weight(.semibold))
+                        } else {
+                            Text("Tidak ada perubahan kode/@match/@connect; status aktif saat ini dipertahankan.")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+                        }
+                    }
+                }
+
+                Section("Izin yang Diminta") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Berjalan di (@match)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                        ForEach(Array(script.matches.enumerated()), id: \.offset) { _, pattern in
+                            Text(pattern).font(.caption.monospaced()).lineLimit(nil)
+                        }
+                        if !script.excludes.isEmpty {
+                            Text("Dikecualikan (@exclude)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            ForEach(Array(script.excludes.enumerated()), id: \.offset) { _, pattern in
+                                Text(pattern).font(.caption.monospaced()).lineLimit(nil)
+                            }
+                        }
+                        Text("XHR lintas domain (@connect)").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                        if script.connectDomains.isEmpty {
+                            Text("Tidak ada; hanya same-origin persis dengan halaman.")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+                        } else {
+                            ForEach(Array(script.connectDomains.enumerated()), id: \.offset) { _, domain in
+                                Text(domain).font(.caption.monospaced()).lineLimit(nil)
+                            }
+                        }
+                    }
+                }
+
+                Section("Kode Penuh (\(codeByteCount) byte · \(codeChunks.count) bagian)") {
+                    Label("Seluruh kode dapat diperiksa di bawah sebelum memasang; tidak ada bagian yang disembunyikan.",
+                          systemImage: "doc.text.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil)
+                    DisclosureGroup("Lihat kode penuh (teks biasa)", isExpanded: $showFullCode) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(codeChunks.enumerated()), id: \.offset) { _, chunk in
+                                Text(chunk)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
                 }
             }
             .navigationTitle("Pasang Userscript?")
@@ -1468,10 +1695,16 @@ struct UserscriptInstallConfirmSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Pasang") {
-                        store.browser.installOrUpdateUserscript(script)
-                        store.browser.activeTab.webView.reload()
-                        store.hapticSuccess()
-                        store.showToast("Userscript '\(script.name)' terpasang", icon: "puzzlepiece.extension.fill")
+                        let err = store.browser.installOrUpdateUserscript(
+                            script, explicitEnableConsent: enableUpdatedScript)
+                        if err == nil {
+                            // Ronde 29 B1/B2: tanpa reload; revisi lama
+                            // dicabut live, kode baru navigasi berikut.
+                            store.hapticSuccess()
+                            let note = (updateChangesBehavior && !enableUpdatedScript)
+                                ? " terpasang nonaktif" : " terpasang"
+                            store.showToast("Userscript '\(script.name)'\(note)", icon: "puzzlepiece.extension.fill")
+                        }
                         dismiss()
                     }
                     .fontWeight(.bold)

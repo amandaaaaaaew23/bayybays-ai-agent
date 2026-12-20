@@ -24,12 +24,15 @@ import fcntl
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fnmatch
 import imaplib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import pty
+import re
 import secrets
 import select
 import shutil
@@ -65,6 +68,87 @@ def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+# RONDE32_C1_BIND_LOOPBACK_DEFAULT: bind plaintext hanya loopback/
+# privat/Tailscale secara default; wildcard/publik butuh opt-in
+# eksplisit BAYS_ALLOW_PUBLIC_BIND=1 atau --allow-public-bind.
+def is_private_or_tailscale_bind(host: str) -> bool:
+    h = str(host).strip().strip("[]").lower()
+    if h in ("localhost",):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_reserved or ip.is_multicast:
+        return False  # 0.0.0.0 / :: wildcard & reserved, bukan privat
+    if ip.is_loopback or ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in ipaddress.ip_network("100.64.0.0/10") or ip.is_private
+    return ip.is_private
+
+
+def allow_public_bind() -> bool:
+    return (os.environ.get("BAYS_ALLOW_PUBLIC_BIND", "").strip() == "1"
+            or "--allow-public-bind" in sys.argv)
+
+
+def resolve_bind_host(cfg: dict) -> str:
+    """Host dari --bind/BAYS_BIND_HOST (eksplisit: publik tanpa
+    opt-in = error) atau config (warisan 0.0.0.0 lama: turun ke
+    loopback + peringatan, bukan crash-loop systemd). LAN sah
+    Bayu tetap jalan bila IP privat/Tailscale ditulis eksplisit."""
+    explicit = ""
+    if "--bind" in sys.argv:
+        idx = sys.argv.index("--bind")
+        if idx + 1 < len(sys.argv):
+            explicit = sys.argv[idx + 1]
+    explicit = explicit or os.environ.get("BAYS_BIND_HOST", "").strip()
+    host = explicit or str(cfg.get("bind_host", "127.0.0.1")).strip()
+    if is_private_or_tailscale_bind(host):
+        return host
+    if allow_public_bind():
+        print(f"PERINGATAN: bind publik/wildcard {host} atas opt-in eksplisit (plaintext!).")
+        return host
+    if explicit:
+        raise SystemExit(
+            f"ERROR KEAMANAN: menolak bind '{host}' (publik/0.0.0.0) tanpa "
+            "--allow-public-bind / BAYS_ALLOW_PUBLIC_BIND=1. Pakai 127.0.0.1, "
+            "IP LAN privat, atau IP Tailscale 100.x.")
+    print(f"PERINGATAN KEAMANAN: bind_host config '{host}' publik/0.0.0.0 "
+          "tanpa opt-in; diturunkan ke 127.0.0.1. Isi IP LAN/Tailscale "
+          "eksplisit di config/env untuk akses iPhone.")
+    return "127.0.0.1"
+
+
+# RONDE32_C1_AUTH_LOCKOUT: maks 8 gagal auth / 5 menit per IP.
+AUTH_FAIL_LOCK = threading.Lock()
+AUTH_FAILS: dict[str, list[float]] = {}
+
+
+def auth_ip_locked(ip: str) -> bool:
+    now = time.time()
+    with AUTH_FAIL_LOCK:
+        recent = [t for t in AUTH_FAILS.get(ip, []) if now - t < 300]
+        if recent:
+            AUTH_FAILS[ip] = recent
+        else:
+            AUTH_FAILS.pop(ip, None)
+        return len(recent) >= 8
+
+
+def record_auth_fail(ip: str) -> None:
+    with AUTH_FAIL_LOCK:
+        if len(AUTH_FAILS) > 512:
+            AUTH_FAILS.clear()
+        AUTH_FAILS.setdefault(ip, []).append(time.time())
+
+
+def clear_auth_fails(ip: str) -> None:
+    with AUTH_FAIL_LOCK:
+        AUTH_FAILS.pop(ip, None)
+
+
 def ensure_dirs_and_config() -> dict:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -87,7 +171,7 @@ def ensure_dirs_and_config() -> dict:
         cfg["token"] = secrets.token_hex(32)
         changed = True
     if "bind_host" not in cfg:
-        cfg["bind_host"] = os.environ.get("BAYS_BIND_HOST", "0.0.0.0")
+        cfg["bind_host"] = os.environ.get("BAYS_BIND_HOST", "127.0.0.1")
         changed = True
     if "port" not in cfg:
         cfg["port"] = int(os.environ.get("BAYS_PORT", "8788"))
@@ -381,18 +465,261 @@ AGENT_BLOCKED_COMMAND_PATTERNS = [
     ".ssh/authorized_keys",
 ]
 
+# Ronde 30 (C2): prefix terproteksi file agent disamakan dengan exec
+# (sebelumnya hanya .ssh/bays-daemon/shadow/sudoers, jadi agent bisa
+# membaca .aws/.gnupg/dll lewat op file). Dipakai bersama oleh policy
+# exec (cwd) dan policy file.
+_HOME = Path.home()
 AGENT_PROTECTED_PATH_PREFIXES = [
-    str((Path.home() / ".config" / "bays-daemon").resolve()),
-    str((Path.home() / ".ssh").resolve()),
+    str((_HOME / ".config" / "bays-daemon").resolve()),
+    str((_HOME / ".ssh").resolve()),
+    str((_HOME / ".aws").resolve()),
+    str((_HOME / ".gnupg").resolve()),
+    str((_HOME / ".kube").resolve()),
+    str((_HOME / ".docker").resolve()),
+    str((_HOME / ".azure").resolve()),
+    str((_HOME / ".config" / "gcloud").resolve()),
+    str((_HOME / ".config" / "systemd").resolve()),
+    # RONDE32_C2_PROTECTED_SECRET_PATHS: data daemon sendiri, profil
+    # browser (cookie/session), keyring, gh/git credential store.
+    str((_HOME / ".local" / "share" / "bays-daemon").resolve()),
+    str((_HOME / ".local" / "share" / "bayybays-pcd").resolve()),
+    str((_HOME / ".config" / "bayybays-pcd").resolve()),
+    str((_HOME / ".config" / "google-chrome").resolve()),
+    str((_HOME / ".config" / "chromium").resolve()),
+    str((_HOME / ".config" / "BraveSoftware").resolve()),
+    str((_HOME / ".config" / "microsoft-edge").resolve()),
+    str((_HOME / ".mozilla").resolve()),
+    str((_HOME / ".local" / "share" / "keyrings").resolve()),
+    str((_HOME / ".password-store").resolve()),
+    str((_HOME / ".config" / "gh").resolve()),
+    str((_HOME / ".bashrc").resolve()),
+    str((_HOME / ".profile").resolve()),
+    str((_HOME / ".zshrc").resolve()),
+    str((_HOME / ".env").resolve()),
+    str((_HOME / ".netrc").resolve()),
+    str((_HOME / "credentials").resolve()),
     "/etc/shadow",
     "/etc/sudoers",
 ]
+# Nama file sensitif di mana pun (mis. project/.env) juga tertutup
+# untuk op file agent.
+AGENT_PROTECTED_FILE_NAMES = {
+    ".env", ".netrc", "credentials", ".bashrc", ".profile", ".zshrc",
+    ".git-credentials", ".npmrc", ".pypirc", ".dockercfg",
+}
+# RONDE32_C2_PROTECTED_SECRET_PATHS: pola nama di mana pun.
+AGENT_PROTECTED_NAME_PATTERNS = [
+    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
+    "credentials*", "*_credentials", ".git-credentials",
+]
+AGENT_PROTECTED_COMPONENTS = {
+    "google-chrome", "chromium", "bravesoftware", "microsoft-edge",
+    ".mozilla", "keyrings", ".password-store", "bays-daemon",
+    "bayybays-pcd",
+}
+
+
+def is_protected_agent_path(target: Path) -> bool:
+    t_str = str(target)
+    if target.name.lower() in AGENT_PROTECTED_FILE_NAMES:
+        return True
+    if any(fnmatch.fnmatch(target.name.lower(), pat)
+           for pat in AGENT_PROTECTED_NAME_PATTERNS):
+        return True
+    if any(part.lower() in AGENT_PROTECTED_COMPONENTS
+           for part in target.parts):
+        return True
+    return any(t_str == pref or t_str.startswith(pref + "/")
+               for pref in AGENT_PROTECTED_PATH_PREFIXES)
+
+
+def is_protected_ancestor(target: Path) -> bool:
+    """RONDE32_C2_PROTECTED_ANCESTOR: target adalah induk (atau
+    sama) dari path terproteksi, mis. hapus ~/.config ikut
+    menghapus .config/bays-daemon + profil browser."""
+    t_str = str(target)
+    if t_str in ("/", str(_HOME.resolve()),
+                 str((_HOME / ".config").resolve()),
+                 str((_HOME / ".local").resolve()),
+                 str((_HOME / ".local" / "share").resolve())):
+        return True
+    return any(pref == t_str or pref.startswith(t_str + "/")
+               for pref in AGENT_PROTECTED_PATH_PREFIXES)
+
+
+def normalize_origin(raw) -> str:
+    """Ronde 30 (C2): normalisasi origin strip+lower di semua jalur
+    (sebelumnya hanya lower, jadi ' agent ' lolos sebagai user)."""
+    return str(raw).strip().lower()
+
+
+def require_explicit_origin(body: dict, allow_agent: bool = True):
+    """RONDE32_C4_ORIGIN_REQUIRED_MUTATION: origin wajib eksplisit
+    (user|agent) untuk semua mutasi daemon; tanpa origin / origin
+    tak dikenal ditolak, agent ditolak untuk approve/configure/
+    delete-VM (allow_agent=False). Return (origin, error|None)."""
+    if not isinstance(body, dict) or "origin" not in body:
+        return "", (400, {"error": "ORIGIN_REQUIRED: origin wajib eksplisit untuk mutasi daemon."})
+    origin = normalize_origin(body.get("origin"))
+    if origin not in ("user", "agent"):
+        return "", (400, {"error": "ORIGIN_INVALID: origin harus 'user' atau 'agent'."})
+    if origin == "agent" and not allow_agent:
+        return origin, (403, {"error": "ORIGIN_AGENT_FORBIDDEN: aksi approve/configure/delete ini hanya untuk origin user."})
+    return origin, None
+
+
+def canonicalize_pc_exec_command(raw: str) -> str:
+    """Ronde 29 (C8): normalisasi salinan perintah sebelum regex —
+    sama persis dengan PCCommandPolicyGate di iOS. Buka kutip
+    pembungkus, ~/$HOME/${HOME}/"/Users/<u>"/"/home/<u>" menjadi
+    <HOME>, // menjadi /, selesaikan /./ dan /../."""
+    cmd = str(raw).strip()
+    # RONDE32_C3_EXEC_BACKSLASH_VAR_NORMALIZE: r\m, \rm, rm\ -rf,
+    # $IFS/${IFS} sebagai pemisah, ${HOME:-..} -> <HOME>, variabel
+    # lain -> <VAR> agar rm/command lewat variabel terdeteksi.
+    cmd = re.sub(r"\$\{IFS[^}]*\}|\$IFS\b", " ", cmd)
+    cmd = re.sub(r"\$\{HOME[^}]*\}", "<HOME>", cmd)
+    cmd = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}", "<VAR>", cmd)
+    cmd = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*",
+                 lambda m: "<HOME>" if m.group(0) == "$HOME" else "<VAR>", cmd)
+    cmd = re.sub(r"\\(.)", r"\1", cmd)
+    for _ in range(3):
+        if len(cmd) >= 2 and ((cmd[0] == '"' and cmd[-1] == '"')
+                              or (cmd[0] == "'" and cmd[-1] == "'")):
+            cmd = cmd[1:-1].strip()
+        else:
+            break
+    cmd = cmd.replace('"', "").replace("'", "")
+    cmd = cmd.replace("${HOME}", "<HOME>").replace("$HOME", "<HOME>")
+    cmd = re.sub(r"/(?:Users|home)/[^/\s;|&()<>`]+", "<HOME>", cmd)
+    cmd = re.sub(r"(^|[\s=:(])~(?=/|\s|$|[;&|)`])", r"\1<HOME>", cmd)
+    while "//" in cmd:
+        cmd = cmd.replace("//", "/")
+    for _ in range(16):
+        before = cmd
+        cmd = cmd.replace("/./", "/")
+        # RONDE34_C2_CANON_DOT_COMPONENT: komponen ./.. tidak
+        # ikut teresolusi (a/../.. bukan a).
+        cmd = re.sub(r"/(?!\.\.?(?:/|\s|$|[;&|)`]))[^/\s;|&()<>`]+/\.\.(?=/|\s|$|[;&|)`])", "", cmd)
+        if cmd.endswith("/."):
+            cmd = cmd[:-2]
+        if cmd == before:
+            break
+    return cmd
+
+
+def _rm34_dangerous_target(tok: str) -> bool:
+    """RONDE34_C1_RM_PARENT_GLOB mirror Swift: induk/glob cwd,
+    net-depth, escapes>=2, stack absolut, ~user, glob .*//**."""
+    if tok.startswith("~"):
+        return True
+    system_roots = {"etc", "usr", "var", "bin", "sbin", "system",
+                    "library", "applications", "private", "opt",
+                    "boot", "dev", "proc", "sys"}
+    if tok.startswith("/") or tok.startswith("<HOME>"):
+        stack, escapes = [], 0
+        for part in tok.lower().split("/"):
+            if part in ("", ".", "<home>"):
+                continue
+            elif part == "..":
+                if stack:
+                    stack.pop()
+                else:
+                    escapes += 1
+            else:
+                stack.append(part)
+        if escapes > 0:
+            return True
+        if tok.startswith("<HOME>"):
+            return not stack or stack in (["*"], [".*"], ["**"])
+        if not stack:
+            return True
+        return (stack[0] in system_roots
+                and (len(stack) == 1
+                     or (len(stack) == 2 and stack[1] in ("*", "."))))
+    stack, escapes = [], 0
+    for part in tok.split("/"):
+        if part in ("", "."):
+            continue
+        elif part == "..":
+            if stack:
+                stack.pop()
+            else:
+                escapes += 1
+        else:
+            stack.append(part)
+    if not stack:
+        return True
+    if escapes >= 2:
+        return True
+    return len(stack) == 1 and stack[0] in ("*", "**", ".*")
+
+
+def pc_exec_forbidden_target(canonical: str) -> bool:
+    """Target sensitif hard-block PC_EXEC_FORBIDDEN_TARGET:
+    direktori kredensial <HOME> dan rm rekursif / atau <HOME>
+    (termasuk di dalam $(...)/backtick)."""
+    sensitive = (
+        r"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])"
+        r"|<HOME>/\.config/(?:bays-daemon|bayybays-pcd|gcloud|google-chrome|chromium|BraveSoftware|microsoft-edge|gh)(?:/|\s|$|[;&|)`])"
+        r"|<HOME>/\.local/share/(?:bays-daemon|bayybays-pcd|keyrings)(?:/|\s|$|[;&|)`])"
+        r"|<HOME>/(?:\.mozilla|\.password-store)(?:/|\s|$|[;&|)`])"
+        r"|(?:^|[\s/])(?:\.git-credentials|\.npmrc|\.env[^/\s]*|id_(?:rsa|ed25519|ecdsa)[^/\s]*|[^/\s]*\.(?:pem|key|p12|pfx))(?:\s|$|[;&|)`])"
+        r"|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])"
+    )
+    if re.search(sensitive, canonical, re.IGNORECASE):
+        return True
+    # RONDE32_C3_FIND_DELETE_VAR_RM: find -delete/-exec rm, command
+    # atau target rm lewat variabel (<VAR>), rm rekursif home/root/./*
+    lower = canonical.lower()
+    if re.search(r"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*\s-delete\b", lower):
+        return True
+    if re.search(r"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*-exec(?:dir)?\s+(?:\S*/)?(?:rm|shred)\b", lower):
+        return True
+    if re.search(r"(?:^|[;&|]\s*)<VAR>(?:\s|$)", canonical):
+        return True
+    for segment in re.split(r"[;&|]+", canonical):
+        tokens = [t.strip("()`") for t in segment.split()]
+        tokens = [t for t in tokens if t]
+        for idx, tok in enumerate(tokens):
+            if tok.rsplit("/", 1)[-1].lower() != "rm":
+                continue
+            # RONDE34_C6_RM_TWO_PASS mirror Swift.
+            args = tokens[idx + 1:]
+            recursive = False
+            for nxt in args:
+                if nxt == "--":
+                    break
+                if nxt == "--recursive":
+                    recursive = True
+                elif nxt.startswith("-") and not nxt.startswith("--") \
+                        and len(nxt) > 1 and ("r" in nxt[1:] or "R" in nxt[1:]):
+                    recursive = True
+            seen_dashdash = False
+            for nxt in args:
+                if nxt == "--" and not seen_dashdash:
+                    seen_dashdash = True
+                    continue
+                if not seen_dashdash and nxt.startswith("-") and len(nxt) > 1:
+                    continue
+                if nxt == "<VAR>" or nxt.startswith("<VAR>/"):
+                    return True
+                if recursive and _rm34_dangerous_target(nxt):
+                    return True
+    return False
 
 
 def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | None:
-    if str(origin).lower() != "agent":
+    if normalize_origin(origin) != "agent":
         return None
-    lower_cmd = command.lower().strip()
+    canonical = canonicalize_pc_exec_command(command)
+    if pc_exec_forbidden_target(canonical):
+        return ("PC_EXEC_FORBIDDEN_TARGET: perintah menyentuh target sensitif "
+                "(kredensial <HOME> atau rm rekursif / / <HOME>) dan diblokir "
+                "keras oleh Policy Engine Daemon.")
+    lower_cmd = canonical.lower().strip()
     compact = " ".join(lower_cmd.split())
     for pat in AGENT_BLOCKED_COMMAND_PATTERNS:
         if pat in compact:
@@ -406,15 +733,97 @@ def check_agent_command_policy(command: str, cwd: str, origin: str) -> str | Non
 
 
 def check_agent_file_policy(op: str, target: Path, origin: str) -> str | None:
-    if str(origin).lower() != "agent":
-        return None
     t_str = str(target)
-    for pref in AGENT_PROTECTED_PATH_PREFIXES:
-        if t_str == pref or t_str.startswith(pref + "/"):
-            return f"Ditolak oleh Policy Engine Daemon: path '{t_str}' terlindungi dari akses otomatis agent."
+    # RONDE32_C2_PROTECTED_ANCESTOR: hapus induk terproteksi
+    # ditolak untuk SEMUA origin (termasuk user via agent tool).
+    if op == "delete" and is_protected_ancestor(target):
+        return (f"PROTECTED_ANCESTOR_DELETE_BLOCKED: '{t_str}' adalah "
+                "induk path terproteksi, penghapusan ditolak.")
+    if normalize_origin(origin) != "agent":
+        return None
+    if is_protected_agent_path(target):
+        return f"Ditolak oleh Policy Engine Daemon: path '{t_str}' terlindungi dari akses otomatis agent."
+    if op in ("write", "delete", "mkdir", "upload") and is_protected_ancestor(target):
+        return (f"PROTECTED_ANCESTOR_WRITE_BLOCKED: '{t_str}' adalah "
+                "induk path terproteksi, mutasi agent ditolak.")
     if op in ("write", "delete", "upload") and t_str.startswith("/etc"):
         return "Ditolak oleh Policy Engine Daemon: agent tidak diizinkan memodifikasi /etc."
     return None
+
+
+def run_capped(cmd: list, timeout_sec: float, max_bytes: int = 131072,
+               cwd: str | None = None, env: dict | None = None) -> dict:
+    """Ronde 30 (C3): jalankan subprocess dengan output streaming
+    ber-cap. stdout/stderr dibaca per chunk di thread terpisah dan
+    hanya disimpan sampai max_bytes per stream; process group
+    dibunuh begitu cap atau timeout tercapai, jadi output raksasa
+    tidak pernah ditampung utuh di RAM (capture_output lama).
+    Hasil: {returncode, stdout: bytes, stderr: bytes, truncated,
+    timed_out}. returncode 124 bila timeout."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    bufs: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    totals = {"stdout": 0, "stderr": 0}
+    cap_hit = threading.Event()
+
+    def reader(stream, key: str) -> None:
+        try:
+            while True:
+                chunk = stream.read1(8192) if hasattr(stream, "read1") else stream.read(8192)
+                if not chunk:
+                    break
+                totals[key] += len(chunk)
+                room = max_bytes - len(bufs[key])
+                if room > 0:
+                    bufs[key].extend(chunk[:room])
+                if totals[key] > max_bytes:
+                    cap_hit.set()
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    timed_out = False
+    while proc.poll() is None:
+        if cap_hit.is_set():
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
+        time.sleep(0.02)
+    if proc.poll() is None:
+        # Cap/timeout: bunuh seluruh process group agar anak proses
+        # tidak terus menulis / menggantung.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        returncode = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        returncode = proc.poll() if proc.poll() is not None else -9
+    for t in threads:
+        t.join(timeout=2)
+    if timed_out:
+        returncode = 124
+    return {
+        "returncode": returncode,
+        "stdout": bytes(bufs["stdout"]),
+        "stderr": bytes(bufs["stderr"]),
+        "truncated": totals["stdout"] > max_bytes or totals["stderr"] > max_bytes,
+        "timed_out": timed_out,
+    }
 
 
 def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_bytes: int = 131072, origin: str = "user") -> dict:
@@ -425,27 +834,25 @@ def run_bash_command(command: str, cwd: str = "", timeout_sec: int = 30, max_byt
     if not os.path.isdir(work_dir):
         work_dir = str(Path.home())
     try:
-        proc = subprocess.run(
+        # Ronde 30 (C3): streaming ber-cap, bukan capture_output utuh.
+        res = run_capped(
             ["/bin/bash", "-lc", command],
+            timeout_sec=max(2, min(timeout_sec, 300)),
+            max_bytes=max_bytes,
             cwd=work_dir,
-            capture_output=True,
-            timeout=max(2, min(timeout_sec, 300)),
         )
-        out_b = proc.stdout or b""
-        err_b = proc.stderr or b""
-        truncated = (len(out_b) > max_bytes) or (len(err_b) > max_bytes)
+        if res["timed_out"]:
+            return {
+                "exitCode": 124,
+                "stdout": res["stdout"].decode("utf-8", errors="replace"),
+                "stderr": f"Timeout melewati {timeout_sec} detik.",
+                "truncated": res["truncated"],
+            }
         return {
-            "exitCode": proc.returncode,
-            "stdout": out_b[:max_bytes].decode("utf-8", errors="replace"),
-            "stderr": err_b[:max_bytes].decode("utf-8", errors="replace"),
-            "truncated": truncated,
-        }
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "exitCode": 124,
-            "stdout": (exc.stdout or b"")[:max_bytes].decode("utf-8", errors="replace"),
-            "stderr": f"Timeout melewati {timeout_sec} detik.",
-            "truncated": False,
+            "exitCode": res["returncode"],
+            "stdout": res["stdout"].decode("utf-8", errors="replace"),
+            "stderr": res["stderr"].decode("utf-8", errors="replace"),
+            "truncated": res["truncated"],
         }
     except Exception as exc:
         return {"exitCode": -1, "stdout": "", "stderr": str(exc), "truncated": False}
@@ -461,8 +868,13 @@ def resolve_user_path(raw_path: str) -> Path:
 
 
 def handle_files_op(body: dict) -> tuple[int, dict]:
-    op = str(body.get("op", "list")).lower()
-    origin = str(body.get("origin", "user")).lower()
+    op = str(body.get("op", "list")).strip().lower()
+    # Ronde 30 (C2): origin wajib eksplisit untuk semua op file;
+    # tanpa origin tidak bisa dibedakan agent vs user, jadi ditolak
+    # (sebelumnya default "user" sehingga agent lolos policy).
+    if "origin" not in body or not normalize_origin(body.get("origin", "")):
+        return 400, {"error": "ORIGIN_REQUIRED: origin wajib eksplisit untuk operasi file."}
+    origin = normalize_origin(body.get("origin"))
     target = resolve_user_path(str(body.get("path", "")))
     policy_err = check_agent_file_policy(op, target, origin)
     if policy_err:
@@ -701,6 +1113,16 @@ def create_vm(body: dict) -> tuple[int, dict]:
     name = "".join(c for c in str(body.get("name", "bays-vm")) if c.isalnum() or c in "-_")[:40] or "bays-vm"
     template = str(body.get("template", "ubuntu")).lower()
     custom_img = str(body.get("customImage", "")).strip()
+    # Ronde 30 (C4): customImage masuk sebagai argumen posisi ke
+    # incus/docker; nilai berawalan "-" adalah injeksi flag.
+    # Validasi referensi image (registry/path:tag@digest) fail-closed.
+    if custom_img and (
+        custom_img.startswith("-")
+        or len(custom_img) > 255
+        or ".." in custom_img
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-/:@]*", custom_img)
+    ):
+        return 400, {"error": "INVALID_IMAGE_REF: referensi image kustom tidak valid."}
     cpus = max(1, min(int(body.get("cpus", 2)), 16))
     ram_mb = max(256, min(int(body.get("ramMB", 2048)), 65536))
     net_mode = str(body.get("networkMode", "bridge")).lower()
@@ -827,18 +1249,22 @@ def run_ephemeral_sandbox(body: dict) -> tuple[int, dict]:
         if airgap:
             cmd += ["--network", "none"]
         cmd += [img, "sh", "-lc", command]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-            return 200, {
-                "engineUsed": "docker",
-                "exitCode": proc.returncode,
-                "stdout": proc.stdout[:32000],
-                "stderr": proc.stderr[:16000],
-                "destroyed": True,
-            }
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "rm", "-f", box_name], capture_output=True)
-            return 200, {"engineUsed": "docker", "exitCode": 124, "stdout": "", "stderr": "Sandbox timeout.", "destroyed": True}
+        # Ronde 30 (C3): run_capped streaming ber-cap (stdout 32K /
+        # stderr 16K seperti format lama; cap gabungan per stream
+        # 32000 lalu dipotong per field saat dikembalikan).
+        res = run_capped(cmd, timeout_sec=timeout_sec, max_bytes=32000)
+        if res["timed_out"]:
+            subprocess.run(["docker", "rm", "-f", box_name], capture_output=True, timeout=15)
+            return 200, {"engineUsed": "docker", "exitCode": 124,
+                         "stdout": res["stdout"].decode("utf-8", errors="replace")[:32000],
+                         "stderr": "Sandbox timeout.", "destroyed": True}
+        return 200, {
+            "engineUsed": "docker",
+            "exitCode": res["returncode"],
+            "stdout": res["stdout"].decode("utf-8", errors="replace")[:32000],
+            "stderr": res["stderr"].decode("utf-8", errors="replace")[:16000],
+            "destroyed": True,
+        }
 
     if shutil.which("incus"):
         img = INCUS_TEMPLATE_IMAGES.get(template, "images:alpine/3.20")
@@ -851,16 +1277,17 @@ def run_ephemeral_sandbox(body: dict) -> tuple[int, dict]:
             if lr.returncode != 0:
                 return 500, {"error": lr.stderr.strip()}
             time.sleep(1.2)
-            er = subprocess.run(["incus", "exec", box_name, "--", "sh", "-lc", command], capture_output=True, text=True, timeout=timeout_sec)
+            er = run_capped(["incus", "exec", box_name, "--", "sh", "-lc", command],
+                            timeout_sec=timeout_sec, max_bytes=32000)
             return 200, {
                 "engineUsed": "incus-lxc",
-                "exitCode": er.returncode,
-                "stdout": er.stdout[:32000],
-                "stderr": er.stderr[:16000],
+                "exitCode": er["returncode"],
+                "stdout": er["stdout"].decode("utf-8", errors="replace")[:32000],
+                "stderr": er["stderr"].decode("utf-8", errors="replace")[:16000],
                 "destroyed": True,
             }
         finally:
-            dr = subprocess.run(["incus", "delete", "-f", box_name], capture_output=True)
+            dr = subprocess.run(["incus", "delete", "-f", box_name], capture_output=True, timeout=25)
             destroyed = (dr.returncode == 0)
 
     return 400, {"error": "Docker maupun Incus belum terpasang untuk sandbox sekali pakai."}
@@ -915,12 +1342,17 @@ def start_ollama_pull(model_name: str) -> str:
         global OLLAMA_PULL_STATUS
         with PULL_STATUS_LOCK:
             OLLAMA_PULL_STATUS = f"Menarik {clean}…"
-        res = subprocess.run(["ollama", "pull", clean], capture_output=True, text=True)
+        # Ronde 30 (C3): pull diberi timeout 1 jam + output ber-cap
+        # (sebelumnya tanpa timeout dan ditampung utuh di RAM).
+        res = run_capped(["ollama", "pull", clean], timeout_sec=3600, max_bytes=65536)
         with PULL_STATUS_LOCK:
-            if res.returncode == 0:
+            if res["timed_out"]:
+                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: timeout 3600 detik."
+            elif res["returncode"] == 0:
                 OLLAMA_PULL_STATUS = f"Selesai menarik {clean} ({now_iso()})"
             else:
-                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: {(res.stderr or res.stdout)[:140]}"
+                err_text = (res["stderr"] or res["stdout"]).decode("utf-8", errors="replace")
+                OLLAMA_PULL_STATUS = f"Gagal pull {clean}: {err_text[:140]}"
 
     threading.Thread(target=worker, daemon=True).start()
     return f"Proses pull '{clean}' berjalan di background PC."
@@ -1111,21 +1543,53 @@ def scheduler_loop() -> None:
 
 # MARK: - Memory Store & Gmail IMAP/SMTP
 
+# RONDE32_C9_MEMORY_SYNC_CAPS_SECRET_FILTER
+MEMORY_SYNC_MAX_ITEMS = 1000
+MEMORY_CONTENT_MAX_CHARS = 8000
+_SECRET_CONTENT_RE = re.compile(
+    r"(?i)(api[_-]?key|secret|password|passwd|bearer\s+[A-Za-z0-9._-]{12,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{16,}"
+    r"|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})")
+
+
+def _clamp_memory_timestamp(raw, now_dt) -> str:
+    """Timestamp invalid / masa depan (>5 mnt) di-clamp ke sekarang
+    agar item poisoned tidak menang sync selamanya."""
+    try:
+        dt = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+    except Exception:
+        return now_dt.isoformat(timespec="seconds")
+    if dt > now_dt + datetime.timedelta(minutes=5):
+        return now_dt.isoformat(timespec="seconds")
+    return dt.astimezone().isoformat(timespec="seconds")
+
+
 def sync_memories_db(incoming: list[dict]) -> list[dict]:
     with DB_LOCK:
         conn = get_db()
         try:
-            for m in incoming:
-                mid = str(m.get("id") or uuid.uuid4())
+            now_dt = datetime.datetime.now(datetime.timezone.utc).astimezone()
+            if not isinstance(incoming, list):
+                incoming = []
+            for m in incoming[:MEMORY_SYNC_MAX_ITEMS]:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or uuid.uuid4())[:128]
                 cat = str(m.get("category") or "fact")
+                if cat not in ("fact", "person", "project", "preference", "episode"):
+                    cat = "fact"
                 content = str(m.get("content") or "").strip()
-                if not content:
+                if not content or len(content) > MEMORY_CONTENT_MAX_CHARS:
                     continue
                 sens = str(m.get("sensitivity") or "personal")
+                if sens not in ("public", "personal", "secret"):
+                    sens = "personal"
                 pinned = 1 if m.get("pinned") else 0
-                src = str(m.get("sourceRef") or "ios")
-                c_at = str(m.get("createdAt") or now_iso())
-                u_at = str(m.get("updatedAt") or now_iso())
+                src = str(m.get("sourceRef") or "ios")[:64]
+                c_at = _clamp_memory_timestamp(m.get("createdAt") or now_iso(), now_dt)
+                u_at = _clamp_memory_timestamp(m.get("updatedAt") or now_iso(), now_dt)
 
                 existing = conn.execute("SELECT updated_at FROM memories WHERE id = ?", (mid,)).fetchone()
                 if not existing or u_at >= existing["updated_at"]:
@@ -1146,7 +1610,9 @@ def sync_memories_db(incoming: list[dict]) -> list[dict]:
                     except sqlite3.OperationalError:
                         pass
             conn.commit()
-            rows = conn.execute("SELECT * FROM memories ORDER BY pinned DESC, updated_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                (MEMORY_SYNC_MAX_ITEMS,)).fetchall()
             return [
                 {
                     "id": r["id"],
@@ -1179,7 +1645,7 @@ def search_memories_db(query: str) -> list[dict]:
                             SELECT m.* FROM memories_fts f
                             JOIN memories m ON m.id = f.id
                             WHERE memories_fts MATCH ?
-                            ORDER BY m.pinned DESC, rank LIMIT 15
+                            ORDER BY m.pinned DESC, rank LIMIT 50
                             """,
                             (fts_q,),
                         ).fetchall()
@@ -1187,12 +1653,17 @@ def search_memories_db(query: str) -> list[dict]:
                     pass
                 if not rows:
                     rows = conn.execute(
-                        "SELECT * FROM memories WHERE content LIKE ? ORDER BY pinned DESC, updated_at DESC LIMIT 15",
+                        "SELECT * FROM memories WHERE content LIKE ? ORDER BY pinned DESC, updated_at DESC LIMIT 50",
                         (f"%{q}%",),
                     ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT 20").fetchall()
-            return [{"id": r["id"], "category": r["category"], "content": r["content"], "pinned": bool(r["pinned"])} for r in rows]
+                rows = conn.execute("SELECT * FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT 50").fetchall()
+            # RONDE32_C9: sensitivity=secret & konten berbau secret
+            # tidak pernah keluar lewat search/MCP.
+            safe = [r for r in rows
+                    if str(r["sensitivity"]).lower() != "secret"
+                    and not _SECRET_CONTENT_RE.search(r["content"])]
+            return [{"id": r["id"], "category": r["category"], "content": r["content"], "pinned": bool(r["pinned"])} for r in safe[:15]]
         finally:
             conn.close()
 
@@ -1215,6 +1686,9 @@ def handle_gmail_proxy(body: dict) -> tuple[int, dict]:
     if op == "configure":
         addr = str(body.get("email", "")).strip()
         pw = str(body.get("appPassword", "")).replace(" ", "").strip()
+        # RONDE32_C8_IMAP_QUERY_ESCAPE: CRLF di kredensial/header ditolak.
+        if any(c in addr + pw for c in "\r\n\x00"):
+            return 400, {"error": "IMAP_CRLF_REJECTED: email/password mengandung CRLF."}
         if not addr or not pw:
             return 400, {"error": "Email dan Google App Password wajib diisi."}
         kv_set("gmail", {"email": addr, "appPassword": pw})
@@ -1227,13 +1701,21 @@ def handle_gmail_proxy(body: dict) -> tuple[int, dict]:
         return 400, {"error": "Gmail belum dikonfigurasi di PC Daemon. Isi App Password di halaman Konektor."}
 
     if op in ("recent", "search"):
-        limit = max(1, min(int(body.get("limit", 5)), 15))
-        query = str(body.get("query", "")).strip()
+        try:
+            limit = max(1, min(int(body.get("limit", 5)), 15))
+        except (TypeError, ValueError):
+            limit = 5
+        query = str(body.get("query", "")).strip()[:200]
+        # RONDE32_C8_IMAP_QUERY_ESCAPE: tolak CRLF/kontrol, escape
+        # backslash+quote agar tidak keluar dari string IMAP TEXT.
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in query):
+            return 400, {"error": "IMAP_CRLF_REJECTED: query mengandung karakter kontrol/CRLF."}
+        query_esc = query.replace("\\", "\\\\").replace('"', '\\"')
         mail = imaplib.IMAP4_SSL("imap.gmail.com", 993)
         try:
             mail.login(addr, pw)
             mail.select("INBOX", readonly=True)
-            crit = f'(TEXT "{query}")' if (op == "search" and query) else "ALL"
+            crit = f'(TEXT "{query_esc}")' if (op == "search" and query) else "ALL"
             _, data = mail.search(None, crit)
             ids = (data[0] or b"").split()
             recent_ids = list(reversed(ids[-limit:]))
@@ -1256,6 +1738,8 @@ def handle_gmail_proxy(body: dict) -> tuple[int, dict]:
     if op == "send":
         to_addr = str(body.get("to", "")).strip()
         subj = str(body.get("subject", "")).strip()
+        if any(c in to_addr + subj for c in "\r\n\x00"):
+            return 400, {"error": "IMAP_CRLF_REJECTED: to/subject mengandung CRLF."}
         msg_body = str(body.get("body", ""))
         if not to_addr:
             return 400, {"error": "Alamat penerima (to) kosong."}
@@ -1422,6 +1906,14 @@ def run_websocket_pty(sock: socket.socket, cols: int, rows: int, target: str) ->
 
 class BaysDaemonHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Ronde 30 (C5): timeout socket handler 30 detik (anti slowloris
+    # saat baca header/body). Ini timeout per operasi recv/send,
+    # bukan deadline total handler: exec/jobs/proxy streaming yang
+    # lama tidak terputus selama tidak ada operasi socket yang
+    # menggantung >30 detik. PTY WebSocket dikecualikan eksplisit
+    # di bawah (settimeout(None)) agar sesi terminal idle sah tidak
+    # diputus; frame WS tetap dibatasi 2 MB oleh ws_recv_frame.
+    timeout = 30
     auth_token = ""
 
     def log_message(self, fmt, *args):
@@ -1444,13 +1936,41 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _read_body_capped(self, clen: int, deadline_sec: float = 30.0) -> bytes:
+        """Baca body persis clen byte dengan deadline total (anti
+        slowloris drip): timeout socket disesuaikan sisa deadline
+        sebelum tiap chunk, lalu dipulihkan ke 30 detik."""
+        deadline = time.monotonic() + deadline_sec
+        chunks: list[bytes] = []
+        remaining = clen
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("Deadline baca body terlampaui.")
+                self.connection.settimeout(max(0.1, min(30.0, left)))
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(30)
+            except OSError:
+                pass
+        return b"".join(chunks)
+
     def read_json_body(self, max_len: int = 16 * 1024 * 1024) -> dict:
-        clen = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            raise ValueError("Content-Length tidak valid.")
         if clen <= 0:
             return {}
         if clen > max_len:
             raise ValueError("Payload terlalu besar.")
-        raw = self.rfile.read(clen)
+        raw = self._read_body_capped(clen)
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
@@ -1462,9 +1982,15 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "service": "bays-daemon", "version": APP_VERSION})
             return
 
+        # RONDE32_C1_AUTH_LOCKOUT (GET)
+        if auth_ip_locked(self.client_address[0]):
+            self.send_json(429, {"error": "AUTH_LOCKED_OUT: terlalu banyak kegagalan auth, tunggu 5 menit."})
+            return
         if not self.check_bearer():
+            record_auth_fail(self.client_address[0])
             self.send_json(401, {"error": "Bearer token daemon tidak valid."})
             return
+        clear_auth_fails(self.client_address[0])
 
         # WebSocket PTY Upgrade
         if path == "/ws/pty" and self.headers.get("Upgrade", "").lower() == "websocket":
@@ -1482,6 +2008,12 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             rows = int((qs.get("rows") or ["28"])[0])
             target = (qs.get("target") or [""])[0]
             self.close_connection = True
+            # Ronde 30 (C5): PTY aktif dikecualikan dari timeout
+            # handler 30 detik; tanpa ini terminal idle >30 detik
+            # terputus. Idle-timeout WS tidak dipasang karena recv
+            # yang timeout juga akan memutus sesi yang sedang
+            # menerima output PTY tetapi tidak mengetik.
+            self.connection.settimeout(None)
             run_websocket_pty(self.connection, cols=cols, rows=rows, target=target)
             return
 
@@ -1558,9 +2090,15 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        # RONDE32_C1_AUTH_LOCKOUT (POST)
+        if auth_ip_locked(self.client_address[0]):
+            self.send_json(429, {"error": "AUTH_LOCKED_OUT: terlalu banyak kegagalan auth, tunggu 5 menit."})
+            return
         if not self.check_bearer():
+            record_auth_fail(self.client_address[0])
             self.send_json(401, {"error": "Bearer token daemon tidak valid."})
             return
+        clear_auth_fails(self.client_address[0])
 
         # Proxy streaming SSE langsung ke Ollama Lokal (/ollama/v1/chat/completions)
         if path == "/ollama/v1/chat/completions":
@@ -1577,7 +2115,10 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             cmd = str(body.get("command", ""))
             cwd = str(body.get("cwd", ""))
             tsec = int(body.get("timeoutSec", 30))
-            orig = str(body.get("origin", "user"))
+            orig, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], oerr[1])
+                return
             self.send_json(200, run_bash_command(cmd, cwd=cwd, timeout_sec=tsec, origin=orig))
             return
 
@@ -1587,21 +2128,36 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/vm/create":
+            _, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             code, resp = create_vm(body)
             self.send_json(code, resp)
             return
 
         if path == "/vm/action":
+            # delete VM: user saja
+            _, oerr = require_explicit_origin(
+                body, allow_agent=str(body.get("action", "")).lower() != "delete")
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             code, resp = vm_action(body)
             self.send_json(code, resp)
             return
 
         if path == "/vm/snapshot":
+            _, oerr = require_explicit_origin(
+                body, allow_agent=str(body.get("op", "list")).lower() == "list")
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             code, resp = vm_snapshot(body)
             self.send_json(code, resp)
             return
 
         if path == "/vm/sandbox":
+            _, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             code, resp = run_ephemeral_sandbox(body)
             self.send_json(code, resp)
             return
@@ -1611,21 +2167,33 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/notifier/config":
-            kv_set("notifier", body)
+            _, oerr = require_explicit_origin(body, allow_agent=False)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
+            kv_set("notifier", {k: v for k, v in body.items() if k != "origin"})
             self.send_json(200, {"message": "Konfigurasi notifikasi Telegram/ntfy disimpan."})
             return
 
         if path == "/notifier/test":
+            _, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             msg = send_notification("Tes bays.Ai 24/7", "Notifikasi dari PC Ubuntu Daemon berhasil terhubung ke iPhone!")
             self.send_json(200, {"message": msg})
             return
 
         if path == "/ollama/pull":
+            _, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             msg = start_ollama_pull(str(body.get("model", "")))
             self.send_json(200, {"message": msg})
             return
 
         if path == "/memory/sync":
+            _, oerr = require_explicit_origin(body, allow_agent=False)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             merged = sync_memories_db(body.get("items") or [])
             self.send_json(200, {"count": len(merged), "items": merged})
             return
@@ -1636,11 +2204,18 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/connectors/gmail":
+            _, oerr = require_explicit_origin(
+                body, allow_agent=str(body.get("op", "")).lower() != "configure")
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             code, resp = handle_gmail_proxy(body)
             self.send_json(code, resp)
             return
 
         if path == "/sync/backup":
+            _, oerr = require_explicit_origin(body, allow_agent=False)
+            if oerr:
+                self.send_json(oerr[0], oerr[1]); return
             b64 = str(body.get("payloadBase64", ""))
             if not b64:
                 self.send_json(400, {"error": "payloadBase64 kosong."})
@@ -1674,6 +2249,12 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
 
     def handle_jobs_mutation(self, body: dict) -> None:
         op = str(body.get("op", "list")).lower()
+        if op != "list":
+            _, oerr = require_explicit_origin(
+                body, allow_agent=op not in ("approve", "reject", "delete"))
+            if oerr:
+                self.send_json(oerr[0], oerr[1])
+                return
         jid = str(body.get("id", "")).strip()
 
         if op in ("create", "add"):
@@ -1749,8 +2330,23 @@ class BaysDaemonHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"jobs": list_jobs_from_db()})
 
     def proxy_ollama_chat_completions(self) -> None:
-        clen = int(self.headers.get("Content-Length", "0") or "0")
-        raw_req = self.rfile.read(clen) if clen > 0 else b"{}"
+        # Ronde 30 (C5): body proxy Ollama di-cap sama seperti
+        # read_json_body (16 MB) + deadline baca body.
+        try:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            clen = -1
+        if clen < 0:
+            self.send_json(400, {"error": "Content-Length tidak valid."})
+            return
+        if clen > 16 * 1024 * 1024:
+            self.send_json(413, {"error": "PROXY_BODY_TOO_LARGE: body proxy melebihi 16 MB."})
+            return
+        try:
+            raw_req = self._read_body_capped(clen) if clen > 0 else b"{}"
+        except (TimeoutError, OSError) as exc:
+            self.send_json(408, {"error": f"Baca body proxy gagal: {exc}"})
+            return
         req = urllib.request.Request(
             "http://127.0.0.1:11434/v1/chat/completions",
             data=raw_req,
@@ -1870,7 +2466,7 @@ def main() -> None:
         return
 
     BaysDaemonHandler.auth_token = str(cfg["token"])
-    host = str(cfg.get("bind_host", "0.0.0.0"))
+    host = resolve_bind_host(cfg)
     port = int(cfg.get("port", 8788))
 
     sched_thread = threading.Thread(target=scheduler_loop, daemon=True)

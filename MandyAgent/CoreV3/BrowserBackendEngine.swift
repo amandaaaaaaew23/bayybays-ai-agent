@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 
 // CoreV3 — Backend browser deterministik di atas BrowserDOMEngine/WKWebView.
 // Lapisan ini TIDAK menyentuh WebKit: ia menjaga invarian yang selama ini
@@ -207,12 +208,50 @@ enum V3SubmitState: String, Codable {
 struct V3SubmitEntry: Codable, Equatable, Identifiable {
     var id: String                  // kunci idempoten: hash target+isi
     var targetURL: String           // expectedTargetURL: tujuan yang dijanjikan
-    var contentDigest: String
+    // Ronde 30 A6: hanya hash isi yang disimpan, bukan prefix
+    // plaintext. contentDigest lama hanya untuk decode jurnal lama
+    // dan tidak pernah ditulis lagi (lihat Codable di bawah).
+    var contentHash: String = ""
+    var contentDigest: String = ""
     var state: V3SubmitState
     var attempts: Int = 0
     var observedURL: String? = nil
     var note: String = ""
     var updatedAt: Date = Date()
+}
+
+extension V3SubmitEntry {
+    private enum CodingKeys: String, CodingKey {
+        case id, targetURL, contentHash, contentDigest, state,
+             attempts, observedURL, note, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        targetURL = try c.decode(String.self, forKey: .targetURL)
+        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        // Decode saja untuk kompatibilitas jurnal lama; tidak ditulis.
+        contentDigest = try c.decodeIfPresent(String.self, forKey: .contentDigest) ?? ""
+        state = try c.decode(V3SubmitState.self, forKey: .state)
+        attempts = try c.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+        observedURL = try c.decodeIfPresent(String.self, forKey: .observedURL)
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(targetURL, forKey: .targetURL)
+        try c.encode(contentHash, forKey: .contentHash)
+        // contentDigest sengaja tidak di-encode: plaintext lama mati di sini.
+        try c.encode(state, forKey: .state)
+        try c.encode(attempts, forKey: .attempts)
+        try c.encodeIfPresent(observedURL, forKey: .observedURL)
+        try c.encode(note, forKey: .note)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
 }
 
 /// Jurnal persisten kiriman browser (chat/post/form). Invarian:
@@ -239,11 +278,22 @@ final class V3SubmitJournal: ObservableObject {
         case reserved(V3SubmitEntry)
         case duplicateVerified(V3SubmitEntry)   // sudah terkirim: JANGAN kirim lagi
         case needsVerification(V3SubmitEntry)   // unknown/submitted: cek dulu
+        // RONDE38_RESERVE_FENCE: restore berjalan; verdict dari state
+        // pra-restore basi dan save akan di-drop fence. JANGAN kirim;
+        // coba lagi sesudah restore selesai (tunda, bukan gagal terminal).
+        case restoreFenced
+        // RONDE38_RESERVE_FENCE: entry gagal tertulis persisten
+        // (disk penuh/encode/fence balapan); kirim tanpa jurnal =
+        // risiko dobel, jadi ditolak terang.
+        case notPersisted
     }
 
     func reserve(targetURL: String, content: String) -> ReserveResult {
+        guard !PersistenceStore.isRestoreFenced else { return .restoreFenced }
         let key = Self.idempotencyKey(targetURL: targetURL, content: content)
+        var previous: V3SubmitEntry?
         if let existing = entries.first(where: { $0.id == key }) {
+            previous = existing
             switch existing.state {
             case .verified: return .duplicateVerified(existing)
             case .submitted, .unknown, .reserved:
@@ -252,12 +302,27 @@ final class V3SubmitJournal: ObservableObject {
                 break   // penolakan lama tidak mengunci niat baru
             }
         }
-        var entry = V3SubmitEntry(id: key, targetURL: targetURL,
-                                  contentDigest: String(content.prefix(120)),
-                                  state: .reserved)
+        // RONDE39_CAP_TULIS_BACA: field jurnal dicap agar 200 entri
+        // tidak menembus cap baca 8MB lalu jurnal idempotensi hilang.
+        var entry = V3SubmitEntry(
+            id: key,
+            targetURL: PersistenceStore.capUTF8(targetURL, maxBytes: 8_192),
+            contentHash: Self.contentHash(of: content),
+            state: .reserved)
         entry.attempts = 1
-        upsert(entry)
+        guard upsert(entry) else {
+            // Kembalikan state memori persis seperti disk.
+            entries.removeAll { $0.id == key }
+            if let previous { entries.append(previous) }
+            return .notPersisted
+        }
         return .reserved(entry)
+    }
+
+    /// SHA256 hex isi kiriman; plaintext tidak masuk jurnal.
+    static func contentHash(of content: String) -> String {
+        SHA256.hash(data: Data(content.utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     func markSubmitted(id: String) { mutate(id) { $0.state = .submitted } }
@@ -273,7 +338,17 @@ final class V3SubmitJournal: ObservableObject {
     @discardableResult
     func verify(id: String, observedURL: String, pageText: String,
                 sentContent: String) -> Bool {
+        guard !PersistenceStore.isRestoreFenced else { return false } // RONDE38_RESERVE_FENCE
         guard let entry = entries.first(where: { $0.id == id }) else { return false }
+        // Ronde 30 A6: verify hanya sah dari submitted/unknown.
+        // reserved belum dieksekusi, rejected terminal, verified
+        // sudah final: ketiganya tidak boleh diluluskan verify.
+        guard entry.state == .submitted || entry.state == .unknown else {
+            mutate(id) {
+                $0.note = "VERIFY_STATE_FORBIDDEN: state=\(entry.state.rawValue)"
+            }
+            return false
+        }
         let urlOK = BrowserBackendEngine.urlMatches(expected: entry.targetURL,
                                                     observed: observedURL)
         let needle = sentContent
@@ -281,7 +356,12 @@ final class V3SubmitJournal: ObservableObject {
             .filter { $0.count >= 4 }.prefix(6).joined(separator: " ")
         let contentOK = !needle.isEmpty
             && pageText.lowercased().contains(needle.lowercased())
-        let ok = urlOK && (contentOK || entry.state == .submitted)
+        // Target root generik (path kosong/"/") cocok URL-nya di
+        // halaman mana pun di host itu, jadi bukan bukti kiriman:
+        // wajib contentOK walau state submitted.
+        let targetPath = URL(string: entry.targetURL)?.path ?? ""
+        let genericRoot = targetPath.isEmpty || targetPath == "/"
+        let ok = urlOK && (contentOK || (entry.state == .submitted && !genericRoot))
         mutate(id) {
             $0.observedURL = observedURL
             $0.state = ok ? .verified : .unknown
@@ -295,25 +375,48 @@ final class V3SubmitJournal: ObservableObject {
     var unknownCount: Int { entries.filter { $0.state == .unknown }.count }
 
     private func mutate(_ id: String, _ change: (inout V3SubmitEntry) -> Void) {
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        change(&entries[i]); entries[i].updatedAt = Date(); save()
+        // RONDE38_RESERVE_FENCE: transisi saat fence hanya mengotori
+        // memori lalu bangkit menimpa jurnal hasil restore.
+        guard !PersistenceStore.isRestoreFenced,
+              let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        let before = entries[i]
+        change(&entries[i]); entries[i].updatedAt = Date()
+        entries[i].note = PersistenceStore.capUTF8(entries[i].note, maxBytes: 1_024)
+        entries[i].observedURL = entries[i].observedURL.map {
+            PersistenceStore.capUTF8($0, maxBytes: 8_192)
+        }
+        entries[i].targetURL = PersistenceStore.capUTF8(entries[i].targetURL, maxBytes: 8_192)
+        if !save() { entries[i] = before }
     }
-    private func upsert(_ entry: V3SubmitEntry) {
+    @discardableResult
+    private func upsert(_ entry: V3SubmitEntry) -> Bool {
         entries.removeAll { $0.id == entry.id }
         entries.append(entry)
         if entries.count > 200 { entries.removeFirst(entries.count - 200) }
-        save()
+        return save()
     }
+    /// RONDE38_RESERVE_FENCE: sesudah swap restore Drive, jurnal di
+    /// disk adalah milik data hasil restore; state memori pra-restore
+    /// wajib dibuang agar save berikutnya tidak menimpanya.
+    func reloadFromDisk() { load() }
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([V3SubmitEntry].self, from: data)
-        else { return }
-        entries = decoded
+        guard let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.smallJSONMaxBytes),
+              // RONDE40_JSON_DEPTH: jurnal milik sendiri, cap kedalaman
+              // persistence (bukan network) agar entri sah tidak gugur.
+              let decoded = try? CappedJSON.decode([V3SubmitEntry].self, from: data,
+                                                   maxDepth: JSONDepthGuard.persistenceMaxDepth)
+        else { entries = []; return } // RONDE38_RESERVE_FENCE
+        // Jurnal lama bisa membawa prefix plaintext di contentDigest:
+        // buang saat load agar tidak pernah tersimpan ulang.
+        entries = decoded.map { var e = $0; e.contentDigest = ""; return e }
     }
-    private func save() {
-        if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+    @discardableResult
+    private func save() -> Bool {
+        guard let data = PersistenceStore.encodeCappedArray(
+            entries, label: "submit_journal",
+            maxBytes: CappedFile.smallJSONMaxBytes) else { return false }
+        return PersistenceStore.saveDataReporting(
+            data, to: fileURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
     }
 }
 

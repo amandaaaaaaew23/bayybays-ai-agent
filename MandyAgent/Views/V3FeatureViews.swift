@@ -81,7 +81,7 @@ struct SystemHealthView: View {
 
             Section("Use Model API & Ollama PC Lokal") {
                 ForEach(store.settings.profiles) { prof in
-                    let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(prof.name) · \(prof.model)").font(.subheadline.weight(.semibold))
@@ -246,22 +246,33 @@ struct MemoryView: View {
                     }
 
                     Button {
+                        // ronde31-export-checked-memories-md
                         let md = MemoryManager.exportMarkdown(items: store.memoriesV3)
-                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-memories.md")
-                        try? md.write(to: url, atomically: true, encoding: .utf8)
-                        exportFile = ExportFile(url: url)
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("bays-memories-\(UUID().uuidString).md")
+                        do {
+                            try md.write(to: url, atomically: true, encoding: .utf8)
+                            exportFile = ExportFile(url: url)
+                        } catch {
+                            statusMessage = "Gagal ekspor Markdown: \(error.localizedDescription)"
+                        }
                     } label: {
                         Label("Ekspor sebagai Markdown (.md)", systemImage: "doc.richtext")
                     }
 
                     Button {
+                        // ronde31-export-checked-memories-json
                         let enc = JSONEncoder()
                         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
                         enc.dateEncodingStrategy = .iso8601
-                        if let data = try? enc.encode(store.memoriesV3) {
-                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-memories.json")
-                            try? data.write(to: url)
+                        do {
+                            let data = try enc.encode(store.memoriesV3)
+                            let url = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("bays-memories-\(UUID().uuidString).json")
+                            try data.write(to: url, options: .atomic)
                             exportFile = ExportFile(url: url)
+                        } catch {
+                            statusMessage = "Gagal ekspor JSON: \(error.localizedDescription)"
                         }
                     } label: {
                         Label("Ekspor sebagai JSON", systemImage: "curlybraces")
@@ -465,7 +476,7 @@ struct MemoryMarkdownImportSheet: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
+                if let text = try? CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes) {
                     sourceName = url.lastPathComponent
                     markdownText = text
                 }
@@ -580,15 +591,23 @@ struct ConnectorsHubView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(conn.name).font(.subheadline.weight(.bold))
-                                    Text(conn.baseURL).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                    // ronde31-connector-host-only
+                                    Text(URLComponents(string: conn.baseURL)?.host ?? conn.kind.label)
+                                        .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
                             Toggle("", isOn: Binding(
                                 get: { conn.enabled },
                                 set: { on in
-                                    if let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) {
-                                        store.settings.connectors[i].enabled = on
+                                    guard let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) else { return }
+                                    if on, !conn.isConfigured(
+                                        token: KeychainStore.loadStatus(
+                                            account: conn.keychainAccount).value ?? "") {
+                                        statusBanner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu."
+                                        return
                                     }
+                                    store.settings.connectors[i].enabled = on
+                                    if !on { LocalTools.mcpSessions.clearConnector(conn.id) }
                                 }
                             ))
                             .labelsHidden()
@@ -612,6 +631,7 @@ struct ConnectorsHubView: View {
                                 set: { val in
                                     if let i = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) {
                                         store.settings.connectors[i].exposeMCPToolsToAgent = val
+                                        if !val { LocalTools.mcpSessions.clearConnector(conn.id) }
                                     }
                                 }
                             ))
@@ -678,11 +698,17 @@ struct ConnectorsHubView: View {
         .sheet(isPresented: $showGmailSheet) {
             GmailPCDaemonSetupSheet { msg in statusBanner = msg }
         }
+        .onDisappear {
+            // ronde33-clear-secret-state
+            gmailAppPassword = ""
+            quickTokenDraft = ""
+            newMCPToken = ""
+        }
     }
 
     private func oneClickRow(icon: String, title: String, subtitle: String, presetKey: String) -> some View {
         let configured = store.settings.connectors.first { $0.servicePreset == presetKey }
-            .map { !KeychainStore.load(account: $0.keychainAccount).isEmpty } ?? false
+            .map { !(KeychainStore.loadStatus(account: $0.keychainAccount).value ?? "").isEmpty } ?? false
         return Button {
             activePresetKey = presetKey
         } label: {
@@ -726,7 +752,14 @@ struct ConnectorsHubView: View {
             let tools = try await MCPClientHub.discoverTools(connector: connector)
             if let idx = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) {
                 store.settings.connectors[idx].discoveredTools = tools
-                store.settings.connectors[idx].enabled = true
+                // Ronde 23: discovery sukses user = boleh aktif hanya bila
+                // terkonfigurasi nyata (URL/token), bukan paksa enabled.
+                var probe = store.settings.connectors[idx]
+                probe.enabled = true
+                if probe.isConfigured(token: KeychainStore.loadStatus(
+                    account: probe.keychainAccount).value ?? "") {
+                    store.settings.connectors[idx].enabled = true
+                }
             }
             statusBanner = "✅ Server MCP '\(connector.name)' mengekspos \(tools.count) tool ke agent."
         } catch {
@@ -736,9 +769,19 @@ struct ConnectorsHubView: View {
     }
 
     private func addCustomMCPServer() {
-        let name = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "MCP Custom" : newMCPName
+        guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+            statusBanner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+            return
+        }
+        let rawName = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "MCP Custom" : newMCPName
+        let name = ConnectorSecurityPolicy.disambiguatedName(
+            rawName, taken: Set(store.settings.connectors.map { $0.name.lowercased() }))
         let url = newMCPURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let tok = newMCPToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Ronde 23: preset "mcp" hanya satu; server tambahan = custom.
+        let presetTaken = store.settings.connectors.contains {
+            $0.servicePreset == "mcp"
+        }
         let conn = ConnectorProfile(
             name: name,
             kind: .mcp,
@@ -746,10 +789,21 @@ struct ConnectorsHubView: View {
             auth: tok.isEmpty ? .none : .bearer,
             enabled: true,
             notes: "Server MCP HTTP",
-            servicePreset: "mcp"
+            servicePreset: presetTaken ? "custom" : "mcp"
         )
-        if !tok.isEmpty {
-            KeychainStore.save(tok, account: conn.keychainAccount)
+        do {
+            _ = try ConnectorSecurityPolicy.validateDraftForSave(
+                conn, existing: store.settings.connectors, pendingToken: tok)
+        } catch {
+            statusBanner = "⚠️ \(error.localizedDescription)"
+            return
+        }
+        // RONDE39_KEYCHAIN_BOOL: token terbukti tersimpan sebelum
+        // konektor ditambah/form dikosongkan/discovery jalan.
+        if !tok.isEmpty,
+           !KeychainStore.save(tok, account: conn.keychainAccount) {
+            statusBanner = "KEYCHAIN_SAVE_FAILED: token MCP gagal disimpan; konektor tidak ditambahkan, token tetap di form."
+            return
         }
         store.settings.connectors.append(conn)
         newMCPName = ""
@@ -759,16 +813,31 @@ struct ConnectorsHubView: View {
     }
 
     private func addPCDaemonMCPServer(pc: PCProfile) {
+        guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+            statusBanner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+            return
+        }
+        let presetTaken = store.settings.connectors.contains {
+            $0.servicePreset == "mcp"
+        }
         let conn = ConnectorProfile(
-            name: "PCHub-\(pc.name)",
+            name: ConnectorSecurityPolicy.disambiguatedName(
+                "PCHub-\(pc.name)",
+                taken: Set(store.settings.connectors.map { $0.name.lowercased() })),
             kind: .mcp,
             baseURL: "\(pc.baseHTTPURL)/mcp",
             auth: .bearer,
             enabled: true,
             notes: "MCP Hub dari PC Ubuntu Daemon",
-            servicePreset: "mcp"
+            servicePreset: presetTaken ? "custom" : "mcp"
         )
-        KeychainStore.save(store.pcService.token(for: pc), account: conn.keychainAccount)
+        // Ronde 27: token PC kosong/terkunci tidak disimpan sebagai kosong.
+        let pcToken = store.pcService.token(for: pc)
+        if !pcToken.isEmpty,
+           !KeychainStore.save(pcToken, account: conn.keychainAccount) {
+            statusBanner = "KEYCHAIN_SAVE_FAILED: token PC daemon gagal disimpan ke Keychain konektor; konektor tidak ditambahkan."
+            return
+        }
         store.settings.connectors.append(conn)
         Task { await runMCPDiscovery(connector: conn) }
     }
@@ -781,6 +850,11 @@ struct OneClickConnectorSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var token = ""
+    /// Token hasil load terakhir; draft utuh bila token == loadedToken.
+    @State private var loadedToken = ""
+    // Ronde 27: token existing terkunci sementara -> field dikunci dan
+    // saveAndTest berhenti, tidak menimpa/menghapus token.
+    @State private var tokenTemporarilyUnavailable = false
     @State private var extraTarget = ""
     @State private var webhookURL = ""
     @State private var testing = false
@@ -792,12 +866,18 @@ struct OneClickConnectorSetupSheet: View {
                 Section("Konfigurasi \(presetTitle)") {
                     Text(presetHelp).font(.caption).foregroundStyle(.secondary)
                     if presetKey == "discord" {
-                        TextField("Opsional: Full Discord Webhook URL", text: $webhookURL)
+                        // ronde31-webhook-securefield: URL webhook = kredensial.
+                        SecureField("Opsional: Full Discord Webhook URL", text: $webhookURL)
                             .autocapitalization(.none).autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
                     SecureField(tokenPlaceholder, text: $token)
                         .autocapitalization(.none).autocorrectionDisabled()
+                        .disabled(tokenTemporarilyUnavailable)
+                    if tokenTemporarilyUnavailable {
+                        Text("Keychain terkunci sementara — token tidak ditampilkan dan tidak akan diubah. Buka lagi setelah perangkat ter-unlock.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if presetKey == "telegram" {
                         TextField("Default Chat ID (opsional, mis. 123456789)", text: $extraTarget)
                             .keyboardType(.numbersAndPunctuation)
@@ -810,7 +890,8 @@ struct OneClickConnectorSetupSheet: View {
                         if testing { ProgressView() }
                         else { Label("Simpan ke Keychain & Tes Koneksi", systemImage: "checkmark.shield") }
                     }
-                    .disabled(testing || (token.isEmpty && webhookURL.isEmpty))
+                    .disabled(testing || tokenTemporarilyUnavailable
+                              || (token.isEmpty && webhookURL.isEmpty))
 
                     if let testStatus {
                         Text(testStatus).font(.caption.monospaced())
@@ -820,19 +901,40 @@ struct OneClickConnectorSetupSheet: View {
             .navigationTitle("Setup \(presetTitle)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("Batal") { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Batal") { dismiss() }.disabled(testing)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Selesai") {
                         Task { await saveAndTest(closeAfter: true) }
                     }
                     .fontWeight(.semibold)
+                    .disabled(testing || tokenTemporarilyUnavailable
+                              || (token.isEmpty && webhookURL.isEmpty))
                 }
             }
             .onAppear {
                 if let existing = store.settings.connectors.first(where: { $0.servicePreset == presetKey }) {
-                    token = KeychainStore.load(account: existing.keychainAccount)
+                    let tokenStatus = KeychainStore.loadStatus(
+                        account: existing.keychainAccount)
+                    tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+                    loadedToken = tokenStatus.value ?? ""
+                    token = loadedToken
                     extraTarget = existing.defaultTarget
                 }
+            }
+            // Ronde 28 (C5): reload token sesudah unlock, hanya bila
+            // draft belum disentuh user (token == loadedToken).
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                guard tokenTemporarilyUnavailable, token == loadedToken,
+                      let existing = store.settings.connectors.first(
+                          where: { $0.servicePreset == presetKey }) else { return }
+                let tokenStatus = KeychainStore.loadStatus(
+                    account: existing.keychainAccount)
+                tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+                loadedToken = tokenStatus.value ?? ""
+                token = loadedToken
             }
         }
     }
@@ -868,29 +970,90 @@ struct OneClickConnectorSetupSheet: View {
     }
 
     private func saveAndTest(closeAfter: Bool) async {
+        // ronde31-saveandtest-guard: tap ganda tidak menjalankan dua kali.
+        guard !testing else { return }
+        // Ronde 27: terkunci = jangan simpan/aktifkan apa pun dari
+        // nilai kosong hasil load gagal.
+        guard !tokenTemporarilyUnavailable else {
+            testStatus = "Keychain terkunci sementara — token tidak diubah."
+            return
+        }
+        // ronde31-webhook-keychain: segmen terakhir URL webhook adalah
+        // secret; hanya prefix + {token} yang masuk baseURL plaintext,
+        // secret-nya disimpan ke Keychain konektor (builder mengganti
+        // {token} saat request). Validasi sebelum mutasi apa pun.
+        var webhookPrefix: String?
+        var webhookSecret: String?
+        let rawWebhook = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if presetKey == "discord" && !rawWebhook.isEmpty {
+            guard let comps = URLComponents(string: rawWebhook),
+                  comps.scheme?.lowercased() == "https", let host = comps.host,
+                  comps.user == nil, comps.password == nil else {
+                testStatus = "URL webhook tidak valid (wajib https tanpa userinfo)."
+                return
+            }
+            let segments = comps.path.split(separator: "/").map(String.init)
+            guard segments.count >= 2, let secret = segments.last,
+                  secret.count >= 8, secret != "{token}" else {
+                testStatus = "URL webhook tidak valid (segmen secret tidak ditemukan)."
+                return
+            }
+            var prefix = "https://\(host)"
+            if let port = comps.port { prefix += ":\(port)" }
+            prefix += "/" + segments.dropLast().joined(separator: "/") + "/{token}"
+            // Query (mis. ?wait=true) dibuang: validateBaseURL menolak
+            // query di baseURL, menyimpannya membuat request gagal.
+            webhookPrefix = prefix
+            webhookSecret = secret.removingPercentEncoding ?? secret
+        }
         testing = true
         var conn: ConnectorProfile
         if let idx = store.settings.connectors.firstIndex(where: { $0.servicePreset == presetKey }) {
             conn = store.settings.connectors[idx]
         } else {
+            guard store.settings.connectors.count < ConnectorLimits.maxConnectors else {
+                testing = false
+                testStatus = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+                return
+            }
             conn = ConnectorProfile.presets.first(where: { $0.servicePreset == presetKey })
                 ?? ConnectorProfile(name: presetTitle, baseURL: "https://", servicePreset: presetKey)
             store.settings.connectors.append(conn)
         }
 
-        if presetKey == "discord" && !webhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let webhookPrefix, let webhookSecret {
             conn.kind = .webhook
-            conn.baseURL = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            conn.baseURL = webhookPrefix
             conn.auth = .none
+            guard KeychainStore.save(webhookSecret, account: conn.keychainAccount) else {
+                testing = false
+                testStatus = "Gagal menyimpan secret webhook ke Keychain; konektor tidak diubah."
+                return
+            }
+            loadedToken = webhookSecret
+            token = webhookSecret
         }
         conn.enabled = true
         conn.defaultTarget = extraTarget.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let cleanTok = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanTok.isEmpty {
+        if cleanTok.utf8.count > ConnectorLimits.tokenMaxBytes
+            || cleanTok.contains("\r") || cleanTok.contains("\n") {
+            testing = false
+            testStatus = "CONNECTOR_HEADER_VALUE_INVALID: token terlalu panjang/berisi CR-LF."
+            return
+        }
+        if !cleanTok.isEmpty && webhookSecret == nil {
             let formattedTok = (presetKey == "discord" && !cleanTok.lowercased().hasPrefix("bot ") && conn.kind != .webhook)
                 ? "Bot \(cleanTok)" : cleanTok
-            KeychainStore.save(formattedTok, account: conn.keychainAccount)
+            // RONDE39_KEYCHAIN_BOOL: jangan klaim tersimpan/dismiss
+            // bila save ditolak Keychain.
+            guard KeychainStore.save(formattedTok, account: conn.keychainAccount) else {
+                testing = false
+                testStatus = "KEYCHAIN_SAVE_FAILED: token gagal disimpan ke Keychain; konektor tidak diklaim tersimpan."
+                return
+            }
+            loadedToken = formattedTok
         }
         if let idx = store.settings.connectors.firstIndex(where: { $0.id == conn.id }) {
             store.settings.connectors[idx] = conn
@@ -973,6 +1136,7 @@ struct GmailPCDaemonSetupSheet: View {
             }
             .navigationTitle("Gmail via PC Daemon")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear { appPassword = "" } // ronde33-clear-secret-state
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Tutup") { dismiss() }
@@ -982,6 +1146,8 @@ struct GmailPCDaemonSetupSheet: View {
     }
 
     private func configureAndTest(pc: PCProfile) async {
+        // ronde33-clear-secret-state
+        defer { appPassword = ""; busy = false }
         busy = true
         do {
             _ = try await store.pcService.gmailProxyRequest(pc: pc, op: "configure", params: [
@@ -994,7 +1160,6 @@ struct GmailPCDaemonSetupSheet: View {
         } catch {
             statusText = "⚠️ Gagal: \(error.localizedDescription)"
         }
-        busy = false
     }
 }
 
@@ -1010,6 +1175,8 @@ struct JobsView: View {
     @State private var selectedJobForRuns: PCJobItem?
     @State private var statusBanner: String?
     @State private var loading = false
+    // ronde33-confirm-pc-job
+    @State private var pendingJobAction: (job: PCJobItem, op: String)?
 
     private var activePC: PCProfile? { store.settings.activePC }
     private var pcJobs: [PCJobItem] {
@@ -1107,6 +1274,26 @@ struct JobsView: View {
                     PCJobRunsHistorySheet(pc: pc, job: job)
                 }
             }
+            // ronde33-confirm-pc-job: command utuh di dialog.
+            .confirmationDialog(
+                "\(pendingJobAction?.op == "delete" ? "Hapus" : pendingJobAction?.op == "approve" ? "Approve" : "Jalankan") job \(pendingJobAction?.job.name ?? "")?",
+                isPresented: Binding(get: { pendingJobAction != nil },
+                                     set: { if !$0 { pendingJobAction = nil } }),
+                titleVisibility: .visible) {
+                Button(pendingJobAction?.op == "delete" ? "Hapus Job" :
+                       pendingJobAction?.op == "approve" ? "Approve & Aktifkan" : "Jalankan Sekarang",
+                       role: pendingJobAction?.op == "delete" ? .destructive : nil) {
+                    if let pending = pendingJobAction, let pc = activePC {
+                        pendingJobAction = nil
+                        Task { await mutate(pc: pc, op: pending.op, id: pending.job.id) }
+                    } else {
+                        pendingJobAction = nil
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingJobAction = nil }
+            } message: {
+                Text("[\(pendingJobAction?.job.kind ?? "")] \(pendingJobAction?.job.schedule ?? "")\n\(pendingJobAction?.job.command ?? "")")
+            }
         }
     }
 
@@ -1126,10 +1313,11 @@ struct JobsView: View {
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }
+            // ronde33-confirm-pc-job: command utuh terlihat.
             Text("[\(job.kind)] \(job.command)")
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .textSelection(.enabled)
 
             if let preview = job.lastOutputPreview, !preview.isEmpty {
                 Text("Hasil: \(preview)")
@@ -1141,7 +1329,7 @@ struct JobsView: View {
             HStack(spacing: 10) {
                 if job.status == "awaiting_approval" {
                     Button("Approve") {
-                        Task { await mutate(pc: pc, op: "approve", id: job.id) }
+                        pendingJobAction = (job, "approve")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
@@ -1155,7 +1343,7 @@ struct JobsView: View {
                     .controlSize(.small)
                 } else {
                     Button("Jalankan") {
-                        Task { await mutate(pc: pc, op: "run_now", id: job.id) }
+                        pendingJobAction = (job, "run_now")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1176,7 +1364,7 @@ struct JobsView: View {
                 Spacer()
 
                 Button(role: .destructive) {
-                    Task { await mutate(pc: pc, op: "delete", id: job.id) }
+                    pendingJobAction = (job, "delete")
                 } label: { Image(systemName: "trash") }
                 .buttonStyle(.borderless)
             }
@@ -1405,6 +1593,23 @@ struct SyncBackupView: View {
     @State private var showImporter = false
     @State private var statusMsg: String?
     @State private var busyPC = false
+    // Ronde31: bundle hasil parse ditahan, belum diterapkan.
+    @State private var pendingBundle: FullAppBackupBundle?
+    @State private var pendingFromPC = false
+    @State private var showRestoreConfirm = false
+    // ronde33-clear-secret-state: konfirmasi ekspor tanpa enkripsi.
+    @State private var showUnencryptedExportConfirm = false
+    @State private var showUnencryptedPCBackupConfirm = false
+
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        // RONDE39_RESTORE_BLOCKED_FENCE: wipe/import/restore tidak
+        // boleh jalan di tengah fence/jurnal (delete-nya di-drop).
+        store.isGenerating || store.pendingToolConfirmation != nil
+            || PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+            || !store.historyLoaded // RONDE50_HISTORY_GATE
+    }
 
     var body: some View {
         @Bindable var store = store
@@ -1463,7 +1668,9 @@ struct SyncBackupView: View {
                 }
 
                 Button {
-                    exportWholeApp()
+                    // ronde33-clear-secret-state
+                    if encryptBackup { exportWholeApp() }
+                    else { showUnencryptedExportConfirm = true }
                 } label: {
                     Label("Ekspor Seluruh Data App (Vault Backup)", systemImage: "square.and.arrow.up")
                 }
@@ -1472,6 +1679,11 @@ struct SyncBackupView: View {
                     showImporter = true
                 } label: {
                     Label("Impor Seluruh Data App (File Backup)", systemImage: "square.and.arrow.down")
+                }
+                .disabled(restoreBlocked)
+                if restoreBlocked {
+                    Text("Impor / restore nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             } header: { Text("Ekspor / Impor Lengkap (Settings + Chat + Memori + Skill + Tema)") }
             footer: { Text("Saat enkripsi AES-256-GCM aktif, kamu bisa menyertakan API key & token Keychain secara terenkripsi agar tetap pulih sempurna meski ganti Apple ID / Team ID di AltStore.") }
@@ -1499,7 +1711,9 @@ struct SyncBackupView: View {
             Section("Backup & Restore ke PC Ubuntu via Daemon") {
                 if let pc = store.settings.activePC {
                     Button {
-                        Task { await backupToPC(pc: pc) }
+                        // ronde33-clear-secret-state
+                        if encryptBackup { Task { await backupToPC(pc: pc) } }
+                        else { showUnencryptedPCBackupConfirm = true }
                     } label: {
                         if busyPC { ProgressView() }
                         else { Label("Backup Sekarang ke PC (\(pc.name))", systemImage: "externaldrive.fill.badge.icloud") }
@@ -1511,7 +1725,7 @@ struct SyncBackupView: View {
                     } label: {
                         Label("Pulihkan Cadangan Terakhir dari PC (\(pc.name))", systemImage: "arrow.down.doc.fill")
                     }
-                    .disabled(busyPC)
+                    .disabled(busyPC || restoreBlocked)
                 } else {
                     Text("Hubungkan PC di tab 'PC Saya' untuk backup 1-klik ke server rumahmu lewat Tailscale.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1520,35 +1734,80 @@ struct SyncBackupView: View {
         }
         .navigationTitle("Sinkronisasi & Offline")
         .sheet(item: $exportFile) { f in ShareSheet(items: [f.url]) }
+        .onDisappear { passphrase = "" } // ronde33-clear-secret-state
+        .confirmationDialog("Ekspor backup TANPA enkripsi?",
+                            isPresented: $showUnencryptedExportConfirm,
+                            titleVisibility: .visible) {
+            Button("Ekspor Tanpa Enkripsi", role: .destructive) { exportWholeApp() }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("File backup tidak terenkripsi: siapa pun yang memegang file bisa membaca chat, memori, dan pengaturan di dalamnya. Aktifkan enkripsi Vault bila file akan dibagikan/disimpan di luar perangkat.")
+        }
+        .confirmationDialog("Backup ke PC TANPA enkripsi?",
+                            isPresented: $showUnencryptedPCBackupConfirm,
+                            titleVisibility: .visible) {
+            Button("Backup Tanpa Enkripsi", role: .destructive) {
+                if let pc = store.settings.activePC {
+                    Task { await backupToPC(pc: pc) }
+                }
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Payload backup dikirim dan disimpan di PC tanpa enkripsi Vault; siapa pun dengan akses file di PC bisa membacanya.")
+        }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json, .data]) { res in
+            // ronde33-restore-blocked-while-generating
+            guard !restoreBlocked else {
+                statusMsg = "⚠️ Impor dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+                return
+            }
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let raw = try? Data(contentsOf: url) else { return }
-            importWholeAppData(raw)
+            guard let raw = try? CappedFile.data(at: url, maxBytes: CappedFile.importBundleMaxBytes) else {
+                statusMsg = "⚠️ File cadangan tidak dapat dibaca / terlalu besar."
+                return
+            }
+            importWholeAppData(raw, fromPC: false)
         }
+        .confirmationDialog("Pulihkan cadangan ini?", isPresented: $showRestoreConfirm, titleVisibility: .visible) {
+            Button("Pulihkan & Timpa Data Saat Ini", role: .destructive) { applyPendingBundle() }
+                .disabled(restoreBlocked)
+            Button("Batal", role: .cancel) { pendingBundle = nil }
+        } message: {
+            Text("Cadangan berisi \(pendingBundle?.chats.count ?? 0) chat, \(pendingBundle?.memories.count ?? 0) memori, \(pendingBundle?.settings.skills.count ?? 0) skill, \(pendingBundle?.settings.personas.count ?? 0) persona\(pendingBundle?.keychainVault == nil ? "" : ", termasuk vault Keychain terenkripsi"). Data saat ini (\(store.chats.count) chat) akan ditimpa.")
+        }
+        .accessibilityIdentifier("ronde31-pending-restore")
     }
 
     private func buildExportPayload() throws -> Data {
+        // Ronde 28 (C1): makeFullBackupBundle throw bila secret Keychain
+        // terkunci (BACKUP_KEYCHAIN_LOCKED) — error diteruskan apa
+        // adanya ke statusMsg pemanggil, backup parsial tidak pernah
+        // diklaim "lengkap". Passphrase dicek sebelum secret dikumpulkan.
+        if encryptBackup, passphrase.isEmpty {
+            throw NSError(domain: "backup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Isi passphrase untuk enkripsi AES-GCM."])
+        }
         let withVault = encryptBackup && includeKeychainSecrets
-        let bundle = store.makeFullBackupBundle(includeKeychainSecrets: withVault)
+        let bundle = try store.makeFullBackupBundle(includeKeychainSecrets: withVault)
         guard let plain = PersistenceStore.exportFullBundle(bundle) else {
             throw NSError(domain: "backup", code: 1, userInfo: [NSLocalizedDescriptionKey: "Gagal merakit JSON backup."])
         }
         if encryptBackup {
-            guard !passphrase.isEmpty else {
-                throw NSError(domain: "backup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Isi passphrase untuk enkripsi AES-GCM."])
-            }
             return try NetworkSyncService.encryptAESGCM(plainData: plain, passphrase: passphrase)
         }
         return plain
     }
 
     private func exportWholeApp() {
+        // ronde33-clear-secret-state
+        defer { passphrase = "" }
         do {
             let data = try buildExportPayload()
             let ext = encryptBackup ? "baysbackup.json" : "json"
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-v3-vault.\(ext)")
+            // ronde31-export-checked-vault
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bays-ai-v3-vault-\(UUID().uuidString).\(ext)")
             try data.write(to: url, options: .atomic)
             exportFile = ExportFile(url: url)
             statusMsg = "✅ File cadangan lengkap siap dibagikan (\(data.count / 1024) KB)."
@@ -1557,22 +1816,55 @@ struct SyncBackupView: View {
         }
     }
 
-    private func importWholeAppData(_ raw: Data) {
+    /// Parse/dekripsi saja; penerapan menunggu konfirmasi user.
+    private func importWholeAppData(_ raw: Data, fromPC: Bool) {
+        // ronde33-clear-secret-state + ronde33-restore-blocked-while-generating
+        defer { passphrase = "" }
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         do {
             let decrypted = try NetworkSyncService.decryptAESGCMIfNeeded(rawData: raw, passphrase: passphrase)
             guard let bundle = PersistenceStore.importFullBundle(data: decrypted) else {
                 statusMsg = "⚠️ Format file cadangan tidak valid."
                 return
             }
-            let restoredSecrets = store.applyFullBackupBundle(bundle)
-            let vaultNote = restoredSecrets > 0 ? ", \(restoredSecrets) kunci Keychain" : ""
-            statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill\(vaultNote)."
+            pendingBundle = bundle
+            pendingFromPC = fromPC
+            showRestoreConfirm = true
         } catch {
             statusMsg = "⚠️ Gagal impor: \(error.localizedDescription)"
         }
     }
 
+    private func applyPendingBundle() {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
+        guard let bundle = pendingBundle else { return }
+        let fromPC = pendingFromPC
+        pendingBundle = nil
+        pendingFromPC = false
+        // RONDE37_BUNDLE_RESTORE_ROLLBACK: apply memverifikasi tiap
+        // tulisan + rollback snapshot sendiri; pre-save chat di sini
+        // dihapus (dulu mengotori disk pra-commit: union chat baru+lama
+        // tertinggal bila guard/apply gagal). -1 = gagal, bukan sukses.
+        let restoredSecrets = store.applyFullBackupBundle(bundle)
+        guard restoredSecrets >= 0 else {
+            statusMsg = "⚠️ Restore gagal dan dibatalkan; data lama dipulihkan sejauh mungkin. Detail di banner error."
+            return
+        }
+        if fromPC { store.settings.lastPCSyncAt = Date() }
+        let vaultNote = restoredSecrets > 0 ? ", \(restoredSecrets) kunci Keychain" : ""
+        statusMsg = "✅ Pulih sempurna: \(bundle.chats.count) chat, \(bundle.memories.count) memori, \(bundle.settings.skills.count) skill\(vaultNote)."
+    }
+
     private func backupToPC(pc: PCProfile) async {
+        // ronde33-clear-secret-state
+        defer { passphrase = "" }
         busyPC = true
         do {
             let payload = try buildExportPayload()
@@ -1586,11 +1878,15 @@ struct SyncBackupView: View {
     }
 
     private func restoreFromPC(pc: PCProfile) async {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         busyPC = true
         do {
             let raw = try await store.pcService.pullLatestAppBackup(pc: pc)
-            importWholeAppData(raw)
-            store.settings.lastPCSyncAt = Date()
+            importWholeAppData(raw, fromPC: true)
         } catch {
             statusMsg = "⚠️ Gagal restore dari PC: \(error.localizedDescription)"
         }
@@ -1679,7 +1975,7 @@ struct MarketplaceView: View {
                 guard case .success(let url) = res else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
+                if let data = try? CappedFile.data(at: url, maxBytes: CappedFile.importSmallMaxBytes) {
                     parseIncomingCatalogData(data)
                 }
             }
@@ -1731,10 +2027,10 @@ struct MarketplaceView: View {
     }
 
     private func parseIncomingCatalogData(_ data: Data) {
-        if let list = try? JSONDecoder().decode([MarketplacePackage].self, from: data) {
+        if let list = try? CappedJSON.decode([MarketplacePackage].self, from: data) {
             remotePackages = list
             statusBanner = "✅ Ditemukan \(list.count) paket dari katalog."
-        } else if let single = try? JSONDecoder().decode(MarketplacePackage.self, from: data) {
+        } else if let single = try? CappedJSON.decode(MarketplacePackage.self, from: data) {
             pendingInstallPackage = single
         } else {
             statusBanner = "⚠️ JSON bukan format MarketplacePackage yang valid."
@@ -1747,6 +2043,25 @@ struct MarketplaceManifestConfirmSheet: View {
     var onInstalled: (String) -> Void
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    // ronde33-marketplace-unsigned-ack
+    @State private var acknowledgedRisk = false
+
+    private var conflictingNames: [String] {
+        var names: [String] = []
+        if let skill = pkg.skill,
+           store.settings.skills.contains(where: { $0.name == skill.name }) {
+            names.append("skill '\(skill.name)'")
+        }
+        if let tool = pkg.jsTool,
+           store.settings.customJSTools.contains(where: { $0.sanitizedName == tool.sanitizedName }) {
+            names.append("tool '\(tool.sanitizedName)'")
+        }
+        return names
+    }
+
+    private var needsAcknowledgement: Bool {
+        pkg.sha256.isEmpty || !conflictingNames.isEmpty
+    }
 
     var body: some View {
         let check = pkg.verifyIntegrity()
@@ -1796,6 +2111,26 @@ struct MarketplaceManifestConfirmSheet: View {
                     }
                 }
 
+                if needsAcknowledgement {
+                    // ronde33-marketplace-unsigned-ack
+                    Section("Pengakuan Risiko") {
+                        if pkg.sha256.isEmpty {
+                            Label("Paket ini TANPA checksum SHA-256: integritasnya tidak terverifikasi.",
+                                  systemImage: "exclamationmark.shield")
+                                .foregroundStyle(.orange)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        if !conflictingNames.isEmpty {
+                            Label("Pemasangan akan MENIMPA \(conflictingNames.joined(separator: " dan ")) yang sudah ada.",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Toggle("Saya paham risiko di atas dan tetap memasang paket ini",
+                               isOn: $acknowledgedRisk)
+                    }
+                }
+
                 Section {
                     Button {
                         installNow()
@@ -1804,7 +2139,7 @@ struct MarketplaceManifestConfirmSheet: View {
                             .fontWeight(.bold)
                             .frame(maxWidth: .infinity)
                     }
-                    .disabled(!check.ok)
+                    .disabled(!check.ok || (needsAcknowledgement && !acknowledgedRisk))
                 }
             }
             .navigationTitle("Tinjau Izin Paket")
@@ -1817,7 +2152,8 @@ struct MarketplaceManifestConfirmSheet: View {
 
     private func installNow() {
         let check = pkg.verifyIntegrity()
-        guard check.ok else { return }
+        // ronde33-marketplace-unsigned-ack
+        guard check.ok, !needsAcknowledgement || acknowledgedRisk else { return }
         if let skill = pkg.skill {
             store.settings.skills.removeAll { $0.name == skill.name }
             store.settings.skills.append(skill)
@@ -1841,6 +2177,7 @@ struct MarketplacePublishSheet: View {
     @State private var selectedSkillID: UUID?
     @State private var selectedToolID: UUID?
     @State private var exportFile: ExportFile?
+    @State private var publishError: String?
 
     var body: some View {
         NavigationStack {
@@ -1870,6 +2207,9 @@ struct MarketplacePublishSheet: View {
                         Label("Buat & Bagikan JSON Paket (SHA-256 Otomatis)", systemImage: "square.and.arrow.up")
                     }
                     .disabled(selectedSkillID == nil && selectedToolID == nil)
+                    if let publishError {
+                        Text(publishError).font(.caption).foregroundStyle(.red)
+                    }
                 }
             }
             .navigationTitle("Terbitkan Paket")
@@ -1901,12 +2241,20 @@ struct MarketplacePublishSheet: View {
             jsTool: tool,
             permissions: perms
         )
+        // ronde31-export-checked-package
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(pkg) {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(slug)-package.json")
-            try? data.write(to: url, options: .atomic)
+        do {
+            let data = try enc.encode(pkg)
+            let safeSlug = slug.isEmpty ? "paket" : slug
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(safeSlug)-package-\(UUID().uuidString).json")
+            try data.write(to: url, options: .atomic)
             exportFile = ExportFile(url: url)
+            publishError = nil
+        } catch {
+            exportFile = nil
+            publishError = "Gagal membuat paket: \(error.localizedDescription)"
         }
     }
 }

@@ -37,6 +37,27 @@ if command -v tailscale >/dev/null 2>&1; then
 fi
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
 
+# RONDE32_C1_BIND_LOOPBACK_DEFAULT: daemon default 127.0.0.1;
+# installer menulis bind_host eksplisit IP Tailscale (utama) atau
+# LAN privat agar pairing iPhone sah tetap jalan tanpa 0.0.0.0.
+BIND_IP="${TAILSCALE_IP:-$LAN_IP}"
+if [ -n "$BIND_IP" ]; then
+  BAYS_BIND_IP="$BIND_IP" python3 - <<'PYEOF'
+import json, os, pathlib
+cfg_path = pathlib.Path.home() / ".config" / "bays-daemon" / "config.json"
+try:
+    cfg = json.loads(cfg_path.read_text())
+except Exception:
+    cfg = {}
+cfg["bind_host"] = os.environ["BAYS_BIND_IP"]
+cfg_path.write_text(json.dumps(cfg, indent=2))
+os.chmod(cfg_path, 0o600)
+PYEOF
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user restart bays-daemon.service || true
+  fi
+fi
+
 echo ""
 echo "=========================================================="
 echo "  bays.Ai PC Ubuntu Daemon v3.0 Berhasil Dipasang!"

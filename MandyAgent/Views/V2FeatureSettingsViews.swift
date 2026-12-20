@@ -220,10 +220,21 @@ struct ModelSelectorSheet: View {
 
                 HStack {
                     Button {
+                        // ronde31-catalog-merge: hanya freeModels hasil
+                        // refresh yang digabung ke settings TERKINI;
+                        // edit lain selama await tidak ditimpa copy basi.
+                        guard !store.freeRouter.isRefreshingCatalog else { return }
                         Task {
                             var copy = store.settings
                             await store.freeRouter.refreshCatalog(settings: &copy)
-                            store.settings = copy
+                            let current = store.settings.freeModels
+                            let currentIDs = Set(current.map(\.id))
+                            let refreshedByID = Dictionary(
+                                copy.freeModels.map { ($0.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+                            store.settings.freeModels =
+                                current.map { refreshedByID[$0.id] ?? $0 }
+                                + copy.freeModels.filter { !currentIDs.contains($0.id) }
                         }
                     } label: {
                         if store.freeRouter.isRefreshingCatalog {
@@ -232,6 +243,7 @@ struct ModelSelectorSheet: View {
                             Label(" Segarkan Katalog", systemImage: "arrow.clockwise")
                         }
                     }
+                    .disabled(store.freeRouter.isRefreshingCatalog)
                     Spacer()
                     Button("Reset Cooldown") {
                         store.freeRouter.resetAllCooldowns()
@@ -258,7 +270,7 @@ struct ModelSelectorSheet: View {
         List {
             Section {
                 ForEach(store.settings.profiles) { prof in
-                    let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
                     let isSelected = !store.isFreeMode && store.settings.activeProfile.id == prof.id
                     HStack {
                         Button {
@@ -371,8 +383,13 @@ struct ModelSelectorSheet: View {
         } else {
             store.settings.profiles.append(profile)
         }
-        if !trimmedKey.isEmpty {
-            KeychainStore.save(trimmedKey, account: profile.keychainAccount)
+        // RONDE39_KEYCHAIN_BOOL: profil tidak diaktifkan sebagai
+        // "siap" bila key gagal tersimpan.
+        if !trimmedKey.isEmpty,
+           !KeychainStore.save(trimmedKey, account: profile.keychainAccount) {
+            store.showToast("API key preset gagal disimpan ke Keychain; profil tidak diaktifkan.",
+                            icon: "exclamationmark.triangle.fill", isError: true)
+            return
         }
         store.settings.activeProfileID = profile.id
         store.settings.modelMode = "custom"
@@ -469,7 +486,12 @@ struct ThemeStudioView: View {
                             Text(saved.name)
                             Spacer()
                             Button("Pakai") {
-                                store.settings.theme = saved.theme
+                                store.settings.theme = ThemeSecurityPolicy.sanitizedTheme(
+                                    saved.theme, mode: .local,
+                                    mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
+                                if store.settings.theme.hiddenTabs.contains(store.selectedTab.rawValue) {
+                                    store.selectedTab = .chat
+                                }
                                 store.haptic()
                             }
                             .buttonStyle(.bordered)
@@ -484,9 +506,23 @@ struct ThemeStudioView: View {
                 HStack {
                     TextField("Nama tema buatanmu…", text: $newPresetName)
                     Button("Simpan") {
+                        // Ronde 24: cap 24 preset, nama 1-48B unik, tema disanitasi.
                         let clean = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        store.settings.savedThemes.append(SavedThemePreset(name: clean, theme: store.settings.theme))
+                        guard !clean.isEmpty, clean.utf8.count <= ThemeSecurityPolicy.maxPresetNameBytes,
+                              !store.settings.savedThemes.contains(where: {
+                                  $0.name.lowercased() == clean.lowercased() }) else {
+                            statusNote = "⚠️ THEME_PRESET_NAME_INVALID: nama kosong/>48B/duplikat."
+                            return
+                        }
+                        guard store.settings.savedThemes.count < ThemeSecurityPolicy.maxSavedThemes else {
+                            statusNote = "⚠️ THEME_PRESET_LIMIT_EXCEEDED: maks 24 tema tersimpan."
+                            return
+                        }
+                        store.settings.savedThemes.append(SavedThemePreset(
+                            name: clean,
+                            theme: ThemeSecurityPolicy.sanitizedTheme(
+                                store.settings.theme, mode: .local,
+                                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })))
                         newPresetName = ""
                         statusNote = "Tema '\(clean)' disimpan."
                     }
@@ -495,10 +531,18 @@ struct ThemeStudioView: View {
 
                 HStack {
                     Button {
-                        if let data = try? JSONEncoder().encode(store.settings.theme) {
-                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-ai-theme.json")
-                            try? data.write(to: url)
+                        // Ronde 24: ekspor bundle bays.theme.v1 (tema+avatar,
+                        // tanpa nama file lokal/nama persona).
+                        // ronde31-export-checked-theme
+                        do {
+                            let data = try ThemeSecurityPolicy.exportData(
+                                theme: store.settings.theme, avatar: store.settings.avatarConfig)
+                            let url = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("bays-ai-theme-\(UUID().uuidString).json")
+                            try data.write(to: url, options: .atomic)
                             exportThemeFile = ExportFile(url: url)
+                        } catch {
+                            statusNote = "Gagal ekspor tema: \(error.localizedDescription)"
                         }
                     } label: { Label("Ekspor JSON", systemImage: "square.and.arrow.up") }
 
@@ -724,12 +768,18 @@ struct ThemeStudioView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url),
-               let imported = try? JSONDecoder().decode(ThemeConfig.self, from: data) {
-                store.settings.theme = imported
+            // Ronde 24: impor <=64KB, dual-mode v1/legacy, fail-closed.
+            do {
+                let data = try CappedFile.data(at: url, maxBytes: ThemeSecurityPolicy.maxImportFileBytes)
+                let imported = try ThemeSecurityPolicy.importData(data, currentTheme: store.settings.theme)
+                store.settings.theme = imported.theme
+                if let avatar = imported.avatar { store.settings.avatarConfig = avatar }
+                if store.settings.theme.hiddenTabs.contains(store.selectedTab.rawValue) {
+                    store.selectedTab = .chat
+                }
                 statusNote = "✅ Tema JSON berhasil diimpor."
-            } else {
-                statusNote = "⚠️ File JSON bukan ThemeConfig valid."
+            } catch {
+                statusNote = "⚠️ Impor tema ditolak: \(error.localizedDescription)"
             }
         }
     }
@@ -807,7 +857,11 @@ struct ThemeStudioView: View {
 
     private func savePickedMedia(item: PhotosPickerItem?, targetName: String, isWallpaper: Bool) async {
         guard let item, let data = try? await item.loadTransferable(type: Data.self),
-              let img = UIImage(data: data),
+              data.count <= CappedImage.inputMaxBytes,
+              DiskGuard.hasFree(neededBytes: Int64(min(data.count, DiskGuard.mediaMaxBytes))),
+              let img = CappedImage.decode(data,
+                                           maxPixelSize: isWallpaper ? CappedImage.wallpaperMaxPixel
+                                                                     : CappedImage.avatarMaxPixel),
               let jpg = img.jpegData(compressionQuality: 0.82),
               let saved = PersistenceStore.saveMediaImage(jpg, fileName: targetName) else { return }
         if isWallpaper {
@@ -925,6 +979,11 @@ struct JSToolsSettingsView: View {
 
             Section("Tambah & Impor/Ekspor") {
                 Button {
+                    guard store.settings.customJSTools.count
+                            < PersonaAndCatalogPolicy.maxCustomJSTools else {
+                        statusMsg = "JSTOOL_LIMIT_EXCEEDED: maks \(PersonaAndCatalogPolicy.maxCustomJSTools) tool."
+                        return
+                    }
                     let created = CustomJSTool(
                         name: "tool_baru_\(store.settings.customJSTools.count + 1)",
                         label: "Tool JS Baru",
@@ -940,10 +999,15 @@ struct JSToolsSettingsView: View {
                 } label: { Label("Buat Tool JavaScript Baru", systemImage: "plus.circle.fill") }
 
                 Button {
-                    if let data = try? JSONEncoder().encode(store.settings.customJSTools) {
-                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-jstools.json")
-                        try? data.write(to: url)
+                    // ronde31-export-checked-jstools
+                    do {
+                        let data = try JSONEncoder().encode(store.settings.customJSTools)
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("bays-jstools-\(UUID().uuidString).json")
+                        try data.write(to: url, options: .atomic)
                         exportFile = ExportFile(url: url)
+                    } catch {
+                        statusMsg = "Gagal ekspor tool JS: \(error.localizedDescription)"
                     }
                 } label: { Label("Ekspor Semua Tool JS (JSON)", systemImage: "square.and.arrow.up") }
 
@@ -963,16 +1027,46 @@ struct JSToolsSettingsView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return }
-            if let arr = try? JSONDecoder().decode([CustomJSTool].self, from: data) {
-                store.settings.customJSTools.append(contentsOf: arr)
-                statusMsg = "Berhasil mengimpor \(arr.count) tool JS."
-            } else if let single = try? JSONDecoder().decode(CustomJSTool.self, from: data) {
-                store.settings.customJSTools.append(single)
-                statusMsg = "Tool '\(single.label)' diimpor."
-            } else {
-                statusMsg = "File JSON bukan CustomJSTool valid."
+            // Ronde 25: impor cap 512KB, id baru, enabled=false, dedupe
+            // sanitizedName "_2", nama reserved ditolak.
+            guard let data = try? CappedFile.data(
+                at: url, maxBytes: PersonaAndCatalogPolicy.maxJSToolImportBytes) else {
+                statusMsg = "JSTOOL_IMPORT_INVALID: file melebihi 512KB."
+                return
             }
+            let decoded: [CustomJSTool]?
+            if let arr = try? CappedJSON.decode([CustomJSTool].self, from: data) {
+                decoded = arr
+            } else if let single = try? CappedJSON.decode(CustomJSTool.self, from: data) {
+                decoded = [single]
+            } else { decoded = nil }
+            guard let decoded else {
+                statusMsg = "File JSON bukan CustomJSTool valid."
+                return
+            }
+            guard store.settings.customJSTools.count + decoded.count
+                    <= PersonaAndCatalogPolicy.maxCustomJSTools else {
+                statusMsg = "JSTOOL_LIMIT_EXCEEDED: total tool melebihi \(PersonaAndCatalogPolicy.maxCustomJSTools)."
+                return
+            }
+            var imported: [CustomJSTool] = []
+            for var tool in decoded {
+                if PersonaAndCatalogPolicy.isReserved(tool.sanitizedName)
+                    || tool.code.isEmpty
+                    || tool.code.utf8.count > PersonaAndCatalogPolicy.maxJSToolCodeBytes {
+                    statusMsg = "JSTOOL_IMPORT_INVALID: '\(tool.sanitizedName)' ditolak (reserved/kode)."
+                    return
+                }
+                tool.id = UUID()
+                tool.enabled = false
+                tool.timeoutSeconds = PersonaAndCatalogPolicy.clampedTimeout(tool.timeoutSeconds)
+                imported.append(tool)
+            }
+            store.settings.customJSTools = PersonaAndCatalogPolicy.sanitizedCustomJSTools(
+                store.settings.customJSTools + imported, externalRestore: false)
+            // sanitizedCustomJSTools tidak mengaktifkan yang nonaktif;
+            // impor tetap enabled=false dari penetapan di atas.
+            statusMsg = "Berhasil mengimpor \(imported.count) tool JS (nonaktif, aktifkan manual)."
         }
     }
 }
@@ -1125,13 +1219,18 @@ struct JSToolEditorView: View {
 struct MCPServerSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var showToken = false
+    @State private var showPairingQR = false
+    @State private var revealedToken = ""
     @State private var copiedBanner: String?
+    // ronde33-mcp-token-autohide
+    @State private var confirmRotateToken = false
 
     private var mcp: MCPServerService { store.mcpServer }
 
     var body: some View {
         @Bindable var store = store
-        let token = mcp.ensureToken()
+        // ronde31-qr-reveal: ensureToken TIDAK dipanggil saat render;
+        // token/QR hanya dibuat sesudah tap tampilkan eksplisit.
 
         Form {
             Section {
@@ -1152,13 +1251,17 @@ struct MCPServerSettingsView: View {
                     .onChange(of: store.settings.mcpServer.port) { _, _ in
                         if store.settings.mcpServer.enabled { mcp.applyConfig(store.settings.mcpServer) }
                     }
-                Toggle("Izinkan Akses LAN / Tailscale (Opt-in)", isOn: Binding(
-                    get: { store.settings.mcpServer.allowLANAccess },
-                    set: { val in
-                        store.settings.mcpServer.allowLANAccess = val
-                        mcp.applyConfig(store.settings.mcpServer)
-                    }
+                // Ronde 29 B8b DITUNDA (fail-closed): bind LAN belum
+                // dibuka, lanEnabled tetap false di MCPServerService.
+                // Toggle jujur disabled, bukan opt-in palsu.
+                Toggle("Izinkan Akses LAN / Tailscale (belum tersedia)", isOn: Binding(
+                    get: { false },
+                    set: { _ in }
                 ))
+                .disabled(true)
+                Text("Akses LAN/Tailscale belum dibuka demi keamanan; server MCP hanya mengikat loopback 127.0.0.1. Gunakan Relay WebSocket untuk akses jarak jauh.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Keep-Awake (Cegah layar iPhone tidur saat aktif)", isOn: Binding(
                     get: { store.settings.mcpServer.keepAwake },
                     set: { val in
@@ -1174,7 +1277,7 @@ struct MCPServerSettingsView: View {
                     }
                 }
             } header: { Text("Server MCP HTTP Lokal (POST /mcp)") }
-            footer: { Text("Keamanan default: server hanya mengikat ke loopback 127.0.0.1 sesuai MCP 2026-07-28. Aktifkan 'Izinkan Akses LAN / Tailscale' bila ingin dikontrol dari laptop/PC lain dengan Bearer token 256-bit.") }
+            footer: { Text("Keamanan default: server hanya mengikat ke loopback 127.0.0.1 sesuai MCP 2026-07-28. Akses LAN/Tailscale belum dibuka (ditunda, fail-closed); kontrol dari laptop/PC lain lewat Relay WebSocket dengan Bearer token 256-bit.") }
 
             Section("Alamat Pairing, QR Code & Salin Config JSON") {
                 ForEach(mcp.localAddresses, id: \.self) { addr in
@@ -1183,47 +1286,75 @@ struct MCPServerSettingsView: View {
                 LabeledContent("Endpoint MCP", value: mcp.primaryEndpointURL(port: store.settings.mcpServer.port))
                     .font(.caption.monospaced())
 
-                if let qr = mcp.pairingQRImage(config: store.settings.mcpServer) {
-                    HStack {
-                        Spacer()
-                        Image(uiImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 170, height: 170)
-                            .padding(8)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-                        Spacer()
+                if showPairingQR {
+                    if let qr = mcp.pairingQRImage(config: store.settings.mcpServer) {
+                        HStack {
+                            Spacer()
+                            Image(uiImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 170, height: 170)
+                                .padding(8)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                            Spacer()
+                        }
                     }
+                    Button("Sembunyikan QR Pairing") { showPairingQR = false }
+                        .font(.caption.weight(.semibold))
+                    Text("QR berisi token pairing; otomatis sembunyi dalam 60 detik.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        _ = mcp.ensureToken()
+                        showPairingQR = true
+                    } label: { Label("Tampilkan QR Pairing", systemImage: "qrcode") }
                 }
 
                 HStack {
                     if showToken {
-                        Text(token).font(.caption2.monospaced()).textSelection(.enabled)
+                        Text(revealedToken).font(.caption2.monospaced()).textSelection(.enabled)
                     } else {
-                        Text(String(repeating: "•", count: 24) + token.suffix(6))
+                        Text(String(repeating: "•", count: 24))
                             .font(.caption.monospaced())
                     }
                     Spacer()
-                    Button { showToken.toggle() } label: {
+                    Button {
+                        if showToken {
+                            showToken = false
+                            revealedToken = ""
+                        } else {
+                            revealedToken = mcp.ensureToken()
+                            showToken = true
+                        }
+                    } label: {
                         Image(systemName: showToken ? "eye.slash" : "eye")
                     }
                     Button("Rotasi") {
-                        mcp.rotateToken()
-                        copiedBanner = "Token 256-bit baru dibuat di Keychain."
+                        confirmRotateToken = true
                     }
                     .font(.caption.weight(.semibold))
                 }
 
                 Button {
-                    UIPasteboard.general.string = mcp.openCodeConfigJSON(config: store.settings.mcpServer)
-                    copiedBanner = "✅ Konfigurasi JSON OpenCode tersalin ke clipboard."
+                    // ronde31-clipboard-expiry: config berisi token;
+                    // kadaluarsa 120 dtk + tidak ikut Universal Clipboard.
+                    UIPasteboard.general.setItems(
+                        [[UTType.plainText.identifier:
+                            mcp.openCodeConfigJSON(config: store.settings.mcpServer)]],
+                        options: [.expirationDate: Date().addingTimeInterval(120),
+                                  .localOnly: true])
+                    copiedBanner = "✅ Konfigurasi JSON OpenCode tersalin (kadaluarsa 120 dtk, lokal saja)."
                     store.haptic()
                 } label: { Label("Salin Konfigurasi JSON untuk OpenCode", systemImage: "doc.on.doc") }
 
                 Button {
-                    UIPasteboard.general.string = mcp.claudeDesktopConfigJSON(config: store.settings.mcpServer)
-                    copiedBanner = "✅ Konfigurasi JSON Claude Desktop tersalin."
+                    UIPasteboard.general.setItems(
+                        [[UTType.plainText.identifier:
+                            mcp.claudeDesktopConfigJSON(config: store.settings.mcpServer)]],
+                        options: [.expirationDate: Date().addingTimeInterval(120),
+                                  .localOnly: true])
+                    copiedBanner = "✅ Konfigurasi JSON Claude Desktop tersalin (kadaluarsa 120 dtk, lokal saja)."
                     store.haptic()
                 } label: { Label("Salin Konfigurasi JSON untuk Claude Desktop", systemImage: "doc.on.doc") }
 
@@ -1288,7 +1419,9 @@ struct MCPServerSettingsView: View {
                     Text("Belum ada panggilan MCP masuk.").font(.caption).foregroundStyle(.secondary)
                 } else {
                     Button("Bersihkan Audit Log", role: .destructive) {
-                        mcp.clearAuditLogs()
+                        if !mcp.clearAuditLogs() {
+                            copiedBanner = "Audit log bersih di layar tetapi gagal tertulis; mungkin bangkit sesudah restart."
+                        }
                     }
                     .font(.caption)
                     ForEach(mcp.auditLogs.prefix(40)) { log in
@@ -1303,7 +1436,9 @@ struct MCPServerSettingsView: View {
                             Text("\(log.source) · \(log.durationMs) ms · \(log.timestamp.formatted(date: .omitted, time: .standard))")
                                 .font(.caption2).foregroundStyle(.secondary)
                             if !log.argsPreview.isEmpty {
-                                Text(log.argsPreview).font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                                // ronde31-activity-redacted
+                                Text(PrivacyGate.redactForDiagnosticExport(log.argsPreview))
+                                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -1312,6 +1447,41 @@ struct MCPServerSettingsView: View {
         }
         .navigationTitle("MCP Server iPhone")
         .baysScrollBottomInset()
+        .task(id: showPairingQR) {
+            guard showPairingQR else { return }
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            if !Task.isCancelled { showPairingQR = false }
+        }
+        // ronde33-mcp-token-autohide: token reveal sembunyi 30 detik.
+        .task(id: showToken) {
+            guard showToken else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if !Task.isCancelled {
+                showToken = false
+                revealedToken = ""
+            }
+        }
+        .confirmationDialog("Rotasi token MCP?", isPresented: $confirmRotateToken,
+                            titleVisibility: .visible) {
+            Button("Rotasi Token (Klien Lama Terputus)", role: .destructive) {
+                // RONDE39_KEYCHAIN_BOOL: klaim rotasi hanya bila terbukti.
+                let result = mcp.rotateTokenReporting()
+                showToken = false
+                revealedToken = ""
+                showPairingQR = false
+                copiedBanner = result.rotated
+                    ? "Token 256-bit baru dibuat di Keychain; token lama tidak berlaku."
+                    : "Rotasi GAGAL: token baru tidak tersimpan; token lama MASIH berlaku."
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Token lama langsung tidak berlaku; OpenCode / Claude / relay yang memakai token lama harus pairing ulang.")
+        }
+        .onDisappear {
+            showPairingQR = false
+            showToken = false
+            revealedToken = ""
+        }
     }
 }
 
@@ -1376,7 +1546,7 @@ struct MCPApprovalSheet: View {
 
     private var denyButton: some View {
         Button(role: .destructive) {
-            store.mcpServer.resolvePendingApproval(false)
+            store.mcpServer.resolvePendingApproval(false, requestID: approval.id)
         } label: {
             Text("Tolak")
                 .fontWeight(.bold)
@@ -1387,7 +1557,7 @@ struct MCPApprovalSheet: View {
 
     private var allowButton: some View {
         Button {
-            store.mcpServer.resolvePendingApproval(true)
+            store.mcpServer.resolvePendingApproval(true, requestID: approval.id)
         } label: {
             Text("Izinkan Sekali")
                 .fontWeight(.bold)
@@ -1402,6 +1572,8 @@ struct MCPApprovalSheet: View {
 
 struct AutomationSettingsView: View {
     @Environment(AppStore.self) private var store
+    // ronde33-confirm-automation-run
+    @State private var pendingRunRule: AutomationRule?
 
     var body: some View {
         List {
@@ -1423,13 +1595,27 @@ struct AutomationSettingsView: View {
                                     ProgressView().controlSize(.small)
                                 }
                                 Button("Jalankan") {
-                                    Task { await store.automation.runNow(rule) }
+                                    // ronde33-confirm-automation-run
+                                    if ["shellCommand", "jsCode", "toolCall"].contains(rule.actionKind) {
+                                        pendingRunRule = rule
+                                    } else {
+                                        Task { await store.automation.runNow(rule) }
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
                             Text("Trigger: \(rule.triggerKind) · Aksi: \(rule.actionKind)")
                                 .font(.caption).foregroundStyle(.secondary)
+                            // ronde33-confirm-automation-run: cuplikan payload.
+                            if !rule.payload.isEmpty {
+                                Text(rule.actionKind == "toolCall"
+                                     ? "\(rule.toolName): \(rule.payload)"
+                                     : rule.payload)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                             if let summary = rule.lastResultSummary {
                                 Text("Terakhir: \(summary)")
                                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
@@ -1466,6 +1652,21 @@ struct AutomationSettingsView: View {
         }
         .navigationTitle("Automation")
         .baysScrollBottomInset()
+        .confirmationDialog(
+            "Jalankan automation \(pendingRunRule?.name ?? "")?",
+            isPresented: Binding(get: { pendingRunRule != nil },
+                                 set: { if !$0 { pendingRunRule = nil } }),
+            titleVisibility: .visible) {
+            Button("Jalankan Sekarang", role: .destructive) {
+                if let rule = pendingRunRule {
+                    pendingRunRule = nil
+                    Task { await store.automation.runNow(rule) }
+                }
+            }
+            Button("Batal", role: .cancel) { pendingRunRule = nil }
+        } message: {
+            Text("Aksi: \(pendingRunRule?.actionKind ?? "")\(pendingRunRule?.actionKind == "toolCall" ? " (\(pendingRunRule?.toolName ?? ""))" : "")\n\(pendingRunRule?.payload ?? "")")
+        }
     }
 }
 

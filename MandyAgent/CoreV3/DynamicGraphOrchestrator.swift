@@ -70,6 +70,13 @@ struct V3GraphSnapshot: Codable {
 final class DynamicGraphOrchestrator {
     private(set) var nodes: [V3Node] = []; private(set) var runID = UUID().uuidString; private(set) var events: [V3GraphEvent] = []
     private(set) var deltaELedger: [V3DeltaEEntry] = []; private(set) var startedAt: Double = 0; private var heartbeatTask: Task<Void, Never>?
+    static let ronde31Marker = "ronde31-graph-terminal-immutable"
+    private var persistChain: Task<Void, Never>?
+    // RONDE40_GRAPH_EPOCH: generation ditangkap di load()/restore()
+    // (bukan saat persist) agar persist antrean graf pra-restore
+    // ter-drop sesudah swap, bukan menulis node lama ke DB baru.
+    private var generation = PersistenceStore.currentRestoreGeneration
+    var restoreGeneration: Int { generation }
     static let statuses = ["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "FROZEN", "BLOCKED_AUTH"]
     /// Siklus nol progres berturut sebelum cabang dibekukan.
     static let freezeAfterZeroCycles = 3
@@ -79,6 +86,7 @@ final class DynamicGraphOrchestrator {
     /// Tidak ada batas jumlah node/depth (fisika governor yang membatasi).
     func load(_ newNodes: [V3Node]) -> String? {
         if let error = Self.validate(newNodes) { return error }
+        generation = PersistenceStore.currentRestoreGeneration // RONDE40_GRAPH_EPOCH
         let t = Date().timeIntervalSince1970
         nodes = newNodes.map { node in
             var copy = node
@@ -231,18 +239,32 @@ final class DynamicGraphOrchestrator {
     /// kriteria lulus). 0 progres 3 siklus berturut -> FROZEN, wajib
     /// re-plan, bukan loop mati. Ringkasan BLOCKED_AUTH/AUTH_WALL adalah
     /// terminal: butuh user, retry otomatis tidak ada gunanya.
+    /// ronde31-graph-terminal-immutable: hanya RUNNING attempt terkini;
+    /// hasil basi/terminal tidak menimpa. Overload attempt untuk pemanggil
+    /// yang memegang nomor attempt dari readyWave().
+    func record(nodeID: String, succeeded: Bool, deltaE: Double, summary: String, attempt: Int) {
+        guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].attempts == attempt else {
+            logEvent(nodeID: nodeID, kind: "record-basi-ditolak", detail: "attempt \(attempt) bukan terkini"); return
+        }
+        record(nodeID: nodeID, succeeded: succeeded, deltaE: deltaE, summary: summary)
+    }
     func record(nodeID: String, succeeded: Bool, deltaE: Double, summary: String) {
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        guard nodes[i].status == "RUNNING" else {
+            logEvent(nodeID: nodeID, kind: "record-basi-ditolak", detail: "status \(nodes[i].status) bukan RUNNING"); return
+        }
+        let deltaE = deltaE.isFinite ? deltaE : 0
         let t = Date().timeIntervalSince1970; nodes[i].deltaE += deltaE
         nodes[i].artifactSummary = String( PhysicalAndSecurityGovernor.redact(summary).prefix(600))
         nodes[i].heartbeatAt = t
         if succeeded {
             nodes[i].status = "SUCCEEDED"; nodes[i].zeroCycles = 0
-        } else if summary.contains("BLOCKED_AUTH") || summary.contains("AUTH_WALL") {
-            nodes[i].status = "BLOCKED_AUTH"
-        } else if deltaE > 0 {
-            nodes[i].status = "PENDING"  // maju walau belum selesai: lanjut
-            nodes[i].zeroCycles = 0
+        } else if deltaE > 0 { // RONDE45_BLOCKED_AUTH_STRUCTURED: record() tidak lagi mengklasifikasi dari substring ringkasan
+            // Ronde 26: deltaE pada kegagalan tidak me-reset hitungan
+            // gagal; node tetap PENDING sekali lagi lalu membeku.
+            nodes[i].zeroCycles += 1
+            nodes[i].status = nodes[i].zeroCycles >= Self.freezeAfterZeroCycles
+                ? "FROZEN" : "PENDING"
         } else {
             nodes[i].zeroCycles += 1; nodes[i].status = nodes[i].zeroCycles >= Self.freezeAfterZeroCycles
                 ? "FROZEN" : "PENDING"
@@ -252,9 +274,22 @@ final class DynamicGraphOrchestrator {
         logEvent(nodeID: nodeID, kind: "record", detail: "\(nodes[i].status) ΔE \(String(format: "%.2f", deltaE))")
         persist(nodes[i]); propagateBlocked()
     }
-    func recordBlockedAuth(nodeID: String, summary: String) { record(nodeID: nodeID, succeeded: false, deltaE: 0, summary: "BLOCKED_AUTH \(summary)") }
+    /// RONDE45_BLOCKED_AUTH_STRUCTURED: satu-satunya pintu terminal
+    /// auth; pemanggil wajib memegang status terstruktur
+    /// V3SubagentResult, bukan substring ringkasan/kutipan halaman.
+    func recordBlockedAuth(nodeID: String, summary: String) {
+        guard let i = nodes.firstIndex(where: { $0.id == nodeID }),
+              nodes[i].status == "RUNNING" else { return }
+        nodes[i].status = "BLOCKED_AUTH"
+        nodes[i].artifactSummary = String(
+            PhysicalAndSecurityGovernor.redact(summary).prefix(600))
+        nodes[i].heartbeatAt = Date().timeIntervalSince1970
+        logEvent(nodeID: nodeID, kind: "blocked-auth",
+                 detail: nodes[i].artifactSummary)
+        persist(nodes[i]); propagateBlocked()
+    }
     func recordFailed(nodeID: String, summary: String) {
-        guard let i = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].status == "RUNNING" else { return }
         nodes[i].status = "FAILED"
         nodes[i].artifactSummary = String( PhysicalAndSecurityGovernor.redact(summary).prefix(600))
         nodes[i].heartbeatAt = Date().timeIntervalSince1970
@@ -292,9 +327,10 @@ final class DynamicGraphOrchestrator {
 
     // MARK: - Heartbeat & node basi
     func heartbeat(nodeID: String) {
-        guard let i = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].status == "RUNNING" else { return }
         nodes[i].heartbeatAt = Date().timeIntervalSince1970; let id = nodeID
-        Task { await SQLiteStoreEngine.shared.heartbeatNode(id: id) }
+        let gen = generation // RONDE40_GRAPH_EPOCH
+        enqueuePersist { await SQLiteStoreEngine.shared.heartbeatNode(id: id, generation: gen) }
     }
     /// Satu detak pemeliharaan: node RUNNING tanpa heartbeat melewati
     /// timeout dianggap executor mati -> kembali PENDING (siklus nol +1,
@@ -373,6 +409,7 @@ final class DynamicGraphOrchestrator {
     /// Pulihkan snapshot; node RUNNING saat crash kembali PENDING.
     func restore(_ snapshot: V3GraphSnapshot) -> String? {
         if let error = Self.validate(snapshot.nodes) { return error }
+        generation = PersistenceStore.currentRestoreGeneration // RONDE40_GRAPH_EPOCH
         runID = snapshot.runID
         nodes = snapshot.nodes.map { node in
             var copy = node
@@ -385,17 +422,26 @@ final class DynamicGraphOrchestrator {
     }
 
     // MARK: - Persistensi & log
+    // ronde31: persist serial berantai (bukan fire-and-forget balapan);
+    // flushPersistence menunggu antrean habis.
+    private func enqueuePersist(_ work: @escaping @Sendable () async -> Void) {
+        let previous = persistChain
+        persistChain = Task { await previous?.value; await work() }
+    }
+    func flushPersistence() async { await persistChain?.value }
     private func persist(_ node: V3Node) {
         let record = SQLiteNodeRecord( id: node.id, runID: runID, title: node.title,
             profile: node.profile, status: node.status, deltaE: node.deltaE, artifact: node.artifactSummary, parentID: node.parentID, depth: node.depth, attempts: node.attempts)
-        Task { await SQLiteStoreEngine.shared.recordNodeFull(record) }
+        let gen = generation // RONDE40_GRAPH_EPOCH
+        enqueuePersist { await SQLiteStoreEngine.shared.recordNodeFull(record, generation: gen) }
     }
     private func persistAll() {
         let records = nodes.map {
             SQLiteNodeRecord( id: $0.id, runID: runID, title: $0.title, profile: $0.profile,
                 status: $0.status, deltaE: $0.deltaE, artifact: $0.artifactSummary, parentID: $0.parentID, depth: $0.depth, attempts: $0.attempts)
         }
-        Task { await SQLiteStoreEngine.shared.recordNodes(records) }
+        let gen = generation // RONDE40_GRAPH_EPOCH
+        enqueuePersist { await SQLiteStoreEngine.shared.recordNodes(records, generation: gen) }
     }
     private func logEvent(nodeID: String, kind: String, detail: String) {
         events.append(V3GraphEvent( at: Date().timeIntervalSince1970, nodeID: nodeID, kind: kind, detail: String(detail.prefix(300))))

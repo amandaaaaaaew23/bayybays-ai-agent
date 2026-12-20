@@ -44,11 +44,19 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
             soul: "Kamu subagent PENULIS bays.Ai. Tulis ringkas, tajam, Bahasa Indonesia, langsung inti, tanpa filler.",
             allowedTools: ["memory", "web_search", "web_fetch", "get_datetime"],
             maxSteps: 4),
+        SpecialistProfile(
+            id: "benchmark", name: "Benchmark", emoji: "🏁",
+            soul: "Kamu subagent BENCHMARK bays.Ai. Panggil persis tool benchmark yang diminta (benchmark_apex12 untuk Apex12, benchmark_core6 untuk core6), lalu laporkan PASS/FAIL dan skor apa adanya dari output tool. Jangan mengarang kasus, skor, atau kelulusan; label loopback bukan bukti agent live.",
+            allowedTools: ["benchmark_apex12", "benchmark_core6", "file_read"],
+            maxSteps: 3),
     ]
 
     static func resolve(_ raw: String) -> SpecialistProfile {
         let key = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if let hit = defaults.first(where: { $0.id == key || $0.name.lowercased() == key }) { return hit }
+        // Benchmark dicek sebelum researcher/browser: "benchmark" tidak boleh
+        // jatuh ke default researcher yang tidak punya tool benchmark.
+        if key.contains("benchmark") || key.contains("apex") || key.contains("core6") { return defaults[6] }
         if key.contains("cod") || key.contains("program") { return defaults[0] }
         if key.contains("riset") || key.contains("research") || key.contains("cari") { return defaults[1] }
         if key.contains("browser") || key.contains("web") { return defaults[2] }
@@ -88,22 +96,39 @@ enum CheckpointStore {
         PersistenceStore.root.appendingPathComponent("agent_checkpoint.json")
     }
 
-    static func save(_ checkpoint: AgentCheckpoint) {
+    // RONDE38_CHECKPOINT_BOOL: hasil tulis dilaporkan; rollback/
+    // replay jurnal bundle wajib tahu checkpoint benar-benar tertulis.
+    @discardableResult
+    static func save(_ checkpoint: AgentCheckpoint) -> Bool {
+        // RONDE39_CAP_TULIS_BACA: potong di pintu simpan agar semua
+        // pemanggil terlindungi — goal paste raksasa tidak lagi
+        // tertulis >8MB lalu resume hilang diam-diam saat dibaca.
+        var capped = checkpoint
+        capped.goal = PersistenceStore.capUTF8(capped.goal, maxBytes: 64 * 1024)
+        capped.toolTrace = capped.toolTrace.suffix(500).map {
+            PersistenceStore.capUTF8($0, maxBytes: 512)
+        }
+        capped.lastToolName = PersistenceStore.capUTF8(capped.lastToolName, maxBytes: 256)
+        capped.lastToolSummary = PersistenceStore.capUTF8(capped.lastToolSummary, maxBytes: 4_096)
+        capped.status = PersistenceStore.capUTF8(capped.status, maxBytes: 64)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(checkpoint) else { return }
-        PersistenceStore.writeProtectedAtomic(data, to: fileURL)
+        guard let data = try? encoder.encode(capped) else { return false }
+        return PersistenceStore.writeProtectedAtomic(
+            data, to: fileURL, maxBytes: CappedFile.smallJSONMaxBytes)
     }
 
     static func load() -> AgentCheckpoint? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        guard let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.smallJSONMaxBytes) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(AgentCheckpoint.self, from: data)
+        return try? CappedJSON.decode(AgentCheckpoint.self, from: data, using: decoder,
+                                      maxDepth: JSONDepthGuard.persistenceMaxDepth)
     }
 
-    static func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+    @discardableResult
+    static func clear() -> Bool { // RONDE38_CHECKPOINT_BOOL
+        PersistenceStore.removeItemIfNotFenced(fileURL)
     }
 
     /// Checkpoint layak dilanjutkan: belum done, tidak basi (>24 jam), ada langkah tool.
@@ -122,18 +147,23 @@ enum WakeGate {
     static func shouldWake(gateJS: String, blockPrivateHosts: Bool) async -> (wake: Bool, detail: String) {
         let code = gateJS.trimmingCharacters(in: .whitespacesAndNewlines)
         if code.isEmpty { return (true, "tanpa wakeGate") }
+        // Ronde 32 (temuan 8): bridge read-only (fs tulis/http
+        // mutasi dilarang) + error fail-closed, bukan fail-open.
         let res = await JSRuntimeEngine.shared.evaluateIsolated(
             code: code, timeoutSeconds: 6, outputLimit: 2_000,
-            blockPrivateHosts: blockPrivateHosts)
+            blockPrivateHosts: blockPrivateHosts, readOnlyBridge: true)
         if res.isError {
-            // Gate error tidak boleh mematikan job selamanya: jalan, tapi catat.
-            return (true, "wakeGate error, job tetap jalan: \(res.output.prefix(160))")
+            return (false, "wakeGate error, job tidak jalan (fail-closed): \(res.output.prefix(160))")
         }
         let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if out == "false" || out == "0" || out == "no" || out == "skip" || out.contains("\"wake\":false") || out.contains("\"wake\": false") {
             return (false, "wakeGate=false, LLM tidak dibangunkan")
         }
-        return (true, "wakeGate lolos: \(String(out.prefix(120)))")
+        if out == "true" || out == "1" || out == "yes" || out == "wake"
+            || out.contains("\"wake\":true") || out.contains("\"wake\": true") {
+            return (true, "wakeGate lolos: \(String(out.prefix(120)))")
+        }
+        return (false, "wakeGate output tidak dikenal, fail-closed: \(String(out.prefix(120)))")
     }
 }
 
@@ -153,10 +183,14 @@ enum ProceduralSkillBuilder {
         let steps = sequence.enumerated()
             .map { "\($0.offset + 1). Panggil `\($0.element)` lalu verifikasi hasilnya sebelum lanjut." }
             .joined(separator: "\n")
+        // RONDE39_SKILL_CAP: cap nama/summary = cap baca sanitasi.
         return AgentSkill(
-            name: name,
+            name: PersonaAndCatalogPolicy.cap(
+                name, PersonaAndCatalogPolicy.maxSkillNameBytes),
             emoji: "🧭",
-            summary: "Skill prosedural otomatis dari trace sukses: \(sequence.joined(separator: " → "))",
+            summary: PersonaAndCatalogPolicy.cap(
+                "Skill prosedural otomatis dari trace sukses: \(sequence.joined(separator: " → "))",
+                PersonaAndCatalogPolicy.maxSkillSummaryBytes),
             instruction: """
             Prosedur terbukti sukses untuk tugas sejenis: "\(String(goal.prefix(160)))".
             Ikuti urutan tool ini, sesuaikan argumen dengan konteks, jangan lewati verifikasi:
@@ -180,8 +214,10 @@ enum LocalSentinel {
         "sentinel.\(name.lowercased())"
     }
 
-    static func saveSecret(name: String, value: String) {
-        KeychainStore.save(value, account: keychainAccount(for: name))
+    /// RONDE39_KEYCHAIN_BOOL: hasil simpan dilaporkan; nama tidak sah
+    /// (account sentinel.<nama> gagal validasi) = false terang.
+    static func saveSecret(name: String, value: String) -> Bool {
+        return KeychainStore.save(value, account: keychainAccount(for: name))
     }
 
     /// Suntik nilai Keychain menggantikan placeholder, hanya di salinan request keluar.
@@ -196,21 +232,80 @@ enum LocalSentinel {
         for match in matches.reversed() {
             guard match.numberOfRanges > 1 else { continue }
             let name = ns.substring(with: match.range(at: 1))
-            let value = KeychainStore.load(account: keychainAccount(for: name))
+            let value = KeychainStore.loadStatus(account: keychainAccount(for: name)).value ?? ""
             guard !value.isEmpty else { continue }
-            lock.lock(); injectedValues.insert(value); lock.unlock()
+            // Ronde 27: daftarkan nilai persis (+varian base64) sebelum
+            // request keluar agar echo server tersensor; secret pendek
+            // (<8 byte) tetap disensor persis seperti perilaku lama.
+            registerSecretValue(value)
+            let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedValue.count >= 4 {
+                lock.lock(); injectedValues.insert(trimmedValue); lock.unlock()
+            }
             result = (result as NSString).replacingCharacters(in: match.range, with: value)
         }
         return result
     }
 
-    /// Sensor nilai secret yang pernah disuntik dari output model/tool sebelum tampil/tersimpan.
+    /// Ronde 27: registry nilai secret persis. Nilai di-trim, minimal
+    /// 8 byte UTF-8 (lebih pendek rawan false-positive kata umum).
+    /// Varian base64 nilai yang sama ikut didaftarkan agar bentuk
+    /// Basic base64 (mis. token "user:pass" tersimpan utuh) yang
+    /// di-echo server ikut tersensor. Panggil SEBELUM request keluar.
+    static func registerSecretValue(_ raw: String) {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.utf8.count >= 8 else { return }
+        let basicBase64 = Data(value.utf8).base64EncodedString()
+        lock.lock()
+        injectedValues.insert(value)
+        if basicBase64.utf8.count >= 8 { injectedValues.insert(basicBase64) }
+        lock.unlock()
+    }
+
+    /// Sensor nilai secret yang pernah disuntik/didaftarkan dari output
+    /// model/tool sebelum tampil/tersimpan. Nilai terpanjang dulu agar
+    /// varian turunan tidak menyisakan potongan secret induk.
     static func censor(_ text: String) -> String {
         if text.isEmpty { return text }
         lock.lock(); let values = injectedValues; lock.unlock()
         var result = text
-        for value in values where value.count >= 4 && result.contains(value) {
+        for value in values.sorted(by: { $0.count > $1.count })
+        where value.count >= 4 && result.contains(value) {
             result = result.replacingOccurrences(of: value, with: "{{SECRET:•••}}")
+        }
+        return result
+    }
+}
+
+/// Ronde 27: satu pintu redaksi output tool. Semua hasil tool utama
+/// melewati sini SEBELUM masuk pesan role tool ke model, UI, persist,
+/// checkpoint, dan detail aktivitas, sehingga satu string teredaksi
+/// yang sama dipakai semua permukaan.
+enum ToolOutputSanitizer {
+    /// Potong cap byte UTF-8 aman (tidak memecah scalar), lalu sensor
+    /// secret terdaftar + redaksi pola secret Governor. Redaksi juga
+    /// dijalankan sebelum potong agar secret yang menyeberangi batas
+    /// cap tidak bocor sebagian. JSON/kata pendek normal tidak diubah.
+    static func sanitize(_ raw: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        let preRedacted = PhysicalAndSecurityGovernor.redact(LocalSentinel.censor(raw))
+        var capped = preRedacted
+        var truncated = false
+        if preRedacted.utf8.count > maxBytes {
+            var usedBytes = 0
+            var scalars = String.UnicodeScalarView()
+            for scalar in preRedacted.unicodeScalars {
+                let scalarBytes = String(scalar).utf8.count
+                if usedBytes + scalarBytes > maxBytes { break }
+                scalars.append(scalar)
+                usedBytes += scalarBytes
+            }
+            capped = String(scalars)
+            truncated = true
+        }
+        var result = PhysicalAndSecurityGovernor.redact(LocalSentinel.censor(capped))
+        if truncated {
+            result += "\n[output dipotong: batas \(maxBytes) byte]"
         }
         return result
     }
@@ -323,10 +418,10 @@ enum SmokeHarness {
         let cp = AgentCheckpoint(chatID: UUID(), goal: "smoke", iteration: 1,
                                  toolTrace: ["js_eval"], lastToolName: "js_eval",
                                  lastToolSummary: "ok", status: "running", updatedAt: Date())
-        CheckpointStore.save(cp)
+        let cpSaved = CheckpointStore.save(cp)
         let loaded = CheckpointStore.load()
-        CheckpointStore.clear()
-        record("checkpoint_roundtrip", start, loaded?.goal == "smoke",
+        let cpCleared = CheckpointStore.clear()
+        record("checkpoint_roundtrip", start, cpSaved && cpCleared && loaded?.goal == "smoke",
                loaded.map { "\($0.goal) iterasi \($0.iteration)" } ?? "gagal muat")
 
         start = Date()

@@ -29,6 +29,11 @@ struct RootSplitView: View {
 
     var body: some View {
         @Bindable var store = store
+        // RONDE48_RECOVERY_BANNER: baca langsung di body agar
+        // tracking Observation nested terdaftar (jalur held
+        // mid-session harus memunculkan banner tanpa pindah tab).
+        let recoveryHeld = store.googleBackup.recoveryHeld
+        let recoveryHeldMessage = store.googleBackup.recoveryHeldMessage
 
         ZStack(alignment: .bottom) {
             currentTabBody
@@ -65,6 +70,42 @@ struct RootSplitView: View {
             .animation(.easeOut(duration: 0.2), value: shouldHideNavBarForKeyboard)
             .animation(.spring(response: 0.28, dampingFraction: 0.82), value: store.toast?.id)
         }
+        // RONDE48_RECOVERY_BANNER: banner global 4 tab via
+        // safeAreaInset (mendorong konten, tidak menutupi
+        // header/composer/nav bawah), tanpa tombol tutup:
+        // fence tetap aktif selama held. Sheet modal tetap
+        // menutupi banner (perilaku modal normal).
+        .safeAreaInset(edge: .top) {
+            if recoveryHeld {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Penyimpanan ditahan — recovery restore ambigu",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Perubahan mungkin tidak tertulis; backup/restore nonaktif; jurnal & rollback dipertahankan.")
+                        .font(.caption)
+                    if let recoveryHeldMessage {
+                        Text(recoveryHeldMessage).font(.caption2)
+                    }
+                    HStack(spacing: 16) {
+                        Button("Periksa Ulang") {
+                            store.googleBackup.recheckRecoveryHeld()
+                        }
+                        // RONDE49_BANNER_DEEPLINK: langsung ke
+                        // halaman Profil Google, bukan akar
+                        // Pengaturan.
+                        Button("Detail") {
+                            store.selectedTab = .settings
+                            store.pendingGoogleProfileDeepLink = true
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color.orange.opacity(0.18))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: recoveryHeld)
         .tint(store.accentColor)
         .environment(\.hermesPalette, HermesPalette(theme: store.settings.theme, appearance: store.settings.appearance, systemDark: colorScheme == .dark))
         .onAppear {

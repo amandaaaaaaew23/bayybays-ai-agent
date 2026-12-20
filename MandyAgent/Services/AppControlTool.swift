@@ -66,6 +66,10 @@ extension AppStore {
             return (msg, false)
         }
         switch action {
+        case let act where act.contains("connector"):
+            // Ronde 23: agent/sub-agen tidak boleh membuat/mengaktifkan/
+            // mengimpor konektor; hanya user lewat UI.
+            return ("CONNECTOR_MUTATION_FORBIDDEN_FOR_AGENT: mutasi konektor hanya oleh user di Atur > Konektor.", true)
         case "get_state", "self_analyze":
             let persona = s.activePersona
             let connectorStatus = s.connectors.isEmpty
@@ -92,8 +96,21 @@ extension AppStore {
             ]
             return (lines.joined(separator: "\n"), false)
         case "set_theme":
+            // Ronde 24: agent tidak pernah mengatur path media tema.
+            if args["wallpaperFileName"] != nil || args["customAvatarImageFileName"] != nil {
+                return ("THEME_MEDIA_PATH_FORBIDDEN: agent tidak boleh mengatur file wallpaper/avatar.", true)
+            }
+            if !hex.isEmpty, ThemeSecurityPolicy.normalizedHex(hex) == nil {
+                return ("THEME_HEX_INVALID: hex aksen tidak valid.", true)
+            }
             let preset = ((args["preset"] as? String) ?? value).lowercased()
-            if preset.contains("amoled") || preset.contains("hitam") {
+            if preset.contains("elegan") || preset.contains("mewah") || preset.contains("nyaman") {
+                s.theme.useCustomColors = true; s.theme.backgroundHex = "#101014"
+                s.theme.surfaceHex = "#1A1A20"; s.theme.userBubbleHex = "#2A2418"
+                s.theme.assistantBubbleHex = "#1A1A20"; s.theme.accentHex = "#C9A86A"
+                s.theme.textHex = "#F5F0E6"; s.theme.mutedTextHex = "#A8A29E"
+                s.theme.fontFamily = "serif"; s.appearance = "dark"
+            } else if preset.contains("amoled") || preset.contains("hitam") {
                 s.theme.useCustomColors = true; s.theme.backgroundHex = "#000000"
                 s.theme.surfaceHex = "#0A0A0C"; s.theme.userBubbleHex = "#1C1C22"; s.theme.accentHex = "#FFFFFF"
                 s.appearance = "dark"
@@ -119,6 +136,8 @@ extension AppStore {
             if let fs = (args["number"] as? NSNumber)?.doubleValue, fs >= 12, fs <= 24 {
                 s.theme.fontSize = fs
             }
+            s.theme = ThemeSecurityPolicy.sanitizedTheme(s.theme, mode: .local,
+                mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
             return commit("Tema diterapkan: \(preset.isEmpty ? s.theme.accentHex : preset), aksen \(s.theme.accentHex), bg \(s.theme.backgroundHex).")
         case "set_navbar":
             let v = value.lowercased()
@@ -131,57 +150,138 @@ extension AppStore {
             if let preset = args["preset"] as? String, !preset.isEmpty { s.navBar.preset = preset }
             return commit("Nav bar diatur: size=\(s.navBar.sizePreset) height=\(Int(s.navBar.height)) labels=\(s.navBar.showLabels) aktif=\(s.navBar.activeColorHex).")
         case "set_model":
+            // Ronde 22: matcher deterministik (exact ID/nama, lalu prefix
+            // unik >=3 scalar); contains("") lama memilih profil pertama.
+            // Konfirmasi wajib main-loop sudah ada (ronde 11); blok keras
+            // di sini menutup jalur sub-agen/job/headless yang melewatinya.
             let v = (value.isEmpty ? name : value).lowercased()
-            if v.contains("gratis") || v == "free" {
+            guard (1...128).contains(v.utf8.count) else {
+                return ("MODEL_QUERY_INVALID: sebut nama/ID model yang jelas.", true)
+            }
+            let secretChat = activeChat.privacyLevel == .secret
+            func blockedSecret() -> (String, Bool) {
+                ("SECRET_CHAT_MODEL_BLOCKED: chat Secret tidak boleh dialihkan agent ke gateway gratis / profil tanpa izin Secret. User bisa mengganti manual di UI.", true)
+            }
+            if v == "gratis" || v == "free" {
+                if secretChat { return blockedSecret() }
                 s.modelMode = "free"
                 return commit("Model aktif: Gratis (Otomatis).")
             }
-            if v.contains("custom") || v.contains("api") {
+            if v == "custom" || v == "api" {
+                if secretChat && !s.activeProfile.canHandleSecretChat { return blockedSecret() }
                 s.modelMode = "custom"
                 return commit("Model aktif: Use Model API (\(s.activeProfile.name)/\(s.activeProfile.model)).")
             }
-            if let prof = s.profiles.first(where: { $0.name.lowercased().contains(v) || $0.model.lowercased().contains(v) }) {
+            let exactProfiles = s.profiles.filter {
+                $0.id.uuidString.lowercased() == v || $0.model.lowercased() == v
+                    || $0.name.lowercased() == v
+            }
+            let exactFree = ModelEndpointPolicy.sanitizedFreeCandidates(s.freeModels).filter {
+                $0.id.lowercased() == v || $0.model.lowercased() == v
+                    || $0.providerName.lowercased() == v
+            }
+            var prof: ProviderProfile? = exactProfiles.count == 1 ? exactProfiles.first : nil
+            var cand: FreeModelCandidate? = exactFree.count == 1 ? exactFree.first : nil
+            if exactProfiles.count + exactFree.count > 1 {
+                let names = (exactProfiles.map(\.name) + exactFree.map(\.providerName))
+                    .prefix(5).joined(separator: ", ")
+                return ("MODEL_AMBIGUOUS: '\(v)' cocok ke beberapa model (\(names)). Sebut ID persis.", true)
+            }
+            if prof == nil && cand == nil {
+                guard v.unicodeScalars.count >= 3 else {
+                    return ("MODEL_NOT_FOUND: query terlalu pendek untuk prefix unik (min 3 karakter).", true)
+                }
+                let prefProfiles = s.profiles.filter {
+                    $0.name.lowercased().hasPrefix(v) || $0.model.lowercased().hasPrefix(v)
+                }
+                let prefFree = ModelEndpointPolicy.sanitizedFreeCandidates(s.freeModels).filter {
+                    $0.providerName.lowercased().hasPrefix(v) || $0.model.lowercased().hasPrefix(v)
+                }
+                if prefProfiles.count + prefFree.count > 1 {
+                    let names = (prefProfiles.map(\.name) + prefFree.map(\.providerName))
+                        .prefix(5).joined(separator: ", ")
+                    return ("MODEL_AMBIGUOUS: '\(v)' cocok ke beberapa model (\(names)). Sebut ID persis.", true)
+                }
+                prof = prefProfiles.first
+                cand = prefFree.first
+            }
+            if let prof {
+                if secretChat && !prof.canHandleSecretChat { return blockedSecret() }
                 s.activeProfileID = prof.id; s.modelMode = "custom"
                 return commit("Model aktif: \(prof.name)/\(prof.model).")
             }
-            if let cand = s.freeModels.first(where: { $0.providerName.lowercased().contains(v) || $0.model.lowercased().contains(v) }) {
+            if let cand {
+                if secretChat { return blockedSecret() }
                 s.modelMode = "free"; s.pinnedFreeModelID = cand.id
                 return commit("Model gratis dipin: \(cand.providerName).")
             }
-            return ("Model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
+            return ("MODEL_NOT_FOUND: model '\(v)' tidak ditemukan. Pilihan: gratis, custom, \(s.profiles.map(\.name).joined(separator: ", ")).", true)
         case "set_persona":
+            // Ronde 25: cap fail-closed; mutasi persona sudah wajib
+            // konfirmasi user (requiresMandatoryConfirmation).
             let target = name.isEmpty ? value : name
+            let instr = args["instruction"] as? String
             if let idx = s.personas.firstIndex(where: { $0.name.lowercased() == target.lowercased() }) {
-                s.activePersonaID = s.personas[idx].id
-                if let instr = args["instruction"] as? String, !instr.isEmpty {
-                    s.personas[idx].systemPrompt = instr
+                if let instr, !instr.isEmpty {
+                    if let err = PersonaAndCatalogPolicy.validatePersonaMutation(
+                        name: s.personas[idx].name, instruction: instr,
+                        existingCount: s.personas.count, isNew: false, takenNames: []) {
+                        return ("\(err): persona tidak diubah.", true)
+                    }
+                    s.personas[idx].systemPrompt = PersonaAndCatalogPolicy.cleanPrompt(instr)
                 }
+                s.activePersonaID = s.personas[idx].id
                 return commit("Persona aktif: \(s.personas[idx].name).")
             }
-            let instr = (args["instruction"] as? String) ?? ""
-            guard !target.isEmpty, !instr.isEmpty else {
-                return ("Persona tidak ditemukan. Untuk buat baru isi name + instruction.", true)
+            guard let instr, !target.isEmpty, !instr.isEmpty else {
+                return ("PERSONA_NOT_FOUND: persona tidak ditemukan. Untuk buat baru isi name + instruction.", true)
             }
-            let p = Persona(name: target, emoji: (args["emoji"] as? String) ?? "✨", systemPrompt: instr)
+            if let err = PersonaAndCatalogPolicy.validatePersonaMutation(
+                name: target, instruction: instr, existingCount: s.personas.count,
+                isNew: true,
+                takenNames: Set(s.personas.map { $0.name.lowercased() })) {
+                return ("\(err): persona baru tidak dibuat.", true)
+            }
+            let p = Persona(
+                name: PersonaAndCatalogPolicy.cleanLine(
+                    target, maxBytes: PersonaAndCatalogPolicy.maxPersonaNameBytes),
+                emoji: PersonaAndCatalogPolicy.cleanEmoji((args["emoji"] as? String) ?? "✨"),
+                systemPrompt: PersonaAndCatalogPolicy.cleanPrompt(instr))
             s.personas.append(p); s.activePersonaID = p.id
-            return commit("Persona baru dibuat & diaktifkan: \(target).")
+            return commit("Persona baru dibuat & diaktifkan: \(p.name).")
         case "set_system_prompt":
             let instr = (args["instruction"] as? String) ?? value
             guard !instr.isEmpty else { return ("instruction kosong.", true) }
+            guard instr.utf8.count <= PersonaAndCatalogPolicy.maxPromptBytes else {
+                return ("PERSONA_PROMPT_TOO_LARGE: maks \(PersonaAndCatalogPolicy.maxPromptBytes) byte.", true)
+            }
             if let idx = s.personas.firstIndex(where: { $0.id == s.activePersonaID }) {
-                s.personas[idx].systemPrompt = instr
+                s.personas[idx].systemPrompt = PersonaAndCatalogPolicy.cleanPrompt(instr)
                 return commit("System prompt persona \(s.personas[idx].name) diperbarui (\(instr.count) karakter).")
             }
             return ("Persona aktif tidak ditemukan.", true)
         case "set_privacy":
+            // Ronde 22: agent hanya boleh MENAIKKAN privasi chat aktif;
+            // penurunan + ubah defaultPrivacyLevel = hak user di UI saja.
             let v = value.lowercased()
-            let level: PrivacyLevel = v.contains("secret") ? .secret
-                : (v.contains("personal") ? .personal : .publicMode)
-            s.defaultPrivacyLevel = level
-            settings = s
+            guard (1...16).contains(v.utf8.count),
+                  let level = PrivacyLevel(rawValue: v) else {
+                return ("PRIVACY_LEVEL_INVALID: pakai public/personal/secret.", true)
+            }
+            func rank(_ l: PrivacyLevel) -> Int {
+                switch l { case .publicMode: return 0; case .personal: return 1; case .secret: return 2 }
+            }
+            let current = activeChat.privacyLevel
+            if rank(level) < rank(current) {
+                return ("PRIVACY_DOWNGRADE_FORBIDDEN_FOR_AGENT: agent tidak boleh menurunkan privasi chat \(current.rawValue) ke \(level.rawValue). User bisa mengubah manual di UI.", true)
+            }
+            if level == .secret && current != .secret
+                && (s.modelMode == "free" || !s.activeProfile.canHandleSecretChat) {
+                return ("SECRET_PROFILE_REQUIRED: naik ke Secret butuh profil custom berizin Secret yang aktif; chat tidak ditinggalkan di rute gratis.", true)
+            }
             setCurrentChatPrivacy(level)
-            logActivity("app_control set_privacy: \(level.rawValue)")
-            return ("Privacy gate chat ini + default: \(level.rawValue).", false)
+            logActivity("app_control set_privacy: \(level.rawValue) (default tidak diubah agent)")
+            return ("Privacy gate chat ini: \(level.rawValue). Default privasi tidak diubah agent.", false)
         case "set_agent_limits":
             if let n = (args["number"] as? NSNumber)?.intValue {
                 s.maxToolIterations = min(max(n, 1), 100)
@@ -201,13 +301,22 @@ extension AppStore {
             guard !skillName.isEmpty, !instr.isEmpty else {
                 return ("Isi name + instruction skill.", true)
             }
+            guard instr.utf8.count <= PersonaAndCatalogPolicy.maxSkillInstructionBytes,
+                  skillName.utf8.count <= PersonaAndCatalogPolicy.maxSkillNameBytes else {
+                return ("SKILL_TOO_LARGE: nama/instruksi skill melebihi cap.", true)
+            }
             if let idx = s.skills.firstIndex(where: { $0.name.lowercased() == skillName.lowercased() }) {
-                s.skills[idx].instruction = instr
+                s.skills[idx].instruction = PersonaAndCatalogPolicy.cap(
+                    PersonaAndCatalogPolicy.stripControls(instr, keepNewlines: true),
+                    PersonaAndCatalogPolicy.maxSkillInstructionBytes)
                 if let d = args["description"] as? String { s.skills[idx].summary = d }
                 if !s.activeSkillIDs.contains(s.skills[idx].id) { s.activeSkillIDs.append(s.skills[idx].id) }
                 return commit("Skill diperbarui & diaktifkan: \(skillName).")
             }
-            let skill = AgentSkill(name: skillName, emoji: (args["emoji"] as? String) ?? "🧩",
+            guard s.skills.count < PersonaAndCatalogPolicy.maxSkills else {
+                return ("SKILL_LIMIT_EXCEEDED: maks \(PersonaAndCatalogPolicy.maxSkills) skill.", true)
+            }
+            let skill = AgentSkill(name: skillName, emoji: PersonaAndCatalogPolicy.cleanEmoji((args["emoji"] as? String) ?? "🧩", fallback: "🧩"),
                                    summary: (args["description"] as? String) ?? "",
                                    instruction: instr)
             s.skills.append(skill); s.activeSkillIDs.append(skill.id)
@@ -219,13 +328,24 @@ extension AppStore {
             guard !toolName.isEmpty, !code.isEmpty else {
                 return ("Isi name + code JavaScript.", true)
             }
-            if let idx = s.customJSTools.firstIndex(where: { $0.name == toolName }) {
+            // Ronde 25: nama reserved native/mcp_ + cap fail-closed;
+            // pembuatan sudah wajib konfirmasi user.
+            if let idx = s.customJSTools.firstIndex(where: { $0.sanitizedName == toolName }) {
+                guard code.utf8.count <= PersonaAndCatalogPolicy.maxJSToolCodeBytes else {
+                    return ("JSTOOL_CODE_TOO_LARGE: maks \(PersonaAndCatalogPolicy.maxJSToolCodeBytes) byte.", true)
+                }
                 s.customJSTools[idx].code = code; s.customJSTools[idx].enabled = true
                 return commit("JS tool diperbarui: \(toolName) (export/module dibersihkan otomatis). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
             }
+            if let err = PersonaAndCatalogPolicy.validateNewJSTool(
+                name: toolName, code: code, existing: s.customJSTools, isImport: false) {
+                return ("\(err): JS tool tidak dibuat.", true)
+            }
             s.customJSTools.append(CustomJSTool(
                 name: toolName, label: toolName,
-                description: (args["description"] as? String) ?? "Tool JS buatan agent",
+                description: PersonaAndCatalogPolicy.cleanLine(
+                    (args["description"] as? String) ?? "Tool JS buatan agent",
+                    maxBytes: PersonaAndCatalogPolicy.maxJSToolDescriptionBytes),
                 parameters: [], code: code, enabled: true))
             return commit("JS tool baru dibuat & aktif: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya; jangan suruh user menjalankannya.")
         case "set_voice":
@@ -262,6 +382,9 @@ extension AppStore {
             if let en = args["enabled"] as? Bool { s.advanced.autoSpeakReplies = en }
             return commit("Suara diatur: STT=\(s.voiceCallConfig.sttMode) TTS=\(s.voiceCallConfig.ttsMode) bahasa=\(s.voiceCallConfig.language) rate=\(s.voiceCallConfig.rate) pitch=\(s.voiceCallConfig.pitch) autoSpeak=\(s.advanced.autoSpeakReplies).")
         case "set_avatar":
+            if !hex.isEmpty, ThemeSecurityPolicy.normalizedHex(hex) == nil {
+                return ("THEME_HEX_INVALID: hex avatar tidak valid.", true)
+            }
             let v = (value.isEmpty ? name : value).lowercased()
             if let en = args["enabled"] as? Bool { s.avatarConfig.showInChatHeader = en }
             else if v.contains("nyala") || v.contains("tampil") || v == "on" || v.contains("aktifkan") { s.avatarConfig.showInChatHeader = true }
@@ -276,13 +399,21 @@ extension AppStore {
             if let size = (args["number"] as? NSNumber)?.doubleValue {
                 s.avatarConfig.size = min(max(size, 80), 320)
             }
+            s.avatarConfig = ThemeSecurityPolicy.sanitizedAvatar(s.avatarConfig)
             return commit("Avatar diatur: tampilDiHeaderChat=\(s.avatarConfig.showInChatHeader) gaya=\(s.avatarConfig.faceStyle) ukuran=\(Int(s.avatarConfig.size)) warna=\(s.avatarConfig.primaryColorHex)/\(s.avatarConfig.secondaryColorHex).")
         case "mcp_enable", "mcp_disable", "mcp_status":
             if action == "mcp_enable" {
+                // RONDE39_KEYCHAIN_BOOL: token wajib terbukti ada di
+                // Keychain SEBELUM settings di-commit/dinyalakan; token
+                // kosong (save gagal/terkunci) tidak boleh diklaim
+                // tersimpan dan server tidak dinyalakan setengah.
+                let ensuredToken = mcpServer.ensureToken()
+                guard ensuredToken.count >= 32 else {
+                    return ("MCP Server TIDAK dinyalakan: token Bearer gagal dibuat/disimpan di Keychain (terkunci atau ditolak). Buka kunci perangkat lalu coba lagi dari Atur > Dikontrol AI Lain.", true)
+                }
                 s.mcpServer.enabled = true
                 // LAN tetap apa adanya (opt-in manual user), agent tidak mengubahnya.
                 settings = s
-                _ = mcpServer.ensureToken() // generate token Keychain bila belum ada; nilai tidak dilaporkan
                 mcpServer.applyConfig(settings.mcpServer)
                 logActivity("app_control mcp_enable: endpoint \(mcpServer.primaryEndpointURL(port: settings.mcpServer.port))")
                 showToast("MCP Server dinyalakan", icon: "antenna.radiowaves.left.and.right")
@@ -361,8 +492,20 @@ extension AppStore {
             return ("Job lokal aplikasi (\(settings.automations.count)):\n\(lines)", false)
 
         case "job_create":
+            // Ronde 26: cap 50 job lokal.
+            guard settings.automations.count < 50 else {
+                return ("Cap 50 job tercapai; hapus job lama dulu (job_delete).", true)
+            }
             let jobName = str("name")
             guard !jobName.isEmpty else { return ("name job wajib diisi.", true) }
+            // RONDE45_JOB_CREATE_CAPS: cap byte fail-closed. Tanpa
+            // cap, payload/wakeGate raksasa meracuni settings
+            // (persist JSON >32MB ditolak diam-diam, tool tetap
+            // klaim sukses, semua perubahan settings berikutnya
+            // gagal tersimpan sampai job dihapus).
+            guard jobName.utf8.count <= 128 else {
+                return ("name job melebihi 128 byte; persingkat.", true)
+            }
             let triggerKind = str("trigger_kind").isEmpty ? "interval" : str("trigger_kind")
             guard ["interval", "daily", "onLaunch", "manual"].contains(triggerKind) else {
                 return ("trigger_kind tidak dikenal: \(triggerKind). Pakai interval|daily|onLaunch|manual.", true)
@@ -372,6 +515,10 @@ extension AppStore {
                 return ("action_kind tidak dikenal: \(actionKind). Pakai agentPrompt|shellCommand|jsCode|toolCall.", true)
             }
             let payload = str("payload")
+            guard payload.utf8.count <= 16_384,
+                  str("wake_gate_js").utf8.count <= 8_192 else {
+                return ("payload job maks 16384 byte dan wake_gate_js maks 8192 byte (RONDE45_JOB_CREATE_CAPS); job tidak dibuat.", true)
+            }
             if actionKind != "toolCall" && payload.isEmpty {
                 return ("payload wajib diisi untuk action_kind \(actionKind) (prompt/perintah shell/kode JS).", true)
             }

@@ -12,11 +12,28 @@ struct GoogleProfileSettingsView: View {
 
     private var google: GoogleBackupService { store.googleBackup }
 
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        // RONDE39_RESTORE_BLOCKED_FENCE: wipe/import/restore tidak
+        // boleh jalan di tengah fence/jurnal (delete-nya di-drop).
+        store.isGenerating || store.pendingToolConfirmation != nil
+            || PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+            || !store.historyLoaded // RONDE50_HISTORY_GATE
+    }
+
+    // RONDE33_C20_PROFILE_IMAGE_HOST_GATE: hanya https host publik.
+    private var profileImageURL: URL? {
+        guard let url = URL(string: google.profilePictureURL),
+              UserscriptSecurityPolicy.isPublicHTTPSURL(url) else { return nil }
+        return url
+    }
+
     var body: some View {
         List {
             Section("Profil Google") {
                 HStack(spacing: 14) {
-                    if !google.profilePictureURL.isEmpty, let url = URL(string: google.profilePictureURL) {
+                    if let url = profileImageURL {
                         AsyncImage(url: url) { image in
                             image.resizable().scaledToFill()
                         } placeholder: { Color.gray.opacity(0.3) }
@@ -31,14 +48,21 @@ struct GoogleProfileSettingsView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if google.isLoggedIn {
+                if google.isKeychainLocked {
+                    // Ronde 27: Keychain terkunci bukan logout; jangan
+                    // tawarkan login ulang yang menimpa refresh token.
+                    Label("Keychain terkunci sementara", systemImage: "lock.fill")
+                        .foregroundStyle(.orange)
+                    Text("Sesi Google dipertahankan. Buka kunci perangkat lalu kembali ke halaman ini; tidak perlu login ulang.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if google.isLoggedIn {
                     Button("Logout", role: .destructive) { google.logout() }
+                    Text("Login tidak mengubah data lokal. Restore hanya manual lewat tombol Restore dari Drive di bawah, dengan konfirmasi bila data lokal tidak kosong.")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Button {
-                        Task {
-                            await google.login()
-                            if google.isLoggedIn { await google.restoreFromDrive(store: store) }
-                        }
+                        // Ronde 27: login hanya OAuth, tanpa restore otomatis.
+                        Task { await google.login() }
                     } label: {
                         Label("Login dengan Google", systemImage: "person.crop.circle.badge.checkmark")
                     }
@@ -52,14 +76,34 @@ struct GoogleProfileSettingsView: View {
                     TextField("Kosong = Client ID bawaan bays.Ai", text: $clientIDText)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .font(.caption.monospaced())
-                    Button("Simpan Client ID Custom") { google.customClientID = clientIDText }
+                    // RONDE39_KEYCHAIN_BOOL: hasil simpan dilaporkan
+                    // lewat status Google di atas.
+                    Button("Simpan Client ID Custom") { google.setCustomClientID(clientIDText) }
                     if !clientIDText.isEmpty {
                         Button("Pakai Client ID Bawaan", role: .destructive) {
-                            clientIDText = ""; google.customClientID = ""
+                            if google.setCustomClientID("") { clientIDText = "" }
                         }
                     }
                     Text("Tidak perlu diisi. Hanya untuk yang punya OAuth Client ID iOS sendiri (bundle ID com.bays.ai). Token disimpan di Keychain.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if google.recoveryHeld {
+                // RONDE48_RECOVERY_BANNER: konsistensi halaman detail
+                // dengan banner global; pesan sama, periksa ulang
+                // read-only, tanpa jalur resolve in-app.
+                Section("Recovery Ditahan") {
+                    Label("Penyimpanan ditahan — recovery restore ambigu",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    if let pesan = google.recoveryHeldMessage {
+                        Text(pesan).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Periksa Ulang (tanpa mengubah apa pun)") {
+                        google.recheckRecoveryHeld()
+                    }
+                    .disabled(google.isBusy)
                 }
             }
 
@@ -70,11 +114,17 @@ struct GoogleProfileSettingsView: View {
                 Button {
                     Task { await google.backupNow(store: store) }
                 } label: { Label("Backup Sekarang", systemImage: "icloud.and.arrow.up") }
-                .disabled(!google.isLoggedIn || google.isBusy)
+                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked || google.recoveryHeld)
                 Button {
+                    // ronde33-restore-blocked-while-generating
+                    guard !restoreBlocked else { return }
                     Task { await google.restoreFromDrive(store: store) }
                 } label: { Label("Restore dari Drive", systemImage: "icloud.and.arrow.down") }
-                .disabled(!google.isLoggedIn || google.isBusy)
+                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked || restoreBlocked)
+                if restoreBlocked {
+                    Text("Restore nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Text("Backup mirror seluruh folder Documents/bays: file asli dengan subfolder sama. API key/token Keychain tidak ikut. Data utama tetap di iPhone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -111,13 +161,21 @@ struct GoogleProfileSettingsView: View {
             every = google.scheduleEvery
             startTime = Calendar.current.date(bySettingHour: google.scheduleHour, minute: google.scheduleMinute, second: 0, of: Date()) ?? Date()
         }
-        .alert("Data lokal lebih baru", isPresented: Binding(
+        .alert("Konfirmasi Restore", isPresented: Binding(
             get: { google.showRestoreConfirmation },
             set: { google.showRestoreConfirmation = $0 })) {
-            Button("Tetap Restore", role: .destructive) { google.confirmPendingRestore(store: store) }
-            Button("Batal", role: .cancel) { google.pendingRestore = false }
+            // RONDE40_MANIFEST_PHASE2: label mengikuti kelas manifest
+            // (legacy/absent = "Restore Backup Lama Tanpa Manifest").
+            Button(google.restoreConfirmationButtonTitle, role: .destructive) {
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { google.cancelPendingRestore(); return }
+                google.confirmPendingRestore(store: store)
+            }
+            .disabled(restoreBlocked)
+            Button("Batal", role: .cancel) { google.cancelPendingRestore() }
         } message: {
-            Text("Backup Drive lebih lama dari data di iPhone. Restore akan menimpa data lokal.")
+            // Ronde 27: domain lokal + freshness per domain, bukan generik.
+            Text(google.restoreConfirmationMessage)
         }
     }
 }

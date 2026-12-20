@@ -25,7 +25,9 @@ struct HermesAgentProfilesView: View {
                         }
                         Text("Skills bawaan profil: \(persona.defaultSkillIDs.count) · Skills aktif: \(store.activeSkills().count) · Memori: \(store.memoriesV3.count) · Routines: \(store.settings.automations.filter(\.enabled).count)")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text(persona.systemPrompt).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        // ronde31-persona-redacted
+                        Text(PrivacyGate.redactForDiagnosticExport(persona.systemPrompt))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(3)
                     }
                     .padding(.vertical, 4)
                 }
@@ -168,19 +170,32 @@ struct HermesApprovalsView: View {
                         if let banner = store.pendingToolTargetBanner, !banner.isEmpty {
                             Text(banner).font(.callout)
                         }
-                        Text(pending.argumentsJSON)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(6)
+                        // ronde33-approval-full-args-only: argumen utuh
+                        // scrollable, tidak pernah terpotong lineLimit.
+                        if let warn = approvalRiskWarning(pending) {
+                            Label(warn, systemImage: "exclamationmark.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        ScrollView {
+                            Text(pending.argumentsJSON)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 240)
                         HStack(spacing: 12) {
                             Button(role: .destructive) { store.resolveToolConfirmation(false) } label: {
                                 Label("Tolak", systemImage: "xmark.circle")
                             }
                             .buttonStyle(.bordered)
                             Button { store.resolveToolConfirmation(true) } label: {
-                                Label("Setujui", systemImage: "checkmark.circle.fill")
+                                Label(approvalPolicyBlocked(pending) ? "Terblokir Policy" : "Setujui",
+                                      systemImage: approvalPolicyBlocked(pending) ? "lock.fill" : "checkmark.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(approvalPolicyBlocked(pending))
                         }
                     }
                     .padding(.vertical, 4)
@@ -200,6 +215,24 @@ struct HermesApprovalsView: View {
         }
         .navigationTitle("Approvals")
         .baysScrollBottomInset()
+    }
+
+    // ronde33-approval-full-args-only
+    private func approvalPolicyBlocked(_ pending: ToolCallRecord) -> Bool {
+        PCCommandPolicyGate.evaluateAgentCall(toolName: pending.name,
+                                              argumentsJSON: pending.argumentsJSON).blockReason != nil
+    }
+
+    private func approvalRiskWarning(_ pending: ToolCallRecord) -> String? {
+        let policy = PCCommandPolicyGate.evaluateAgentCall(toolName: pending.name,
+                                                           argumentsJSON: pending.argumentsJSON)
+        if let blockReason = policy.blockReason {
+            return "Diblokir Policy Gate: \(blockReason)"
+        }
+        if !policy.riskWarnings.isEmpty {
+            return "Perhatian Keamanan: " + policy.riskWarnings.joined(separator: "; ")
+        }
+        return nil
     }
 }
 
@@ -251,7 +284,13 @@ struct HermesSelfImprovingView: View {
                                 .foregroundStyle(proposal.status == "pending" ? .orange : .secondary)
                         }
                         Text(proposal.reason).font(.caption).foregroundStyle(.secondary)
-                        Text(proposal.proposedText).font(.caption).lineLimit(4)
+                        // ronde33-approval-full-args-only: usulan utuh.
+                        ScrollView {
+                            Text(proposal.proposedText).font(.caption)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 180)
                         HStack(spacing: 10) {
                             if proposal.status == "pending" {
                                 Button("Terapkan") {
@@ -338,7 +377,27 @@ struct HermesMemorySnapshotView: View {
             status = "Gagal membuat snapshot."
             return
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bays-memory-snapshot.json")
+        // RONDE41_13: nama temp unik UUID (nama tetap lama stale/
+        // race antar-ekspor); snapshot temp pola sama dari ekspor
+        // sebelumnya dibersihkan dulu. Hanya file reguler non-symlink
+        // berawalan bays-memory-snapshot + .json di temporaryDirectory
+        // yang disentuh; sheet share modal, jadi ekspor baru tidak
+        // bisa jalan selagi file sebelumnya sedang dibagikan.
+        let tempDir = FileManager.default.temporaryDirectory
+        if let stale = try? FileManager.default.contentsOfDirectory(
+            at: tempDir, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
+            for candidate in stale
+            where candidate.lastPathComponent.hasPrefix("bays-memory-snapshot")
+                && candidate.pathExtension == "json" {
+                let values = try? candidate.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                if values?.isRegularFile == true, values?.isSymbolicLink != true {
+                    try? FileManager.default.removeItem(at: candidate)
+                }
+            }
+        }
+        let url = tempDir.appendingPathComponent(
+            "bays-memory-snapshot-\(UUID().uuidString).json")
         do {
             try data.write(to: url)
             shareFile = ExportFile(url: url)

@@ -257,6 +257,10 @@ enum PrivacyGate {
         if text.range(of: #"(?i)\b(sessionid|session_token|auth_token|cf_clearance|connect\.sid)\s*=\s*[^\s;]{12,}"#, options: .regularExpression) != nil {
             hits.append("Cookie Sesi Login")
         }
+        // Ronde 29 (C3): assignment tanpa kutip berkunci sensitif.
+        if redactUnquotedSensitiveAssignments(text) != text {
+            hits.append("Assignment Secret Tanpa Kutip")
+        }
         // Deteksi Seed Phrase 12 atau 24 kata BIP-39 berurutan
         if looksLikeSeedPhrase(text) {
             hits.append("Seed Phrase / Mnemonic Wallet (12/24 kata)")
@@ -317,7 +321,7 @@ enum PrivacyGate {
             }
             // Cek apakah profil aktif di Use Model API kebetulan sudah siap untuk Secret
             let prof = settings.activeProfile
-            let hasKey = !KeychainStore.load(account: prof.keychainAccount).isEmpty
+            let hasKey = !(KeychainStore.loadStatus(account: prof.keychainAccount).value ?? "").isEmpty
             if prof.isLocalOrPrivateEndpoint || (prof.allowSecretMode && hasKey) {
                 return .blockedSecret("Chat ini bermode 🔒 Secret dan tidak boleh dikirim ke Gateway Gratis publik. Ketuk pil model di atas untuk beralih ke Use Model API (\(prof.name)) atau nyalakan Ollama di PC Ubuntu Daemon.")
             }
@@ -335,10 +339,58 @@ enum PrivacyGate {
         }
     }
 
+    /// Ronde 32 (temuan 9): ronde32-multiline-secret-import-scan.
+    /// Indeks baris yang termasuk blok secret multi-baris: blok PEM
+    /// private key (termasuk tanpa END sampai EOF) dan seed phrase
+    /// yang tersebar antar baris (streak >=12 kata BIP-39 berurutan
+    /// melewati batas baris / daftar bernomor per kata).
+    static func multilineSecretLineIndices(lines: [String]) -> Set<Int> {
+        var marked = Set<Int>()
+        var inPEM = false
+        for (i, line) in lines.enumerated() {
+            let upper = line.uppercased()
+            if upper.contains("-----BEGIN")
+                && upper.contains("PRIVATE KEY-----") {
+                inPEM = true
+            }
+            if inPEM { marked.insert(i) }
+            if inPEM, upper.contains("-----END")
+                && upper.contains("PRIVATE KEY-----") {
+                inPEM = false
+            }
+        }
+        var streakLines: [Int] = []
+        var streak = 0
+        for (i, line) in lines.enumerated() {
+            let words = line.lowercased()
+                .split(whereSeparator: { $0.isWhitespace || $0 == "," })
+                .map { $0.trimmingCharacters(in: .punctuationCharacters) }
+                .filter { !$0.isEmpty }
+            if words.isEmpty { continue }
+            for word in words {
+                if word.count >= 3 && word.count <= 8
+                    && commonBIP39Words.contains(word) {
+                    streak += 1
+                    if streakLines.last != i { streakLines.append(i) }
+                    if streak >= 12 {
+                        marked.formUnion(streakLines)
+                    }
+                } else {
+                    streak = 0
+                    streakLines = []
+                }
+            }
+        }
+        return marked
+    }
+
     /// Menyensor pola secret dari baris teks saat impor Markdown.
     static func redactLine(_ line: String) -> (text: String, hadSecret: Bool) {
         let detected = detectSecrets(in: line)
-        guard !detected.isEmpty else { return (line, false) }
+        guard !detected.isEmpty else {
+            let unquoted = redactUnquotedSensitiveAssignments(line)
+            return (unquoted, unquoted != line)
+        }
         let out = applySecretRegexRedactions(to: line)
         if looksLikeSeedPhrase(out) {
             return ("[DILEWATI: Baris terdeteksi sebagai Seed Phrase / Mnemonic]", true)
@@ -384,8 +436,48 @@ enum PrivacyGate {
         return out
     }
 
-    private static func applySecretRegexRedactions(to input: String) -> String {
+    /// Ronde 29 (C3): sensor assignment TANPA kutip berkunci sensitif
+    /// (api_key/apikey/secret/password/passwd/pwd/access_token/
+    /// refresh_token/auth_token/private_key/client_secret, termasuk
+    /// berprefix OPENAI_API_KEY/db_password) diikuti = atau : nilai
+    /// non-spasi 8-256 -> [REDACTED]. Literal non-rahasia dikecualikan
+    /// (true/false/null/nil/none/string/int/bool/angka murni/
+    /// {{...}}/[REDACTED]); "let password: String" dan
+    /// token_count=1024 tidak disensor.
+    static func redactUnquotedSensitiveAssignments(_ input: String) -> String {
+        let pattern = #"(?i)(?<![A-Za-z0-9_"'])((?:[A-Za-z0-9]+[_-])*(?:api_key|apikey|secret|password|passwd|pwd|access_token|refresh_token|auth_token|private_key|client_secret)(?:[_-][A-Za-z0-9]+)*)(\s*[:=]\s*)([^\s,;\]})"']{8,256})(?![^\s,;\]})"'])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return input
+        }
+        let ns = input as NSString
+        let matches = regex.matches(
+            in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+        let nonSecretLiterals: Set<String> = [
+            "true", "false", "null", "nil", "none",
+            "string", "int", "bool", "[redacted]",
+        ]
         var out = input
+        for match in matches.reversed() {
+            guard match.numberOfRanges > 3 else { continue }
+            let value = ns.substring(with: match.range(at: 3))
+            let lowerValue = value.lowercased()
+            if nonSecretLiterals.contains(lowerValue)
+                || lowerValue.hasPrefix("[redacted")
+                || value.hasPrefix("{{")
+                || value.range(of: #"^[0-9]+(\.[0-9]+)?$"#,
+                               options: .regularExpression) != nil {
+                continue
+            }
+            if let range = Range(match.range(at: 3), in: out) {
+                out.replaceSubrange(range, with: "[REDACTED]")
+            }
+        }
+        return out
+    }
+
+    private static func applySecretRegexRedactions(to input: String) -> String {
+        var out = redactUnquotedSensitiveAssignments(input)
         // Blok PEM private key multi-baris
         out = out.replacingOccurrences(
             of: #"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
@@ -457,8 +549,40 @@ enum MemoryManager {
         }
     }
 
-    static func search(items: [MemoryItem], query: String, category: MemoryCategory? = nil) -> [MemoryItem] {
-        let filtered = category == nil ? items : items.filter { $0.category == category }
+    /// Ronde 29 (A3): rank sensitivitas memori.
+    static func sensitivityRank(_ level: PrivacyLevel) -> Int {
+        switch level {
+        case .publicMode: return 0
+        case .personal: return 1
+        case .secret: return 2
+        }
+    }
+
+    /// Ronde 29 (A3): rank izin rute — Secret (2) hanya untuk chat
+    /// Secret pada rute canHandleSecretChat; rute lain maks Personal.
+    static func routePermissionRank(chatPrivacy: PrivacyLevel,
+                                    canHandleSecretChat: Bool) -> Int {
+        (chatPrivacy == .secret && canHandleSecretChat) ? 2 : 1
+    }
+
+    /// Ronde 29 (A3): label sensitivitas dari tag mentah — tanpa
+    /// label = .personal (legacy), tag korup = .secret fail-closed.
+    static func sensitivity(fromRawTag raw: String?) -> PrivacyLevel {
+        let tag = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if tag.isEmpty { return .personal }
+        return PrivacyLevel(rawValue: tag) ?? .secret
+    }
+
+    static func search(items: [MemoryItem], query: String,
+                       category: MemoryCategory? = nil,
+                       maxSensitivityRank: Int = 2) -> [MemoryItem] {
+        // Ronde 29 (A3): sensitivity.rank <= rank izin rute.
+        let permitted = items.filter {
+            sensitivityRank($0.sensitivity) <= maxSensitivityRank
+        }
+        let filtered = category == nil ? permitted
+            : permitted.filter { $0.category == category }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return filtered.sorted {
@@ -497,13 +621,21 @@ enum MemoryManager {
         chatPrivacy: PrivacyLevel,
         isSendingToFreeGateway: Bool,
         isZeroRetentionFree: Bool,
-        maxChars: Int
+        maxChars: Int,
+        canHandleSecretChat: Bool = false
     ) -> (block: String, usedCount: Int) {
         guard !items.isEmpty, maxChars > 40 else { return ("", 0) }
 
         // Gate privasi keras pada injeksi memori:
         // Memori berlabel .secret TIDAK PERNAH dikirim ke gateway gratis!
+        let permittedRank = routePermissionRank(
+            chatPrivacy: chatPrivacy,
+            canHandleSecretChat: canHandleSecretChat)
         let eligible = items.filter { mem in
+            // Ronde 29 (A3): rank memori <= rank izin rute.
+            if sensitivityRank(mem.sensitivity) > permittedRank {
+                return false
+            }
             if mem.sensitivity == .secret && isSendingToFreeGateway {
                 return false
             }
@@ -572,7 +704,19 @@ enum MemoryManager {
         var secretHits = 0
 
         let rawLines = markdown.components(separatedBy: .newlines)
+        // Ronde 32: scan utuh multi-baris SEBELUM per-baris; blok
+        // PEM/seed dibuang (redact) atau ditandai .secret.
+        let multilineSecretLines =
+            PrivacyGate.multilineSecretLineIndices(lines: rawLines)
+        var countedMultilineBlocks = Set<Int>()
         for (idx, raw) in rawLines.enumerated() {
+            let isMultilineSecret = multilineSecretLines.contains(idx)
+            if isMultilineSecret {
+                if countedMultilineBlocks.insert(idx).inserted {
+                    secretHits += 1
+                }
+                if redactSecrets { continue }
+            }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == "---" || trimmed.hasPrefix("```") { continue }
 
@@ -605,7 +749,8 @@ enum MemoryManager {
             guard content.count >= 4 else { continue }
 
             let detected = PrivacyGate.detectSecrets(in: content)
-            var sensitivity: PrivacyLevel = .personal
+            var sensitivity: PrivacyLevel =
+                isMultilineSecret ? .secret : .personal
             if !detected.isEmpty {
                 secretHits += 1
                 if redactSecrets {

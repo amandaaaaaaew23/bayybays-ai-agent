@@ -284,9 +284,16 @@ struct VoiceCallView: View {
                             } else if vc.expression == .listening {
                                 vc.commitUserUtteranceNow()
                                 store.haptic()
+                            } else {
+                                // RONDE35_C4_AVATAR_IDLE_TAP: status
+                                // menyuruh ketuk avatar saat idle/
+                                // thinking; ketukan wajib bekerja
+                                // (bargeIn = dengarkan lagi).
+                                vc.bargeIn(settings: store.settings)
+                                store.haptic()
                             }
                         } else {
-                            Task { await vc.startCall(settings: store.settings) }
+                            vc.beginStartCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy)
                         }
                     } label: {
                         AvatarCanvasView(
@@ -367,7 +374,7 @@ struct VoiceCallView: View {
                         } else {
                             Button {
                                 store.haptic()
-                                Task { await vc.startCall(settings: store.settings) }
+                                vc.beginStartCall(settings: store.settings, chatID: store.activeChat.id, privacyLevel: store.currentChatPrivacy)
                             } label: {
                                 VStack(spacing: 4) {
                                     Image(systemName: "phone.fill")
@@ -407,7 +414,9 @@ struct VoiceCallView: View {
                 if !isEmbeddedInTab {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Tutup") {
-                            if vc.isCallActive { vc.endCall() }
+                            // Ronde 29 (C4): tanpa syarat isCallActive —
+                            // start tertunda saat dialog izin ikut batal.
+                            vc.endCall()
                             dismiss()
                         }
                         .fontWeight(.semibold)
@@ -417,6 +426,14 @@ struct VoiceCallView: View {
             .sheet(isPresented: $showVoiceTuningSheet) {
                 VoiceAndAvatarTuningSheet()
             }
+        }
+        .onAppear { vc.setVoiceSheetPresented(true) }
+        .onDisappear {
+            vc.setVoiceSheetPresented(false)
+            // Sabuk pengaman V4 (bukan tab tertanam): view hilang =
+            // panggilan/start tertunda berakhir, mic tidak jalan
+            // tanpa UI. Ronde 29 (C4): tanpa syarat isCallActive.
+            if !isEmbeddedInTab { vc.endCall() }
         }
     }
 
@@ -493,9 +510,9 @@ struct VoiceAndAvatarTuningSheet: View {
 
     var body: some View {
         @Bindable var store = store
-        let hasGroq = VoiceCallEngine.findGroqAPIKey(settings: store.settings) != nil
-        let hasGemini = VoiceCallEngine.findGeminiAPIKey(settings: store.settings) != nil
-        let hasOpenAI = VoiceCallEngine.findOpenAICompatTTSKey(settings: store.settings) != nil
+        let hasGroq = VoiceCallEngine.findGroqVoiceEndpoint(settings: store.settings) != nil
+        let hasGemini = VoiceCallEngine.findGeminiVoiceEndpoint(settings: store.settings) != nil
+        let hasOpenAI = VoiceCallEngine.findOpenAICompatTTSEndpoint(settings: store.settings) != nil
         let voices = VoiceCallEngine.availableVoices(preferredLanguage: store.settings.voiceCallConfig.language)
 
         NavigationStack {

@@ -361,6 +361,15 @@ struct PCProfileEditorSheet: View {
     @State private var allowAgentTools = true
     @State private var token = ""
     @State private var showToken = false
+    // Ronde 28 (C5): token pairing terkunci sementara -> field token
+    // nonaktif dan Simpan TIDAK menulis token (kosong dari load gagal
+    // bukan hapus token); host/port non-secret tetap bisa disimpan.
+    // Hapus token hanya lewat tombol eksplisit saat Keychain terbaca.
+    @State private var tokenTemporarilyUnavailable = false
+    @State private var savedToken = ""
+    @State private var pendingTokenDeletion = false
+    // ronde33-confirm-delete-secret
+    @State private var confirmDeletePC = false
 
     var body: some View {
         Form {
@@ -384,23 +393,67 @@ struct PCProfileEditorSheet: View {
                     Button { showToken.toggle() } label: {
                         Image(systemName: showToken ? "eye.slash" : "eye")
                     }
+                    .disabled(tokenTemporarilyUnavailable)
+                }
+                .disabled(tokenTemporarilyUnavailable)
+                .onChange(of: token) { _, newValue in
+                    if !newValue.isEmpty { pendingTokenDeletion = false }
+                }
+                if tokenTemporarilyUnavailable {
+                    Text("Keychain terkunci sementara — token pairing tidak ditampilkan dan tidak akan diubah saat Simpan. Buka kunci perangkat; token dimuat ulang otomatis.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if pendingTokenDeletion {
+                    Text("Token pairing akan dihapus saat Simpan ditekan.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if token.isEmpty, !savedToken.isEmpty {
+                    Text("Token kosong tidak menghapus token lama. Gunakan tombol Hapus token pairing bila memang ingin menghapus.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if existing != nil, !savedToken.isEmpty, !pendingTokenDeletion {
+                    Button(role: .destructive) {
+                        pendingTokenDeletion = true
+                        token = ""
+                    } label: {
+                        Label("Hapus token pairing", systemImage: "key.slash")
+                    }
+                    .disabled(tokenTemporarilyUnavailable)
                 }
                 Toggle("Izinkan Agent memanggil tool pc_* & vm_* (tetap wajib konfirmasi)", isOn: $allowAgentTools)
             }
             if let existing {
                 Section {
+                    // ronde33-confirm-delete-secret
                     Button(role: .destructive) {
-                        KeychainStore.delete(account: existing.keychainAccount)
-                        store.settings.pcProfiles.removeAll { $0.id == existing.id }
-                        if store.settings.activePCID == existing.id {
-                            store.settings.activePCID = store.settings.pcProfiles.first?.id
-                        }
-                        dismiss()
+                        confirmDeletePC = true
                     } label: {
                         Label("Hapus PC ini", systemImage: "trash")
                     }
+                    // Terkunci: delete Keychain bisa gagal diam-diam dan
+                    // token jadi yatim; tunda sampai terbaca.
+                    .disabled(tokenTemporarilyUnavailable)
                 }
             }
+        }
+        .confirmationDialog("Hapus PC \(existing?.name ?? "")?",
+                            isPresented: $confirmDeletePC,
+                            titleVisibility: .visible) {
+            Button("Hapus PC & Token Pairing", role: .destructive) {
+                guard let existing else { return }
+                // RONDE39_KEYCHAIN_BOOL: token terbukti terhapus dulu.
+                guard KeychainStore.delete(account: existing.keychainAccount) else {
+                    store.showToast("Token pairing gagal dihapus dari Keychain; profil PC dipertahankan.",
+                                    icon: "exclamationmark.triangle.fill", isError: true)
+                    return
+                }
+                store.settings.pcProfiles.removeAll { $0.id == existing.id }
+                if store.settings.activePCID == existing.id {
+                    store.settings.activePCID = store.settings.pcProfiles.first?.id
+                }
+                dismiss()
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Profil PC \(existing?.name ?? "") beserta token pairing-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
         }
         .navigationTitle(existing == nil ? "Tambah PC" : "Edit PC")
         .navigationBarTitleDisplayMode(.inline)
@@ -420,7 +473,28 @@ struct PCProfileEditorSheet: View {
                         useTLS: useTLS,
                         allowAgentTools: allowAgentTools
                     )
-                    store.pcService.saveToken(token, for: profile)
+                    // Ronde 28 (C5): terkunci = token tidak disentuh
+                    // sama sekali. Kosong tanpa tombol eksplisit =
+                    // token lama dipertahankan, bukan dihapus.
+                    // RONDE39_KEYCHAIN_BOOL: token dulu; gagal = profil
+                    // tidak di-commit, sheet tidak ditutup, error terang.
+                    if !tokenTemporarilyUnavailable {
+                        let tokenOK: Bool
+                        if pendingTokenDeletion {
+                            tokenOK = KeychainStore.delete(account: profile.keychainAccount)
+                        } else if !token.isEmpty, token != savedToken {
+                            tokenOK = store.pcService.saveToken(token, for: profile)
+                        } else {
+                            tokenOK = true
+                        }
+                        guard tokenOK else {
+                            store.showToast("Token pairing gagal disimpan/dihapus di Keychain; profil PC tidak diubah.",
+                                            icon: "exclamationmark.triangle.fill", isError: true)
+                            return
+                        }
+                        savedToken = pendingTokenDeletion ? "" : (token.isEmpty ? savedToken : token)
+                        pendingTokenDeletion = false
+                    }
                     if let idx = store.settings.pcProfiles.firstIndex(where: { $0.id == profile.id }) {
                         store.settings.pcProfiles[idx] = profile
                     } else {
@@ -443,9 +517,25 @@ struct PCProfileEditorSheet: View {
                 port = existing.port
                 useTLS = existing.useTLS
                 allowAgentTools = existing.allowAgentTools
-                token = store.pcService.token(for: existing)
+                reloadTokenFromKeychain()
             }
         }
+        // Reload token sesudah unlock, hanya bila draft belum disentuh.
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if tokenTemporarilyUnavailable, token == savedToken {
+                reloadTokenFromKeychain()
+            }
+        }
+    }
+
+    private func reloadTokenFromKeychain() {
+        guard let existing else { return }
+        let tokenStatus = KeychainStore.loadStatus(account: existing.keychainAccount)
+        tokenTemporarilyUnavailable = tokenStatus.isTemporarilyUnavailable
+        savedToken = tokenStatus.value ?? ""
+        token = savedToken
+        pendingTokenDeletion = false
     }
 }
 
@@ -474,92 +564,10 @@ struct RemotePTYTerminalView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Status koneksi PTY
-                HStack {
-                    Circle().fill(pty.isConnected ? Color.green : Color.red).frame(width: 8, height: 8)
-                    Text(pty.statusMessage).font(.caption.monospaced()).foregroundStyle(.gray)
-                    Spacer()
-                    Button("Reconnect") {
-                        pty.reconnect()
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Color(red: 0.08, green: 0.09, blue: 0.12))
-
-                // Layar PTY
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(LocalTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                            Color.clear.frame(height: 1).id("ptyBottom")
-                        }
-                        .padding(10)
-                    }
-                    .background(Color.black)
-                    .scrollDismissesKeyboard(.interactively)
-                    .onTapGesture {
-                        KeyboardHelper.dismiss()
-                    }
-                    .onChange(of: pty.screenText) { _, _ in
-                        proxy.scrollTo("ptyBottom", anchor: .bottom)
-                    }
-                }
-
-                // Extra Keys Bar (Esc, Ctrl, Tab, Panah)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button {
-                            pty.ctrlArmed.toggle()
-                            store.haptic()
-                        } label: {
-                            Text("Ctrl")
-                                .font(.caption.monospaced().weight(.bold))
-                                .foregroundStyle(pty.ctrlArmed ? .black : .white)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(pty.ctrlArmed ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        ForEach(extraKeys, id: \.code) { k in
-                            Button {
-                                pty.sendSpecialKey(k.code)
-                                store.haptic()
-                            } label: {
-                                Text(k.label)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                }
-                .background(Color(red: 0.10, green: 0.11, blue: 0.15))
-
-                // Input baris ke PTY
-                HStack(spacing: 8) {
-                    TextField("Kirim perintah / teks ke PTY…", text: $inputLine)
-                        .font(.system(size: 14, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .autocapitalization(.none).autocorrectionDisabled()
-                        .submitLabel(.send)
-                        .onSubmit {
-                            pty.sendText(inputLine + "\n")
-                            inputLine = ""
-                        }
-                    Button("Enter") {
-                        pty.sendText(inputLine + "\n")
-                        inputLine = ""
-                    }
-                    .font(.caption.weight(.bold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Color(red: 0.07, green: 0.08, blue: 0.11))
+                ptyStatusBar
+                ptyScreen
+                ptyExtraKeysBar
+                ptyInputBar
             }
             .navigationTitle(targetContainer.isEmpty ? "PTY \(pc.name)" : "Console \(targetContainer)")
             .navigationBarTitleDisplayMode(.inline)
@@ -591,6 +599,105 @@ struct RemotePTYTerminalView: View {
             }
         }
     }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyStatusBar: some View {
+        // Status koneksi PTY
+        HStack {
+            Circle().fill(pty.isConnected ? Color.green : Color.red).frame(width: 8, height: 8)
+            Text(pty.statusMessage).font(.caption.monospaced()).foregroundStyle(.gray)
+            Spacer()
+            Button("Reconnect") {
+                pty.reconnect()
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyScreen: some View {
+        // Layar PTY
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(ManualTerminalView.renderANSI(pty.screenText.isEmpty ? "(Menunggu output PTY…)\n" : pty.screenText, defaultError: false))
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    Color.clear.frame(height: 1).id("ptyBottom")
+                }
+                .padding(10)
+            }
+            .background(Color.black)
+            .scrollDismissesKeyboard(.interactively)
+            .onTapGesture {
+                KeyboardHelper.dismiss()
+            }
+            .onChange(of: pty.screenText) { _, _ in
+                proxy.scrollTo("ptyBottom", anchor: .bottom)
+            }
+        }
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyExtraKeysBar: some View {
+        // Extra Keys Bar (Esc, Ctrl, Tab, Panah)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    pty.ctrlArmed.toggle()
+                    store.haptic()
+                } label: {
+                    Text("Ctrl")
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(pty.ctrlArmed ? .black : .white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(pty.ctrlArmed ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                }
+                ForEach(extraKeys, id: \.code) { k in
+                    Button {
+                        pty.sendSpecialKey(k.code)
+                        store.haptic()
+                    } label: {
+                        Text(k.label)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+        }
+        .background(Color(red: 0.10, green: 0.11, blue: 0.15))
+    }
+
+    // Sub-ekspresi terpisah: body utuh timeout type-check (error compile CI #2).
+    private var ptyInputBar: some View {
+        // Input baris ke PTY
+        HStack(spacing: 8) {
+            TextField("Kirim perintah / teks ke PTY…", text: $inputLine)
+                .font(.system(size: 14, design: .monospaced))
+                .foregroundStyle(.white)
+                .autocapitalization(.none).autocorrectionDisabled()
+                .submitLabel(.send)
+                .onSubmit {
+                    pty.sendText(inputLine + "\n")
+                    inputLine = ""
+                }
+            Button("Enter") {
+                pty.sendText(inputLine + "\n")
+                inputLine = ""
+            }
+            .font(.caption.weight(.bold))
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color(red: 0.07, green: 0.08, blue: 0.11))
+    }
 }
 
 // MARK: - File Browser PC (List, Read, Edit, Mkdir, Delete, Upload, Download Kecil)
@@ -609,6 +716,11 @@ struct PCFileBrowserView: View {
     @State private var newFolderName = ""
     @State private var showUploadImporter = false
     @State private var shareFile: ExportFile?
+    @State private var pendingDeleteItem: PCFileItem?
+    @State private var fileActionBusy = false
+    @State private var loadGeneration = 0
+    @State private var editSaving = false
+    @State private var editSaveError: String?
 
     var body: some View {
         List {
@@ -662,7 +774,7 @@ struct PCFileBrowserView: View {
                             Task { await openTextFile(item.path) }
                         }
                     }
-                    .swipeActions {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !item.isDir {
                             Button {
                                 Task { await downloadFile(item.path) }
@@ -670,15 +782,14 @@ struct PCFileBrowserView: View {
                                 Label("Unduh", systemImage: "arrow.down.circle")
                             }
                             .tint(.blue)
+                            .disabled(fileActionBusy)
                         }
                         Button(role: .destructive) {
-                            Task {
-                                statusNote = try? await store.pcService.deleteFile(pc: pc, path: item.path)
-                                await loadDir(currentPath)
-                            }
+                            pendingDeleteItem = item
                         } label: {
                             Label("Hapus", systemImage: "trash")
                         }
+                        .disabled(fileActionBusy)
                     }
                 }
             }
@@ -691,6 +802,30 @@ struct PCFileBrowserView: View {
             }
         }
         .task { await loadDir(currentPath) }
+        .confirmationDialog(
+            "Hapus \(pendingDeleteItem?.name ?? "item ini") dari PC?",
+            isPresented: Binding(get: { pendingDeleteItem != nil },
+                                 set: { if !$0 { pendingDeleteItem = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Permanen", role: .destructive) {
+                guard let item = pendingDeleteItem, !fileActionBusy else { return }
+                pendingDeleteItem = nil
+                fileActionBusy = true
+                Task {
+                    do {
+                        statusNote = try await store.pcService.deleteFile(pc: pc, path: item.path)
+                    } catch {
+                        statusNote = "Gagal menghapus \(item.name): \(error.localizedDescription)"
+                    }
+                    fileActionBusy = false
+                    await loadDir(currentPath)
+                }
+            }
+            Button("Batal", role: .cancel) { pendingDeleteItem = nil }
+        } message: {
+            Text(pendingDeleteItem?.path ?? "")
+        }
+        .accessibilityIdentifier("ronde31-confirm-delete-file")
         .alert("Buat Folder Baru", isPresented: $showNewFolderAlert) {
             TextField("Nama folder", text: $newFolderName)
             Button("Batal", role: .cancel) {}
@@ -707,7 +842,13 @@ struct PCFileBrowserView: View {
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return }
+            let data: Data
+            do {
+                data = try CappedFile.data(at: url, maxBytes: CappedFile.pcUploadMaxBytes)
+            } catch {
+                statusNote = "Gagal upload: \(error.localizedDescription)"
+                return
+            }
             let target = currentPath.hasSuffix("/") ? (currentPath + url.lastPathComponent) : (currentPath + "/" + url.lastPathComponent)
             Task {
                 do {
@@ -723,26 +864,44 @@ struct PCFileBrowserView: View {
             set: { if !$0 { editingFilePath = nil } }
         )) {
             NavigationStack {
-                TextEditor(text: $editingContent)
-                    .font(.caption.monospaced())
-                    .padding(10)
+                VStack(spacing: 0) {
+                    TextEditor(text: $editingContent)
+                        .font(.caption.monospaced())
+                        .padding(10)
+                    if let editSaveError {
+                        Text(editSaveError).font(.caption).foregroundStyle(.red)
+                            .padding(.horizontal, 12).padding(.bottom, 8)
+                    }
+                }
                     .navigationTitle((editingFilePath as NSString?)?.lastPathComponent ?? "Edit File")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Batal") { editingFilePath = nil }
+                                .disabled(editSaving)
                         }
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("Simpan ke PC") {
-                                guard let path = editingFilePath else { return }
+                            // ronde31-edit-checked: sheet hanya tutup
+                            // sesudah simpan sukses; gagal = error tampil.
+                            Button(editSaving ? "Menyimpan…" : "Simpan ke PC") {
+                                guard let path = editingFilePath, !editSaving else { return }
                                 let bodyToSave = editingContent
-                                editingFilePath = nil
+                                editSaving = true
+                                editSaveError = nil
                                 Task {
-                                    statusNote = try? await store.pcService.writeFile(pc: pc, path: path, content: bodyToSave)
-                                    await loadDir(currentPath)
+                                    do {
+                                        statusNote = try await store.pcService.writeFile(pc: pc, path: path, content: bodyToSave)
+                                        editSaving = false
+                                        editingFilePath = nil
+                                        await loadDir(currentPath)
+                                    } catch {
+                                        editSaving = false
+                                        editSaveError = "Gagal menyimpan: \(error.localizedDescription)"
+                                    }
                                 }
                             }
                             .fontWeight(.semibold)
+                            .disabled(editSaving)
                         }
                     }
             }
@@ -751,11 +910,17 @@ struct PCFileBrowserView: View {
     }
 
     private func loadDir(_ path: String) async {
+        // ronde31-loaddir-generation: respons basi tidak menimpa
+        // direktori yang lebih baru diminta user.
+        loadGeneration += 1
+        let generation = loadGeneration
         do {
             let (resolved, list) = try await store.pcService.listFiles(pc: pc, path: path)
+            guard generation == loadGeneration else { return }
             currentPath = resolved
             items = list
         } catch {
+            guard generation == loadGeneration else { return }
             statusNote = "Gagal memuat direktori: \(error.localizedDescription)"
         }
     }
@@ -772,7 +937,15 @@ struct PCFileBrowserView: View {
     private func downloadFile(_ path: String) async {
         do {
             let (name, data) = try await store.pcService.downloadSmallFile(pc: pc, path: path)
-            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            try DiskGuard.requireFree(neededBytes: Int64(data.count))
+            // ronde31-download-safename: nama dari daemon tidak boleh
+            // mengandung path traversal.
+            var safeName = (name as NSString).lastPathComponent
+            if safeName.isEmpty || safeName == "." || safeName == ".." {
+                safeName = "unduhan.bin"
+            }
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString)-\(safeName)")
             try data.write(to: tempURL, options: .atomic)
             shareFile = ExportFile(url: tempURL)
         } catch {
@@ -799,10 +972,23 @@ struct PCScreenshotSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding()
                 Button {
-                    if let data = image.jpegData(compressionQuality: 0.85),
-                       let url = try? WorkspaceFS.resolveSafeURL("pc_capture.jpg") {
-                        try? data.write(to: url)
+                    // ronde31-screenshot-checked
+                    do {
+                        guard let data = image.jpegData(compressionQuality: 0.85) else {
+                            status = "Gagal membuat JPEG screenshot."
+                            return
+                        }
+                        // RONDE40_WORKSPACE_EPOCH: generasi sebelum resolve.
+                        let generation = PersistenceStore.currentRestoreGeneration
+                        let url = try WorkspaceFS.resolveSafeURL("pc_capture.jpg")
+                        // RONDE40_FILE_WRITE_GATE: mutasi atomik terhadap
+                        // fence restore (pola JSRuntimeEngine fs.write).
+                        try WorkspaceFS.mutate(generation: generation) {
+                            try data.write(to: url, options: .atomic)
+                        }
                         status = "Tersimpan di AgentWorkspace/pc_capture.jpg"
+                    } catch {
+                        status = "Gagal menyimpan: \(error.localizedDescription)"
                     }
                 } label: {
                     Label("Simpan ke Workspace", systemImage: "square.and.arrow.down")
@@ -833,7 +1019,10 @@ struct PCScreenshotSheet: View {
         status = "Meminta screenshot dari daemon…"
         do {
             let res = try await store.pcService.captureScreenshot(pc: pc)
-            if res.ok, let b64 = res.imageBase64, let data = Data(base64Encoded: b64), let ui = UIImage(data: data) {
+            if res.ok, let b64 = res.imageBase64,
+               let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes),
+               let ui = CappedImage.decode(data, maxPixelSize: CappedImage.pcScreenshotMaxPixel,
+                                           maxInputBytes: CappedBase64.pcMaxBytes) {
                 image = ui
                 status = "Tangkapan layar berhasil (\(data.count / 1024) KB)"
             } else {
@@ -859,6 +1048,10 @@ struct VMOrchestratorView: View {
     @State private var sandboxResult: String?
     @State private var isRunningSandbox = false
     @State private var statusBanner: String?
+    @State private var pendingDeleteVM: VMInstanceInfo?
+    @State private var vmBusyKeys: Set<String> = []
+    // ronde33-confirm-vm-stop
+    @State private var pendingVMAction: (vm: VMInstanceInfo, action: String)?
 
     private var activePC: PCProfile? { store.settings.activePC }
     private var instances: [VMInstanceInfo] {
@@ -897,10 +1090,14 @@ struct VMOrchestratorView: View {
                                 Text("IP: \(vm.ipv4) · CPU: \(vm.cpuLimit) · RAM: \(vm.ramLimit)")
                                     .font(.caption).foregroundStyle(.secondary)
 
+                                // ronde31-vm-inflight: aksi VM nonaktif
+                                // selama aksi VM yang sama berjalan.
+                                let vmBusy = vmBusyKeys.contains("\(vm.engine):\(vm.name)")
                                 HStack(spacing: 10) {
                                     Button("Start") { vmAct(vm, "start") }
-                                    Button("Stop") { vmAct(vm, "stop") }
-                                    Button("Restart") { vmAct(vm, "restart") }
+                                    // ronde33-confirm-vm-stop
+                                    Button("Stop") { pendingVMAction = (vm, "stop") }
+                                    Button("Restart") { pendingVMAction = (vm, "restart") }
                                     Button("Console") {
                                         consoleTarget = "\(vm.engine):\(vm.name)"
                                     }
@@ -909,11 +1106,12 @@ struct VMOrchestratorView: View {
                                     }
                                     Spacer()
                                     Button(role: .destructive) {
-                                        vmAct(vm, "delete")
+                                        pendingDeleteVM = vm
                                     } label: {
                                         Image(systemName: "trash")
                                     }
                                 }
+                                .disabled(vmBusy)
                                 .font(.caption.weight(.semibold))
                                 .buttonStyle(.borderless)
                             }
@@ -983,6 +1181,38 @@ struct VMOrchestratorView: View {
                     _ = try? await store.pcService.refreshVMs(for: pc)
                 }
             }
+            .confirmationDialog(
+                "Hapus VM \(pendingDeleteVM?.name ?? "")?",
+                isPresented: Binding(get: { pendingDeleteVM != nil },
+                                     set: { if !$0 { pendingDeleteVM = nil } }),
+                titleVisibility: .visible) {
+                Button("Hapus Permanen", role: .destructive) {
+                    if let vm = pendingDeleteVM {
+                        pendingDeleteVM = nil
+                        vmAct(vm, "delete")
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingDeleteVM = nil }
+            } message: {
+                Text("Instance \(pendingDeleteVM?.engine ?? "") \(pendingDeleteVM?.name ?? "") akan dihapus permanen dari PC.")
+            }
+            .accessibilityIdentifier("ronde31-confirm-delete-vm")
+            .confirmationDialog(
+                "\(pendingVMAction?.action == "restart" ? "Restart" : "Stop") VM \(pendingVMAction?.vm.name ?? "")?",
+                isPresented: Binding(get: { pendingVMAction != nil },
+                                     set: { if !$0 { pendingVMAction = nil } }),
+                titleVisibility: .visible) {
+                Button(pendingVMAction?.action == "restart" ? "Restart Sekarang" : "Stop Sekarang",
+                       role: .destructive) {
+                    if let pending = pendingVMAction {
+                        pendingVMAction = nil
+                        vmAct(pending.vm, pending.action)
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingVMAction = nil }
+            } message: {
+                Text("Instance \(pendingVMAction?.vm.engine ?? "") \(pendingVMAction?.vm.name ?? "") akan di-\(pendingVMAction?.action ?? "stop"); proses di dalamnya terputus.")
+            }
             .sheet(isPresented: $showAddPC) {
                 NavigationStack { PCProfileEditorSheet(existing: nil) }
             }
@@ -1012,12 +1242,16 @@ struct VMOrchestratorView: View {
 
     private func vmAct(_ vm: VMInstanceInfo, _ action: String) {
         guard let pc = activePC else { return }
+        let key = "\(vm.engine):\(vm.name)"
+        guard !vmBusyKeys.contains(key) else { return }
+        vmBusyKeys.insert(key)
         Task {
             do {
                 statusBanner = try await store.pcService.vmAction(pc: pc, engine: vm.engine, name: vm.name, action: action)
             } catch {
                 statusBanner = "Gagal \(action): \(error.localizedDescription)"
             }
+            vmBusyKeys.remove(key)
         }
     }
 
@@ -1138,6 +1372,8 @@ struct VMSnapshotSheet: View {
     @State private var snapshots: [VMSnapshotInfo] = []
     @State private var newSnapName = "snap1"
     @State private var status: String?
+    @State private var pendingRestore: VMSnapshotInfo?
+    @State private var snapshotBusy = false
 
     var body: some View {
         List {
@@ -1146,15 +1382,21 @@ struct VMSnapshotSheet: View {
                     TextField("Nama snapshot", text: $newSnapName)
                         .autocapitalization(.none).autocorrectionDisabled()
                     Button("Simpan") {
+                        guard !snapshotBusy else { return }
+                        snapshotBusy = true
                         Task {
-                            if let (list, msg) = try? await store.pcService.vmSnapshots(
-                                pc: pc, engine: vm.engine, name: vm.name, op: "create", snapshotName: newSnapName
-                            ) {
+                            do {
+                                let (list, msg) = try await store.pcService.vmSnapshots(
+                                    pc: pc, engine: vm.engine, name: vm.name, op: "create", snapshotName: newSnapName)
                                 snapshots = list
                                 status = msg
+                            } catch {
+                                status = "Gagal membuat snapshot: \(error.localizedDescription)"
                             }
+                            snapshotBusy = false
                         }
                     }
+                    .disabled(snapshotBusy)
                 }
                 if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
@@ -1169,22 +1411,41 @@ struct VMSnapshotSheet: View {
                             Text(s.createdAt).font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Restore") {
-                            Task {
-                                if let (_, msg) = try? await store.pcService.vmSnapshots(
-                                    pc: pc, engine: vm.engine, name: vm.name, op: "restore", snapshotName: s.name
-                                ) {
-                                    status = msg
-                                }
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
+                        Button("Restore") { pendingRestore = s }
+                            .font(.caption.weight(.semibold))
+                            .disabled(snapshotBusy)
                     }
                 }
             }
         }
         .navigationTitle("Snapshot \(vm.name)")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Restore snapshot \(pendingRestore?.name ?? "")?",
+            isPresented: Binding(get: { pendingRestore != nil },
+                                 set: { if !$0 { pendingRestore = nil } }),
+            titleVisibility: .visible) {
+            Button("Restore (Timpa State VM)", role: .destructive) {
+                guard let snap = pendingRestore, !snapshotBusy else { return }
+                pendingRestore = nil
+                snapshotBusy = true
+                Task {
+                    do {
+                        let (_, msg) = try await store.pcService.vmSnapshots(
+                            pc: pc, engine: vm.engine, name: vm.name,
+                            op: "restore", snapshotName: snap.name)
+                        status = msg
+                    } catch {
+                        status = "Gagal restore: \(error.localizedDescription)"
+                    }
+                    snapshotBusy = false
+                }
+            }
+            Button("Batal", role: .cancel) { pendingRestore = nil }
+        } message: {
+            Text("State VM \(vm.name) saat ini akan ditimpa snapshot \(pendingRestore?.name ?? "").")
+        }
+        .accessibilityIdentifier("ronde31-confirm-restore-snapshot")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { Button("Tutup") { dismiss() } }
         }

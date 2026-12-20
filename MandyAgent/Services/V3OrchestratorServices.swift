@@ -53,7 +53,11 @@ final class NetworkSyncService {
         mon.start(queue: monitorQueue)
     }
 
-    func enqueue(chatID: UUID?, text: String, attachments: [Attachment], privacy: PrivacyLevel) {
+    /// RONDE39_SAVE_BOOL: antrean hanya berubah bila tertulis;
+    /// gagal = rollback (item tidak hilang diam-diam, tidak dobel
+    /// kirim sesudah restart).
+    @discardableResult
+    func enqueue(chatID: UUID?, text: String, attachments: [Attachment], privacy: PrivacyLevel) -> Bool {
         let item = OutboxItem(
             chatID: chatID,
             text: text,
@@ -61,20 +65,40 @@ final class NetworkSyncService {
             privacyLevel: privacy.rawValue,
             statusNote: "Menunggu jaringan online"
         )
+        let before = outbox
         outbox.append(item)
-        PersistenceStore.saveOutbox(outbox)
+        if !PersistenceStore.saveOutbox(outbox) {
+            outbox = before
+            return false
+        }
+        return true
     }
 
-    func removeOutboxItem(id: UUID) {
+    @discardableResult
+    func removeOutboxItem(id: UUID) -> Bool {
+        let before = outbox
         outbox.removeAll { $0.id == id }
-        PersistenceStore.saveOutbox(outbox)
+        if !PersistenceStore.saveOutbox(outbox) {
+            outbox = before
+            return false
+        }
+        return true
     }
 
     func popNextOutboxItem() -> OutboxItem? {
         guard !outbox.isEmpty else { return nil }
+        let before = outbox
         let first = outbox.removeFirst()
-        PersistenceStore.saveOutbox(outbox)
+        if !PersistenceStore.saveOutbox(outbox) {
+            outbox = before
+            return nil
+        }
         return first
+    }
+
+    /// RONDE39_RELOAD_ALL_RESTORE
+    func reloadOutboxAfterRestore() {
+        outbox = PersistenceStore.loadOutbox()
     }
 
     // MARK: - Enkripsi Vault AES-256-GCM + PBKDF2-HMAC-SHA256 (Kompatibel Cadangan Lama)
@@ -102,9 +126,16 @@ final class NetworkSyncService {
 
     static func encryptAESGCM(plainData: Data, passphrase: String) throws -> Data {
         var saltBytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes)
+        // ronde30: RNG fail-closed — salt nol bila SecRandom gagal
+        // membuat kunci terprediksi; semua pemanggil lain sudah guard.
+        guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
+            throw NSError(domain: "crypto", code: 3, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat salt acak untuk enkripsi cadangan."])
+        }
         let salt = Data(saltBytes)
-        let iterations = 25_000
+        // ronde30: 25_000 terlalu lemah untuk PBKDF2-HMAC-SHA256.
+        // Iterasi tersimpan di wrapper dan dekripsi membacanya dari
+        // file (cap 300_000), jadi file lama tetap terbaca.
+        let iterations = 210_000
         let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: iterations)
         let sealed = try AES.GCM.seal(plainData, using: symKey)
         guard let combined = sealed.combined else {
@@ -123,17 +154,17 @@ final class NetworkSyncService {
     }
 
     static func decryptAESGCMIfNeeded(rawData: Data, passphrase: String) throws -> Data {
-        if let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+        if let obj = try? CappedJSON.parseObject(with: rawData) as? [String: Any],
            (obj["encrypted"] as? Bool) == true,
            let b64 = obj["ciphertextBase64"] as? String,
-           let combined = Data(base64Encoded: b64) {
+           let combined = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.ciphertextMaxBytes) {
             guard !passphrase.isEmpty else {
                 throw NSError(domain: "crypto", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "Cadangan ini terenkripsi AES-256-GCM. Masukkan passphrase terlebih dahulu."])
             }
             let box = try AES.GCM.SealedBox(combined: combined)
             if let saltB64 = obj["saltBase64"] as? String,
-               let salt = Data(base64Encoded: saltB64) {
+               let salt = CappedBase64.decode(saltB64, maxDecodedBytes: CappedBase64.saltMaxBytes) {
                 let iters = (obj["iterations"] as? NSNumber)?.intValue ?? 25_000
                 let symKey = derivePBKDF2SHA256Key(passphrase: passphrase, salt: salt, iterations: min(max(iters, 1000), 300_000))
                 return try AES.GCM.open(box, using: symKey)
@@ -202,9 +233,16 @@ final class EvaluationService {
         }
     }
 
-    func clearLogs() {
+    @discardableResult
+    func clearLogs() -> Bool {
         logs.removeAll()
-        PersistenceStore.saveEvalLogs([])
+        return PersistenceStore.saveEvalLogs([])
+    }
+
+    /// RONDE39_RELOAD_ALL_RESTORE
+    func reloadAfterRestore() {
+        logs = PersistenceStore.loadEvalLogs()
+        proposals = PersistenceStore.loadProposals()
     }
 
     private func appendLog(_ entry: EvalLogEntry) {
@@ -272,7 +310,7 @@ final class EvaluationService {
     func ingestAgentReviewJSON(_ rawReply: String, settings: AppSettings) -> Int {
         let cleaned = Self.extractJSONString(from: rawReply)
         guard let data = cleaned.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let arr = obj["proposals"] as? [[String: Any]] else {
             return 0
         }
@@ -324,16 +362,23 @@ final class EvaluationService {
         let p = proposals[idx]
         if p.targetKind == "skill" {
             if let sIdx = settings.skills.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                guard p.proposedText.utf8.count
+                        <= PersonaAndCatalogPolicy.maxSkillInstructionBytes else { return false }
                 proposals[idx].previousSnapshot = settings.skills[sIdx].instruction
-                settings.skills[sIdx].instruction = p.proposedText
+                settings.skills[sIdx].instruction = PersonaAndCatalogPolicy.cap(
+                    PersonaAndCatalogPolicy.stripControls(p.proposedText, keepNewlines: true),
+                    PersonaAndCatalogPolicy.maxSkillInstructionBytes)
                 proposals[idx].status = "applied"
                 PersistenceStore.saveProposals(proposals)
                 return true
             }
         } else {
             if let pIdx = settings.personas.firstIndex(where: { $0.id == p.targetID || $0.name == p.targetName }) {
+                guard p.proposedText.utf8.count
+                        <= PersonaAndCatalogPolicy.maxPromptBytes else { return false }
                 proposals[idx].previousSnapshot = settings.personas[pIdx].systemPrompt
-                settings.personas[pIdx].systemPrompt = p.proposedText
+                settings.personas[pIdx].systemPrompt =
+                    PersonaAndCatalogPolicy.cleanPrompt(p.proposedText)
                 proposals[idx].status = "applied"
                 PersistenceStore.saveProposals(proposals)
                 return true
@@ -425,7 +470,7 @@ enum MCPClientHub {
         let result = rpcObj["result"] as? [String: Any] ?? rpcObj
         let rawTools = result["tools"] as? [[String: Any]] ?? []
 
-        return rawTools.compactMap { item -> MCPDiscoveredTool? in
+        let discovered = rawTools.compactMap { item -> MCPDiscoveredTool? in
             guard let tName = item["name"] as? String, !tName.isEmpty else { return nil }
             let desc = item["description"] as? String ?? ""
             let schemaObj = (item["inputSchema"] as? [String: Any])
@@ -441,6 +486,9 @@ enum MCPClientHub {
                 enabled: true
             )
         }
+        // Ronde 23: cap 64/konektor, nama/schema tervalidasi.
+        return ConnectorSecurityPolicy.sanitizeDiscoveredTools(
+            discovered, connectorID: connector.id, connectorName: connector.name)
     }
 
     static func parseJSONRPCFromHTTPResponse(_ raw: String) -> [String: Any]? {
@@ -452,7 +500,7 @@ enum MCPClientHub {
             bodyPart = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let d = bodyPart.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+           let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] {
             return obj
         }
         // Fallback Streamable HTTP SSE: cari baris "data: {...}"
@@ -461,7 +509,7 @@ enum MCPClientHub {
             if trimmed.hasPrefix("data:") {
                 let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 if let d = payload.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] {
                     return obj
                 }
             }
@@ -493,7 +541,8 @@ extension PCRemoteService {
         command: String = "",
         tier: String = "auto",
         enabled: Bool = true,
-        notifyOnFinish: Bool = true
+        notifyOnFinish: Bool = true,
+        origin: String = "user"
     ) async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
@@ -508,7 +557,7 @@ extension PCRemoteService {
                 "command": command,
                 "tier": tier,
                 "enabled": enabled,
-                "notifyOnFinish": notifyOnFinish,
+                "notifyOnFinish": notifyOnFinish, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 45
         )
@@ -574,7 +623,7 @@ extension PCRemoteService {
         return cfg
     }
 
-    func saveNotifierConfig(pc: PCProfile, config: PCNotifierConfig) async throws -> String {
+    func saveNotifierConfig(pc: PCProfile, config: PCNotifierConfig, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/notifier/config",
@@ -586,7 +635,7 @@ extension PCRemoteService {
                 "ntfyEnabled": config.ntfyEnabled,
                 "ntfyServerUrl": config.ntfyServerUrl,
                 "ntfyTopic": config.ntfyTopic,
-                "ntfyToken": config.ntfyToken,
+                "ntfyToken": config.ntfyToken, "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 15
         )
@@ -594,8 +643,8 @@ extension PCRemoteService {
         return obj["message"] as? String ?? "Konfigurasi notifikasi tersimpan di PC."
     }
 
-    func testNotifier(pc: PCProfile) async throws -> String {
-        let obj = try await sendJSON(pc: pc, path: "/notifier/test", method: "POST", body: [:], timeout: 20)
+    func testNotifier(pc: PCProfile, origin: String = "user") async throws -> String {
+        let obj = try await sendJSON(pc: pc, path: "/notifier/test", method: "POST", body: ["origin": origin], timeout: 20)
         return obj["message"] as? String ?? "Notifikasi uji dikirim."
     }
 
@@ -621,12 +670,12 @@ extension PCRemoteService {
         }
     }
 
-    func pullOllamaModel(pc: PCProfile, model: String) async throws -> String {
+    func pullOllamaModel(pc: PCProfile, model: String, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/ollama/pull",
             method: "POST",
-            body: ["model": model],
+            body: ["model": model, "origin": origin], // ronde32-pc-origin-client
             timeout: 25
         )
         _ = await refreshOllamaStatus(for: pc)
@@ -645,32 +694,33 @@ extension PCRemoteService {
 
     // MARK: Memory Sync & Gmail IMAP/SMTP Proxy via PC Daemon
 
-    func syncMemories(pc: PCProfile, localItems: [MemoryItem]) async throws -> [MemoryItem] {
+    func syncMemories(pc: PCProfile, localItems: [MemoryItem], origin: String = "user") async throws -> [MemoryItem] {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(localItems)
-        let rawArray = (try JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+        let rawArray = (try CappedJSON.parseObject(with: data) as? [[String: Any]]) ?? []
         let obj = try await sendJSON(
             pc: pc,
             path: "/memory/sync",
             method: "POST",
-            body: ["items": rawArray],
+            body: ["items": rawArray, "origin": origin], // ronde32-pc-origin-client
             timeout: 25
         )
         if let mergedArr = obj["items"],
            let mergedData = try? JSONSerialization.data(withJSONObject: mergedArr) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            if let decoded = try? decoder.decode([MemoryItem].self, from: mergedData) {
+            if let decoded = try? CappedJSON.decode([MemoryItem].self, from: mergedData, using: decoder) {
                 return decoded
             }
         }
         return localItems
     }
 
-    func gmailProxyRequest(pc: PCProfile, op: String, params: [String: Any] = [:]) async throws -> String {
+    func gmailProxyRequest(pc: PCProfile, op: String, params: [String: Any] = [:], origin: String = "user") async throws -> String {
         var body = params
         body["op"] = op
+        body["origin"] = origin // ronde32-pc-origin-client
         let obj = try await sendJSON(pc: pc, path: "/connectors/gmail", method: "POST", body: body, timeout: 30)
         if let msg = obj["result"] as? String { return msg }
         if let msg = obj["message"] as? String { return msg }
@@ -680,7 +730,7 @@ extension PCRemoteService {
 
     // MARK: Backup & Restore ke PC Daemon
 
-    func pushAppBackup(pc: PCProfile, payloadData: Data, encrypted: Bool) async throws -> String {
+    func pushAppBackup(pc: PCProfile, payloadData: Data, encrypted: Bool, origin: String = "user") async throws -> String {
         let obj = try await sendJSON(
             pc: pc,
             path: "/sync/backup",
@@ -688,7 +738,7 @@ extension PCRemoteService {
             body: [
                 "encrypted": encrypted,
                 "payloadBase64": payloadData.base64EncodedString(),
-                "appVersion": "3.0",
+                "appVersion": "3.0", "origin": origin, // ronde32-pc-origin-client
             ],
             timeout: 45
         )
@@ -698,7 +748,7 @@ extension PCRemoteService {
     func pullLatestAppBackup(pc: PCProfile) async throws -> Data {
         let obj = try await sendJSON(pc: pc, path: "/sync/latest", timeout: 35)
         guard let b64 = obj["payloadBase64"] as? String,
-              let data = Data(base64Encoded: b64) else {
+              let data = CappedBase64.decode(b64, maxDecodedBytes: CappedBase64.pcMaxBytes) else {
             throw NSError(domain: "sync", code: 404,
                           userInfo: [NSLocalizedDescriptionKey: "Belum ada cadangan bays.Ai yang tersimpan di PC ini."])
         }

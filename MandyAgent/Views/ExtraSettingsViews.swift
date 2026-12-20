@@ -9,10 +9,37 @@ import Contacts
 import EventKit
 import Photos
 
+/// ronde31-webhook-migrate: webhook lama menyimpan URL penuh
+/// (termasuk secret segmen terakhir) di baseURL plaintext. Pindahkan
+/// secret ke Keychain konektor, baseURL tinggal prefix + {token}.
+/// Hanya bila Keychain save sukses; gagal = tidak diubah.
+func ronde31MigrateWebhookSecrets(_ connectors: inout [ConnectorProfile]) {
+    for i in connectors.indices {
+        let c = connectors[i]
+        guard c.kind == .webhook, c.auth == .none,
+              let comps = URLComponents(string: c.baseURL),
+              comps.scheme?.lowercased() == "https", let host = comps.host,
+              comps.path.contains("/webhooks/") || comps.path.contains("/services/")
+        else { continue }
+        let segments = comps.path.split(separator: "/").map(String.init)
+        guard segments.count >= 2, let secret = segments.last,
+              secret.count >= 8, secret != "{token}" else { continue }
+        guard KeychainStore.save(secret.removingPercentEncoding ?? secret,
+                                 account: c.keychainAccount) else { continue }
+        var prefix = "https://\(host)"
+        if let port = comps.port { prefix += ":\(port)" }
+        prefix += "/" + segments.dropLast().joined(separator: "/") + "/{token}"
+        connectors[i].baseURL = prefix
+    }
+}
+
 // MARK: - Konektor
 
 struct ConnectorSettingsView: View {
     @Environment(AppStore.self) private var store
+    @State private var banner: String?
+    // ronde33-confirm-delete-secret
+    @State private var pendingDeleteConnector: ConnectorProfile?
 
     var body: some View {
         List {
@@ -22,7 +49,9 @@ struct ConnectorSettingsView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(connector.name).fontWeight(.semibold)
-                                Text("\(connector.kind.label) · \(connector.baseURL)")
+                                // ronde31-connector-host-only: path webhook
+                                // berisi secret, daftar hanya tampil host.
+                                Text("\(connector.kind.label) · \(URLComponents(string: connector.baseURL)?.host ?? "—")")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 if !connector.notes.isEmpty {
                                     Text(connector.notes).font(.caption2)
@@ -33,183 +62,79 @@ struct ConnectorSettingsView: View {
                             Toggle("", isOn: Binding(
                                 get: { connector.enabled },
                                 set: { on in
-                                    if let i = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) {
-                                        store.settings.connectors[i].enabled = on
+                                    guard let i = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) else { return }
+                                    // Ronde 23: aktif hanya bila URL/token nyata.
+                                    if on, !connector.isConfigured(
+                                        token: KeychainStore.loadStatus(
+                                            account: connector.keychainAccount).value ?? "") {
+                                        banner = "CONNECTOR_DISABLED_OR_UNCONFIGURED: isi URL/token nyata dulu sebelum mengaktifkan \(connector.name)."
+                                        return
+                                    }
+                                    store.settings.connectors[i].enabled = on
+                                    if !on {
+                                        LocalTools.mcpSessions.clearConnector(connector.id)
                                     }
                                 }))
                                 .labelsHidden()
                         }
                     }
                     .swipeActions {
+                        // ronde33-confirm-delete-secret
                         Button(role: .destructive) {
-                            KeychainStore.delete(account: connector.keychainAccount)
-                            store.settings.connectors.removeAll { $0.id == connector.id }
+                            pendingDeleteConnector = connector
                         } label: { Text("Hapus") }
                     }
                 }
             } header: { Text("Konektor agent") }
             footer: { Text("Agent memanggil konektor lewat tool connector_request / mcp_call. Token hanya di Keychain. Contoh perintah: \"pakai konektor GitHub, GET /user/repos\".") }
 
+            if let banner {
+                Section { Text(banner).font(.caption).foregroundStyle(.secondary) }
+            }
+            ConnectorImportExportBar()
             Section("Tambah konektor") {
                 ForEach(ConnectorKind.allCases) { kind in
                     Button {
+                        guard store.settings.connectors.count
+                                < ConnectorLimits.maxConnectors else {
+                            banner = "CONNECTOR_LIMIT_EXCEEDED: maks \(ConnectorLimits.maxConnectors) konektor."
+                            return
+                        }
+                        let name = ConnectorSecurityPolicy.disambiguatedName(
+                            "\(kind.label) baru",
+                            taken: Set(store.settings.connectors.map {
+                                $0.name.lowercased()
+                            }))
                         store.settings.connectors.append(
-                            ConnectorProfile(name: "\(kind.label) baru", kind: kind, baseURL: "https://"))
+                            ConnectorProfile(name: name, kind: kind,
+                                             baseURL: "https://", enabled: false))
                     } label: { Label(kind.label, systemImage: "plus.circle") }
                 }
             }
         }
         .navigationTitle("Konektor")
-    }
-}
-
-struct ConnectorEditorView: View {
-    let connectorID: UUID
-    @Environment(AppStore.self) private var store
-    @State private var token = ""
-    @State private var showToken = false
-    @State private var testStatus: String?
-    @State private var busy = false
-
-    private var currentKind: ConnectorKind {
-        store.settings.connectors.first(where: { $0.id == connectorID })?.kind ?? .http
-    }
-
-    private var testButtonLabel: String {
-        switch currentKind {
-        case .http: return "Tes konektor (GET /)"
-        case .mcp: return "Tes MCP (POST tools/list)"
-        case .webhook: return "Verifikasi URL webhook"
-        }
-    }
-
-    private func binding<T>(_ keyPath: WritableKeyPath<ConnectorProfile, T>, fallback: T) -> Binding<T> {
-        Binding(
-            get: { store.settings.connectors.first(where: { $0.id == connectorID })?[keyPath: keyPath] ?? fallback },
-            set: { newValue in
-                if let i = store.settings.connectors.firstIndex(where: { $0.id == connectorID }) {
-                    store.settings.connectors[i][keyPath: keyPath] = newValue
-                }
-            })
-    }
-
-    var body: some View {
-        Form {
-            Section("Konektor") {
-                TextField("Nama", text: binding(\.name, fallback: ""))
-                Picker("Jenis", selection: binding(\.kind, fallback: .http)) {
-                    ForEach(ConnectorKind.allCases) { kind in Text(kind.label).tag(kind) }
-                }
-                Toggle("Aktif", isOn: binding(\.enabled, fallback: true))
-            }
-            Section("Endpoint") {
-                TextField("Base URL", text: binding(\.baseURL, fallback: ""))
-                    .autocapitalization(.none).autocorrectionDisabled()
-                    .keyboardType(.URL).font(.callout.monospaced())
-                TextField("Catatan (path contoh, dll)", text: binding(\.notes, fallback: ""), axis: .vertical)
-            }
-            Section("Auth") {
-                Picker("Jenis auth", selection: binding(\.auth, fallback: .bearer)) {
-                    ForEach(ConnectorAuth.allCases) { auth in Text(auth.label).tag(auth) }
-                }
-                TextField("Nama header API key", text: binding(\.authHeaderName, fallback: "X-API-Key"))
-                    .autocapitalization(.none).autocorrectionDisabled()
-                HStack {
-                    if showToken {
-                        TextField("Token / API key", text: $token)
-                            .autocapitalization(.none).autocorrectionDisabled()
-                    } else {
-                        SecureField("Token / API key", text: $token)
+        .confirmationDialog(
+            "Hapus konektor \(pendingDeleteConnector?.name ?? "")?",
+            isPresented: Binding(get: { pendingDeleteConnector != nil },
+                                 set: { if !$0 { pendingDeleteConnector = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Konektor & Token", role: .destructive) {
+                if let connector = pendingDeleteConnector {
+                    pendingDeleteConnector = nil
+                    // RONDE39_KEYCHAIN_BOOL: token terbukti terhapus dulu.
+                    guard KeychainStore.delete(account: connector.keychainAccount) else {
+                        banner = "KEYCHAIN_DELETE_FAILED: token gagal dihapus dari Keychain; konektor dipertahankan. Buka kunci perangkat lalu coba lagi."
+                        return
                     }
-                    Button { showToken.toggle() } label: {
-                        Image(systemName: showToken ? "eye.slash" : "eye")
-                    }
-                }
-                .onChange(of: token) { _, newValue in
-                    if let c = store.settings.connectors.first(where: { $0.id == connectorID }) {
-                        KeychainStore.save(newValue, account: c.keychainAccount)
-                    }
-                }
-                Text(token.isEmpty ? "Belum ada token." : "Token di Keychain (\(token.count) karakter).")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Header tambahan (JSON)") {
-                TextEditor(text: binding(\.headersJSON, fallback: "{}"))
-                    .frame(height: 80).font(.callout.monospaced())
-                    .autocapitalization(.none).autocorrectionDisabled()
-            }
-            Section {
-                Button {
-                    Task { await test() }
-                } label: {
-                    if busy {
-                        ProgressView()
-                    } else {
-                        Label(testButtonLabel, systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-                .disabled(busy)
-                if let testStatus {
-                    Text(testStatus).font(.caption).foregroundStyle(.secondary)
+                    LocalTools.mcpSessions.clearConnector(connector.id)
+                    store.settings.connectors.removeAll { $0.id == connector.id }
                 }
             }
+            Button("Batal", role: .cancel) { pendingDeleteConnector = nil }
+        } message: {
+            Text("Konektor \(pendingDeleteConnector?.name ?? "") beserta token/secret-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
         }
-        .navigationTitle("Edit konektor")
-        .onAppear {
-            if let c = store.settings.connectors.first(where: { $0.id == connectorID }) {
-                token = KeychainStore.load(account: c.keychainAccount)
-            }
-        }
-    }
-
-    private func test() async {
-        guard var connector = store.settings.connectors.first(where: { $0.id == connectorID }) else { return }
-        connector.enabled = true
-        busy = true
-        testStatus = nil
-
-        let adv = store.settings.advanced
-        let context = ToolContext(
-            outputLimit: 2000,
-            timeoutSeconds: 20,
-            connectors: [connector],
-            searchEngine: adv.searchEngine,
-            searchEndpoint: adv.searchEndpoint,
-            blockPrivateHosts: adv.blockPrivateHosts,
-            maxFetchKB: adv.maxFetchKB,
-            webUserAgent: adv.webUserAgent
-        )
-
-        switch connector.kind {
-        case .webhook:
-            let base = connector.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            if let url = URL(string: base),
-               let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
-               let host = url.host, !host.isEmpty {
-                testStatus = "✅ URL webhook valid (\(host)). Webhook tidak diuji dengan GET / agar tidak gagal 405 atau mengirim pesan kosong ke channel; gunakan langsung lewat chat agent."
-            } else {
-                testStatus = "⚠️ Format Base URL webhook belum valid."
-            }
-        case .mcp:
-            do {
-                let result = try await LocalTools.mcpCall(
-                    args: ["connector": connector.name, "method": "tools/list", "params": [String: Any]()],
-                    context: context)
-                testStatus = String(result.prefix(500))
-            } catch {
-                testStatus = "Gagal MCP: \(error.localizedDescription)"
-            }
-        case .http:
-            do {
-                let result = try await LocalTools.connectorRequest(
-                    args: ["connector": connector.name, "method": "GET", "path": "/"],
-                    context: context)
-                testStatus = String(result.prefix(400))
-            } catch {
-                testStatus = "Gagal: \(error.localizedDescription)"
-            }
-        }
-        busy = false
+        .onAppear { ronde31MigrateWebhookSecrets(&store.settings.connectors) }
     }
 }
 
@@ -218,8 +143,15 @@ struct ConnectorEditorView: View {
 struct BrowserSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var searchKey = ""
+    // Ronde 27: search key terkunci sementara -> field dikunci dan
+    // onChange tidak menulis kosong/menghapus key yang mungkin ada.
+    @State private var searchKeyTemporarilyUnavailable = false
+    @State private var suppressNextSearchKeySave = false
+    @State private var searchKeySaveFailed = false // RONDE39_KEYCHAIN_BOOL
     @State private var showBrowser = false
     @State private var cacheClearedNotice: String?
+    // ronde33-confirm-vm-stop (konfirmasi aksi destruktif browser)
+    @State private var confirmClearBrowser = false
 
     var body: some View {
         @Bindable var store = store
@@ -247,7 +179,7 @@ struct BrowserSettingsView: View {
                     Label("Buka Browser Rasa Mises Sekarang", systemImage: "globe")
                 }
                 Button(role: .destructive) {
-                    clearBrowserData()
+                    confirmClearBrowser = true
                 } label: {
                     Label("Hapus cookie & cache browser", systemImage: "trash")
                 }
@@ -261,9 +193,24 @@ struct BrowserSettingsView: View {
                     .autocapitalization(.none).autocorrectionDisabled()
                     .font(.caption.monospaced())
                 SecureField("API key search (Brave/Tavily/dll)", text: $searchKey)
+                    .disabled(searchKeyTemporarilyUnavailable)
                     .onChange(of: searchKey) { _, v in
-                        KeychainStore.save(v, account: "search-api-key")
+                        // Terkunci / pengisian programatik dari load:
+                        // jangan simpan (kosong dari load gagal bukan hapus).
+                        if suppressNextSearchKeySave {
+                            suppressNextSearchKeySave = false
+                            return
+                        }
+                        guard !searchKeyTemporarilyUnavailable else { return }
+                        searchKeySaveFailed = !KeychainStore.save(v, account: "search-api-key")
                     }
+                if searchKeyTemporarilyUnavailable {
+                    Text("Keychain terkunci sementara — API key search tidak ditampilkan dan tidak akan diubah.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if searchKeySaveFailed {
+                    Text("GAGAL menyimpan API key search ke Keychain — key lama masih berlaku.")
+                        .font(.caption).foregroundStyle(.red)
+                }
                 Toggle("Blokir host lokal/private (web_fetch & http_request)",
                        isOn: $store.settings.advanced.blockPrivateHosts)
                 NumberInputRow(label: "Batas unduh web/API", unit: "KB",
@@ -272,18 +219,46 @@ struct BrowserSettingsView: View {
             footer: { Text("Kosongkan endpoint untuk memakai mesin pencari pilihan di atas tanpa API key. Contoh Brave API: https://api.search.brave.com/res/v1/web/search?q={query}") }
         }
         .navigationTitle("Browser & web")
+        .confirmationDialog("Hapus cookie & cache browser?",
+                            isPresented: $confirmClearBrowser,
+                            titleVisibility: .visible) {
+            Button("Hapus Cookie, Cache & Data Situs", role: .destructive) {
+                clearBrowserData()
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Semua cookie, cache, dan data situs browser dalam aplikasi dihapus; sesi login situs akan keluar dan harus login ulang.")
+        }
         .sheet(isPresented: $showBrowser) {
             BrowserView(initialURL: store.settings.advanced.browserHomepage)
         }
-        .onAppear { searchKey = KeychainStore.load(account: "search-api-key") }
+        .onAppear { reloadSearchKeyFromKeychain() }
+        // Ronde 28 (C5): reload sesudah unlock; hanya bila sebelumnya
+        // terkunci (field nonaktif saat itu, draft belum disentuh).
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if searchKeyTemporarilyUnavailable { reloadSearchKeyFromKeychain() }
+        }
+    }
+
+    private func reloadSearchKeyFromKeychain() {
+        let keyStatus = KeychainStore.loadStatus(account: "search-api-key")
+        searchKeyTemporarilyUnavailable = keyStatus.isTemporarilyUnavailable
+        let loaded = keyStatus.value ?? ""
+        if loaded != searchKey {
+            suppressNextSearchKeySave = true
+            searchKey = loaded
+        }
     }
 
     private func clearBrowserData() {
+        // RONDE39_CLEAR_LABEL: hanya cookie/cache/data situs WKWebView;
+        // riwayat/bookmark/tab/userscript/GM TIDAK ikut terhapus.
         let storeData = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         storeData.removeData(ofTypes: types, modifiedSince: .distantPast) {
             Task { @MainActor in
-                cacheClearedNotice = "Cookie, cache, dan data situs browser telah dihapus."
+                cacheClearedNotice = "Cookie, cache, dan data situs dihapus. Riwayat, bookmark, tab, dan userscript tetap ada (hapus lewat menu browser masing-masing)."
             }
         }
     }

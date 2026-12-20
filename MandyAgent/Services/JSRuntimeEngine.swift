@@ -12,8 +12,11 @@ struct JSEvalResult {
 final class JSRuntimeEngine {
     static let shared = JSRuntimeEngine()
 
-    private let replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
+    // Ronde 26: var agar antrean macet (infinite loop) bisa ditinggalkan
+    // dan REPL lanjut di antrean+konteks baru.
+    private var replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
     private var replContext: JSContext?
+    private var abandonedREPLWorkers = 0
     private let stuckLock = NSLock()
     private var activeStuckWorkers = 0
 
@@ -25,6 +28,19 @@ final class JSRuntimeEngine {
         }
     }
 
+    /// Ronde 26: sesudah timeout REPL, antrean lama mungkin macet di
+    /// evaluateScript selamanya; tinggalkan + konteks baru. Cap 2 worker
+    /// macet agar infinite loop berulang tidak membocorkan thread.
+    private func recoverREPLAfterTimeout() {
+        stuckLock.lock()
+        abandonedREPLWorkers += 1
+        let abandoned = abandonedREPLWorkers
+        stuckLock.unlock()
+        guard abandoned <= 2 else { return }
+        replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
+        replContext = nil
+    }
+
     /// Evaluasi kode JS sekali jalan (terisolasi) untuk js_eval atau CustomJSTool.
     func evaluateIsolated(
         code: String,
@@ -33,10 +49,15 @@ final class JSRuntimeEngine {
         outputLimit: Int = 32_000,
         blockPrivateHosts: Bool = true,
         maxFetchKB: Int = 512,
-        requireOutput: Bool = false
+        requireOutput: Bool = false,
+        readOnlyBridge: Bool = false
     ) async -> JSEvalResult {
+        // RONDE44_JS_SLOT_RESERVATION: reservasi slot atomik sebelum
+        // jalan; cap = konkuren+macet total 2, tidak bisa ditembus
+        // panggilan konkuren yang belum timeout.
         stuckLock.lock()
         let currentStuck = activeStuckWorkers
+        if currentStuck < 2 { activeStuckWorkers += 1 }
         stuckLock.unlock()
         if currentStuck >= 2 {
             return JSEvalResult(
@@ -66,7 +87,8 @@ final class JSRuntimeEngine {
                     outputLimit: outputLimit,
                     blockPrivateHosts: blockPrivateHosts,
                     maxFetchKB: maxFetchKB,
-                    requireOutput: requireOutput
+                    requireOutput: requireOutput,
+                    readOnlyBridge: readOnlyBridge
                 )
                 var shouldResume = false
                 var wasStuck = false
@@ -80,7 +102,9 @@ final class JSRuntimeEngine {
                 }
                 box.lock.unlock()
 
-                if wasStuck {
+                if wasStuck || shouldResume {
+                    // Lepas reservasi RONDE44 (selesai normal maupun
+                    // zombie yang akhirnya berhenti).
                     self.stuckLock.lock()
                     self.activeStuckWorkers = max(0, self.activeStuckWorkers - 1)
                     self.stuckLock.unlock()
@@ -101,9 +125,8 @@ final class JSRuntimeEngine {
                 box.lock.unlock()
 
                 if timedOutNow {
-                    self.stuckLock.lock()
-                    self.activeStuckWorkers += 1
-                    self.stuckLock.unlock()
+                    // Slot reservasi RONDE44 tetap terpegang sebagai
+                    // hitungan macet sampai worker benar-benar berhenti.
                     continuation.resume(returning: JSEvalResult(
                         output: "Error: Eksekusi JavaScript melewati batas waktu (\(Int(effectiveTimeout)) detik).",
                         logs: [],
@@ -123,15 +146,31 @@ final class JSRuntimeEngine {
     ) async -> JSEvalResult {
         let effectiveTimeout = min(max(timeoutSeconds, 1), 20)
         let deadline = Date().addingTimeInterval(effectiveTimeout)
+        stuckLock.lock()
+        let abandoned = abandonedREPLWorkers
+        stuckLock.unlock()
+        if abandoned > 2 {
+            return JSEvalResult(
+                output: "Error: Terlalu banyak worker REPL JS macet karena infinite loop sebelumnya; mulai ulang aplikasi.",
+                logs: [], isError: true)
+        }
 
         final class Box: @unchecked Sendable {
             let lock = NSLock()
             var finished = false
+            var started = false // RONDE44_REPL_STARTED_FLAG
         }
         let box = Box()
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<JSEvalResult, Never>) in
             replQueue.async { [weak self] in
+                // RONDE44_REPL_STARTED_FLAG: timeout saat masih antre
+                // tidak mengeksekusi kode dan tidak menghitung worker
+                // macet; hanya yang benar-benar mulai yang di-recover.
+                box.lock.lock()
+                if box.finished { box.lock.unlock(); return }
+                box.started = true
+                box.lock.unlock()
                 guard let self else {
                     box.lock.lock()
                     let done = box.finished
@@ -147,7 +186,18 @@ final class JSRuntimeEngine {
                 if let existing = self.replContext {
                     ctx = existing
                 } else {
-                    let created = JSContext()!
+                    guard let created = JSContext() else {
+                        box.lock.lock()
+                        let done = box.finished
+                        box.finished = true
+                        box.lock.unlock()
+                        if !done {
+                            continuation.resume(returning: JSEvalResult(
+                                output: "JS_CONTEXT_ALLOC_FAILED: konteks JavaScript tidak bisa dibuat.",
+                                logs: [], isError: true))
+                        }
+                        return
+                    }
                     Self.installBridge(into: created, collector: logCollector,
                                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: 512)
                     self.replContext = created
@@ -159,7 +209,7 @@ final class JSRuntimeEngine {
 
                 var jsException: String?
                 ctx.exceptionHandler = { _, exc in
-                    jsException = exc?.toString() ?? "JavaScript Error"
+                    jsException = Self.boundedExceptionText(exc)
                 }
 
                 let val = ctx.evaluateScript(code)
@@ -175,14 +225,19 @@ final class JSRuntimeEngine {
                 }
             }
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + effectiveTimeout) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + effectiveTimeout) { [weak self] in
                 box.lock.lock()
                 let shouldTimeout = !box.finished
+                let wasStarted44 = box.started
                 box.finished = true
                 box.lock.unlock()
                 if shouldTimeout {
+                    // Ronde 26 + RONDE44: hanya worker yang sudah mulai
+                    // yang ditinggalkan; antrean belum mulai tidak
+                    // menaikkan abandonedREPLWorkers (anti brick REPL).
+                    if wasStarted44 { self?.recoverREPLAfterTimeout() }
                     continuation.resume(returning: JSEvalResult(
-                        output: "Error: Evaluasi JS REPL timeout (\(Int(effectiveTimeout)) detik).",
+                        output: "Error: Evaluasi JS REPL timeout (\(Int(effectiveTimeout)) detik). Konteks REPL direset.",
                         logs: [],
                         isError: true
                     ))
@@ -196,19 +251,34 @@ final class JSRuntimeEngine {
     private final class LogCollector {
         var logs: [String] = []
         var totalChars = 0
+        var truncated = false
         let limit: Int
         let deadline: Date
 
         init(limit: Int, deadline: Date) {
-            self.limit = limit
+            // Ronde 27: console total <=65536 byte, <=200 baris,
+            // atau limit pemanggil yang lebih kecil.
+            self.limit = min(max(limit, 0), 65_536)
             self.deadline = deadline
         }
 
         func append(_ line: String) {
-            guard totalChars < limit else { return }
-            let clipped = String(line.prefix(max(limit - totalChars, 0)))
+            // Baris berlebih dibuang O(1) sesudah cap/flag terpotong.
+            guard !truncated, logs.count < 200, totalChars < limit else {
+                if !truncated {
+                    truncated = true
+                    if logs.count < 200 { logs.append("…[TRUNCATED]") }
+                }
+                return
+            }
+            let remaining = limit - totalChars
+            if line.utf8.count > remaining { truncated = true }
+            let clipped = String(line.prefix(max(remaining, 0)))
             logs.append(clipped)
-            totalChars += clipped.count
+            totalChars += clipped.utf8.count + 1
+            if truncated, logs.count < 200 {
+                logs.append("…[TRUNCATED]")
+            }
         }
     }
 
@@ -219,25 +289,34 @@ final class JSRuntimeEngine {
         outputLimit: Int,
         blockPrivateHosts: Bool,
         maxFetchKB: Int,
-        requireOutput: Bool = false
+        requireOutput: Bool = false,
+        readOnlyBridge: Bool = false
     ) -> JSEvalResult {
         guard let ctx = JSContext() else {
             return JSEvalResult(output: "Error: Gagal membuat JSContext.", logs: [], isError: true)
         }
         let collector = LogCollector(limit: outputLimit, deadline: deadline)
         installBridge(into: ctx, collector: collector,
-                      blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB)
+                      blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
+                      readOnlyBridge: readOnlyBridge)
 
         var jsException: String?
         ctx.exceptionHandler = { _, exc in
-            jsException = exc?.toString() ?? "JavaScript Error"
+            jsException = Self.boundedExceptionText(exc)
         }
 
         let cleanCode = JSToolSanitizer.sanitize(code)
         let scriptToRun: String
         if let argsRaw = argumentsJSON {
-            let trimmed = argsRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeArgs = trimmed.isEmpty ? "{}" : trimmed
+            // Ronde 30 (C1): argumentsJSON TIDAK pernah diinterpolasi
+            // mentah sebagai kode JS (injeksi keluar kurung ke bridge
+            // fs/http). Parse di Swift, wajib object, lalu re-serialize
+            // kanonik; yang masuk script hanya JSON hasil serializer.
+            guard let safeArgs = canonicalArgumentsJSON(argsRaw) else {
+                return JSEvalResult(
+                    output: "Error: argumen tool JS harus JSON object yang valid.",
+                    logs: collector.logs, isError: true)
+            }
             // Bila kode mengembalikan fungsi (export default/module.exports),
             // panggil fungsi itu dengan args agar output wajib kembali.
             scriptToRun = """
@@ -268,60 +347,313 @@ final class JSRuntimeEngine {
         return formatted
     }
 
+    /// Ronde 30 (C1): parse + re-serialize kanonik argumen tool JS.
+    /// Kosong = object kosong; bukan object / JSON rusak = nil (error,
+    /// script tidak dijalankan). Kunci terurut agar hasil deterministik.
+    private static func canonicalArgumentsJSON(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "{}" }
+        guard trimmed.utf8.count <= 1_048_576,
+              // ronde30: parse lewat CappedJSON (invarian ronde17:
+              // parse JSON mentah hanya di JSONDepthGuard, kedalaman
+              // argumen ikut ter-cap).
+              let obj = try? CappedJSON.parseObject(with: Data(trimmed.utf8)),
+              let dict = obj as? [String: Any],
+              JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: dict, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
+    }
+
     private static func formatOutput(value: JSValue?, exception: String?, logs: [String], limit: Int) -> JSEvalResult {
+        // Ronde 27: budget hasil = min(limit pemanggil, 262144 byte);
+        // pemotongan terjadi di dalam JS sebelum materialisasi/bridge.
+        let budget = min(max(limit, 0), 262_144)
+        let logText = boundedJoinLogs(logs, limit: budget)
         if let exception {
-            var combined = ""
-            if !logs.isEmpty {
-                combined += logs.joined(separator: "\n") + "\n"
-            }
-            combined += "JS Error: \(exception)"
-            return JSEvalResult(output: String(combined.prefix(limit)), logs: logs, isError: true)
+            let excText = String(exception.prefix(min(budget, 8192)))
+            let combined = logText.isEmpty ? "JS Error: \(excText)"
+                : logText + "\nJS Error: \(excText)"
+            return JSEvalResult(output: String(combined.prefix(budget)), logs: logs, isError: true)
         }
-
-        var returnText = ""
-        if let value, !value.isUndefined && !value.isNull {
-            if value.isObject || value.isArray {
-                if let jsonVal = value.context.objectForKeyedSubscript("JSON"),
-                   let strVal = jsonVal.invokeMethod("stringify", withArguments: [value, NSNull(), 2]),
-                   !strVal.isUndefined,
-                   let pretty = strVal.toString() {
-                    returnText = pretty
-                } else {
-                    returnText = value.toString() ?? ""
-                }
-            } else {
-                returnText = value.toString() ?? ""
-            }
-        }
-
+        let remaining = max(0, budget - logText.utf8.count - (logText.isEmpty ? 0 : 1))
+        let returnText = boundedFormat(value, limit: remaining)
         var parts: [String] = []
-        if !logs.isEmpty {
-            parts.append(logs.joined(separator: "\n"))
-        }
-        if !returnText.isEmpty {
-            parts.append(returnText)
-        }
+        if !logText.isEmpty { parts.append(logText) }
+        if !returnText.isEmpty { parts.append(returnText) }
         let finalOut = parts.isEmpty ? "(selesai tanpa output)" : parts.joined(separator: "\n")
-        return JSEvalResult(output: String(finalOut.prefix(limit)), logs: logs, isError: false)
+        return JSEvalResult(output: String(finalOut.prefix(budget)), logs: logs, isError: false)
+    }
+
+    /// Ronde 27: serializer terbatas DI DALAM JS, dipasang sebelum kode
+    /// user jalan. String dicek length O(1) lalu di-slice sebelum digabung
+    /// atau menyeberang bridge; objek/array ditraversal dengan budget sisa
+    /// yang berhenti segera, WeakSet anti-siklus, kedalaman maks 16.
+    /// Budget hasil eval/tool 262144 byte, atau limit pemanggil yang lebih kecil.
+    static let boundedFormatJS = #"""
+    (function () {
+      // RONDE45_BOUNDED_FORMAT_CAPTURE: intrinsik ditangkap di closure
+      // SEBELUM kode user jalan dan fungsi dipasang non-writable +
+      // non-configurable. Sebelumnya globalThis.__baysBoundedFormat /
+      // __baysConsoleWrite bisa ditimpa kode user (termasuk REPL
+      // persisten antar-eval): formatter palsu mengembalikan string
+      // raksasa yang dimaterialisasi utuh di Swift lewat toString(),
+      // dan __baysConsoleState palsu (bytes negatif/limit raksasa)
+      // menembus cap console. State console kini variabel closure,
+      // hanya bisa di-reset lewat __baysConsoleReset.
+      if (globalThis.__baysBoundedFormat && globalThis.__baysConsoleWrite
+          && globalThis.__baysConsoleReset) return;
+      const _Number = Number;
+      const _String = String;
+      const _Error = Error;
+      const _isFinite = Number.isFinite;
+      const _floor = Math.floor;
+      const _ceil = Math.ceil;
+      const _max = Math.max;
+      const _min = Math.min;
+      const _WeakSet = WeakSet;
+      const _wsHas = WeakSet.prototype.has;
+      const _wsAdd = WeakSet.prototype.add;
+      const _wsDelete = WeakSet.prototype.delete;
+      const _stringify = JSON.stringify;
+      const _hasOwn = Object.prototype.hasOwnProperty;
+      const _isArray = Array.isArray;
+      const _define = Object.defineProperty;
+      const _slice = String.prototype.slice;
+      const _charCodeAt = String.prototype.charCodeAt;
+      const _repeat = String.prototype.repeat;
+      const _push = Array.prototype.push;
+      const _join = Array.prototype.join;
+      function boundedFormat(value, maxBytes) {
+        let budget = _isFinite(_Number(maxBytes)) ? _floor(_Number(maxBytes)) : 262144;
+        if (!(budget > 0)) budget = 0;
+        if (budget > 262144) budget = 262144;
+        const capBytes = budget;
+        const parts = [];
+        let truncated = false;
+        function byteLen(str) {
+          let n = 0;
+          for (let i = 0; i < str.length; i++) {
+            const c = _charCodeAt.call(str, i);
+            if (c < 128) n += 1;
+            else if (c < 2048) n += 2;
+            else if (c >= 55296 && c <= 56319) { n += 4; i++; }
+            else n += 3;
+          }
+          return n;
+        }
+        function push(chunk) {
+          if (!chunk) return budget > 0;
+          if (budget <= 0) { truncated = true; return false; }
+          let piece = chunk.length > budget ? _slice.call(chunk, 0, budget) : chunk;
+          if (piece.length < chunk.length) truncated = true;
+          let bytes = byteLen(piece);
+          while (bytes > budget && piece.length > 0) {
+            piece = _slice.call(piece, 0, _max(0, piece.length - _ceil((bytes - budget) / 2) - 1));
+            truncated = true;
+            bytes = byteLen(piece);
+          }
+          if (piece) _push.call(parts, piece);
+          budget -= bytes;
+          return budget > 0;
+        }
+        function writeString(str, quoted) {
+          if (str.length > budget) truncated = true;
+          const sliced = str.length > budget ? _slice.call(str, 0, _max(0, budget)) : str;
+          if (!quoted) return push(sliced);
+          let encoded;
+          try { encoded = _stringify(sliced); } catch (_) { encoded = '""'; }
+          return push(encoded);
+        }
+        const seen = new _WeakSet();
+        function write(v, depth, top) {
+          if (budget <= 0) { truncated = true; return; }
+          if (depth > 16) { push('"[MaxDepth]"'); return; }
+          if (v === null) { push('null'); return; }
+          const t = typeof v;
+          if (t === 'string') { writeString(v, !top); return; }
+          if (t === 'number') { push(_isFinite(v) ? _String(v) : 'null'); return; }
+          if (t === 'boolean') { push(v ? 'true' : 'false'); return; }
+          if (t === 'bigint') { push(_String(v) + 'n'); return; }
+          if (t === 'undefined') { push(top ? '' : 'null'); return; }
+          if (t === 'function' || t === 'symbol') { push(top ? '[Function]' : 'null'); return; }
+          if (_wsHas.call(seen, v)) { push('"[Circular]"'); return; }
+          if (v instanceof _Error) {
+            writeString(_String(v.name || 'Error') + ': ' + _String(v.message || ''), !top);
+            return;
+          }
+          let target = v;
+          if (typeof v.toJSON === 'function') {
+            try { target = v.toJSON(); } catch (_) { push('"[toJSONError]"'); return; }
+            if (target !== v) { write(target, depth, top); return; }
+          }
+          _wsAdd.call(seen, v);
+          const indent = _repeat.call('  ', depth + 1);
+          const closeIndent = _repeat.call('  ', depth);
+          if (_isArray(v)) {
+            if (v.length === 0) { push('[]'); _wsDelete.call(seen, v); return; }
+            push('[\n');
+            for (let i = 0; i < v.length; i++) {
+              if (budget <= 0) { truncated = true; break; }
+              push(indent);
+              let item;
+              try { item = v[i]; } catch (_) { push('"[GetterError]"'); item = undefined; }
+              if (item !== undefined || budget > 0) write(item, depth + 1, false);
+              if (i < v.length - 1) push(',');
+              push('\n');
+            }
+            if (budget > 0) push(closeIndent + ']');
+            _wsDelete.call(seen, v);
+            return;
+          }
+          let first = true;
+          let opened = false;
+          for (const key in v) {
+            if (budget <= 0) { truncated = true; break; }
+            if (!_hasOwn.call(v, key)) continue;
+            let item;
+            try { item = v[key]; } catch (_) { item = '[GetterError]'; }
+            const it = typeof item;
+            if (it === 'undefined' || it === 'function' || it === 'symbol') continue;
+            if (!opened) { push('{\n'); opened = true; }
+            if (!first) push(',\n');
+            first = false;
+            push(indent);
+            writeString(_String(key), true);
+            push(': ');
+            write(item, depth + 1, false);
+          }
+          if (!opened) push('{}');
+          else if (budget > 0) push('\n' + closeIndent + '}');
+          _wsDelete.call(seen, v);
+        }
+        try { write(value, 0, true); } catch (_) { truncated = true; }
+        let out = _join.call(parts, '');
+        if (truncated) out = _slice.call(out, 0, _max(0, capBytes - 14)) + '…[TRUNCATED]';
+        return out;
+      }
+      // Ronde 27: console dicap saat panggilan (total <=65536 byte,
+      // <=200 baris). State closure ronde45: tidak bisa dipalsukan
+      // lewat globalThis.__baysConsoleState.
+      let consoleState = { bytes: 0, lines: 0, truncated: false, limit: 65536, markerSent: false };
+      function consoleReset(limit) {
+        const lim = _isFinite(_Number(limit)) ? _floor(_Number(limit)) : 65536;
+        consoleState = { bytes: 0, lines: 0, truncated: false,
+                         limit: _max(0, _min(65536, lim)), markerSent: false };
+      }
+      function consoleWrite(level, args) {
+        const st = consoleState;
+        const limit = _max(0, _min(65536, st.limit) - 14);
+        if (st.lines >= 200 || st.bytes >= limit) {
+          if (!st.markerSent) {
+            st.markerSent = true;
+            st.truncated = true;
+            __native_log(level, '…[TRUNCATED]');
+          }
+          return;
+        }
+        let remaining = limit - st.bytes;
+        const pieces = [];
+        for (let i = 0; i < args.length; i++) {
+          if (remaining <= 0) { st.truncated = true; break; }
+          const piece = boundedFormat(args[i], remaining);
+          _push.call(pieces, piece);
+          remaining -= piece.length + 1;
+        }
+        let line = _join.call(pieces, ' ');
+        if (line.length > limit - st.bytes) {
+          line = _slice.call(line, 0, _max(0, limit - st.bytes));
+          st.truncated = true;
+        }
+        st.bytes += line.length + 1;
+        st.lines += 1;
+        __native_log(level, line);
+        if (st.truncated && !st.markerSent) {
+          st.markerSent = true;
+          st.lines = 200;
+          __native_log(level, '…[TRUNCATED]');
+        }
+      }
+      try { _define(globalThis, '__baysBoundedFormat',
+        { value: boundedFormat, writable: false, configurable: false }); } catch (_) {}
+      try { _define(globalThis, '__baysConsoleWrite',
+        { value: consoleWrite, writable: false, configurable: false }); } catch (_) {}
+      try { _define(globalThis, '__baysConsoleReset',
+        { value: consoleReset, writable: false, configurable: false }); } catch (_) {}
+    })();
+    """#
+
+    /// Format nilai JS lewat __baysBoundedFormat di konteksnya sendiri,
+    /// sehingga string/objek raksasa tidak pernah dimaterialisasi utuh
+    /// di Swift. Budget = min(limit pemanggil, 262144).
+    private static func boundedFormat(_ value: JSValue?, limit: Int) -> String {
+        let budget = min(max(limit, 0), 262_144)
+        guard let value, !value.isUndefined, !value.isNull else { return "" }
+        guard let ctx = value.context else { return "[Object]" }
+        if budget == 0 { return "" }
+        // RONDE45_BOUNDED_FORMAT_CAPTURE: pasang ulang idempoten
+        // (non-writable, panggilan berikut no-op) alih-alih percaya
+        // global yang mungkin sudah ditimpa kode user.
+        ctx.evaluateScript(boundedFormatJS)
+        if let fn = ctx.objectForKeyedSubscript("__baysBoundedFormat"),
+           let out = fn.call(withArguments: [value, budget]),
+           !out.isUndefined, let text = out.toString() {
+            // Pagar terakhir: hasil tidak pernah melewati budget.
+            return text.utf8.count > budget ? String(text.prefix(budget)) : text
+        }
+        // Fallback tanpa toString bebas (custom toString bisa raksasa).
+        if value.isNumber || value.isBoolean { return value.toString() ?? "" }
+        return "[Object]"
+    }
+
+    /// Exception juga terbatas: format di dalam JS, bukan exc.toString()
+    /// yang mematerialisasi pesan raksasa utuh.
+    private static func boundedExceptionText(_ exc: JSValue?) -> String {
+        guard let exc else { return "JavaScript Error" }
+        let text = boundedFormat(exc, limit: 8192)
+        return text.isEmpty ? "JavaScript Error" : text
+    }
+
+    /// Gabung log dengan cap berjalan; log sudah dicap collector,
+    /// ini pagar kedua agar join tidak pernah tak terbatas.
+    private static func boundedJoinLogs(_ logs: [String], limit: Int) -> String {
+        var out = ""
+        for line in logs {
+            if out.utf8.count >= limit { break }
+            let piece = out.isEmpty ? line : "\n" + line
+            out += String(piece.prefix(max(0, limit - out.count)))
+        }
+        return out
     }
 
     private static func installBridge(into ctx: JSContext, collector: LogCollector,
-                                      blockPrivateHosts: Bool, maxFetchKB: Int) {
+                                      blockPrivateHosts: Bool, maxFetchKB: Int,
+                                      readOnlyBridge: Bool = false) {
         updateCollector(in: ctx, collector: collector,
-                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB)
+                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
+                        readOnlyBridge: readOnlyBridge)
 
+        // Serializer + cap console dipasang sebelum kode user apa pun.
+        ctx.evaluateScript(boundedFormatJS)
         let bootstrap = """
         const console = {
-            log: (...a) => __native_log("LOG", a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-            info: (...a) => __native_log("INFO", a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-            warn: (...a) => __native_log("WARN", a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-            error: (...a) => __native_log("ERR", a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" "))
+            log: (...a) => __baysConsoleWrite("LOG", a),
+            info: (...a) => __baysConsoleWrite("INFO", a),
+            warn: (...a) => __baysConsoleWrite("WARN", a),
+            error: (...a) => __baysConsoleWrite("ERR", a)
         };
         const fs = {
             list: (p) => {
                 const r = JSON.parse(__native_fs("list", p == null ? "" : String(p), ""));
                 if (!r.ok) throw new Error(r.error);
-                return r.items;
+                const items = r.items;
+                // Metadata terpisah, BUKAN elemen string "[TRUNCATED]"
+                // di array (bisa dikira nama file sungguhan).
+                items.truncated = Boolean(r.truncated);
+                return items;
             },
             read: (p) => {
                 const r = JSON.parse(__native_fs("read", String(p || ""), ""));
@@ -378,7 +710,13 @@ final class JSRuntimeEngine {
     }
 
     private static func updateCollector(in ctx: JSContext, collector: LogCollector,
-                                        blockPrivateHosts: Bool, maxFetchKB: Int) {
+                                        blockPrivateHosts: Bool, maxFetchKB: Int,
+                                        readOnlyBridge: Bool = false) {
+        // Ronde 27: reset cap console tiap evaluasi; limit mengikuti
+        // collector (<=65536) agar REPL persisten tidak bocor antar run.
+        ctx.evaluateScript(boundedFormatJS)
+        ctx.evaluateScript(
+            "__baysConsoleReset(\(collector.limit));") // RONDE45_BOUNDED_FORMAT_CAPTURE
         func checkDeadline() -> Bool {
             if Date() > collector.deadline {
                 if let current = JSContext.current() {
@@ -398,41 +736,95 @@ final class JSRuntimeEngine {
 
         let fsBlock: @convention(block) (String, String, String) -> String = { op, path, content in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            // Ronde 32 (temuan 8): ronde32-wakegate-readonly-bridge.
+            if readOnlyBridge
+                && ["write", "append", "mkdir", "remove"].contains(op) {
+                return jsonEncode(["ok": false, "error":
+                    "WAKEGATE_READ_ONLY: fs.\(op) dilarang di wakeGate"])
+            }
             do {
                 switch op {
                 case "list":
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    let items = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
-                    return jsonEncode(["ok": true, "items": items])
+                    let (urls, truncated) = try CappedEnumeration.shallowList(
+                        at: url, maxItems: CappedEnumeration.jsListMaxItems)
+                    return jsonEncode(["ok": true,
+                                       "items": urls.map(\.lastPathComponent).sorted(),
+                                       "truncated": truncated])
                 case "read":
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    let str = try String(contentsOf: url, encoding: .utf8)
+                    let str = try CappedFile.text(at: url, maxBytes: CappedFile.textMaxBytes)
                     return jsonEncode(["ok": true, "data": str])
                 case "write":
+                    // Cap byte UTF-8 (bukan String.count): selaras cap baca.
+                    guard content.utf8.count <= CappedFile.textMaxBytes else {
+                        return jsonEncode(["ok": false, "error":
+                            "fs.write melebihi cap \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak."])
+                    }
+                    guard DiskGuard.hasFree(neededBytes: Int64(content.utf8.count)) else {
+                        return jsonEncode(["ok": false, "error": "DISK_GUARD: ruang bebas tidak cukup untuk fs.write."])
+                    }
+                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try content.write(to: url, atomically: true, encoding: .utf8)
+                    try WorkspaceFS.mutate(generation: generation) {
+                        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try content.write(to: url, atomically: true, encoding: .utf8)
+                    }
                     return jsonEncode(["ok": true, "data": "written \(content.count) chars"])
                 case "append":
+                    // Append sungguhan via FileHandle (bukan baca-tulis
+                    // ulang seluruh file): ukuran existing dari stat,
+                    // total existing+content wajib <= cap byte UTF-8.
+                    // Penolakan tidak menyentuh file lama sama sekali.
+                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-                    try (existing + content).write(to: url, atomically: true, encoding: .utf8)
+                    // RONDE40_FS_APPEND_GATE: createDirectory+createFile
+                    // TIDAK di sini (di luar gate = bisa menciptakan
+                    // file di tengah swap restore); keduanya pindah ke
+                    // dalam mutate di bawah. Ukuran existing dari stat
+                    // saja, file belum ada = 0 tanpa menciptakan apa pun.
+                    let existingSize = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+                    guard existingSize + content.utf8.count <= CappedFile.textMaxBytes else {
+                        return jsonEncode(["ok": false, "error":
+                            "fs.append melebihi cap total \(CappedFile.textMaxBytes / 1024 / 1024)MB, ditolak; file lama utuh."])
+                    }
+                    guard DiskGuard.hasFree(neededBytes: Int64(content.utf8.count)) else {
+                        return jsonEncode(["ok": false, "error": "DISK_GUARD: ruang bebas tidak cukup untuk fs.append; file lama utuh."])
+                    }
+                    try WorkspaceFS.mutate(generation: generation) {
+                        // RONDE40_FS_APPEND_GATE
+                        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if !FileManager.default.fileExists(atPath: url.path) {
+                            guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+                                throw NSError(domain: "js", code: 500, userInfo: [NSLocalizedDescriptionKey: "fs.append: gagal membuat file."])
+                            }
+                        }
+                        let handle = try FileHandle(forWritingTo: url)
+                        defer { try? handle.close() }
+                        try handle.seekToEnd()
+                        try handle.write(contentsOf: Data(content.utf8))
+                    }
                     return jsonEncode(["ok": true, "data": "appended \(content.count) chars"])
                 case "exists":
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     let exists = FileManager.default.fileExists(atPath: url.path)
                     return jsonEncode(["ok": true, "exists": exists])
                 case "mkdir":
+                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
                     let url = try WorkspaceFS.resolveSafeURL(path)
-                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    try WorkspaceFS.mutate(generation: generation) {
+                        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    }
                     return jsonEncode(["ok": true])
                 case "remove":
+                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     if url.path == WorkspaceFS.rootURL.path {
                         return jsonEncode(["ok": false, "error": "Tidak boleh menghapus root workspace."])
                     }
-                    try FileManager.default.removeItem(at: url)
+                    try WorkspaceFS.mutate(generation: generation) {
+                        try FileManager.default.removeItem(at: url)
+                    }
                     return jsonEncode(["ok": true])
                 default:
                     return jsonEncode(["ok": false, "error": "Operasi fs tidak dikenal: \(op)"])
@@ -445,6 +837,11 @@ final class JSRuntimeEngine {
 
         let httpBlock: @convention(block) (String, String, String) -> String = { method, urlStr, payloadJSON in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            if readOnlyBridge
+                && !["GET", "HEAD"].contains(method.uppercased()) {
+                return jsonEncode(["ok": false, "error":
+                    "WAKEGATE_READ_ONLY: http \(method.uppercased()) dilarang di wakeGate, hanya GET/HEAD"])
+            }
             guard let url = URL(string: urlStr),
                   let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
                   let host = url.host else {
@@ -452,6 +849,10 @@ final class JSRuntimeEngine {
             }
             if blockPrivateHosts && LocalTools.isPrivateHost(host) {
                 return jsonEncode(["ok": false, "error": "Host lokal/private (\(host)) diblokir di pengaturan."])
+            }
+            // RONDE33_C5_JS_HTTP_DNS_GATE: preflight sync (blok JS sinkron).
+            if blockPrivateHosts && !LocalTools.hostResolvesPublicSync(host) {
+                return jsonEncode(["ok": false, "error": "DNS_SSRF_BLOCKED: host \(host) tidak ter-resolve murni publik."])
             }
             let remaining = collector.deadline.timeIntervalSinceNow
             guard remaining > 0.2 else {
@@ -463,7 +864,7 @@ final class JSRuntimeEngine {
             req.timeoutInterval = min(remaining, 12)
 
             if let pData = payloadJSON.data(using: .utf8),
-               let pObj = try? JSONSerialization.jsonObject(with: pData) as? [String: Any] {
+               let pObj = try? CappedJSON.parseObject(with: pData) as? [String: Any] {
                 if let headers = pObj["headers"] as? [String: Any] {
                     for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
                 }
@@ -479,15 +880,24 @@ final class JSRuntimeEngine {
             var respData = Data()
             var statusCode = 0
             var reqErr: Error?
-            let maxBytes = max(maxFetchKB, 32) * 1024
-
-            let task = URLSession.shared.dataTask(with: req) { data, resp, err in
-                if let data { respData = data.prefix(maxBytes) }
-                statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                reqErr = err
+            // Ronde 12: cap saat menerima (chunk), bukan prefix sesudah
+            // unduh utuh; clamp sama seperti fetch tool 8192KB.
+            let maxBytes = min(max(maxFetchKB, 32), 8192) * 1024
+            let reqCopy = req
+            let task = Task.detached(priority: .userInitiated) {
+                do {
+                    // Ronde 26: http.* JS redirect privat diblokir konteks.
+                    let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes,
+                        blockPrivateRedirects: blockPrivateHosts,
+                        maxRedirectHops: 3,
+                        hostPolicy: blockPrivateHosts ? .publicOnly : .any) // RONDE33_C5_JS_HTTP_DNS_GATE
+                    respData = data
+                    statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                } catch {
+                    reqErr = error
+                }
                 sem.signal()
             }
-            task.resume()
 
             let waitRes = sem.wait(timeout: .now() + min(remaining, 12))
             if waitRes == .timedOut {
@@ -509,9 +919,11 @@ final class JSRuntimeEngine {
                 let digest = SHA256.hash(data: Data(input.utf8))
                 return digest.map { String(format: "%02x", $0) }.joined()
             case "b64enc":
-                return Data(input.utf8).base64EncodedString()
+                return CappedBase64.encode(Data(input.utf8),
+                                           maxInputBytes: CappedBase64.textMaxBytes) ?? ""
             case "b64dec":
-                guard let d = Data(base64Encoded: input) else { return "" }
+                guard let d = CappedBase64.decode(input, maxDecodedBytes: CappedBase64.textMaxBytes)
+                else { return "" }
                 return String(decoding: d, as: UTF8.self)
             case "uuid":
                 return UUID().uuidString.lowercased()

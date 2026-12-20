@@ -3,10 +3,27 @@ import SwiftUI
 @main
 struct MandyAgentApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var store = AppStore()
+    @State private var store: AppStore
 
     init() {
-        BackgroundKeepAliveService.registerBackgroundTasks { }
+        // AppStore dibuat di init agar handler BG wake siap walau iOS
+        // membangunkan app di latar tanpa merender View; weak agar
+        // tidak ada retain cycle (ronde 7: dulu closure kosong).
+        // RONDE38_BUNDLE_JOURNAL: recovery restore bundle terputus
+        // WAJIB sebelum AppStore/sub-service memuat state dari disk.
+        let bundleRecoveryBanner =
+            PersistenceStore.recoverBundleJournalOnLaunch()
+        let appStore = AppStore()
+        if let bundleRecoveryBanner {
+            appStore.errorBanner = bundleRecoveryBanner
+        }
+        _store = State(initialValue: appStore)
+        // RONDE37_LA_ORPHAN_RECONCILE: sebelum UI/agent bisa start().
+        appStore.liveActivity.reconcileOrphansOnLaunch()
+        BackgroundKeepAliveService.registerBackgroundTasks { [weak appStore] kind in
+            guard let appStore else { return false }
+            return await appStore.performBackgroundWake(kind: kind)
+        }
         BackgroundKeepAliveService.scheduleBackgroundTasks()
     }
     @State private var speech = SpeechService()
@@ -50,13 +67,22 @@ struct MandyAgentApp: App {
                 store.onReplyFinished = { text, lang, rate, msgID in
                     speechRef.speak(text, language: lang, rate: rate, messageID: msgID)
                 }
+                // RONDE36_C3_VOICECALL_PREEMPT
+                AudioSessionArbiter.shared.voiceCallPreemptHandler = {
+                    speechRef.stopDictation()
+                    speechRef.stopSpeaking()
+                }
                 consumePendingShortcutPrompt()
+                // Ronde 28 (C4): onLaunch automation hanya sesudah
+                // foreground pertama + protected data tersedia.
+                store.automation.handleSceneBecameActive()
                 if store.settings.advanced.sideloadReminder {
                     await store.syncSideloadReminder()
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    store.automation.handleSceneBecameActive()
                     store.mcpServer.handleSceneBecameActive()
                     consumePendingShortcutPrompt()
                     Task { await store.flushOfflineOutbox(); await store.googleBackup.checkAutoBackup(store: store) }
@@ -69,13 +95,10 @@ struct MandyAgentApp: App {
                     store.flushStateToDisk()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .mandyShortcutPrompt)) { note in
-                if let prompt = note.object as? String, !prompt.isEmpty {
-                    UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
-                    store.selectedTab = .chat
-                    store.newChat()
-                    store.composerDraft = prompt
-                }
+            .onReceive(NotificationCenter.default.publisher(for: .mandyShortcutPrompt)) { _ in
+                // Ronde 20: objek notifikasi tidak dipercaya; ambil
+                // atomik dari ShortcutPromptStore (cap + hapus kunci).
+                consumePendingShortcutPrompt()
             }
             .onReceive(NotificationCenter.default.publisher(for: .mandyOpenBrowser)) { note in
                 let target = note.object as? String
@@ -105,10 +128,16 @@ struct MandyAgentApp: App {
             .sheet(isPresented: Binding(
                 get: { store.showVoiceCallSheet },
                 set: { store.showVoiceCallSheet = $0 }
-            )) {
+            ), onDismiss: {
+                // Ronde 9 (V4): dismiss programatik pun mengakhiri panggilan.
+                if store.voiceCall.isCallActive { store.voiceCall.endCall() }
+            }) {
                 VoiceCallView()
                     .environment(store)
                     .environment(speech)
+                    // Swipe tidak boleh menutup sheet saat mic/TTS aktif;
+                    // user wajib Akhiri/Tutup secara sengaja.
+                    .interactiveDismissDisabled(store.voiceCall.isCallActive)
             }
             .sheet(isPresented: Binding(
                 get: { store.showMemorySheet },
@@ -163,20 +192,37 @@ struct MandyAgentApp: App {
             }
             .sheet(item: Binding(
                 get: { store.mcpServer.pendingApproval },
-                set: { if $0 == nil { store.mcpServer.resolvePendingApproval(false) } }
+                set: { _ in } // penolakan swipe terikat id via onDisappear
             )) { approval in
                 MCPApprovalSheet(approval: approval)
                     .environment(store)
+                    .onDisappear {
+                        // Ronde 28 (B4): dismiss hanya menolak request
+                        // yang dirender sheet ini, bukan penggantinya.
+                        store.mcpServer.resolvePendingApproval(false, requestID: approval.id)
+                    }
             }
     }
 
+    @State private var lastShortcutConsumeAt: Date?
+
     private func consumePendingShortcutPrompt() {
-        if let pending = UserDefaults.standard.string(forKey: "bayybays_pending_shortcut_prompt"),
-           !pending.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            UserDefaults.standard.removeObject(forKey: "bayybays_pending_shortcut_prompt")
-            store.selectedTab = .chat
-            store.newChat()
-            store.composerDraft = pending
+        // Cooldown 1 dtk antar konsumsi Shortcut (ronde 20): dalam
+        // cooldown kunci TIDAK diambil, prompt sah berikutnya tetap
+        // antre untuk konsumsi berikutnya, bukan hilang.
+        if let last = lastShortcutConsumeAt,
+           Date().timeIntervalSince(last) < 1 {
+            return
         }
+        guard let pending = ShortcutPromptStore.take() else { return }
+        lastShortcutConsumeAt = Date()
+        store.selectedTab = .chat
+        // Pakai ulang chat aktif hanya bila benar-benar kosong DAN
+        // draft kosong; draft ketikan user tidak boleh tertimpa.
+        let reuse = store.activeChat.messages.isEmpty
+            && store.composerDraft
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !reuse { store.newChat() }
+        store.composerDraft = pending // tanpa auto-send
     }
 }

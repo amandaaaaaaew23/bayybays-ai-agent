@@ -6,11 +6,17 @@ import CryptoKit
 // Tidak ada jalur yang memuat seluruh file ke memori.
 // MARK: - StreamFileAndDataEngine (CoreV3)
 enum StreamFileAndDataEngine {
+    static let ronde31Marker = "ronde31-stream-pending-key-caps"
     static let chunkSize = 65_536
+    static let maxPendingRecordBytes = 4_194_304 // ronde31 cap pending 4MB
+    static let maxUniqueKeys = 10_000 // ronde31 cap kunci unik
+    static let overflowBucket = "__overflow__"
     static let maxLineBytes = 1_048_576
     enum StreamError: Error, Equatable {
         case notAFile(String)
         case columnOutOfRange(Int)
+        case recordTooLarge(Int) // ronde31-stream-pending-key-caps
+        case tooManyKeys(Int)
     }
 
     // MARK: Pembaca baris streaming
@@ -148,7 +154,14 @@ enum StreamFileAndDataEngine {
         var pendingRecord = ""
         var first = true
         var keepGoing = true
+        var pendingError: StreamError?
         try forEachLineWhile(url: url) { line in
+            // ronde31: pendingRecord tak boleh tumbuh tanpa cap (quote
+            // tak tertutup); lewati 4MB = error terang, berhenti.
+            if pendingRecord.utf8.count + line.utf8.count > maxPendingRecordBytes {
+                pendingError = .recordTooLarge(pendingRecord.utf8.count + line.utf8.count)
+                return false
+            }
             if resolved == nil { resolved = detectDelimiter(header: line) }
             pendingRecord = pendingRecord.isEmpty ? line
                 : pendingRecord + "\n" + line
@@ -165,6 +178,7 @@ enum StreamFileAndDataEngine {
             keepGoing = body(record)
             return keepGoing
         }
+        if let pendingError { throw pendingError }
         if keepGoing && !pendingRecord.isEmpty && !(first && hasHeader) {
             _ = body(parseCSVLine(pendingRecord, delimiter: resolved ?? ","))
         }
@@ -183,6 +197,7 @@ enum StreamFileAndDataEngine {
         var mins: [String: Double] = [:]
         var maxs: [String: Double] = [:]
         var malformed = 0
+        var overflowRows = 0 // ronde31 baris masuk bucket overflow
         var total: Double { sums.values.reduce(0, +) }
         func mean(for category: String) -> Double? {
             guard let count = counts[category], count > 0, let sum = sums[category] else { return nil }
@@ -202,7 +217,11 @@ enum StreamFileAndDataEngine {
                 agg.malformed += 1
                 return true
             }
-            let category = cols[categoryColumn].trimmingCharacters(in: .whitespaces)
+            var category = cols[categoryColumn].trimmingCharacters(in: .whitespaces)
+            // ronde31: kunci unik maks 10.000, sisanya bucket overflow.
+            if agg.sums[category] == nil && agg.sums.count >= maxUniqueKeys && category != overflowBucket {
+                category = overflowBucket; agg.overflowRows += 1
+            }
             guard let value = parseNumber(cols[valueColumn]), value.isFinite else {
                 agg.malformed += 1
                 return true
@@ -247,6 +266,7 @@ enum StreamFileAndDataEngine {
         var rows = 0
         var malformed = 0
         var keyCounts: [String: Int] = [:]
+        var overflowKeys = 0 // ronde31 kunci di luar cap 10.000
         var typeCounts: [String: Int] = [:]
         var keys: [String] { keyCounts.keys.sorted() }
     }
@@ -255,14 +275,18 @@ enum StreamFileAndDataEngine {
         try forEachLine(url: url) { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return }
-            guard let data = trimmed.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data),
+            guard let data = trimmed.data(using: .utf8), let object = try? CappedJSON.parseObject(with: data),
                   let dict = object as? [String: Any] else {
                 profile.malformed += 1
                 return
             }
             profile.rows += 1
             for (key, value) in dict {
-                profile.keyCounts[key, default: 0] += 1
+                var bucket = key
+                if profile.keyCounts[bucket] == nil && profile.keyCounts.count >= maxUniqueKeys && bucket != overflowBucket {
+                    bucket = overflowBucket; profile.overflowKeys += 1
+                }
+                profile.keyCounts[bucket, default: 0] += 1
                 profile.typeCounts[jsonTypeName(value), default: 0] += 1
             }
         }
@@ -271,7 +295,7 @@ enum StreamFileAndDataEngine {
     static func forEachJSONLObject(url: URL, _ body: ([String: Any]) -> Bool) throws {
         try forEachLineWhile(url: url) { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data),
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8), let object = try? CappedJSON.parseObject(with: data),
                   let dict = object as? [String: Any] else { return true }
             return body(dict)
         }

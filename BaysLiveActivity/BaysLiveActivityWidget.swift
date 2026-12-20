@@ -29,14 +29,26 @@ struct BaysLiveActivityWidget: Widget {
         ActivityConfiguration(for: BaysActivityAttributes.self) { context in
             // Lock Screen / banner
             HStack(spacing: 12) {
-                BaysLogoMark(size: 38)
+                // RONDE47_LA_STALE: Lock Screen membedakan
+                // selesai/error/stale, dulu semua terlihat berjalan.
+                if context.state.isError || context.state.isFinished || context.isStale {
+                    Image(systemName: context.state.isError ? "exclamationmark.triangle.fill"
+                          : (context.state.isFinished ? "checkmark.circle.fill" : "wifi.slash"))
+                        .foregroundStyle(context.state.isError ? .red
+                                         : (context.state.isFinished ? .green : .orange))
+                        .font(.title3)
+                } else {
+                    BaysLogoMark(size: 38)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(context.attributes.taskTitle)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text(context.state.status)
+                    Text(context.isStale && !context.state.isFinished
+                         ? "Terputus — menunggu aplikasi" : context.state.status)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(context.isStale && !context.state.isFinished
+                                         ? .orange : .secondary)
                         .lineLimit(1)
                     Text(context.attributes.modelLabel)
                         .font(.caption2)
@@ -49,9 +61,11 @@ struct BaysLiveActivityWidget: Widget {
                         Text("\(context.state.step)/\(context.state.totalSteps)")
                             .font(.caption.weight(.semibold).monospacedDigit())
                     }
-                    Text(context.state.startedAt, style: .timer)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if !context.state.isFinished && !context.isStale {
+                        Text(context.state.startedAt, style: .timer)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(14)
@@ -63,9 +77,11 @@ struct BaysLiveActivityWidget: Widget {
                     BaysLogoMark(size: 30)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.startedAt, style: .timer)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if !context.state.isFinished && !context.isStale {
+                        Text(context.state.startedAt, style: .timer)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 1) {
@@ -81,10 +97,13 @@ struct BaysLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack {
                         Image(systemName: context.state.isError ? "exclamationmark.triangle.fill"
-                              : (context.state.isFinished ? "checkmark.circle.fill" : "waveform.path.ecg"))
+                              : (context.state.isFinished ? "checkmark.circle.fill"
+                                 : (context.isStale ? "wifi.slash" : "waveform.path.ecg")))
                             .foregroundStyle(context.state.isError ? .red
-                                             : (context.state.isFinished ? .green : .blue))
-                        Text(context.state.status)
+                                             : (context.state.isFinished ? .green
+                                                : (context.isStale ? .orange : .blue)))
+                        Text(context.isStale && !context.state.isFinished
+                             ? "Terputus — menunggu aplikasi" : context.state.status)
                             .font(.caption)
                             .lineLimit(1)
                         Spacer()
@@ -97,7 +116,12 @@ struct BaysLiveActivityWidget: Widget {
             } compactLeading: {
                 BaysLogoMark(size: 20)
             } compactTrailing: {
-                if context.state.totalSteps > 0 {
+                if context.state.isError || context.state.isFinished || context.isStale {
+                    Image(systemName: context.state.isError ? "exclamationmark.triangle.fill"
+                          : (context.state.isFinished ? "checkmark.circle.fill" : "wifi.slash"))
+                        .foregroundStyle(context.state.isError ? .red
+                                         : (context.state.isFinished ? .green : .orange))
+                } else if context.state.totalSteps > 0 {
                     Text("\(context.state.step)/\(context.state.totalSteps)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
                 } else {

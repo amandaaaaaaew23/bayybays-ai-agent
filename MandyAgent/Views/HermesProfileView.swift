@@ -150,6 +150,15 @@ struct HermesProfileView: View {
     var isEmbeddedInTab: Bool = false
     @State private var searchQuery: String = ""
     @State private var advancedExpanded: Bool = false
+    // RONDE49_BANNER_DEEPLINK: push Profil Google dari banner.
+    @State private var showGoogleProfile = false
+
+    private func consumeGoogleDeepLink() {
+        guard store.pendingGoogleProfileDeepLink else { return }
+        store.pendingGoogleProfileDeepLink = false
+        searchQuery = ""
+        showGoogleProfile = true
+    }
 
     private var agentName: String {
         let custom = store.settings.theme.customPersonaName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,6 +199,16 @@ struct HermesProfileView: View {
             }
             .background(palette.navy.ignoresSafeArea())
             .searchable(text: $searchQuery, prompt: "Cari menu…")
+            // RONDE49_BANNER_DEEPLINK: dua pemicu wajib —
+            // onAppear (pindah tab, view baru lahir sesudah flag
+            // terpasang) + onChange (sudah di tab Pengaturan).
+            .navigationDestination(isPresented: $showGoogleProfile) {
+                GoogleProfileSettingsView()
+            }
+            .onAppear { consumeGoogleDeepLink() }
+            .onChange(of: store.pendingGoogleProfileDeepLink) { _, v in
+                if v { consumeGoogleDeepLink() }
+            }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .baysScrollBottomInset()

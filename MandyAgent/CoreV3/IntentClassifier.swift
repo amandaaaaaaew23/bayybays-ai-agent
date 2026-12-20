@@ -1,0 +1,281 @@
+import Foundation
+
+/// Classifier intent deterministik pre-LLM. Urutan: benchmark > app_control
+/// > browser > riset > chat. Prompt kontrol aplikasi tidak pernah ke researcher.
+enum BaysIntent: Equatable {
+    case benchmarkApex, benchmarkCore6
+    case appControl(action: String, value: String)
+    case browser, research, chat
+}
+
+enum IntentClassifier {
+    enum BenchmarkDecision: Equatable {
+        case none, negated, tool(String)
+    }
+
+    /// Pisah klausa agar negasi tidak bocor lintas klausa:
+    /// "jangan buka browser, jalankan benchmark core6" tetap eksekusi.
+    static func clauses(_ text: String) -> [String] {
+        var parts = [text.lowercased()]
+        for sep in [",", ";", ".", " tapi ", " melainkan ", " lalu "] {
+            parts = parts.flatMap { $0.components(separatedBy: sep) }
+        }
+        return parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func tokens(_ clause: String) -> [String] {
+        clause.replacingOccurrences(of: "jangan-jangan", with: "mungkin")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// Negasi word-boundary dalam klausa yang sama, jendela maks 4 token
+    /// sebelum kata eksekusi/target ("nonstop" bukan "stop").
+    static func isNegated(clause: String, anchors: [String]) -> Bool {
+        let toks = tokens(clause)
+        var negations: [Int] = []
+        for (i, tok) in toks.enumerated() {
+            if ["jangan", "batalkan", "stop"].contains(tok) { negations.append(i) }
+            if ["tidak", "nggak", "ngga", "gak", "enggak"].contains(tok),
+               i + 1 < toks.count, ["usah", "perlu"].contains(toks[i + 1]) {
+                negations.append(i)
+            }
+        }
+        guard !negations.isEmpty else { return false }
+        let anchorIdx = toks.indices.filter { anchors.contains(toks[$0]) }
+        for neg in negations {
+            for anchor in anchorIdx {
+                if neg < anchor && anchor - neg <= 4 { return true }
+                // "benchmark core6 jangan dijalankan": negasi setelah
+                // target, sebelum kata kerja pasif.
+                if neg > anchor && neg - anchor <= 3,
+                   toks[neg...].contains(where: { ["dijalankan", "dilakukan", "dieksekusi"].contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static let executionTokens = ["jalankan", "run", "mulai", "eksekusi",
+        "lakukan", "kerjakan", "tes", "test", "uji", "cek", "tolong",
+        "ulangi", "rerun"]
+
+    /// Keputusan benchmark per klausa. Benchmark generik = core6 nyata;
+    /// Apex12 loopback hanya eksplisit. Riwayat ("cek skor kemarin")
+    /// bukan eksekusi baru; "jalankan ulang ... terakhir" tetap eksekusi.
+    static func benchmarkDecision(_ prompt: String) -> BenchmarkDecision {
+        var sawNegated = false
+        for clause in clauses(prompt) {
+            let toks = tokens(clause)
+            let hasTarget = toks.contains(where: {
+                ["benchmark", "core6", "apex12", "apex"].contains($0)
+            }) || clause.contains("core 6") || clause.contains("apex 12")
+            guard hasTarget else { continue }
+            let history = (toks.contains("hasil") || toks.contains("skor"))
+                && toks.contains(where: { ["kemarin", "terakhir", "sebelumnya"].contains($0) })
+                && !clause.contains("jalankan ulang") && !toks.contains("ulangi")
+                && !toks.contains("rerun")
+            if history { sawNegated = true; continue }
+            let execution = toks.contains(where: { executionTokens.contains($0) })
+                || clause.hasPrefix("benchmark") || clause.hasPrefix("apex")
+                || clause.hasPrefix("core6") || clause.hasPrefix("core 6")
+            guard execution else { continue }
+            if isNegated(clause: clause,
+                         anchors: executionTokens + ["benchmark", "core6", "apex12", "apex"]) {
+                sawNegated = true; continue
+            }
+            if toks.contains("core6") || clause.contains("core 6") {
+                return .tool("benchmark_core6")
+            }
+            if toks.contains("apex12") || clause.contains("apex 12")
+                || (toks.contains("benchmark") && toks.contains("apex")) {
+                return .tool("benchmark_apex12")
+            }
+            return .tool("benchmark_core6")
+        }
+        return sawNegated ? .negated : .none
+    }
+
+    // MARK: Steering / cancel-in-flight benchmark
+    // Prompt stop/batalkan benchmark saat benchmark aktif = batalkan run
+    // yang sedang jalan, bukan antre steering biasa dan bukan run baru.
+    // Batal murni tidak diantrekan; batal + instruksi baru mengembalikan
+    // sisa instruksi sebagai followUp untuk diantrekan tepat sekali.
+    enum SteeringDecision: Equatable {
+        case cancelBenchmark(followUp: String?)
+        case steer
+    }
+
+    static let cancelVerbs = ["stop", "batalkan", "batalin", "hentikan",
+        "berhenti", "cancel", "distop", "dibatalkan", "dihentikan"]
+    static let benchmarkTargets = ["benchmark", "core6", "apex12", "apex"]
+    static let steeringFiller = ["dulu", "sekarang", "aja", "saja", "ya",
+        "dong", "please", "tolong", "deh", "nih"]
+
+    static func isBenchmarkTarget(_ tok: String) -> Bool {
+        benchmarkTargets.contains(tok)
+            || (tok.hasSuffix("nya")
+                && benchmarkTargets.contains(String(tok.dropLast(3))))
+    }
+
+    static func steeringClauses(_ prompt: String) -> [String] {
+        clauses(prompt)
+            .flatMap { $0.components(separatedBy: " dan ") }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func isCancelClause(_ clause: String) -> Bool {
+        let toks = tokens(clause)
+        // Pertanyaan ("kenapa benchmark berhenti") bukan perintah batal.
+        if toks.contains(where: { ["kenapa", "mengapa", "bagaimana"].contains($0) }) {
+            return false
+        }
+        let verbs = toks.indices.filter { cancelVerbs.contains(toks[$0]) }
+        guard !verbs.isEmpty else { return false }
+        // "jangan stop benchmark" / "nggak usah dibatalkan": negasi sebelum
+        // kata batal berarti jangan membatalkan.
+        for (i, tok) in toks.enumerated() {
+            let negated = tok == "jangan"
+                || (["tidak", "nggak", "ngga", "gak", "enggak"].contains(tok)
+                    && i + 1 < toks.count
+                    && ["usah", "perlu"].contains(toks[i + 1]))
+            if negated && verbs.contains(where: { $0 > i && $0 - i <= 3 }) {
+                return false
+            }
+        }
+        return toks.contains(where: { isBenchmarkTarget($0) })
+            || clause.contains("core 6") || clause.contains("apex 12")
+    }
+
+    /// Linguistik murni: ada klausa batal + target benchmark.
+    static func isBenchmarkCancelPrompt(_ prompt: String) -> Bool {
+        let trimmed = prompt.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let analytical = ["jelaskan", "apa ", "kenapa", "mengapa",
+                          "bagaimana", "arti ", "maksud "]
+            .contains { trimmed.hasPrefix($0) }
+        guard !analytical else { return false }
+        return steeringClauses(prompt).contains { isCancelClause($0) }
+    }
+
+    /// Keputusan untuk pesan yang masuk saat agent sedang jalan. Batal
+    /// hanya bila benchmark benar-benar aktif; "stop" polos saat benchmark
+    /// aktif = batal, selain itu steering biasa.
+    static func steeringDecision(_ prompt: String,
+                                 benchmarkActive: Bool) -> SteeringDecision {
+        guard benchmarkActive else { return .steer }
+        let allClauses = steeringClauses(prompt)
+        func isBareCancelClause(_ clause: String) -> Bool {
+            let toks = tokens(clause)
+            return !toks.isEmpty
+                && toks.contains(where: { cancelVerbs.contains($0) })
+                && toks.allSatisfy {
+                    cancelVerbs.contains($0) || steeringFiller.contains($0)
+                }
+        }
+        let cancelClauses = allClauses.filter {
+            isCancelClause($0) || isBareCancelClause($0)
+        }
+        guard !cancelClauses.isEmpty else { return .steer }
+        let substantive = allClauses
+            .filter { !cancelClauses.contains($0) }
+            .filter { clause in
+                tokens(clause).contains { !steeringFiller.contains($0) }
+            }
+        var followUp: String? = substantive.isEmpty
+            ? nil : substantive.joined(separator: ", ")
+        // Sisa yang hanya negasi benchmark bukan instruksi baru.
+        if let text = followUp, benchmarkDecision(text) == .negated {
+            followUp = nil
+        }
+        return .cancelBenchmark(followUp: followUp)
+    }
+
+    static func classify(_ prompt: String) -> BaysIntent {
+        let trimmed = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = " " + trimmed + " "
+        // Pertanyaan analitis tidak dibajak eksekusi deterministik.
+        let analytical = ["jelaskan", "apa ", "kenapa", "mengapa", "bagaimana",
+                          "arti ", "maksud "].contains { trimmed.hasPrefix($0) }
+            && !trimmed.contains("jalankan")
+        if !analytical {
+            switch benchmarkDecision(prompt) {
+            case .tool("benchmark_apex12"): return .benchmarkApex
+            case .tool: return .benchmarkCore6
+            case .negated, .none: break
+            }
+        }
+        if analytical {
+            return ["cari", "riset", "berita", "terbaru", "harga", "siapa", "apa itu"]
+                .contains { p.contains($0) } ? .research : .chat
+        }
+        let controlVerbs = ["ganti", "ubah", "atur", "setel", "jadikan",
+                            "pakai", "gunakan", "aktifkan", "matikan", "nyalakan"]
+        for clause in clauses(prompt) {
+            let toks = tokens(clause)
+            guard toks.contains(where: { controlVerbs.contains($0) }),
+                  !isNegated(clause: clause, anchors: controlVerbs) else { continue }
+            if ["tema", "theme", "warna", "tampilan"].contains(where: { toks.contains($0) }) {
+                return .appControl(action: "set_theme", value: prompt)
+            }
+            if toks.contains("model") || toks.contains("api") {
+                return .appControl(action: "set_model", value: prompt)
+            }
+            if toks.contains("persona") || toks.contains("kepribadian") {
+                return .appControl(action: "set_persona", value: prompt)
+            }
+            if toks.contains("navbar") || clause.contains("nav bar") || toks.contains("navigasi") {
+                return .appControl(action: "set_navbar", value: prompt)
+            }
+        }
+        for clause in clauses(prompt) {
+            let toks = tokens(clause)
+            if isNegated(clause: clause,
+                         anchors: ["buka", "browser", "diskusi", "cari", "riset"]) { continue }
+            if toks.contains("browser") || clause.contains("buka situs")
+                || clause.contains("buka web")
+                || (toks.contains("gemini") && toks.contains("diskusi")) {
+                return .browser
+            }
+            if ["cari", "riset", "berita", "terbaru", "harga", "siapa"]
+                .contains(where: { toks.contains($0) }) || clause.contains("apa itu") {
+                return .research
+            }
+        }
+        return .chat
+    }
+
+    /// Jawaban final bersih manusia: JSON internal/trace/status tidak masuk
+    /// chat. Jawaban biasa (termasuk contoh kode yang diminta user) utuh.
+    static func cleanFinalAnswer(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let object = try? CappedJSON.parseObject(with: data) as? [String: Any] {
+            for key in ["summary", "message", "answer", "result"] {
+                if let value = object[key] as? String, !value.isEmpty {
+                    return cleanFinalAnswer(value)
+                }
+            }
+            return "Selesai. Detail terstruktur ada di Terminal Agent."
+        }
+        let internalMarkers = ["SUCCEEDED", "[Subagent", "toolsUsed", "tool trace", "ΔE"]
+        guard internalMarkers.contains(where: { raw.contains($0) }) else {
+            return trimmed.isEmpty ? "Selesai." : trimmed
+        }
+        var lines: [String] = []
+        for line in raw.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { continue }
+            if t.hasPrefix("{") || t.hasPrefix("[Subagent") || t.hasPrefix("\"") { continue }
+            if t.contains("SUCCEEDED") || t.contains("ΔE") || t.hasPrefix("graf ") { continue }
+            if t.contains("tool trace") || t.contains("toolsUsed") { continue }
+            lines.append(line)
+        }
+        let cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Selesai." : cleaned
+    }
+}

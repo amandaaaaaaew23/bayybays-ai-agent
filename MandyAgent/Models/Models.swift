@@ -1,5 +1,76 @@
 import Foundation
 
+// Ronde31: helper decode fail-closed bersama Models (marker string unik per fix).
+enum Ronde31Markers {
+    static let enumDefault = "ronde31-enum-or-default-failclosed"
+    static let dateISO = "ronde31-date-iso8601-fractional-and-plain"
+    static let privacyStrict = "ronde31-privacy-sensitivity-strictest-default"
+    static let numericClamp = "ronde31-numeric-decode-clamp-nonfinite-default"
+    static let lossyRecord = "ronde31-lossy-record-tolerant-decode"
+    static let duplicateID = "ronde31-duplicate-id-dedupe-load"
+}
+struct Ronde31Lossy<Element: Decodable>: Decodable {
+    let value: Element?
+    init(from decoder: Decoder) throws { value = try? Element(from: decoder) }
+}
+extension KeyedDecodingContainer {
+    /// Enum tak dikenal/tipe salah -> default fail-closed pemanggil, bukan gagal total.
+    func ronde31Enum<T: RawRepresentable>(_ type: T.Type, forKey key: K, default fallback: T) -> T where T.RawValue == String {
+        _ = Ronde31Markers.enumDefault
+        guard let raw = (try? decodeIfPresent(String.self, forKey: key)) ?? nil,
+              let v = T(rawValue: raw) else { return fallback }
+        return v
+    }
+    func ronde31LossyArray<T: Decodable>(_ type: T.Type, forKey key: K, default fallback: [T]) -> [T] {
+        _ = Ronde31Markers.lossyRecord
+        guard contains(key), !((try? decodeNil(forKey: key)) ?? false) else { return fallback }
+        if let exact = try? decode([T].self, forKey: key) { return exact }
+        if let wrapped = try? decode([Ronde31Lossy<T>].self, forKey: key) { return wrapped.compactMap(\.value) }
+        return fallback
+    }
+    func ronde31Int(forKey key: K, default fallback: Int, range: ClosedRange<Int>) -> Int {
+        _ = Ronde31Markers.numericClamp
+        if let v = (try? decodeIfPresent(Int.self, forKey: key)) ?? nil {
+            return min(max(v, range.lowerBound), range.upperBound)
+        }
+        if let d = (try? decodeIfPresent(Double.self, forKey: key)) ?? nil, d.isFinite {
+            return Int(min(max(d, Double(range.lowerBound)), Double(range.upperBound)).rounded())
+        }
+        return min(max(fallback, range.lowerBound), range.upperBound)
+    }
+    func ronde31OptionalInt(forKey key: K, range: ClosedRange<Int>) -> Int? {
+        guard contains(key), !((try? decodeNil(forKey: key)) ?? false) else { return nil }
+        return ronde31Int(forKey: key, default: range.lowerBound, range: range)
+    }
+    func ronde31Double(forKey key: K, default fallback: Double, range: ClosedRange<Double>) -> Double {
+        _ = Ronde31Markers.numericClamp
+        guard let v = (try? decodeIfPresent(Double.self, forKey: key)) ?? nil, v.isFinite else {
+            return min(max(fallback.isFinite ? fallback : range.lowerBound, range.lowerBound), range.upperBound)
+        }
+        return min(max(v, range.lowerBound), range.upperBound)
+    }
+    /// Tanggal: strategi decoder dulu, lalu ISO8601 fractional & non-fractional, lalu epoch detik/ms.
+    func ronde31Date(forKey key: K, default fallback: Date?) -> Date? {
+        _ = Ronde31Markers.dateISO
+        guard contains(key), !((try? decodeNil(forKey: key)) ?? false) else { return fallback }
+        if let d = try? decode(Date.self, forKey: key) { return d }
+        if let s = (try? decodeIfPresent(String.self, forKey: key)) ?? nil {
+            let frac = ISO8601DateFormatter(); frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = frac.date(from: s) { return d }
+            let plain = ISO8601DateFormatter(); plain.formatOptions = [.withInternetDateTime]
+            if let d = plain.date(from: s) { return d }
+            return fallback
+        }
+        if let n = (try? decodeIfPresent(Double.self, forKey: key)) ?? nil, n.isFinite {
+            return Date(timeIntervalSince1970: abs(n) > 10_000_000_000 ? n / 1000 : n)
+        }
+        return fallback
+    }
+    func ronde31Date(forKey key: K, default fallback: Date) -> Date {
+        ronde31Date(forKey: key, default: Optional(fallback)) ?? fallback
+    }
+}
+
 // MARK: - Provider
 
 enum ProviderKind: String, Codable, CaseIterable, Identifiable {
@@ -41,13 +112,17 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     var customPath: String = ""
     /// Izinkan profil API milik user dipakai pada chat bermode Secret.
     var allowSecretMode: Bool = false
+    /// Ronde 22: opt-in eksplisit user (toggle UI saja) untuk http LAN/
+    /// Tailscale dengan API key nyata. Default false; impor lama = false.
+    var allowInsecureLocalHTTP: Bool = false
     var keychainAccount: String { "profile-\(id.uuidString)" }
 
     var isLocalOrPrivateEndpoint: Bool {
-        let lower = baseURL.lowercased()
-        return lower.contains("localhost") || lower.contains("127.0.0.1") ||
-            lower.contains("192.168.") || lower.contains("10.") ||
-            lower.contains("100.") || lower.contains(".ts.net") || lower.contains(".local")
+        // Ronde 22: satu classifier ModelEndpointPolicy (di atas
+        // LocalTools.isPrivateHost); parser IPv4-saja lama dibuang agar
+        // 0x7f000001/2130706433/fe80:: tidak lagi terbaca publik.
+        guard let host = URLComponents(string: baseURL)?.host else { return false }
+        return ModelEndpointPolicy.isLocalOrPrivate(host: host)
     }
 
     var canHandleSecretChat: Bool {
@@ -55,7 +130,8 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
     }
 
     init(id: UUID = UUID(), name: String, kind: ProviderKind, baseURL: String, model: String,
-         customPath: String = "", allowSecretMode: Bool = false) {
+         customPath: String = "", allowSecretMode: Bool = false,
+         allowInsecureLocalHTTP: Bool = false) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -63,11 +139,12 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         self.model = model
         self.customPath = customPath
         self.allowSecretMode = allowSecretMode
+        self.allowInsecureLocalHTTP = allowInsecureLocalHTTP
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try c.decodeIfPresent(ProviderKind.self, forKey: .kind) ?? .openAI
+        let kind = c.ronde31Enum(ProviderKind.self, forKey: .kind, default: .openAI) // ronde31-enum-providerkind
         self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? kind.label
         self.kind = kind
@@ -75,6 +152,7 @@ struct ProviderProfile: Identifiable, Codable, Equatable {
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? kind.defaultModel
         self.customPath = try c.decodeIfPresent(String.self, forKey: .customPath) ?? ""
         self.allowSecretMode = try c.decodeIfPresent(Bool.self, forKey: .allowSecretMode) ?? false
+        self.allowInsecureLocalHTTP = try c.decodeIfPresent(Bool.self, forKey: .allowInsecureLocalHTTP) ?? false
     }
 
     static func preset(_ kind: ProviderKind, name: String? = nil, base: String? = nil, model: String? = nil) -> ProviderProfile {
@@ -120,24 +198,37 @@ struct Persona: Identifiable, Codable, Equatable {
         defaultSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .defaultSkillIDs) ?? []
     }
 
+    /// Ronde 28 (C6): UUID tetap 4 persona bawaan, urutan sama dengan
+    /// `defaults` (bays/Coder/Riset/Bebas). Identitas bawaan berbasis
+    /// UUID ini saja, bukan nama: persona custom bernama sama tidak
+    /// terlindungi, persona bawaan yang namanya terdisambiguasi
+    /// ("bays (2)") tetap terlindungi. Bukan field Codable baru —
+    /// memakai `id` existing, data lama tetap terbaca.
+    static let builtinIDs: [UUID] = [
+        UUID(uuidString: "11111111-1111-4111-8111-111111111111")!,
+        UUID(uuidString: "22222222-2222-4222-8222-222222222222")!,
+        UUID(uuidString: "33333333-3333-4333-8333-333333333333")!,
+        UUID(uuidString: "44444444-4444-4444-8444-444444444444")!,
+    ]
+
     static var defaults: [Persona] {
         [
-            Persona(name: "bays", emoji: "✨", systemPrompt: """
+            Persona(id: builtinIDs[0], name: "bays", emoji: "✨", systemPrompt: """
             Kamu adalah bays, AI Agent eksekutor otonom pribadi Bayu di aplikasi bays.Ai iPhone (bukan chatbot pasif). \
             Jawab dalam Bahasa Indonesia yang ringkas, langsung ke inti, dengan angka dan fakta konkret. \
             Untuk tugas yang membutuhkan data live, browser, file, terminal, memori, atau kustomisasi/kontrol aplikasi bays.Ai sendiri, \
             bertindaklah langsung mengeksekusi tool nyata (termasuk app_control untuk mengatur tema/model/nav bar/skill/tool aplikasi sendiri, \
             dan browser_* berbasis ref) lalu verifikasi hasilnya sebelum menjawab. Jangan pernah mengarang hasil tool atau menyerah dini.
             """),
-            Persona(name: "Coder", emoji: "💻", systemPrompt: """
+            Persona(id: builtinIDs[1], name: "Coder", emoji: "💻", systemPrompt: """
             Kamu adalah senior software engineer. Beri kode yang lengkap, bisa langsung jalan, \
             dan jelaskan keputusan pentingnya secara singkat. Utamakan solusi paling sederhana yang benar.
             """),
-            Persona(name: "Riset", emoji: "🔎", systemPrompt: """
+            Persona(id: builtinIDs[2], name: "Riset", emoji: "🔎", systemPrompt: """
             Kamu adalah peneliti yang teliti. Bedakan fakta terverifikasi, inferensi, dan dugaan. \
             Sebutkan sumber bila memakai tool web. Jangan menyimpulkan melebihi bukti.
             """),
-            Persona(name: "Bebas", emoji: "🌀", systemPrompt: "Kamu adalah asisten AI yang membantu."),
+            Persona(id: builtinIDs[3], name: "Bebas", emoji: "🌀", systemPrompt: "Kamu adalah asisten AI yang membantu."),
         ]
     }
 }
@@ -167,7 +258,7 @@ struct AppSettings: Codable, Equatable {
     // Request behaviour
     var streamEnabled: Bool = true
     var timeoutSeconds: Double = 120
-    var maxRetries: Int = 1
+    var maxRetries: Int = 3
     var contextMessageLimit: Int = 60         // 0 = semua
     var customHeadersJSON: String = "{}"
     var extraBodyJSON: String = "{}"
@@ -254,6 +345,9 @@ struct AppSettings: Codable, Equatable {
     var web3Wallet: Web3WalletConfig = Web3WalletConfig()
     var browserAdblockEnabled: Bool = true
     var browserUserscriptsEnabled: Bool = true
+    /// Ronde 25: master switch plugin JS; toggle tidak menyentuh
+    /// CustomJSTool.enabled individual.
+    var jsPluginsEnabled: Bool = true
     var browserCustomBlockedDomains: [String] = []
     var egressRedactFreeGateway: Bool = true
     var sideloadLastRefreshedAt: Date? = nil
@@ -278,35 +372,37 @@ struct AppSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
-        profiles = try c.decodeIfPresent([ProviderProfile].self, forKey: .profiles) ?? d.profiles
+        profiles = c.ronde31LossyArray(ProviderProfile.self, forKey: .profiles, default: d.profiles)
         activeProfileID = try c.decodeIfPresent(UUID.self, forKey: .activeProfileID)
-        personas = try c.decodeIfPresent([Persona].self, forKey: .personas) ?? d.personas
+        personas = c.ronde31LossyArray(Persona.self, forKey: .personas, default: d.personas)
         activePersonaID = try c.decodeIfPresent(UUID.self, forKey: .activePersonaID)
-        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? d.temperature
+        // Ronde 26: clamp numerik decode agar settings rusak/bundle
+        // jahat tidak membuka batas raksasa.
+        temperature = c.ronde31Double(forKey: .temperature, default: d.temperature, range: 0...2)
         useTemperature = try c.decodeIfPresent(Bool.self, forKey: .useTemperature) ?? d.useTemperature
-        topP = try c.decodeIfPresent(Double.self, forKey: .topP) ?? d.topP
+        topP = c.ronde31Double(forKey: .topP, default: d.topP, range: 0...1)
         useTopP = try c.decodeIfPresent(Bool.self, forKey: .useTopP) ?? d.useTopP
-        maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? d.maxTokens
+        maxTokens = c.ronde31Int(forKey: .maxTokens, default: d.maxTokens, range: 1...200000)
         useMaxTokens = try c.decodeIfPresent(Bool.self, forKey: .useMaxTokens) ?? d.useMaxTokens
-        frequencyPenalty = try c.decodeIfPresent(Double.self, forKey: .frequencyPenalty) ?? d.frequencyPenalty
-        presencePenalty = try c.decodeIfPresent(Double.self, forKey: .presencePenalty) ?? d.presencePenalty
+        frequencyPenalty = c.ronde31Double(forKey: .frequencyPenalty, default: d.frequencyPenalty, range: -2...2)
+        presencePenalty = c.ronde31Double(forKey: .presencePenalty, default: d.presencePenalty, range: -2...2)
         usePenalties = try c.decodeIfPresent(Bool.self, forKey: .usePenalties) ?? d.usePenalties
         reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? d.reasoningEffort
         stopSequences = try c.decodeIfPresent(String.self, forKey: .stopSequences) ?? d.stopSequences
         seed = try c.decodeIfPresent(String.self, forKey: .seed) ?? d.seed
         streamEnabled = try c.decodeIfPresent(Bool.self, forKey: .streamEnabled) ?? d.streamEnabled
-        timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? d.timeoutSeconds
-        maxRetries = try c.decodeIfPresent(Int.self, forKey: .maxRetries) ?? d.maxRetries
-        contextMessageLimit = try c.decodeIfPresent(Int.self, forKey: .contextMessageLimit) ?? d.contextMessageLimit
+        timeoutSeconds = c.ronde31Double(forKey: .timeoutSeconds, default: d.timeoutSeconds, range: 1...600)
+        maxRetries = c.ronde31Int(forKey: .maxRetries, default: d.maxRetries, range: 0...5)
+        contextMessageLimit = c.ronde31Int(forKey: .contextMessageLimit, default: d.contextMessageLimit, range: 1...1000)
         customHeadersJSON = try c.decodeIfPresent(String.self, forKey: .customHeadersJSON) ?? d.customHeadersJSON
         extraBodyJSON = try c.decodeIfPresent(String.self, forKey: .extraBodyJSON) ?? d.extraBodyJSON
         anthropicVersion = try c.decodeIfPresent(String.self, forKey: .anthropicVersion) ?? d.anthropicVersion
         debugShowRawPayload = try c.decodeIfPresent(Bool.self, forKey: .debugShowRawPayload) ?? d.debugShowRawPayload
         toolsEnabled = try c.decodeIfPresent(Bool.self, forKey: .toolsEnabled) ?? d.toolsEnabled
-        maxToolIterations = try c.decodeIfPresent(Int.self, forKey: .maxToolIterations) ?? d.maxToolIterations
+        maxToolIterations = c.ronde31Int(forKey: .maxToolIterations, default: d.maxToolIterations, range: 1...100)
         migratedMaxToolIterations25 = try c.decodeIfPresent(Bool.self, forKey: .migratedMaxToolIterations25) ?? false
-        toolTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .toolTimeoutSeconds) ?? d.toolTimeoutSeconds
-        toolOutputLimit = try c.decodeIfPresent(Int.self, forKey: .toolOutputLimit) ?? d.toolOutputLimit
+        toolTimeoutSeconds = c.ronde31Double(forKey: .toolTimeoutSeconds, default: d.toolTimeoutSeconds, range: 1...300)
+        toolOutputLimit = c.ronde31Int(forKey: .toolOutputLimit, default: d.toolOutputLimit, range: 1000...200000)
         confirmMutatingTools = try c.decodeIfPresent(Bool.self, forKey: .confirmMutatingTools) ?? d.confirmMutatingTools
         disabledTools = try c.decodeIfPresent([String].self, forKey: .disabledTools) ?? d.disabledTools
         memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? d.memoryEnabled
@@ -317,10 +413,10 @@ struct AppSettings: Codable, Equatable {
         freePrivacyBannerSeenOnce = try c.decodeIfPresent(Bool.self, forKey: .freePrivacyBannerSeenOnce) ?? false
         hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? d.hapticsEnabled
         autoScroll = try c.decodeIfPresent(Bool.self, forKey: .autoScroll) ?? d.autoScroll
-        fontScale = try c.decodeIfPresent(Double.self, forKey: .fontScale) ?? d.fontScale
+        fontScale = c.ronde31Double(forKey: .fontScale, default: d.fontScale, range: 0.5...2)
         showTokenEstimate = try c.decodeIfPresent(Bool.self, forKey: .showTokenEstimate) ?? d.showTokenEstimate
         sendOnReturn = try c.decodeIfPresent(Bool.self, forKey: .sendOnReturn) ?? d.sendOnReturn
-        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? d.schemaVersion
+        schemaVersion = c.ronde31Int(forKey: .schemaVersion, default: d.schemaVersion, range: 0...3) // ronde31-schema-clamp-settings
         systemPromptOverrideEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemPromptOverrideEnabled) ?? d.systemPromptOverrideEnabled
         systemPromptOverride = try c.decodeIfPresent(String.self, forKey: .systemPromptOverride) ?? d.systemPromptOverride
         injectAppKnowledge = try c.decodeIfPresent(Bool.self, forKey: .injectAppKnowledge) ?? d.injectAppKnowledge
@@ -329,43 +425,62 @@ struct AppSettings: Codable, Equatable {
         injectMemory = try c.decodeIfPresent(Bool.self, forKey: .injectMemory) ?? d.injectMemory
         injectToolsInstruction = try c.decodeIfPresent(Bool.self, forKey: .injectToolsInstruction) ?? d.injectToolsInstruction
         showRawStreamLog = try c.decodeIfPresent(Bool.self, forKey: .showRawStreamLog) ?? d.showRawStreamLog
-        connectors = try c.decodeIfPresent([ConnectorProfile].self, forKey: .connectors) ?? d.connectors
+        connectors = c.ronde31LossyArray(ConnectorProfile.self, forKey: .connectors, default: d.connectors)
         advanced = try c.decodeIfPresent(AdvancedSettings.self, forKey: .advanced) ?? d.advanced
-        ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? d.ttsRate
+        ttsRate = c.ronde31Double(forKey: .ttsRate, default: d.ttsRate, range: 0.1...1.0) // ronde31-ttsrate-clamp
         ttsLanguage = try c.decodeIfPresent(String.self, forKey: .ttsLanguage) ?? d.ttsLanguage
         dictationLanguage = try c.decodeIfPresent(String.self, forKey: .dictationLanguage) ?? d.dictationLanguage
         modelMode = try c.decodeIfPresent(String.self, forKey: .modelMode) ?? d.modelMode
         freePrivacyFirst = try c.decodeIfPresent(Bool.self, forKey: .freePrivacyFirst) ?? d.freePrivacyFirst
         pinnedFreeModelID = try c.decodeIfPresent(String.self, forKey: .pinnedFreeModelID) ?? d.pinnedFreeModelID
-        freeModels = try c.decodeIfPresent([FreeModelCandidate].self, forKey: .freeModels) ?? d.freeModels
+        freeModels = c.ronde31LossyArray(FreeModelCandidate.self, forKey: .freeModels, default: d.freeModels)
         migratedFreeDefaultV2 = try c.decodeIfPresent(Bool.self, forKey: .migratedFreeDefaultV2) ?? false
         hideFreePrivacyBanner = try c.decodeIfPresent(Bool.self, forKey: .hideFreePrivacyBanner) ?? d.hideFreePrivacyBanner
         theme = try c.decodeIfPresent(ThemeConfig.self, forKey: .theme) ?? d.theme
-        savedThemes = try c.decodeIfPresent([SavedThemePreset].self, forKey: .savedThemes) ?? d.savedThemes
-        skills = try c.decodeIfPresent([AgentSkill].self, forKey: .skills) ?? d.skills
+        savedThemes = c.ronde31LossyArray(SavedThemePreset.self, forKey: .savedThemes, default: d.savedThemes)
+        skills = c.ronde31LossyArray(AgentSkill.self, forKey: .skills, default: d.skills)
         activeSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .activeSkillIDs) ?? d.activeSkillIDs
-        customJSTools = try c.decodeIfPresent([CustomJSTool].self, forKey: .customJSTools) ?? d.customJSTools
+        customJSTools = c.ronde31LossyArray(CustomJSTool.self, forKey: .customJSTools, default: d.customJSTools)
         mcpServer = try c.decodeIfPresent(MCPServerConfig.self, forKey: .mcpServer) ?? d.mcpServer
-        pcProfiles = try c.decodeIfPresent([PCProfile].self, forKey: .pcProfiles) ?? d.pcProfiles
+        pcProfiles = c.ronde31LossyArray(PCProfile.self, forKey: .pcProfiles, default: d.pcProfiles)
         activePCID = try c.decodeIfPresent(UUID.self, forKey: .activePCID)
         pcTargetMode = try c.decodeIfPresent(String.self, forKey: .pcTargetMode) ?? d.pcTargetMode
-        automations = try c.decodeIfPresent([AutomationRule].self, forKey: .automations) ?? d.automations
-        defaultPrivacyLevel = try c.decodeIfPresent(PrivacyLevel.self, forKey: .defaultPrivacyLevel) ?? d.defaultPrivacyLevel
-        memoryMaxChars = try c.decodeIfPresent(Int.self, forKey: .memoryMaxChars) ?? d.memoryMaxChars
+        automations = c.ronde31LossyArray(AutomationRule.self, forKey: .automations, default: d.automations)
+        defaultPrivacyLevel = c.ronde31Enum(PrivacyLevel.self, forKey: .defaultPrivacyLevel, default: .secret) // ronde31-privacy-default-secret
+        memoryMaxChars = c.ronde31Int(forKey: .memoryMaxChars, default: d.memoryMaxChars, range: 0...100000)
         migratedMemoriesV3 = try c.decodeIfPresent(Bool.self, forKey: .migratedMemoriesV3) ?? false
         avatarConfig = try c.decodeIfPresent(AvatarConfig.self, forKey: .avatarConfig) ?? d.avatarConfig
         voiceCallConfig = try c.decodeIfPresent(VoiceCallConfig.self, forKey: .voiceCallConfig) ?? d.voiceCallConfig
         teamConfig = try c.decodeIfPresent(TeamAgentConfig.self, forKey: .teamConfig) ?? d.teamConfig
         pcOllamaModel = try c.decodeIfPresent(String.self, forKey: .pcOllamaModel) ?? d.pcOllamaModel
-        lastPCSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastPCSyncAt)
+        lastPCSyncAt = c.ronde31Date(forKey: .lastPCSyncAt, default: nil)
         customMarketplaceURL = try c.decodeIfPresent(String.self, forKey: .customMarketplaceURL) ?? d.customMarketplaceURL
         navBar = try c.decodeIfPresent(NavBarConfig.self, forKey: .navBar) ?? d.navBar
         web3Wallet = try c.decodeIfPresent(Web3WalletConfig.self, forKey: .web3Wallet) ?? d.web3Wallet
         browserAdblockEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserAdblockEnabled) ?? d.browserAdblockEnabled
         browserUserscriptsEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserUserscriptsEnabled) ?? d.browserUserscriptsEnabled
+        jsPluginsEnabled = try c.decodeIfPresent(Bool.self, forKey: .jsPluginsEnabled) ?? true
         browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
         egressRedactFreeGateway = try c.decodeIfPresent(Bool.self, forKey: .egressRedactFreeGateway) ?? d.egressRedactFreeGateway
-        sideloadLastRefreshedAt = try c.decodeIfPresent(Date.self, forKey: .sideloadLastRefreshedAt)
+        sideloadLastRefreshedAt = c.ronde31Date(forKey: .sideloadLastRefreshedAt, default: nil)
+        // ronde31-duplicate-profile-new-uuid-inactive: duplikat ID profil/persona/konektor
+        // diberi UUID baru + dinonaktifkan (konektor) / izin secret dicabut (profil).
+        _ = Ronde31Markers.duplicateID
+        var seenProfiles = Set<UUID>()
+        profiles = profiles.map { p in
+            guard seenProfiles.contains(p.id) else { seenProfiles.insert(p.id); return p }
+            var q = p; q.id = UUID(); q.allowSecretMode = false; q.allowInsecureLocalHTTP = false; return q
+        }
+        var seenPersonas = Set<UUID>()
+        personas = personas.map { p in
+            guard seenPersonas.contains(p.id) else { seenPersonas.insert(p.id); return p }
+            var q = p; q.id = UUID(); return q
+        }
+        var seenConnectors = Set<UUID>()
+        connectors = connectors.map { p in
+            guard seenConnectors.contains(p.id) else { seenConnectors.insert(p.id); return p }
+            var q = p; q.id = UUID(); q.enabled = false; return q
+        }
     }
 }
 
@@ -422,8 +537,8 @@ struct Attachment: Identifiable, Codable, Equatable {
         fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? "file"
         imageBase64 = try c.decodeIfPresent(String.self, forKey: .imageBase64)
         mediaFileName = try c.decodeIfPresent(String.self, forKey: .mediaFileName)
-        pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
-        pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
+        pixelWidth = c.ronde31OptionalInt(forKey: .pixelWidth, range: 0...20000)
+        pixelHeight = c.ronde31OptionalInt(forKey: .pixelHeight, range: 0...20000)
         textContent = try c.decodeIfPresent(String.self, forKey: .textContent)
     }
 }
@@ -532,21 +647,21 @@ struct Message: Identifiable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        role = try c.decodeIfPresent(Role.self, forKey: .role) ?? .user
+        role = c.ronde31Enum(Role.self, forKey: .role, default: .user) // ronde31-enum-role
         content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
         reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
-        toolCalls = try c.decodeIfPresent([ToolCallRecord].self, forKey: .toolCalls) ?? []
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+        attachments = c.ronde31LossyArray(Attachment.self, forKey: .attachments, default: [])
+        toolCalls = c.ronde31LossyArray(ToolCallRecord.self, forKey: .toolCalls, default: [])
         toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
         toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
         isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
         isCancelled = try c.decodeIfPresent(Bool.self, forKey: .isCancelled) ?? false
         modelUsed = try c.decodeIfPresent(String.self, forKey: .modelUsed)
-        thinkingBlocks = try c.decodeIfPresent([ThinkingBlock].self, forKey: .thinkingBlocks)
+        thinkingBlocks = c.contains(.thinkingBlocks) ? c.ronde31LossyArray(ThinkingBlock.self, forKey: .thinkingBlocks, default: []) : nil
         thoughtSignature = try c.decodeIfPresent(String.self, forKey: .thoughtSignature)
-        userRating = try c.decodeIfPresent(Int.self, forKey: .userRating) ?? 0
-        usedMemoryCount = try c.decodeIfPresent(Int.self, forKey: .usedMemoryCount) ?? 0
+        userRating = c.ronde31Int(forKey: .userRating, default: 0, range: -1...1)
+        usedMemoryCount = c.ronde31Int(forKey: .usedMemoryCount, default: 0, range: 0...100000)
     }
 }
 
@@ -587,15 +702,15 @@ struct Chat: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Chat baru"
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
-        messages = try c.decodeIfPresent([Message].self, forKey: .messages) ?? []
+        createdAt = c.ronde31Date(forKey: .createdAt, default: Date())
+        updatedAt = c.ronde31Date(forKey: .updatedAt, default: createdAt)
+        messages = c.ronde31LossyArray(Message.self, forKey: .messages, default: [])
         personaID = try c.decodeIfPresent(UUID.self, forKey: .personaID)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         contextSummary = try c.decodeIfPresent(String.self, forKey: .contextSummary)
-        summarizedCount = try c.decodeIfPresent(Int.self, forKey: .summarizedCount) ?? 0
+        summarizedCount = c.ronde31Int(forKey: .summarizedCount, default: 0, range: 0...1000000) // ronde31-summarized-clamp
         skillIDs = try c.decodeIfPresent([UUID].self, forKey: .skillIDs)
-        privacyLevel = try c.decodeIfPresent(PrivacyLevel.self, forKey: .privacyLevel) ?? .publicMode
+        privacyLevel = c.ronde31Enum(PrivacyLevel.self, forKey: .privacyLevel, default: .secret) // ronde31-chat-privacy-secret
         teamModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .teamModeEnabled) ?? false
     }
 }
@@ -667,16 +782,16 @@ struct ConnectorProfile: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Konektor"
-        kind = try c.decodeIfPresent(ConnectorKind.self, forKey: .kind) ?? .http
+        kind = c.ronde31Enum(ConnectorKind.self, forKey: .kind, default: .http)
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? "https://"
-        auth = try c.decodeIfPresent(ConnectorAuth.self, forKey: .auth) ?? .bearer
+        auth = c.ronde31Enum(ConnectorAuth.self, forKey: .auth, default: .bearer)
         authHeaderName = try c.decodeIfPresent(String.self, forKey: .authHeaderName) ?? "X-API-Key"
         headersJSON = try c.decodeIfPresent(String.self, forKey: .headersJSON) ?? "{}"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         servicePreset = try c.decodeIfPresent(String.self, forKey: .servicePreset) ?? "custom"
         defaultTarget = try c.decodeIfPresent(String.self, forKey: .defaultTarget) ?? ""
-        discoveredTools = try c.decodeIfPresent([MCPDiscoveredTool].self, forKey: .discoveredTools) ?? []
+        discoveredTools = c.ronde31LossyArray(MCPDiscoveredTool.self, forKey: .discoveredTools, default: [])
         exposeMCPToolsToAgent = try c.decodeIfPresent(Bool.self, forKey: .exposeMCPToolsToAgent) ?? true
     }
 
@@ -728,7 +843,15 @@ extension ConnectorProfile {
     /// presetnya terlanjur tersimpan enabled=true.
     func isConfigured(token: String) -> Bool {
         guard enabled else { return false }
-        guard !Self.isPlaceholderValue(baseURL),
+        // ronde31-webhook-token-template-configured: webhook Discord
+        // secretnya di Keychain, baseURL tinggal prefix + "/{token}";
+        // template itu bukan placeholder contoh bila token nyata ada.
+        let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let webhookTokenTemplate = kind == .webhook
+            && trimmedBaseURL.hasSuffix("/{token}")
+        let placeholderProbe = webhookTokenTemplate
+            ? String(trimmedBaseURL.dropLast("/{token}".count)) : baseURL
+        guard !Self.isPlaceholderValue(placeholderProbe),
               let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
               url.host != nil else { return false }
@@ -742,7 +865,8 @@ extension ConnectorProfile {
             // Webhook Discord nyata berbentuk .../api/webhooks/<id>/<token>;
             // URL API preset tanpa token bukan konfigurasi nyata.
             if kind == .webhook {
-                return baseURL.lowercased().contains("/webhooks/")
+                guard baseURL.lowercased().contains("/webhooks/") else { return false }
+                return webhookTokenTemplate ? hasRealToken : true
             }
             if kind == .mcp { return true } // server MCP nyata tanpa auth
             return servicePreset == "custom" || servicePreset.isEmpty
@@ -750,7 +874,7 @@ extension ConnectorProfile {
     }
 
     var isConfiguredWithStoredToken: Bool {
-        isConfigured(token: KeychainStore.load(account: keychainAccount))
+        isConfigured(token: KeychainStore.loadStatus(account: keychainAccount).value ?? "")
     }
 
     /// Label status siap tampil untuk get_state/UI: aktif vs belum diatur.
@@ -815,11 +939,11 @@ struct AdvancedSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AdvancedSettings()
-        topK = try c.decodeIfPresent(Int.self, forKey: .topK) ?? d.topK
+        topK = c.ronde31Int(forKey: .topK, default: d.topK, range: 0...1000)
         useTopK = try c.decodeIfPresent(Bool.self, forKey: .useTopK) ?? d.useTopK
-        minP = try c.decodeIfPresent(Double.self, forKey: .minP) ?? d.minP
+        minP = c.ronde31Double(forKey: .minP, default: d.minP, range: 0...1)
         useMinP = try c.decodeIfPresent(Bool.self, forKey: .useMinP) ?? d.useMinP
-        repetitionPenalty = try c.decodeIfPresent(Double.self, forKey: .repetitionPenalty) ?? d.repetitionPenalty
+        repetitionPenalty = c.ronde31Double(forKey: .repetitionPenalty, default: d.repetitionPenalty, range: 0...2)
         useRepetitionPenalty = try c.decodeIfPresent(Bool.self, forKey: .useRepetitionPenalty) ?? d.useRepetitionPenalty
         logitBiasJSON = try c.decodeIfPresent(String.self, forKey: .logitBiasJSON) ?? d.logitBiasJSON
         responseFormatJSON = try c.decodeIfPresent(String.self, forKey: .responseFormatJSON) ?? d.responseFormatJSON
@@ -829,10 +953,10 @@ struct AdvancedSettings: Codable, Equatable {
         authScheme = try c.decodeIfPresent(String.self, forKey: .authScheme) ?? d.authScheme
         organizationID = try c.decodeIfPresent(String.self, forKey: .organizationID) ?? d.organizationID
         projectID = try c.decodeIfPresent(String.self, forKey: .projectID) ?? d.projectID
-        contextWindowTokens = try c.decodeIfPresent(Int.self, forKey: .contextWindowTokens) ?? d.contextWindowTokens
+        contextWindowTokens = c.ronde31Int(forKey: .contextWindowTokens, default: d.contextWindowTokens, range: 1024...2000000) // ronde31-contextwindow-clamp
         truncateStrategy = try c.decodeIfPresent(String.self, forKey: .truncateStrategy) ?? d.truncateStrategy
         autoSummarize = try c.decodeIfPresent(Bool.self, forKey: .autoSummarize) ?? d.autoSummarize
-        summarizeThreshold = try c.decodeIfPresent(Int.self, forKey: .summarizeThreshold) ?? d.summarizeThreshold
+        summarizeThreshold = c.ronde31Int(forKey: .summarizeThreshold, default: d.summarizeThreshold, range: 1...10000)
         planMode = try c.decodeIfPresent(Bool.self, forKey: .planMode) ?? d.planMode
         selfCheck = try c.decodeIfPresent(Bool.self, forKey: .selfCheck) ?? d.selfCheck
         verbosity = try c.decodeIfPresent(String.self, forKey: .verbosity) ?? d.verbosity
@@ -843,7 +967,7 @@ struct AdvancedSettings: Codable, Equatable {
         searchEndpoint = try c.decodeIfPresent(String.self, forKey: .searchEndpoint) ?? d.searchEndpoint
         webUserAgent = try c.decodeIfPresent(String.self, forKey: .webUserAgent) ?? d.webUserAgent
         blockPrivateHosts = try c.decodeIfPresent(Bool.self, forKey: .blockPrivateHosts) ?? d.blockPrivateHosts
-        maxFetchKB = try c.decodeIfPresent(Int.self, forKey: .maxFetchKB) ?? d.maxFetchKB
+        maxFetchKB = c.ronde31Int(forKey: .maxFetchKB, default: d.maxFetchKB, range: 16...32768) // ronde31-maxfetch-clamp
         javaScriptEnabled = try c.decodeIfPresent(Bool.self, forKey: .javaScriptEnabled) ?? d.javaScriptEnabled
         readerMode = try c.decodeIfPresent(Bool.self, forKey: .readerMode) ?? d.readerMode
         bubbleStyle = try c.decodeIfPresent(String.self, forKey: .bubbleStyle) ?? d.bubbleStyle

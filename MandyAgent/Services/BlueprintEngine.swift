@@ -76,19 +76,59 @@ struct BenchmarkCase: Identifiable, Codable {
         .init(id: "memory", name: "Memori", prompt: "Simpan lalu baca warna favorit biru", expect: "biru"),
     ]
 }
-struct BenchmarkScore: Codable { var caseID: String; var passed: Bool; var ms: Int; var at = Date() }
+struct BenchmarkScore: Codable {
+    var caseID: String; var passed: Bool; var ms: Int; var at = Date()
+    /// "core6" | "loopback" | "agent": skor loopback tidak boleh dibaca
+    /// sebagai kelulusan agent live. Decode toleran untuk data lama.
+    var source: String = "core6"
+    init(caseID: String, passed: Bool, ms: Int, at: Date = Date(), source: String = "core6") {
+        self.caseID = caseID; self.passed = passed; self.ms = ms
+        self.at = at; self.source = source
+    }
+    private enum CodingKeys: String, CodingKey { case caseID, passed, ms, at, source }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        caseID = try c.decode(String.self, forKey: .caseID)
+        passed = try c.decode(Bool.self, forKey: .passed)
+        ms = try c.decode(Int.self, forKey: .ms)
+        at = try c.decodeIfPresent(Date.self, forKey: .at) ?? Date()
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "core6"
+    }
+}
 enum BenchmarkStore {
     private static var url: URL { PersistenceStore.root.appendingPathComponent("benchmark_core6.json") }
+    private static let lock = NSLock() // RONDE39_RMW_LOCK
     static func load() -> [BenchmarkScore] {
-        guard let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([BenchmarkScore].self, from: d)) ?? []
+        guard let d = try? CappedFile.data(at: url, maxBytes: CappedFile.smallJSONMaxBytes) else { return [] }
+        // RONDE40_JSON_DEPTH: file state sendiri = persistenceMaxDepth.
+        return (try? CappedJSON.decode([BenchmarkScore].self, from: d,
+                                       maxDepth: JSONDepthGuard.persistenceMaxDepth)) ?? []
     }
-    static func record(_ s: BenchmarkScore) {
-        var all = load().filter { $0.caseID != s.caseID }; all.append(s)
-        if let d = try? JSONEncoder().encode(all) { try? d.write(to: url, options: .atomic) }
+    /// RONDE39_CAP_TULIS_BACA: whitelist caseID core6+Apex12, source
+    /// dicap, RMW terserialisasi, encode ke cap baca 8MB, Bool jujur.
+    @discardableResult
+    static func record(_ s: BenchmarkScore) -> Bool {
+        let validIDs = Set(BenchmarkCase.core6.map(\.id))
+            .union(ApexCase.all.map(\.id))
+        guard validIDs.contains(s.caseID) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        var capped = s
+        capped.source = PersistenceStore.capUTF8(capped.source, maxBytes: 64)
+        capped.ms = min(max(capped.ms, 0), 3_600_000)
+        var all = load().filter { $0.caseID != capped.caseID && validIDs.contains($0.caseID) }
+        all.append(capped)
+        guard let d = PersistenceStore.encodeCappedArray(
+            all, label: "benchmark_core6",
+            maxBytes: CappedFile.smallJSONMaxBytes) else { return false }
+        return PersistenceStore.saveDataReporting(
+            d, to: url, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
     }
     static var summary: String {
-        let s = load(); return "core6 \(s.filter(\.passed).count)/6 lulus"
+        // Hanya kasus core6: entri Apex12 (A01-A12) di store yang sama
+        // tidak boleh menggelembungkan skor core6.
+        let coreIDs = Set(BenchmarkCase.core6.map(\.id))
+        let s = load().filter { coreIDs.contains($0.caseID) }
+        return "core6 \(s.filter(\.passed).count)/6 lulus"
     }
 }
 struct BenchmarkScoreboardView: View {

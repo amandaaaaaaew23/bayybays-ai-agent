@@ -9,6 +9,7 @@ Ephemeral Sandbox Reaper, dan Cron Scheduler 24/7.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import base64
 import datetime as dt
 import fcntl
@@ -64,7 +65,29 @@ AGENT_DENIED_PREFIXES = [
     str(Path.home() / ".config" / "google-chrome"),
     str(Path.home() / ".config" / "chromium"),
     str(Path.home() / ".mozilla"),
+    # RONDE32_C2_PROTECTED_SECRET_PATHS (daemon v2)
+    str(Path.home() / ".local" / "share" / "bays-daemon"),
+    str(Path.home() / ".local" / "share" / "bayybays-pcd"),
+    str(Path.home() / ".config" / "bayybays-pcd"),
+    str(Path.home() / ".config" / "BraveSoftware"),
+    str(Path.home() / ".config" / "microsoft-edge"),
+    str(Path.home() / ".local" / "share" / "keyrings"),
+    str(Path.home() / ".password-store"),
+    str(Path.home() / ".config" / "gh"),
+    str(Path.home() / ".docker"),
+    str(Path.home() / ".azure"),
+    str(Path.home() / ".config" / "gcloud"),
 ]
+AGENT_DENIED_NAME_PATTERNS = [
+    ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*",
+    "id_ed25519*", "id_ecdsa*", "credentials*", ".git-credentials",
+    ".npmrc", ".netrc",
+]
+AGENT_DENIED_COMPONENTS = {
+    "google-chrome", "chromium", "bravesoftware", "microsoft-edge",
+    ".mozilla", "keyrings", ".password-store", "bays-daemon",
+    "bayybays-pcd",
+}
 
 
 def ensure_dirs() -> None:
@@ -97,6 +120,8 @@ def is_private_or_tailscale_host(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(host)
+        if ip.is_unspecified or ip.is_reserved or ip.is_multicast:
+            return False  # RONDE32_C1: wildcard/reserved bukan privat
         if ip.is_loopback or ip.is_private:
             return True
         # Tailscale CGNAT 100.64.0.0/10
@@ -114,7 +139,11 @@ def is_agent_path_denied(raw_path: str) -> bool:
     except Exception:
         return True
     base_name = os.path.basename(real)
-    if base_name == ".env" or base_name.startswith(".env."):
+    if any(fnmatch.fnmatch(base_name.lower(), pat)
+           for pat in AGENT_DENIED_NAME_PATTERNS):
+        return True
+    if any(part.lower() in AGENT_DENIED_COMPONENTS
+           for part in Path(real).parts):
         return True
     for pref in AGENT_DENIED_PREFIXES:
         real_pref = os.path.realpath(pref)
@@ -123,16 +152,137 @@ def is_agent_path_denied(raw_path: str) -> bool:
     return False
 
 
+def is_protected_ancestor(raw_path: str) -> bool:
+    """RONDE32_C2_PROTECTED_ANCESTOR (daemon v2)."""
+    real = os.path.realpath(os.path.expanduser(raw_path or "."))
+    home = str(Path.home())
+    if real in ("/", home, os.path.join(home, ".config"),
+                os.path.join(home, ".local"),
+                os.path.join(home, ".local", "share")):
+        return True
+    return any(os.path.realpath(pref) == real
+               or os.path.realpath(pref).startswith(real + os.sep)
+               for pref in AGENT_DENIED_PREFIXES)
+
+
+def require_explicit_origin(body: dict, allow_agent: bool = True):
+    """RONDE32_C4_ORIGIN_REQUIRED_MUTATION (daemon v2)."""
+    if not isinstance(body, dict) or "origin" not in body:
+        return "", (400, "ORIGIN_REQUIRED: origin wajib eksplisit untuk mutasi daemon.")
+    origin = str(body.get("origin")).strip().lower()
+    if origin not in ("user", "agent"):
+        return "", (400, "ORIGIN_INVALID: origin harus 'user' atau 'agent'.")
+    if origin == "agent" and not allow_agent:
+        return origin, (403, "ORIGIN_AGENT_FORBIDDEN: aksi ini hanya untuk origin user.")
+    return origin, None
+
+
+def _rm34_dangerous_target(tok: str) -> bool:
+    """RONDE34_C1_RM_PARENT_GLOB mirror Swift: induk/glob cwd,
+    net-depth, escapes>=2, stack absolut, ~user, glob .*//**."""
+    if tok.startswith("~"):
+        return True
+    system_roots = {"etc", "usr", "var", "bin", "sbin", "system",
+                    "library", "applications", "private", "opt",
+                    "boot", "dev", "proc", "sys"}
+    if tok.startswith("/") or tok.startswith("<HOME>"):
+        stack, escapes = [], 0
+        for part in tok.lower().split("/"):
+            if part in ("", ".", "<home>"):
+                continue
+            elif part == "..":
+                if stack:
+                    stack.pop()
+                else:
+                    escapes += 1
+            else:
+                stack.append(part)
+        if escapes > 0:
+            return True
+        if tok.startswith("<HOME>"):
+            return not stack or stack in (["*"], [".*"], ["**"])
+        if not stack:
+            return True
+        return (stack[0] in system_roots
+                and (len(stack) == 1
+                     or (len(stack) == 2 and stack[1] in ("*", "."))))
+    stack, escapes = [], 0
+    for part in tok.split("/"):
+        if part in ("", "."):
+            continue
+        elif part == "..":
+            if stack:
+                stack.pop()
+            else:
+                escapes += 1
+        else:
+            stack.append(part)
+    if not stack:
+        return True
+    if escapes >= 2:
+        return True
+    return len(stack) == 1 and stack[0] in ("*", "**", ".*")
+
+
 def is_agent_command_denied(cmd: str) -> str | None:
-    tokens = cmd.strip().split()
+    # RONDE32_C3_EXEC_BACKSLASH_VAR_NORMALIZE (daemon v2): normalisasi
+    # salinan untuk policy saja; eksekusi memakai perintah asli.
+    import re as _re
+    norm = _re.sub(r"\$\{IFS[^}]*\}|\$IFS\b", " ", cmd)
+    norm = _re.sub(r"\$\{HOME[^}]*\}", "<HOME>", norm)
+    norm = _re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}", "<VAR>", norm)
+    norm = _re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*",
+                   lambda m: "<HOME>" if m.group(0) == "$HOME" else "<VAR>", norm)
+    norm = _re.sub(r"\\(.)", r"\1", norm)
+    norm = _re.sub(r"(^|[\s=:(])~(?=/|\s|$|[;&|)`])", r"\1<HOME>", norm)
+    lower = norm.lower()
+    if _re.search(r"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*\s-delete\b", lower):
+        return "find -delete ditolak di jalur agent."
+    if _re.search(r"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*-exec(?:dir)?\s+(?:\S*/)?(?:rm|shred)\b", lower):
+        return "find -exec rm/shred ditolak di jalur agent."
+    if _re.search(r"(?:^|[;&|]\s*)<VAR>(?:\s|$)", norm):
+        return "Command lewat variabel ditolak di jalur agent."
+    for segment in _re.split(r"[;&|]+", norm):
+        toks = [t.strip("()`\"\'") for t in segment.split() if t.strip("()`\"\'")]
+        for idx, tok in enumerate(toks):
+            if os.path.basename(tok).lower() != "rm":
+                continue
+            # RONDE34_C6_RM_TWO_PASS mirror Swift.
+            args = toks[idx + 1:]
+            recursive = False
+            for nxt in args:
+                if nxt == "--":
+                    break
+                if nxt == "--recursive" or (
+                        nxt.startswith("-") and not nxt.startswith("--")
+                        and len(nxt) > 1
+                        and ("r" in nxt[1:] or "R" in nxt[1:])):
+                    recursive = True
+            seen_dashdash = False
+            for nxt in args:
+                if nxt == "--" and not seen_dashdash:
+                    seen_dashdash = True
+                    continue
+                if not seen_dashdash and nxt.startswith("-") and len(nxt) > 1:
+                    continue
+                if nxt == "<VAR>" or nxt.startswith("<VAR>/"):
+                    return "Target rm lewat variabel ditolak di jalur agent."
+                if recursive and _rm34_dangerous_target(nxt):
+                    return "rm rekursif root/home/induk/glob ditolak di jalur agent."
+    tokens = norm.strip().split()
     if not tokens:
         return None
-    first = os.path.basename(tokens[0])
+    first = os.path.basename(tokens[0].strip("\"'"))
     if first in ("sudo", "su", "pkexec", "doas"):
         return "Eskalasi privilese (sudo/su/pkexec) ditolak di jalur agent."
-    for sens in ("/.ssh", ".ssh/", "/etc/shadow", "bayybays-pcd"):
-        if sens in cmd:
+    for sens in ("/.ssh", ".ssh/", "/etc/shadow", "bayybays-pcd",
+                 "bays-daemon", ".git-credentials", ".npmrc",
+                 "google-chrome", "chromium", ".mozilla", "keyrings",
+                 "id_rsa", "id_ed25519", ".env"):
+        if sens in lower:
             return f"Akses ke objek sensitif ({sens}) ditolak di jalur agent."
+    if _re.search(r"\.(?:pem|key|p12|pfx)(?:\s|$|[;&|)`])", lower):
+        return "Akses file kunci (.pem/.key/.p12/.pfx) ditolak di jalur agent."
     return None
 
 
@@ -986,7 +1136,10 @@ class DaemonTCPHandler(socketserver.BaseRequestHandler):
             cmd = str(body.get("command", "")).strip()
             cwd_raw = str(body.get("cwd", "")).strip()
             timeout_sec = max(2, min(int(body.get("timeoutSec", 30)), 90))
-            origin = str(body.get("origin", "user"))
+            origin, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], {"ok": False, "error": oerr[1]})
+                return
             if origin == "agent":
                 deny_reason = is_agent_command_denied(cmd)
                 if deny_reason:
@@ -1035,21 +1188,35 @@ class DaemonTCPHandler(socketserver.BaseRequestHandler):
             return
 
         if method == "POST" and path == "/vm/create":
-            write_audit("user", remote_ip, "/vm/create", str(body.get("name", "")), "allowed")
+            origin, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], {"ok": False, "error": oerr[1]}); return
+            write_audit(origin, remote_ip, "/vm/create", str(body.get("name", "")), "allowed")
             self.send_json(200, create_vm_instance(body))
             return
 
         if method == "POST" and path == "/vm/action":
-            write_audit("user", remote_ip, "/vm/action", f"{body.get('action')}:{body.get('name')}", "allowed")
+            origin, oerr = require_explicit_origin(
+                body, allow_agent=str(body.get("action", "")).lower() != "delete")
+            if oerr:
+                self.send_json(oerr[0], {"ok": False, "error": oerr[1]}); return
+            write_audit(origin, remote_ip, "/vm/action", f"{body.get('action')}:{body.get('name')}", "allowed")
             self.send_json(200, perform_vm_action(body))
             return
 
         if method == "POST" and path == "/vm/snapshot":
+            _, oerr = require_explicit_origin(
+                body, allow_agent=str(body.get("op", "list")).lower() == "list")
+            if oerr:
+                self.send_json(oerr[0], {"ok": False, "error": oerr[1]}); return
             self.send_json(200, manage_vm_snapshots(body))
             return
 
         if method == "POST" and path == "/vm/sandbox":
-            write_audit("sandbox", remote_ip, "/vm/sandbox", str(body.get("command", "")), "allowed")
+            origin, oerr = require_explicit_origin(body)
+            if oerr:
+                self.send_json(oerr[0], {"ok": False, "error": oerr[1]}); return
+            write_audit(origin, remote_ip, "/vm/sandbox", str(body.get("command", "")), "allowed")
             self.send_json(200, run_ephemeral_sandbox(body))
             return
 
@@ -1066,9 +1233,18 @@ class DaemonTCPHandler(socketserver.BaseRequestHandler):
     def handle_files(self, body: dict[str, Any], remote_ip: str) -> None:
         op = str(body.get("op", "list")).lower()
         raw_path = str(body.get("path", "")).strip()
-        origin = str(body.get("origin", "user"))
+        origin, oerr = require_explicit_origin(body)
+        if oerr:
+            self.send_json(oerr[0], {"ok": False, "error": oerr[1]})
+            return
         target = os.path.realpath(os.path.expanduser(raw_path)) if raw_path else str(Path.home())
 
+        if op == "delete" and is_protected_ancestor(target):
+            self.send_json(403, {"ok": False, "error": "PROTECTED_ANCESTOR_DELETE_BLOCKED: induk path terproteksi tidak boleh dihapus."})
+            return
+        if origin == "agent" and op in ("write", "mkdir", "upload") and is_protected_ancestor(target):
+            self.send_json(403, {"ok": False, "error": "PROTECTED_ANCESTOR_WRITE_BLOCKED: induk path terproteksi."})
+            return
         if origin == "agent" and is_agent_path_denied(target):
             write_audit(origin, remote_ip, f"/files:{op}", target, "403_denied")
             self.send_json(403, {"ok": False, "error": f"Path sensitif ditolak untuk agent: {raw_path}"})
@@ -1139,6 +1315,10 @@ class DaemonTCPHandler(socketserver.BaseRequestHandler):
 
     def handle_cron_mutation(self, body: dict[str, Any], remote_ip: str) -> None:
         op = str(body.get("op", "create")).lower()
+        _, oerr = require_explicit_origin(body, allow_agent=op != "delete")
+        if oerr:
+            self.send_json(oerr[0], {"ok": False, "error": oerr[1]})
+            return
         jobs = load_cron_jobs()
         out_msg = "OK"
 
@@ -1298,7 +1478,10 @@ def main() -> None:
         print("ERROR: Token belum dikonfigurasi di ~/.config/bayybays-pcd/config.json. Jalankan bash install.sh dulu.", file=sys.stderr)
         sys.exit(1)
 
-    if bind_host == "0.0.0.0" or (not is_private_or_tailscale_host(bind_host) and not args.allow_public_bind):
+    # RONDE32_C1_BIND_LOOPBACK_DEFAULT (daemon v2): wildcard/publik
+    # hanya dengan opt-in eksplisit --allow-public-bind/env.
+    allow_public = args.allow_public_bind or os.environ.get("BAYS_ALLOW_PUBLIC_BIND", "").strip() == "1"
+    if not is_private_or_tailscale_host(bind_host) and not allow_public:
         print(
             f"ERROR KEAMANAN: Menolak bind ke '{bind_host}' (publik/0.0.0.0). "
             "Gunakan IP Tailscale (100.x.y.z), IP LAN privat (192.168.x.y), atau 127.0.0.1!",

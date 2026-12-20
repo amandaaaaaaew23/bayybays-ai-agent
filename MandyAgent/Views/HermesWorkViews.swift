@@ -143,7 +143,8 @@ struct HermesArtifactsView: View {
         let fm = FileManager.default
         for (folder, dir) in [("AgentWorkspace", PersistenceStore.agentWorkspace),
                               ("Downloads", PersistenceStore.downloadsDir)] {
-            let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])) ?? []
+            let urls = (try? CappedEnumeration.shallowList(
+                at: dir, maxItems: CappedEnumeration.shellListMaxItems).items) ?? []
             for url in urls {
                 let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
                 if values?.isDirectory == true { continue }
@@ -255,7 +256,9 @@ struct HermesSoulView: View {
                             Text(persona.emoji).font(.title3)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(persona.name).fontWeight(.semibold).foregroundStyle(.primary)
-                                Text(persona.systemPrompt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                // ronde31-persona-redacted
+                                Text(PrivacyGate.redactForDiagnosticExport(persona.systemPrompt))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
                             if store.settings.activePersonaID == persona.id {
@@ -351,6 +354,7 @@ struct HermesToolsetsView: View {
 struct HermesLogsView: View {
     @Environment(\.hermesPalette) private var palette
     @Environment(AppStore.self) private var store
+    @State private var revealRawLogs = false
     var body: some View {
         List {
             if let error = store.errorBanner ?? store.lastModelErrorDescription {
@@ -359,6 +363,8 @@ struct HermesLogsView: View {
                 }
             }
             Section {
+                // ronde31-activity-redacted: default teredaksi.
+                Toggle("Tampilkan log mentah", isOn: $revealRawLogs).font(.caption)
                 ForEach(store.activityItems.prefix(100)) { item in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -370,7 +376,9 @@ struct HermesLogsView: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         if !item.summary.isEmpty {
-                            Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                            Text(revealRawLogs ? item.summary
+                                 : PrivacyGate.redactForDiagnosticExport(item.summary))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(3)
                         }
                         Text("\(item.kind.label) · \(item.status)\(item.durationMs.map { " · \($0) ms" } ?? "")")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -384,7 +392,9 @@ struct HermesLogsView: View {
             if !store.activityLogs.isEmpty {
                 Section("Log Sistem") {
                     ForEach(Array(store.activityLogs.suffix(50).enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.system(.caption, design: .monospaced))
+                        Text(revealRawLogs ? line
+                             : PrivacyGate.redactForDiagnosticExport(line))
+                            .font(.system(.caption, design: .monospaced))
                     }
                 }
             }
@@ -411,7 +421,7 @@ struct HermesKeysView: View {
         List {
             Section {
                 ForEach(store.settings.profiles) { profile in
-                    let hasKey = !KeychainStore.load(account: profile.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: profile.keychainAccount).value ?? "").isEmpty
                     HStack(spacing: 12) {
                         Image(systemName: hasKey ? "key.fill" : "key")
                             .foregroundStyle(hasKey ? .green : .secondary)
@@ -430,7 +440,7 @@ struct HermesKeysView: View {
 
             Section {
                 ForEach(store.settings.connectors) { connector in
-                    let hasKey = !KeychainStore.load(account: connector.keychainAccount).isEmpty
+                    let hasKey = !(KeychainStore.loadStatus(account: connector.keychainAccount).value ?? "").isEmpty
                     HStack(spacing: 12) {
                         Image(systemName: hasKey ? "key.fill" : "key")
                             .foregroundStyle(hasKey ? .green : .secondary)

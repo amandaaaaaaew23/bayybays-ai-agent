@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import UIKit
 import UserNotifications
 import CoreLocation
@@ -18,6 +19,8 @@ struct ToolContext {
     var outputLimit: Int = 16000
     var timeoutSeconds: Double = 20
     var connectors: [ConnectorProfile] = []
+    /// Ronde 23: token draft editor untuk tes sebelum Simpan (tidak persisten).
+    var connectorTokenOverrides: [UUID: String] = [:]
     var searchEngine: String = "duckduckgo"
     var searchEndpoint: String = ""
     var blockPrivateHosts: Bool = true
@@ -35,6 +38,71 @@ struct ToolContext {
 }
 
 enum LocalTools {
+    // Sesi MCP outbound: cache terbatas per konektor (maks 8, TTL 15 mnt),
+    // id monoton, handshake initialize + notifications/initialized.
+    // Ronde 23: key = UUID konektor (bukan nama) + fingerprint
+    // endpoint/auth/token; rename/reuse nama tidak mewarisi sesi lama.
+    final class MCPSessionBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seq = 0
+        private var sessions: [String: (sessionId: String, at: Date, fingerprint: String)] = [:]
+        func nextId() -> String {
+            lock.lock(); defer { lock.unlock() }
+            seq += 1
+            return "bays-rpc-\(seq)"
+        }
+        func session(for key: String, fingerprint: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = sessions[key], entry.fingerprint == fingerprint,
+                  Date().timeIntervalSince(entry.at) < 900 else {
+                sessions.removeValue(forKey: key)
+                return nil
+            }
+            return entry.sessionId
+        }
+        func store(_ sessionId: String, for key: String, fingerprint: String) {
+            // RONDE32_C5_MCP_SESSION_ID_VALIDATED: id sesi dari server
+            // tak tepercaya; bentuk tak valid disimpan sebagai ""
+            // (stateless), tidak pernah dikirim balik sebagai header.
+            let sessionId = LocalTools.isValidMCPSessionId(sessionId) ? sessionId : ""
+            lock.lock(); defer { lock.unlock() }
+            if sessions.count >= 8, sessions[key] == nil,
+               let oldest = sessions.min(by: { $0.value.at < $1.value.at })?.key {
+                sessions.removeValue(forKey: oldest)
+            }
+            sessions[key] = (sessionId, Date(), fingerprint)
+        }
+        func clear(_ key: String) {
+            lock.lock(); sessions.removeValue(forKey: key); lock.unlock()
+        }
+        func clearConnector(_ id: UUID) { clear(id.uuidString) }
+        func clearAll() {
+            lock.lock(); sessions.removeAll(); lock.unlock()
+        }
+        func hasSessionRecord(_ key: String, fingerprint: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = sessions[key], entry.fingerprint == fingerprint else {
+                sessions.removeValue(forKey: key)
+                return false
+            }
+            return true
+        }
+    }
+    static let mcpSessions = MCPSessionBox()
+
+    /// RONDE32_C5_MCP_SESSION_ID_VALIDATED: session-id MCP wajib
+    /// 1-256 char visible-ASCII aman header, tanpa "{{"/"}}"/spasi/
+    /// kontrol. Menutup injeksi {{SECRET:...}} lewat Mcp-Session-Id
+    /// yang sebelumnya ikut ter-resolve sebagai sentinel header.
+    static func isValidMCPSessionId(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 256,
+              !raw.contains("{{"), !raw.contains("}}") else { return false }
+        return raw.unicodeScalars.allSatisfy {
+            (0x21...0x7E).contains(Int($0.value))
+                && $0.value != 0x22 && $0.value != 0x5C
+        }
+    }
+
     static let all: [ToolSpec] = [
         ToolSpec(name: "get_datetime", label: "Tanggal & waktu",
                  description: "Tanggal, jam, dan zona waktu perangkat saat ini.",
@@ -44,12 +112,12 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"topic":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
                  description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|set_voice|set_avatar|mcp_enable|mcp_disable|mcp_status|open_page|self_analyze. get_state juga mengekspos suara (STT/TTS engine, bahasa) + avatar + status MCP. set_voice: stt_mode onDevice|groqWhisper|geminiAudio, tts_mode onDevice|geminiTTS|openAITTS, language, number=rate, pitch, enabled=autoSpeak. set_avatar: enabled=tampil di header, preset orb|visor|minimal, hex, number=ukuran. mcp_enable menyalakan MCP Server Inbound loopback (token Keychain dibuat bila belum ada, tidak ditampilkan; LAN tetap opt-in manual user). Setelah create_js_tool, panggil tool baru itu sendiri untuk mengujinya. API key/token tidak pernah dibaca.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"},"stt_mode":{"type":"string"},"tts_mode":{"type":"string"},"language":{"type":"string"},"pitch":{"type":"number"},"voice":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"},"stt_mode":{"type":"string"},"tts_mode":{"type":"string"},"language":{"type":"string"},"pitch":{"type":"number"},"voice":{"type":"string"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "agent_plan", label: "Rencana tugas agent",
                  description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
         ToolSpec(name: "subagent_run", label: "Subagent spesialis",
-                 description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
+                 description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer|benchmark. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
                  parametersJSON: #"{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"}},\"required\":[\"task\"]}"#, isMutating: false),
         ToolSpec(name: "task_graph", label: "Task graph DAG",
                  description: "Jalankan DAG maks 6 node depth1: node paralel maks2 stateless, browser serial. nodes: [{id,title,profile,task,depends_on,browser}]. Output schema tiap node terverifikasi.",
@@ -128,10 +196,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"mode":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
         ToolSpec(name: "browser_click", label: "Browser: Klik Elemen",
                  description: "Klik elemen berdasarkan ref (e1.. dari snapshot terbaru), atau selector/text/index. Hasil menyertakan verify url_changed/dom_changed + diff.",
-                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"text":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_type", label: "Browser: Ketik ke Input",
                  description: "Ketik ke input berdasarkan ref snapshot terbaru (atau selector/index). submit=true Enter. Field password diblokir, minta Ambil Alih.",
-                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"index":{"type":"number"},"selector":{"type":"string"},"submit":{"type":"boolean"},"clear":{"type":"boolean"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: true),
         ToolSpec(name: "browser_snapshot", label: "Browser: Snapshot DOM ber-ref",
                  description: "Ambil snapshot terbaru: teks konten utama/blok pesan chat + ref elemen untuk aksi berikutnya.",
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
@@ -143,10 +211,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_select", label: "Browser: Pilih dropdown",
                  description: "Pilih opsi dropdown berdasarkan ref + value/text opsi.",
-                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"ref":{"type":"string"},"value":{"type":"string"},"text":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_fill_form", label: "Browser: Isi form",
                  description: "Isi beberapa field form sekaligus berdasarkan ref. fields: objek ref->nilai.",
-                 parametersJSON: #"{"type":"object","properties":{"fields":{"type":"object"},"submit_ref":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"fields":{"type":"object"},"submit_ref":{"type":"string"},"tab_id":{"type":"string"}}}"#, isMutating: true),
         ToolSpec(name: "browser_scroll", label: "Browser: Gulir Halaman",
                  description: "Gulir tab browser aktif. direction: down | up | top | bottom. amount dalam piksel (default 520).",
                  parametersJSON: #"{"type":"object","properties":{"direction":{"type":"string"},"amount":{"type":"number"},"tab_id":{"type":"string"}}}"#, isMutating: false),
@@ -155,10 +223,10 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"tab_id":{"type":"string"}}}"#, isMutating: false),
         ToolSpec(name: "browser_chat_turn", label: "Browser: Satu Putaran Chat AI",
                  description: "MACRO 1 iterasi untuk diskusi situs chat AI (Gemini/ChatGPT/Claude dll): analisis state, ketik pesan, submit idempoten (anti pesan ganda), tunggu streaming selesai multi-sinyal, ekstrak teks balasan nyata, verifikasi balasan berubah dari baseline. Gagal = hipotesis sebab + strategi alternatif otomatis (ref snapshot, wait ulang) tanpa kirim ulang. Hasil memuat keputusan+alasan+bukti dan REPLY. Pakai ini untuk tiap putaran diskusi, bukan browser_type+browser_wait+browser_read_dom terpisah.",
-                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"goal":{"type":"string"},"timeout_seconds":{"type":"number"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"ref":{"type":"string"},"goal":{"type":"string"},"timeout_seconds":{"type":"number"},"tab_id":{"type":"string"}},"required":["text"]}"#, isMutating: true),
         ToolSpec(name: "browser_tabs", label: "Browser: Kelola Tab",
                  description: "Kelola multi-tab browser. action: list | new | switch | close. tab_id untuk switch/close, url untuk new.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "location_current", label: "Lokasi saat ini",
                  description: "Koordinat GPS iPhone saat ini (butuh izin lokasi).",
                  parametersJSON: #"{"type":"object","properties":{}}"#, isMutating: false),
@@ -211,22 +279,88 @@ enum LocalTools {
                  parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
     ]
 
+    /// Ronde 29 (A1): konteks izin tool satu pintu. Dipakai merakit
+    /// tawaran (PayloadBuilder.enabledTools), parser fallback, dan
+    /// dicek baris pertama executor AppStore — bukan tiga daftar beda.
+    struct ToolPermissionContext: Sendable {
+        var registryNames: Set<String>
+        var disabledTools: Set<String>
+        var pcTargetMode: String
+        /// Union allowedTools skill restrictTools aktif; nil = tidak
+        /// ada skill pembatas.
+        var skillRestrictedTools: Set<String>?
+        /// nil = bukan sub-agen; non-nil (termasuk kosong) = subset
+        /// sub-agen yang mengikat, kosong berarti 0 tool.
+        var subagentAllowedTools: Set<String>?
+
+        init(settings: AppSettings, activeSkills: [AgentSkill] = [],
+             subagentAllowedTools: Set<String>? = nil) {
+            registryNames = Set(
+                LocalTools.allAvailableSpecs(settings: settings).map(\.name))
+            disabledTools = Set(settings.disabledTools)
+            pcTargetMode = settings.pcTargetMode
+            let restrictingSkills = activeSkills.filter {
+                $0.restrictTools && !$0.allowedTools.isEmpty
+            }
+            skillRestrictedTools = restrictingSkills.isEmpty ? nil
+                : Set(restrictingSkills.flatMap(\.allowedTools))
+            self.subagentAllowedTools = subagentAllowedTools
+        }
+    }
+
+    /// Ronde 29 (A1): registry ∩ !disabledTools ∩ phoneOnly
+    /// (pc_*/vm_* deny) ∩ skill restrictTools ∩ subagent allowed.
+    static func computePermittedToolNames(
+        context: ToolPermissionContext
+    ) -> Set<String> {
+        var names = context.registryNames
+        names.subtract(context.disabledTools)
+        if context.pcTargetMode == "phoneOnly" {
+            names = names.filter { !$0.hasPrefix("pc_") && !$0.hasPrefix("vm_") }
+        }
+        if let skillRestricted = context.skillRestrictedTools {
+            names.formIntersection(skillRestricted)
+        }
+        if let subagentAllowed = context.subagentAllowedTools {
+            names.formIntersection(subagentAllowed)
+        }
+        return names
+    }
+
+    /// Ronde 29 (A4): mutasi dinamis browser_tabs — list/switch
+    /// read-only, open/new/close/reload (dan aksi tak dikenal,
+    /// fail-closed) mutasi. Tool lain mengikuti metadata spec.
+    static func isMutatingTool(name: String, argumentsJSON: String,
+                               settings: AppSettings? = nil) -> Bool {
+        if name == "browser_tabs" {
+            if case .success(let args) = parseArguments(argumentsJSON) {
+                let action = (args["action"] as? String ?? "").lowercased()
+                return !(action == "list" || action == "switch")
+            }
+            return true
+        }
+        return spec(name, settings: settings)?.isMutating ?? false
+    }
+
     static func allAvailableSpecs(settings: AppSettings) -> [ToolSpec] {
         var list = all
         var seen = Set(list.map(\.name))
-        for custom in settings.customJSTools where custom.enabled {
+        for custom in settings.customJSTools where custom.enabled && settings.jsPluginsEnabled {
             let spec = custom.toToolSpec()
             if !seen.contains(spec.name) {
                 list.append(spec)
                 seen.insert(spec.name)
             }
         }
+        var exposedMCP = 0
         for conn in settings.connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
             for mcpTool in conn.discoveredTools where mcpTool.enabled {
+                if exposedMCP >= ConnectorLimits.maxExposedToolsGlobal { break }
                 let spec = mcpTool.toToolSpec()
                 if !seen.contains(spec.name) {
                     list.append(spec)
                     seen.insert(spec.name)
+                    exposedMCP += 1
                 }
             }
         }
@@ -239,8 +373,8 @@ enum LocalTools {
             return custom.toToolSpec()
         }
         if let connectors = settings?.connectors {
-            for conn in connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp {
-                if let found = conn.discoveredTools.first(where: { $0.exposedFunctionName == name }) {
+            for conn in connectors where conn.isConfiguredWithStoredToken && conn.kind == .mcp && conn.exposeMCPToolsToAgent {
+                if let found = conn.discoveredTools.first(where: { $0.enabled && $0.exposedFunctionName == name }) {
                     return found.toToolSpec()
                 }
             }
@@ -253,10 +387,25 @@ enum LocalTools {
         if name == "app_control" {
             if case .success(let dict) = parseArguments(argumentsJSON) {
                 let act = (dict["action"] as? String ?? "").lowercased()
-                return ["set_system_prompt", "toggle_tool"].contains(act)
+                // Ronde 11: aksi yang menanam persistensi / menurunkan
+                // privasi / menyalakan server wajib konfirmasi user.
+                return ["set_system_prompt", "toggle_tool", "set_privacy",
+                        "set_persona", "create_skill", "edit_skill",
+                        "create_js_tool", "edit_js_tool", "mcp_enable",
+                        "set_agent_limits", "set_model"].contains(act)
             }
-            return false
+            return true // parse gagal = fail-closed
         }
+        if name == "job_create" || name == "job_delete" {
+            return true
+        }
+        // Ronde 19 (Carbon): clipboard sering berisi OTP/password dan
+        // hasil bacanya masuk konteks LLM ke provider model, jadi
+        // clipboard_read wajib konfirmasi user di semua kondisi.
+        if name == "clipboard_read" {
+            return true
+        }
+        // open_url: skema non-http(s) ditolak total di eksekusi (LocalTools).
         if name == "pc_exec" || name == "vm_action" || name == "vm_sandbox_exec" {
             return true
         }
@@ -269,8 +418,50 @@ enum LocalTools {
         if name == "pc_file" {
             if case .success(let dict) = parseArguments(argumentsJSON) {
                 let op = (dict["op"] as? String ?? "").lowercased()
-                return op == "write" || op == "delete" || op == "mkdir"
+                if op == "write" || op == "delete" || op == "mkdir" {
+                    return true
+                }
+                // RONDE32_C2_PC_FILE_SENSITIVE_READ_CONFIRM: baca/list/
+                // download path berbau secret wajib konfirmasi user
+                // (daemon tetap menolak untuk origin agent).
+                let path = (dict["path"] as? String ?? "").lowercased()
+                let sensitive = [".ssh", ".aws", ".gnupg", ".kube",
+                                 ".docker", ".azure", "bays-daemon",
+                                 "bayybays-pcd", "google-chrome",
+                                 "chromium", "brave", ".mozilla",
+                                 "keyrings", ".password-store",
+                                 ".git-credentials", ".npmrc", ".env",
+                                 ".netrc", "id_rsa", "id_ed25519",
+                                 "id_ecdsa", ".pem", ".key", ".p12",
+                                 "credentials"]
+                return sensitive.contains(where: { path.contains($0) })
             }
+            return true
+        }
+        // RONDE32_C7_MANDATORY_CONFIRM_NON_GET: screenshot layar PC
+        // bisa memuat secret di layar; http/connector non-GET dan
+        // MCP tools/call (termasuk tool MCP terekspos mcp_*) adalah
+        // mutasi keluar, wajib konfirmasi terlepas toggle umum.
+        if name == "pc_screenshot" {
+            return true
+        }
+        if name == "http_request" || name == "connector_request" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let method = (dict["method"] as? String ?? "GET")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                return method != "GET" && method != "HEAD"
+            }
+            return true
+        }
+        if name == "mcp_call" {
+            if case .success(let dict) = parseArguments(argumentsJSON) {
+                let method = (dict["method"] as? String ?? "").lowercased()
+                return method == "tools/call" || method.isEmpty
+            }
+            return true
+        }
+        if name.hasPrefix("mcp_") {
             return true
         }
         return false
@@ -289,8 +480,17 @@ enum LocalTools {
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let raw = (trimmed.isEmpty || trimmed.lowercased() == "null") ? "{}" : trimmed
+        // Ronde 16: argumen tool dari model = input tak tepercaya;
+        // cap 1MB + kedalaman <=64 sebelum parse.
+        guard JSONDepthGuard.validateData(Data(raw.utf8),
+                                          maxBytes: JSONDepthGuard.toolArgsMaxBytes,
+                                          maxDepth: JSONDepthGuard.toolArgsMaxDepth) else {
+            let err = NSError(domain: "tool", code: 11,
+                              userInfo: [NSLocalizedDescriptionKey: "Argumen tool melebihi cap 1MB/kedalaman JSON 64, ditolak."])
+            return .failure(err)
+        }
         do {
-            guard let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            guard let parsed = try CappedJSON.parseObject(with: Data(raw.utf8)) as? [String: Any] else {
                 let err = NSError(domain: "tool", code: 10,
                                   userInfo: [NSLocalizedDescriptionKey: "Argumen tool harus berupa JSON object valid."])
                 return .failure(err)
@@ -305,7 +505,7 @@ enum LocalTools {
     static func validateRequiredFields(args: [String: Any], spec: ToolSpec?) -> String? {
         guard let spec,
               let schemaData = spec.parametersJSON.data(using: .utf8),
-              let schema = try? JSONSerialization.jsonObject(with: schemaData) as? [String: Any] else {
+              let schema = try? CappedJSON.parseObject(with: schemaData) as? [String: Any] else {
             return nil
         }
         if let requiredList = schema["required"] as? [String], !requiredList.isEmpty {
@@ -402,9 +602,12 @@ enum LocalTools {
             case "calculator":
                 result = try Calculator.evaluate(str("expression"))
             case "web_fetch":
-                result = try await webFetch(urlString: str("url"), context: context)
+                // Ronde 29 (A6): HTTP non-2xx = isError, body tetap ada.
+                let fetchResult = try await webFetchResult(urlString: str("url"), context: context)
+                return (String(fetchResult.0.prefix(context.outputLimit)), fetchResult.1)
             case "http_request":
-                result = try await httpRequest(args: args, context: context)
+                let httpResult = try await httpRequestResult(args: args, context: context)
+                return (String(httpResult.0.prefix(context.outputLimit)), httpResult.1)
             case "memory":
                 if let v3 = context.memoryV3Handler {
                     result = await v3(args)
@@ -418,13 +621,28 @@ enum LocalTools {
             case "file_write":
                 result = try fileWrite(path: str("path"), content: str("content"))
             case "clipboard_read":
-                result = await MainActor.run { UIPasteboard.general.string ?? "(clipboard kosong / bukan teks)" }
+                // Ronde 19: cap 64KB UTF-8 batas scalar + penanda.
+                result = await MainActor.run {
+                    guard let raw = UIPasteboard.general.string else {
+                        return "(clipboard kosong / bukan teks)"
+                    }
+                    return PersistenceStore.capUTF8(raw, maxBytes: 65_536)
+                }
             case "clipboard_write":
                 let text = str("text")
+                guard text.utf8.count <= 65_536 else {
+                    return ("CLIPBOARD_WRITE_TOO_LARGE: teks \(text.utf8.count) byte melewati cap 65536, clipboard lama tidak diubah.", true)
+                }
                 await MainActor.run { UIPasteboard.general.string = text }
                 result = "Tersalin ke clipboard (\(text.count) karakter)."
             case "open_url":
-                guard let url = URL(string: str("url")), url.scheme != nil else { return ("URL tidak valid.", true) }
+                guard let url = URL(string: str("url")), let scheme = url.scheme?.lowercased() else { return ("URL tidak valid.", true) }
+                // Ronde 11: hanya http/https yang dibuka langsung; skema app
+                // lain (tel/sms/shortcuts/...) wajib konfirmasi mandatory di
+                // gerbang chat, dan ditolak di jalur tanpa konfirmasi.
+                guard scheme == "https" || scheme == "http" else {
+                    return ("OPEN_URL_SCHEME_BLOCKED: skema \(scheme) tidak dibuka tanpa konfirmasi user.", true)
+                }
                 let ok = await UIApplication.shared.open(url)
                 if !ok { return ("Tidak dapat membuka URL: \(url.absoluteString)", true) }
                 result = "Membuka \(url.absoluteString)"
@@ -440,11 +658,16 @@ enum LocalTools {
                 let (jobOut, jobIsError) = await jobHandler(name, args)
                 return (String(jobOut.prefix(context.outputLimit)), jobIsError)
             case "connector_request":
-                result = try await connectorRequest(args: args, context: context)
+                let connResult = try await connectorRequestResult(args: args, context: context)
+                return (String(connResult.0.prefix(context.outputLimit)), connResult.1)
             case "mcp_call":
-                result = try await mcpCall(args: args, context: context)
+                // Ronde 28 B6: error MCP terstruktur = isError, bukan sukses.
+                let mcpResult = try await mcpCall(args: args, context: context)
+                return (String(mcpResult.prefix(context.outputLimit)),
+                        mcpResultIsError(mcpResult))
             case "web_search":
-                result = try await webSearch(query: str("query"), context: context)
+                let searchResult = try await webSearchResult(query: str("query"), context: context)
+                return (String(searchResult.0.prefix(context.outputLimit)), searchResult.1)
             case "browser_open":
                 let urlString = str("url")
                 guard !urlString.isEmpty else { return ("URL tidak valid.", true) }
@@ -470,7 +693,10 @@ enum LocalTools {
             case "contacts_search":
                 result = try await searchContacts(query: str("query"))
             case "calendar_events":
-                result = try await calendarEvents(days: Int((args["days"] as? NSNumber)?.doubleValue ?? 7))
+                // RONDE32_C10_CLAMP_DAYS: Int(1e30) trap; clamp finite dulu.
+                let rawDays = (args["days"] as? NSNumber)?.doubleValue ?? 7
+                let safeDays = rawDays.isFinite ? Int(min(max(rawDays, 1), 366)) : 7
+                result = try await calendarEvents(days: safeDays)
             case "calendar_create":
                 result = try await createCalendarEvent(args: args)
             case "reminder_create":
@@ -530,7 +756,8 @@ enum LocalTools {
                             ],
                             context: context
                         )
-                        return (String(mcpOut.prefix(context.outputLimit)), false)
+                        return (String(mcpOut.prefix(context.outputLimit)),
+                                mcpResultIsError(mcpOut))
                     }
                 }
                 return ("Tool tidak dikenal: \(name)", true)
@@ -544,34 +771,316 @@ enum LocalTools {
     // MARK: - Web & jaringan
 
     static func isPrivateHost(_ rawHost: String) -> Bool {
-        let h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
-        if h.isEmpty || h == "localhost" || h.hasSuffix(".local") || h.hasSuffix(".internal") || h == "0.0.0.0" {
+        var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        while h.hasSuffix(".") { h.removeLast() } // localhost. / 127.0.0.1. trailing-dot
+        if h.isEmpty || h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || h.hasSuffix(".internal") || h == "0.0.0.0" {
             return true
         }
-        // IPv6 loopback, unspecified, link-local (fe80::/10), unique local (fc00::/7), IPv4-mapped
-        if h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" {
+        // RONDE33_C0_PRIVATE_HOSTNAME_SUFFIXES: .ts.net (Tailscale/CGNAT)
+        // dan hostname satu label (intranet/search-domain) = privat,
+        // selaras bucket ModelEndpointPolicy.classifyHost.
+        if h == "ts.net" || h.hasSuffix(".ts.net") { return true }
+        if !h.contains(".") && !h.contains(":") { return true }
+        // Bentuk IP tersamar: integer desimal (2130706433), hex (0x7f000001 / 0x7f.1),
+        // oktal leading-zero (0177.0.0.1) — semua ditolak sebagai host privat.
+        if h.allSatisfy({ $0.isNumber }) || h.hasPrefix("0x") {
             return true
         }
-        if h.hasPrefix("::ffff:") {
-            return isPrivateHost(String(h.dropFirst(7)))
+        if h.split(separator: ".").contains(where: { $0.hasPrefix("0x") || ($0.count > 1 && $0.hasPrefix("0") && $0.allSatisfy { $0.isNumber }) }) {
+            return true
         }
+        // RONDE32_C6_SSRF_IPV6_FULL_PARSE: parse IPv6 utuh (bentuk
+        // panjang 0:0:...:ffff:7f00:1, ::127.0.0.1, zone-id, NAT64/
+        // 6to4/Teredo) ke 8 grup, bukan cek prefix string. Sisa:
+        // DNS-rebinding nama host tidak bisa ditutup tuntas di sini
+        // (resolusi URLSession TOCTOU); literal kini lengkap.
         if h.contains(":") {
-            if h.hasPrefix("fe8") || h.hasPrefix("fe9") || h.hasPrefix("fea") || h.hasPrefix("feb") {
-                return true
+            guard let g = parseIPv6Groups(h) else { return true }
+            if g.allSatisfy({ $0 == 0 }) { return true } // ::
+            if g.dropLast().allSatisfy({ $0 == 0 }) && g[7] == 1 {
+                return true // ::1 segala bentuk
             }
-            if h.hasPrefix("fc") || h.hasPrefix("fd") {
-                return true
+            if g[0] & 0xFFC0 == 0xFE80 { return true } // fe80::/10
+            if g[0] & 0xFE00 == 0xFC00 { return true } // fc00::/7
+            if g[0] & 0xFF00 == 0xFF00 { return true } // multicast
+            if g[0] == 0x2001 && g[1] == 0x0DB8 { return true } // doc
+            if g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+                return true // 100::/64 discard-only
+            }
+            if g[0] == 0x2001 && g[1] == 0 { return true } // Teredo
+            // IPv4-mapped ::ffff:a.b.c.d + compatible ::a.b.c.d
+            if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+                && g[4] == 0 && (g[5] == 0xFFFF || g[5] == 0) {
+                return isPrivateIPv4(Int(g[6] >> 8), Int(g[6] & 0xFF))
+            }
+            // NAT64 64:ff9b::/96 & 64:ff9b:1::/48: IPv4 di 32 bit akhir
+            if g[0] == 0x0064 && g[1] == 0xFF9B {
+                return isPrivateIPv4(Int(g[6] >> 8), Int(g[6] & 0xFF))
+            }
+            // 6to4 2002::/16: IPv4 relay di grup 1-2
+            if g[0] == 0x2002 {
+                return isPrivateIPv4(Int(g[1] >> 8), Int(g[1] & 0xFF))
+            }
+            return false
+        }
+        // IPv4 termasuk shorthand inet_aton (127.1 = 127.0.0.1,
+        // 192.168.1 = 192.168.0.1) yang diterima browser/URLSession.
+        let rawParts = h.split(separator: ".")
+        if rawParts.count <= 4, rawParts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            let nums = rawParts.compactMap { UInt64($0) }
+            guard nums.count == rawParts.count else { return true }
+            let first = nums[0]
+            let second: UInt64
+            switch nums.count {
+            case 1: second = (first >> 16) & 0xFF
+            case 2: second = (nums[1] >> 16) & 0xFF
+            default: second = nums[1]
+            }
+            let firstOctet = nums.count == 1 ? (first >> 24) & 0xFF : first
+            if firstOctet > 255 || second > 255 { return true }
+            // Batas nilai per bentuk shorthand; lewat = fail-closed.
+            let limits: [UInt64] = [0xFFFF_FFFF, 0xFF_FFFF, 0xFFFF, 0xFF]
+            guard let lastNum = nums.last, lastNum <= limits[nums.count - 1] else { return true }
+            if nums.dropLast().contains(where: { $0 > 255 }) { return true }
+            return isPrivateIPv4(Int(firstOctet), Int(second))
+        }
+        return false
+    }
+
+    /// RONDE32_C6_SSRF_IPV6_FULL_PARSE: ekspansi IPv6 (kompresi ::,
+    /// IPv4 tertanam, zone-id %25/% dibuang) ke 8 grup UInt16;
+    /// nil = bentuk tak valid (caller fail-closed).
+    static func parseIPv6Groups(_ raw: String) -> [UInt16]? {
+        var h = raw
+        if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
+        // IPv4 tertanam di ekor -> dua grup hex
+        if h.contains(".") {
+            guard let colon = h.lastIndex(of: ":") else { return nil }
+            let v4 = String(h[h.index(after: colon)...])
+            let octets = v4.split(separator: ".", omittingEmptySubsequences: false)
+            guard octets.count == 4 else { return nil }
+            var vals: [UInt16] = []
+            for o in octets {
+                guard !o.isEmpty, o.count <= 3,
+                      o.allSatisfy(\.isNumber), let v = UInt16(o), v <= 255
+                else { return nil }
+                vals.append(v)
+            }
+            let hi = String((vals[0] << 8) | vals[1], radix: 16)
+            let lo = String((vals[2] << 8) | vals[3], radix: 16)
+            h = String(h[...colon]) + hi + ":" + lo
+        }
+        func parsePart(_ part: String) -> [UInt16]? {
+            if part.isEmpty { return [] }
+            var out: [UInt16] = []
+            for grp in part.split(separator: ":", omittingEmptySubsequences: false) {
+                guard !grp.isEmpty, grp.count <= 4,
+                      grp.allSatisfy({ $0.isHexDigit }),
+                      let v = UInt16(grp, radix: 16) else { return nil }
+                out.append(v)
+            }
+            return out
+        }
+        if let dbl = h.range(of: "::") {
+            // "::" kedua = tidak valid
+            guard h.range(of: "::", range: dbl.upperBound..<h.endIndex) == nil
+            else { return nil }
+            guard let left = parsePart(String(h[..<dbl.lowerBound])),
+                  let right = parsePart(String(h[dbl.upperBound...])),
+                  left.count + right.count < 8 else { return nil }
+            return left
+                + Array(repeating: 0, count: 8 - left.count - right.count)
+                + right
+        }
+        guard let groups = parsePart(h), groups.count == 8 else { return nil }
+        return groups
+    }
+
+    private static func isPrivateIPv4(_ a: Int, _ b: Int) -> Bool {
+        if a == 0 || a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        if (224...239).contains(a) { return true } // multicast
+        if a >= 240 { return true } // RONDE32_C6: reserved 240/4 + broadcast
+        if a == 198 && (b == 18 || b == 19) { return true } // benchmarking
+        if a == 192 && b == 0 { return true } // 192.0.0.0/24 special
+        return false
+    }
+
+    // MARK: - RONDE33_C1_DNS_RESOLVE_ALL_A_AAAA
+    // Resolusi DNS fail-closed anti DNS-rebinding/SSRF: SEMUA alamat
+    // A/AAAA hasil getaddrinfo (cap 32, dedupe) wajib sekelas; satu pun
+    // privat/reserved/loopback/link-local/CGNAT menggugurkan publicOnly.
+    // SISA TOCTOU: URLSession/WKWebView me-resolve ulang saat konek;
+    // penyerang TTL-0 bisa menjawab beda pada resolusi kedua. Helper ini
+    // mempersempit jendela (preflight + cek per hop redirect), TIDAK
+    // menutup TOCTOU tuntas (butuh pin IP + Host/SNI manual).
+
+    private enum ResolvedClass { case loopback, privateLAN, tailscaleCGNAT, specialReserved, publicInternet }
+
+    private static func classifyResolvedIPv4(_ b: [UInt8]) -> ResolvedClass {
+        guard b.count == 4 else { return .specialReserved }
+        let (a, c, d) = (Int(b[0]), Int(b[1]), Int(b[2]))
+        if a == 127 { return .loopback }
+        if a == 100 && (64...127).contains(c) { return .tailscaleCGNAT }
+        if a == 10 || (a == 172 && (16...31).contains(c)) || (a == 192 && c == 168) {
+            return .privateLAN
+        }
+        if a == 0 || (a == 169 && c == 254) || (a == 192 && c == 0)
+            || (a == 192 && c == 88 && d == 99) || (a == 198 && (c == 18 || c == 19))
+            || (a == 198 && c == 51 && d == 100) || (a == 203 && c == 0 && d == 113)
+            || a >= 224 {
+            return .specialReserved
+        }
+        return .publicInternet
+    }
+
+    private static func classifyResolvedIPv6(_ b: [UInt8]) -> ResolvedClass {
+        guard b.count == 16 else { return .specialReserved }
+        if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 { return .loopback }
+        if b.allSatisfy({ $0 == 0 }) { return .specialReserved } // ::
+        if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return .privateLAN } // fe80::/10
+        // AAAA Tailscale fd7a:115c:a1e0::/48 wajib sekelas CGNAT agar
+        // .ts.net yang resolve A+AAAA tidak kena bucket-mismatch palsu.
+        if b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C
+            && b[4] == 0xA1 && b[5] == 0xE0 { return .tailscaleCGNAT }
+        if (b[0] & 0xFE) == 0xFC { return .privateLAN } // fc00::/7 ULA
+        if b[0] == 0xFF { return .specialReserved } // multicast
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8 {
+            return .specialReserved // 2001:db8::/32 dokumentasi
+        }
+        if b[0] == 0x01 && b[1] == 0 && b[2] == 0 && b[3] == 0
+            && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 {
+            return .specialReserved // 100::/64 discard-only
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0 {
+            return .specialReserved // Teredo 2001::/32
+        }
+        // IPv4-mapped ::ffff:a.b.c.d + compatible ::a.b.c.d
+        if b[0..<10].allSatisfy({ $0 == 0 })
+            && ((b[10] == 0xFF && b[11] == 0xFF) || (b[10] == 0 && b[11] == 0)) {
+            return classifyResolvedIPv4(Array(b[12..<16]))
+        }
+        // NAT64 64:ff9b::/96 & 64:ff9b:1::/48: IPv4 di 32 bit akhir
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
+            return classifyResolvedIPv4(Array(b[12..<16]))
+        }
+        // 6to4 2002::/16: IPv4 relay di byte 2-5
+        if b[0] == 0x20 && b[1] == 0x02 {
+            return classifyResolvedIPv4(Array(b[2..<6]))
+        }
+        return .publicInternet
+    }
+
+    /// Kelas semua alamat host; nil = resolusi gagal/kosong (fail-closed
+    /// untuk nama non-literal). IP literal + localhost diklasifikasikan
+    /// langsung tanpa DNS.
+    private static func resolvedClassesSync(_ rawHost: String) -> [ResolvedClass]? {
+        var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        while h.hasSuffix(".") { h.removeLast() }
+        guard !h.isEmpty else { return nil }
+        if h == "localhost" || h.hasSuffix(".localhost") { return [.loopback] }
+        if h.contains(":") { // literal IPv6 (zone-id dibuang parser)
+            guard let g = parseIPv6Groups(h) else { return nil }
+            var bytes: [UInt8] = []
+            for grp in g { bytes.append(UInt8(grp >> 8)); bytes.append(UInt8(grp & 0xFF)) }
+            return [classifyResolvedIPv6(bytes)]
+        }
+        // Literal IPv4 kanonik maupun shorthand/hex/oktal/integer:
+        // kelas dari classifyHost (parser isPrivateHost), tanpa DNS.
+        let numericLike = (h.split(separator: ".").count <= 4
+                && h.allSatisfy({ $0.isNumber || $0 == "." }))
+            || h.hasPrefix("0x")
+        if numericLike {
+            switch ModelEndpointPolicy.classifyHost(h) {
+            case .loopback: return [.loopback]
+            case .privateLAN: return [.privateLAN]
+            case .tailscaleOrCGNAT: return [.tailscaleCGNAT]
+            case .specialReserved: return [.specialReserved]
+            case .publicInternet: return [.publicInternet]
             }
         }
-        // IPv4
-        let parts = h.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-        if parts[0] == 0 || parts[0] == 127 || parts[0] == 10 { return true }
-        if parts[0] == 192 && parts[1] == 168 { return true }
-        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
-        if parts[0] == 169 && parts[1] == 254 { return true }
-        if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
-        return false
+        var hints = addrinfo()
+        hints.ai_family = Int32(AF_UNSPEC)
+        hints.ai_socktype = 1 // SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(h, nil, &hints, &result) == 0, let first = result else {
+            return nil
+        }
+        defer { freeaddrinfo(first) }
+        var seen = Set<String>()
+        var classes: [ResolvedClass] = []
+        var node: UnsafeMutablePointer<addrinfo>? = first
+        while let cur = node, classes.count < 32 {
+            node = cur.pointee.ai_next
+            guard let addr = cur.pointee.ai_addr else { continue }
+            let family = Int(addr.pointee.sa_family)
+            let bytes: [UInt8]?
+            if family == 2 { // AF_INET (Darwin)
+                bytes = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { ptr in
+                    var sinAddr = ptr.pointee.sin_addr
+                    return withUnsafeBytes(of: &sinAddr) { Array($0) }
+                }
+            } else if family == 30 { // AF_INET6 (Darwin)
+                bytes = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ptr in
+                    var sin6Addr = ptr.pointee.sin6_addr
+                    return withUnsafeBytes(of: &sin6Addr) { Array($0) }
+                }
+            } else {
+                bytes = nil
+            }
+            guard let bytes, bytes.count == 4 || bytes.count == 16 else { continue }
+            let key = bytes.map(String.init).joined(separator: ".")
+            guard seen.insert(key).inserted else { continue }
+            classes.append(bytes.count == 4
+                ? classifyResolvedIPv4(bytes) : classifyResolvedIPv6(bytes))
+        }
+        return classes.isEmpty ? nil : classes
+    }
+
+    static func hostResolvesPublicSync(_ host: String) -> Bool {
+        guard let classes = resolvedClassesSync(host) else { return false }
+        return classes.allSatisfy { $0 == .publicInternet }
+    }
+
+    static func resolvedBucketMatchesSync(host: String) -> Bool {
+        guard let classes = resolvedClassesSync(host) else { return false }
+        switch ModelEndpointPolicy.classifyHost(host) {
+        case .publicInternet:
+            return classes.allSatisfy { $0 == .publicInternet }
+        case .tailscaleOrCGNAT: // .ts.net / 100.64 wajib CGNAT
+            return classes.allSatisfy { $0 == .tailscaleCGNAT }
+        case .loopback:
+            return classes.allSatisfy { $0 == .loopback }
+        case .privateLAN:
+            return classes.allSatisfy { $0 == .privateLAN }
+        case .specialReserved:
+            return false
+        }
+    }
+
+    static func assertHostResolvesPublic(_ host: String) async throws {
+        let ok = await Task.detached(priority: .userInitiated) {
+            hostResolvesPublicSync(host)
+        }.value
+        guard ok else {
+            throw NSError(domain: "bays.dns", code: 1, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "DNS_SSRF_BLOCKED: host \(host) tidak ter-resolve murni publik (privat/reserved/CGNAT/gagal), request tidak dikirim."])
+        }
+    }
+
+    static func assertResolvedBucketMatches(host: String) async throws {
+        let ok = await Task.detached(priority: .userInitiated) {
+            resolvedBucketMatchesSync(host: host)
+        }.value
+        guard ok else {
+            throw NSError(domain: "bays.dns", code: 2, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "DNS_BUCKET_MISMATCH: hasil resolusi host \(host) tidak sekelas bucket namanya, request tidak dikirim."])
+        }
     }
 
     static func effectiveUserAgent(_ custom: String) -> String {
@@ -581,35 +1090,68 @@ enum LocalTools {
             : trimmed
     }
 
-    static func fetchLimited(req: URLRequest, maxKB: Int) async throws -> (Data, Int) {
-        let limitBytes = max(maxKB, 16) * 1024
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        var buffer = Data()
-        buffer.reserveCapacity(min(limitBytes, 65_536))
-        for try await b in bytes {
-            buffer.append(b)
-            if buffer.count >= limitBytes { break }
-        }
-        return (buffer, status)
+    static func fetchLimited(req: URLRequest, maxKB: Int,
+                             blockPrivateRedirects: Bool = false,
+                             maxRedirectHops: Int? = nil,
+                             hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int) {
+        let (data, status, _) = try await fetchLimitedWithHeaders(
+            req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects,
+            maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
+        return (data, status)
     }
 
-    static func webFetch(urlString: String, context: ToolContext) async throws -> String {
+    static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int,
+                                        blockPrivateRedirects: Bool = false,
+                                        maxRedirectHops: Int? = nil,
+                                        hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int, [String: String]) {
+        // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
+        // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
+        // bukan byte-by-byte AsyncBytes. Ronde 23: redirect konektor
+        // same-origin maks maxRedirectHops (0 = terkunci) via CappedNetwork.
+        let limitBytes = min(max(maxKB, 16), 8192) * 1024
+        let (buffer, response) = try await CappedNetwork.truncatedData(
+            for: req, maxBytes: limitBytes,
+            blockPrivateRedirects: blockPrivateRedirects,
+            maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        var headers: [String: String] = [:]
+        if let http {
+            for (k, v) in http.allHeaderFields {
+                headers[String(describing: k).lowercased()] = String(describing: v)
+            }
+        }
+        return (buffer, status, headers)
+    }
+
+    static func webFetchResult(urlString: String, context: ToolContext) async throws -> (String, Bool) {
         guard let url = URL(string: urlString), url.scheme?.lowercased() == "https", let host = url.host else {
             throw NSError(domain: "tool", code: 1, userInfo: [NSLocalizedDescriptionKey: "web_fetch hanya menerima URL https yang valid."])
         }
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) ditolak karena blokir host private aktif."])
         }
+        // RONDE33_C3_TOOL_WEB_DNS_GATE: nama publik yang me-resolve ke
+        // privat (rebinding) ditolak sebelum request dibuat.
+        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
         var req = URLRequest(url: url)
         req.timeoutInterval = context.timeoutSeconds
         req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
-        let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
+        // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
+        let (data, status) = try await fetchLimited(
+            req: req, maxKB: context.maxFetchKB,
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3,
+            hostPolicy: context.blockPrivateHosts ? .publicOnly : .any) // RONDE33_C3_TOOL_WEB_DNS_GATE
         var text = String(decoding: data, as: UTF8.self)
         if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
             text = stripHTML(text)
         }
-        return "HTTP \(status) \(url.absoluteString)\n\n\(text)"
+        return ("HTTP \(status) \(url.absoluteString)\n\n\(text)",
+                !(200...299).contains(status))
+    }
+
+    static func webFetch(urlString: String, context: ToolContext) async throws -> String {
+        try await webFetchResult(urlString: urlString, context: context).0
     }
 
     private static func stripHTML(_ html: String) -> String {
@@ -627,7 +1169,7 @@ enum LocalTools {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func httpRequest(args: [String: Any], context: ToolContext) async throws -> String {
+    private static func httpRequestResult(args: [String: Any], context: ToolContext) async throws -> (String, Bool) {
         guard let url = URL(string: args["url"] as? String ?? ""),
               let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
               let host = url.host else {
@@ -636,6 +1178,8 @@ enum LocalTools {
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) diblokir. Matikan 'Blokir host lokal/private' di Pengaturan > Browser & web bila ingin mengakses jaringan lokal."])
         }
+        // RONDE33_C3_TOOL_WEB_DNS_GATE
+        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
         var req = URLRequest(url: url)
         req.httpMethod = (args["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = context.timeoutSeconds
@@ -649,41 +1193,60 @@ enum LocalTools {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
         }
-        let (data, status) = try await fetchLimited(req: req, maxKB: context.maxFetchKB)
-        return "HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
+        // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
+        let (data, status) = try await fetchLimited(
+            req: req, maxKB: context.maxFetchKB,
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3,
+            hostPolicy: context.blockPrivateHosts ? .publicOnly : .any) // RONDE33_C3_TOOL_WEB_DNS_GATE
+        return ("HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))",
+                !(200...299).contains(status))
     }
 
     // MARK: - Files (sandbox workspace saja)
 
     private static func safeURL(path: String) throws -> URL {
-        let root = PersistenceStore.agentWorkspace.standardizedFileURL
-        let target = root.appendingPathComponent(path).standardizedFileURL
-        guard target.path == root.path || target.path.hasPrefix(root.path + "/") else {
-            throw NSError(domain: "tool", code: 4, userInfo: [NSLocalizedDescriptionKey: "Path keluar dari workspace agent, ditolak."])
-        }
-        return target
+        // Ronde 11: validasi kanonik per komponen (symlink keluar root
+        // ditolak), sama dengan mini-shell — bukan cek leksikal saja.
+        try WorkspaceFS.resolveSafeURL(path)
     }
 
     private static func fileList(path: String) throws -> String {
         let dir = try safeURL(path: path)
-        let items = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey])
+        let (items, truncated) = try CappedEnumeration.shallowList(
+            at: dir, maxItems: CappedEnumeration.shellListMaxItems)
         if items.isEmpty { return "(workspace kosong)" }
-        return items.map { url in
+        var out = items.map { url in
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
             let isDir = vals?.isDirectory ?? false
             return isDir ? "📁 \(url.lastPathComponent)/" : "📄 \(url.lastPathComponent) (\(vals?.fileSize ?? 0) byte)"
         }.sorted().joined(separator: "\n")
+        if truncated {
+            out += "\n[TRUNCATED: daftar dibatasi \(CappedEnumeration.shellListMaxItems) item pertama]"
+        }
+        return MiniShellEngine.cappedOutput(out)
     }
 
     private static func fileRead(path: String) throws -> String {
         let url = try safeURL(path: path)
-        return try String(contentsOf: url, encoding: .utf8)
+        let (text, truncated) = try MiniShellEngine.cappedReadText(
+            at: url, maxBytes: MiniShellEngine.maxOutputBytes)
+        return truncated ? text + "\n[...file dipotong pada \(MiniShellEngine.maxOutputBytes / 1024)KB...]" : text
     }
 
     private static func fileWrite(path: String, content: String) throws -> String {
+        guard content.utf8.count <= 2 * 1024 * 1024 else {
+            throw NSError(domain: "tool", code: 5, userInfo: [NSLocalizedDescriptionKey: "file_write melebihi cap 2MB, ditolak."])
+        }
+        try DiskGuard.requireFree(neededBytes: Int64(content.utf8.count))
+        // RONDE40_WORKSPACE_EPOCH: tangkap generasi sebelum resolve.
+        let generation = PersistenceStore.currentRestoreGeneration
         let url = try safeURL(path: path)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try content.write(to: url, atomically: true, encoding: .utf8)
+        // RONDE40_FILE_WRITE_GATE: mutasi atomik terhadap fence restore
+        // (pola JSRuntimeEngine fs.write), resolve saja TOCTOU.
+        try WorkspaceFS.mutate(generation: generation) {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        }
         return "Tertulis: \(path) (\(content.count) karakter). File bisa dibuka di aplikasi Files > bays > AgentWorkspace."
     }
 
@@ -692,15 +1255,22 @@ enum LocalTools {
     private static func notify(title: String, body: String, delay: Double) async throws -> String {
         let center = UNUserNotificationCenter.current()
         let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-        guard granted else { return "Izin notifikasi ditolak user." }
+        guard granted else {
+            // Ronde 29 (A6): izin ditolak = isError (throw), bukan sukses.
+            throw NSError(domain: "tool", code: 20,
+                          userInfo: [NSLocalizedDescriptionKey: "PERMISSION_DENIED: Izin notifikasi ditolak user."])
+        }
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
+        content.title = String(title.prefix(500))
+        content.body = String(body.prefix(2000))
         content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(delay, 1), repeats: false)
+        // RONDE32_C10_CLAMP_NOTIFY_DELAY: delay NaN/inf/1e30 tidak
+        // boleh trap Int() / trigger tak valid; clamp 1 dtk..7 hari.
+        let safeDelay = delay.isFinite ? min(max(delay, 1), 604_800) : 1
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: safeDelay, repeats: false)
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger)
         try await center.add(req)
-        return "Notifikasi dijadwalkan \(Int(max(delay, 1))) detik lagi."
+        return "Notifikasi dijadwalkan \(Int(safeDelay)) detik lagi."
     }
 
     @MainActor private static func deviceInfo() -> String {
@@ -725,6 +1295,11 @@ enum LocalTools {
 
 enum Calculator {
     static func evaluate(_ expression: String) throws -> String {
+        // RONDE32_C10_CALCULATOR_DEPTH_CAP: cap panjang + kedalaman
+        // rekursi parser (kurung/fungsi/unary/power bersarang).
+        guard expression.count <= 2000 else {
+            throw NSError(domain: "calc", code: 9, userInfo: [NSLocalizedDescriptionKey: "Ekspresi melebihi 2000 karakter."])
+        }
         var parser = Parser(text: expression.lowercased().replacingOccurrences(of: ",", with: "."))
         let value = try parser.parseExpression()
         parser.skipSpaces()
@@ -740,6 +1315,13 @@ enum Calculator {
     private struct Parser {
         let chars: [Character]
         var pos = 0
+        var depth = 0
+        mutating func enterDepth() throws {
+            depth += 1
+            if depth > 64 {
+                throw NSError(domain: "calc", code: 10, userInfo: [NSLocalizedDescriptionKey: "Ekspresi terlalu bersarang (kedalaman > 64)."])
+            }
+        }
         init(text: String) { chars = Array(text) }
         var atEnd: Bool { pos >= chars.count }
         mutating func skipSpaces() { while !atEnd && chars[pos] == " " { pos += 1 } }
@@ -769,13 +1351,22 @@ enum Calculator {
             let base = try parseUnary()
             if peek() == "^" {
                 pos += 1
-                return pow(base, try parsePower())
+                try enterDepth()
+                let exponent = try parsePower()
+                depth -= 1
+                return pow(base, exponent)
             }
             return base
         }
         mutating func parseUnary() throws -> Double {
-            if peek() == "-" { pos += 1; return -(try parseUnary()) }
-            if peek() == "+" { pos += 1; return try parseUnary() }
+            if peek() == "-" || peek() == "+" {
+                let sign: Double = chars[pos] == "-" ? -1 : 1
+                pos += 1
+                try enterDepth()
+                let value = try parseUnary()
+                depth -= 1
+                return sign * value
+            }
             return try parseAtom()
         }
         mutating func parseAtom() throws -> Double {
@@ -784,7 +1375,9 @@ enum Calculator {
             }
             if c == "(" {
                 pos += 1
+                try enterDepth()
                 let v = try parseExpression()
+                depth -= 1
                 guard peek() == ")" else {
                     throw NSError(domain: "calc", code: 3, userInfo: [NSLocalizedDescriptionKey: "Kurung tutup hilang."])
                 }
@@ -808,7 +1401,9 @@ enum Calculator {
                     throw NSError(domain: "calc", code: 5, userInfo: [NSLocalizedDescriptionKey: "Fungsi \(name) butuh kurung."])
                 }
                 pos += 1
+                try enterDepth()
                 let arg = try parseExpression()
+                depth -= 1
                 guard peek() == ")" else {
                     throw NSError(domain: "calc", code: 6, userInfo: [NSLocalizedDescriptionKey: "Kurung tutup hilang."])
                 }

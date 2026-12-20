@@ -48,13 +48,29 @@ extension BrowserTabController {
                 switch result {
                 case .success(let val):
                     if let s = val as? String {
-                        box.resumeOnce(s)
-                    } else if JSONSerialization.isValidJSONObject(val),
+                        // Ronde 16: hasil JS bridge cap 4MB; string JSON
+                        // (diawali {/[) juga depth<=64.
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let looksJSON = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+                        if s.utf8.count > JSONDepthGuard.jsBridgeMaxBytes
+                            || (looksJSON && !JSONDepthGuard.validateData(
+                                Data(s.utf8), maxBytes: JSONDepthGuard.jsBridgeMaxBytes,
+                                maxDepth: JSONDepthGuard.jsBridgeMaxDepth)) {
+                            box.resumeOnce("")
+                        } else {
+                            box.resumeOnce(s)
+                        }
+                    } else if JSONDepthGuard.validateObject(
+                                val, maxDepth: JSONDepthGuard.jsBridgeMaxDepth,
+                                maxNodes: JSONDepthGuard.jsBridgeMaxNodes,
+                                maxStringBytes: JSONDepthGuard.jsBridgeMaxBytes),
+                              JSONSerialization.isValidJSONObject(val),
                               let d = try? JSONSerialization.data(withJSONObject: val),
+                              d.count <= JSONDepthGuard.jsBridgeMaxBytes,
                               let json = String(data: d, encoding: .utf8) {
                         box.resumeOnce(json)
                     } else if let n = val as? NSNumber {
-                        box.resumeOnce(n.stringValue)
+                        box.resumeOnce(n.doubleValue.isFinite ? n.stringValue : "")
                     } else {
                         box.resumeOnce("")
                     }
@@ -100,6 +116,27 @@ extension BrowserTabController {
 // MARK: - Mesin DOM Terstruktur v2 (Ref Stabil e1..eN, Revisi r1..rN, Strict Actionability, Auto-Diff, Blocker Detector)
 
 enum BrowserDOMEngine {
+    /// Ronde 30 A3: argumen tool numerik dijepit di domain Double
+    /// sebelum konversi Int; NaN/inf/absen memakai default. Int(1e30)
+    /// langsung adalah crash, bukan clamp.
+    static func clampedToolInt(_ value: Double?, default fallback: Int,
+                               min lo: Int = -1_000_000,
+                               max hi: Int = 1_000_000) -> Int {
+        guard let value, value.isFinite else { return fallback }
+        return Int(min(max(value, Double(lo)), Double(hi)))
+    }
+
+    /// Ronde 30 A1: blocker fail-closed. Field absen/bukan string
+    /// dikenal (timeout/error JS) BUKAN "none"; mutasi tidak boleh
+    /// jalan atas bukti yang tidak terbaca.
+    static func normalizedBlocker(_ raw: Any?) -> String {
+        guard let s = raw as? String,
+              ["none", "AUTH_REQUIRED", "AUTH_WALL",
+               "CAPTCHA_OR_BOT_WALL"].contains(s)
+        else { return "BLOCKED_UNKNOWN" }
+        return s
+    }
+
     /// Library JS deterministik yang dipasang idempoten di `WKContentWorld.defaultClient`.
     static let bootstrapLibraryJS: String = #"""
     if (!window.__baysDOM) {
@@ -113,8 +150,50 @@ enum BrowserDOMEngine {
           refToEl: new Map(),
           refMeta: new Map(),
           prevLineMap: new Map(),
-          lastAutoDismissedAt: 0
+          lastAutoDismissedAt: 0,
+          // Ronde 29 B4: nonce atribut ref per tab/halaman; atribut
+          // data-bays-ref bawaan halaman bukan bukti identitas.
+          refNonce: (function() {
+            try {
+              const buf = new Uint8Array(8);
+              (window.crypto || {}).getRandomValues
+                ? window.crypto.getRandomValues(buf)
+                : buf.forEach(function(_, i) { buf[i] = Math.floor(Math.random() * 256); });
+              return Array.from(buf).map(b => b.toString(16).padStart(2, '0')).join('');
+            } catch (_) { return String(Date.now()) + Math.floor(Math.random() * 1e9); }
+          })(),
+          lastRefError: ''
         };
+
+        function refAttrName() { return 'data-bays-ref-' + state.refNonce; }
+
+        // Ronde 29 B4: bersihkan atribut data-bays-ref* bawaan halaman
+        // sebelum cap kita dipasang, agar halaman tidak bisa menanam ref.
+        function stripPageRefAttrs(el) {
+          try {
+            Array.from(el.attributes || []).forEach(function(attr) {
+              if (attr.name.indexOf('data-bays-ref') === 0
+                  || attr.name === 'data-bays-idx') el.removeAttribute(attr.name);
+            });
+          } catch (_) {}
+        }
+
+        function stampRef(el, ref) {
+          stripPageRefAttrs(el);
+          el.setAttribute(refAttrName(), ref);
+        }
+
+        // Konteks identitas ref untuk self-healing ketat (R29 B4).
+        function refContextOf(el) {
+          const form = el.form || el.closest('form');
+          const landmarkEl = el.closest('nav, header, dialog, [role="dialog"], [aria-modal="true"], form, footer, main');
+          const rowEl = el.closest('tr, li, [role="row"], [role="listitem"]');
+          return {
+            formID: form ? String(form.id || form.getAttribute('name') || '') : '',
+            landmark: landmarkEl ? landmarkEl.tagName.toLowerCase() : '',
+            rowContext: rowEl ? normText(rowEl.innerText || rowEl.textContent || '', 80) : ''
+          };
+        }
 
         function normText(s, maxLen) {
           const clean = String(s || '').replace(/\s+/g, ' ').trim();
@@ -142,12 +221,32 @@ enum BrowserDOMEngine {
 
         function isSensitiveField(el) {
           if (!el) return false;
+          // Ronde 29 B5: union semua sinyal, tanpa short-circuit name:
+          // type + autocomplete + name + id + placeholder + aria-label
+          // + label terkait semuanya diperiksa.
           const rawType = String(el.type || '').toLowerCase();
-          const autoComp = String(el.getAttribute('autocomplete') || '').toLowerCase();
-          const nameAttr = String(el.name || el.id || '').toLowerCase();
           if (rawType === 'password') return true;
-          if (autoComp.includes('password') || autoComp.includes('cc-') || autoComp === 'one-time-code') return true;
-          if (/(^|[_-])(passwd|password|otp|cvv|cvc|pin_code)($|[_-])/.test(nameAttr)) return true;
+          const autoTokens = String(el.getAttribute('autocomplete') || '')
+            .toLowerCase().split(/\s+/).filter(Boolean);
+          if (autoTokens.some(t => t === 'one-time-code'
+              || t === 'current-password' || t === 'new-password'
+              || t.indexOf('cc-') === 0)) return true;
+          let labelText = '';
+          try {
+            if (el.id) {
+              const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+              if (lbl) labelText += ' ' + (lbl.innerText || lbl.textContent || '');
+            }
+            const parentLbl = el.closest('label');
+            if (parentLbl) labelText += ' ' + (parentLbl.innerText || parentLbl.textContent || '');
+          } catch (_) {}
+          const signals = [
+            String(el.name || ''), String(el.id || ''),
+            String(el.getAttribute('placeholder') || ''),
+            String(el.getAttribute('aria-label') || ''),
+            labelText
+          ].join(' ').toLowerCase();
+          if (/(password|passwd|one[-_ ]?time[-_ ]?code|otp|cvv|cvc|credit[-_ ]?card|card[-_ ]?number|cc[-_]|pin[-_ ]?code)/.test(signals)) return true;
           return false;
         }
 
@@ -205,19 +304,28 @@ enum BrowserDOMEngine {
         function getOrAssignRef(el, metaHint) {
           let existing = state.elToRef.get(el);
           if (existing) return existing;
-          // Coba cocokkan elemen hasil re-render SPA dari fingerprint unik di halaman yang sama
+          // Ronde 29 B4: re-render SPA hanya mewarisi ref bila tepat
+          // 1 kandidat cocok (tag, role, accessibleName, href,
+          // formID/landmark, rowContext); 0/>=2 = ref baru.
           if (metaHint && state.lastUrl === (location.href || '')) {
+            const matches = [];
             for (const [oldRef, oldMeta] of state.refMeta.entries()) {
               const oldEl = state.refToEl.get(oldRef);
               if (oldEl && oldEl.isConnected) continue;
               if (oldMeta.tag === metaHint.tag &&
                   oldMeta.role === metaHint.role &&
                   oldMeta.name && oldMeta.name === metaHint.name &&
-                  (oldMeta.href || '') === (metaHint.href || '')) {
-                state.elToRef.set(el, oldRef);
-                state.refToEl.set(oldRef, el);
-                return oldRef;
+                  (oldMeta.href || '') === (metaHint.href || '') &&
+                  (oldMeta.formID || '') === (metaHint.formID || '') &&
+                  (oldMeta.landmark || '') === (metaHint.landmark || '') &&
+                  (oldMeta.rowContext || '') === (metaHint.rowContext || '')) {
+                matches.push(oldRef);
               }
+            }
+            if (matches.length === 1) {
+              state.elToRef.set(el, matches[0]);
+              state.refToEl.set(matches[0], el);
+              return matches[0];
             }
           }
           const assigned = 's' + state.epoch + ':e' + (state.nextRefNum++);
@@ -467,6 +575,8 @@ enum BrowserDOMEngine {
           let line = '  ' + ref + ' ' + meta.role;
           if (meta.name) line += ' "' + meta.name.replace(/"/g, "'") + '"';
           if (meta.sensitive) {
+            // Ronde 29 B5: nilai sensitif selalu [SENSITIVE_MASKED].
+            if (meta.value) line += ' val="[SENSITIVE_MASKED]"';
             line += ' [SENSITIVE/PASSWORD - minta Ambil Alih]';
           } else if (meta.value !== undefined && meta.value !== '') {
             line += ' val="' + normText(meta.value, 42).replace(/"/g, "'") + '"';
@@ -490,12 +600,25 @@ enum BrowserDOMEngine {
         }
 
         function inferChatRole(el) {
-          const attr = String(el.getAttribute('data-message-author-role') || el.getAttribute('data-author') || '').toLowerCase();
-          if (attr) return attr;
+          const attr = String(el.getAttribute('data-message-author-role') || el.getAttribute('data-author-role') || el.getAttribute('data-author') || '').toLowerCase();
+          if (attr.includes('user') || attr.includes('human')) return 'user';
+          if (attr.includes('assistant') || attr.includes('model')) return 'assistant';
+          // Kontainer level-turn (mis. ChatGPT conversation-turn):
+          // role dari turunan penanda role di dalamnya.
+          const inner = el.querySelector ? el.querySelector('[data-message-author-role], [data-author-role]') : null;
+          if (inner && inner !== el) {
+            const innerRole = inferChatRole(inner);
+            if (innerRole !== 'message') return innerRole;
+          }
           const tag = el.tagName.toLowerCase();
           const cls = String(el.className || '').toLowerCase();
-          if (tag === 'user-query' || cls.includes('user-query') || cls.includes('user-message') || cls.includes('human')) return 'user';
-          if (tag === 'model-response' || cls.includes('model-response') || cls.includes('assistant') || cls.includes('markdown')) return 'assistant';
+          const testId = String(el.getAttribute('data-testid') || '').toLowerCase();
+          const aria = String(el.getAttribute('aria-label') || '').toLowerCase();
+          if (tag === 'user-query' || cls.includes('user-query') || cls.includes('user-message') ||
+              cls.includes('user-turn') || cls.includes('human') ||
+              testId.includes('user') || aria.startsWith('you') || aria.startsWith('anda')) return 'user';
+          if (tag === 'model-response' || cls.includes('model-response') || cls.includes('assistant') ||
+              cls.includes('markdown') || testId.includes('assistant') || testId.includes('model')) return 'assistant';
           return 'message';
         }
 
@@ -504,6 +627,7 @@ enum BrowserDOMEngine {
             '[data-message-author-role]', 'message-content', 'model-response', 'user-query',
             '.model-response-text', '[class*="message-content" i]', '[class*="chat-message" i]',
             '[class*="response-content" i]', '[data-testid*="conversation-turn" i]',
+            '[data-author-role]', '[class*="user-turn" i]', '[class*="assistant-turn" i]',
             '[class*="markdown" i]'
           ].join(',');
           let els = [];
@@ -716,17 +840,19 @@ enum BrowserDOMEngine {
             const href = (tag === 'a' && el.href) ? el.href : '';
             const sensitive = isSensitiveField(el);
             let val = '';
-            if (!sensitive && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') {
               if (el.type === 'checkbox' || el.type === 'radio') {
                 val = '';
+              } else if (sensitive) {
+                // Ronde 29 B5: nilai asli tidak pernah masuk snapshot.
+                val = String(el.value || '') ? '[SENSITIVE_MASKED]' : '';
               } else {
                 val = String(el.value || '');
               }
             }
             const checked = (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : (el.getAttribute('aria-checked') === 'true');
             const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
-            const landmarkEl = el.closest('nav, header, dialog, [role="dialog"], form, footer');
-            const landmark = landmarkEl ? landmarkEl.tagName.toLowerCase() : '';
+            const ctx = refContextOf(el);
 
             const meta = {
               tag: tag,
@@ -738,11 +864,14 @@ enum BrowserDOMEngine {
               disabled: disabled,
               sensitive: sensitive,
               inViewport: item.inVP,
-              landmark: landmark
+              landmark: ctx.landmark,
+              formID: ctx.formID,
+              rowContext: ctx.rowContext,
+              idx: idx
             };
             const ref = getOrAssignRef(el, meta);
             state.refMeta.set(ref, meta);
-            el.setAttribute('data-bays-ref', ref);
+            stampRef(el, ref);
             el.setAttribute('data-bays-idx', String(idx));
 
             const line = formatElementLine(ref, meta);
@@ -834,33 +963,88 @@ enum BrowserDOMEngine {
           return '';
         }
 
+        // Ronde 32 (temuan 5): ronde32-ref-forgery-guard. Atribut
+        // ref/idx di DOM bisa dibaca+ditiru halaman; jalur atribut
+        // hanya sah bila tepat 1 elemen dan cocok penuh refMeta.
+        function refMetaMatchesElement(meta, el) {
+          if (!meta || !el || !el.isConnected) return false;
+          if (el.tagName.toLowerCase() !== meta.tag) return false;
+          if (inferRole(el) !== meta.role) return false;
+          if (meta.name
+              && computeAccessibleName(el).toLowerCase()
+                 !== meta.name.toLowerCase()) return false;
+          const href = (meta.tag === 'a' && el.href) ? el.href : '';
+          if (href !== (meta.href || '')) return false;
+          const ctx = refContextOf(el);
+          return ctx.formID === (meta.formID || '')
+            && ctx.landmark === (meta.landmark || '')
+            && ctx.rowContext === (meta.rowContext || '');
+        }
+
         function resolveTargetElement(spec) {
+          state.lastRefError = '';
           const refTok = normalizeRefToken(spec.ref);
           if (refTok) {
             const direct = state.refToEl.get(refTok);
             if (direct && direct.isConnected) return direct;
-            const byAttr = document.querySelector('[data-bays-ref="' + refTok + '"]');
-            if (byAttr && byAttr.isConnected) {
-              state.refToEl.set(refTok, byAttr);
-              state.elToRef.set(byAttr, refTok);
-              return byAttr;
+            // Ronde 29 B4: hanya atribut ber-nonce kita yang dipercaya;
+            // data-bays-ref halaman bukan bukti identitas.
+            const byAttrAll = Array.from(document.querySelectorAll(
+              '[' + refAttrName() + '="' + refTok + '"]'))
+              .filter(function(e) { return e.isConnected; });
+            if (byAttrAll.length > 0) {
+              const meta0 = state.refMeta.get(refTok);
+              if (byAttrAll.length === 1
+                  && refMetaMatchesElement(meta0, byAttrAll[0])) {
+                state.refToEl.set(refTok, byAttrAll[0]);
+                state.elToRef.set(byAttrAll[0], refTok);
+                return byAttrAll[0];
+              }
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
             }
-            // Self-healing berdasarkan metadata terakhir
+            // Self-healing ketat: tepat 1 kandidat cocok
+            // (tag, role, accessibleName, formID/landmark, rowContext);
+            // 0 atau >=2 = BROWSER_REF_STALE_AMBIGUOUS, jangan menebak.
             const meta = state.refMeta.get(refTok);
             if (meta && meta.name) {
               const all = Array.from(document.querySelectorAll(meta.tag || '*')).filter(isElementVisible);
-              const healed = all.find(c => computeAccessibleName(c).toLowerCase() === meta.name.toLowerCase());
-              if (healed) {
-                state.refToEl.set(refTok, healed);
-                state.elToRef.set(healed, refTok);
-                return healed;
+              const candidates = all.filter(function(c) {
+                if (inferRole(c) !== meta.role) return false;
+                if (computeAccessibleName(c).toLowerCase() !== meta.name.toLowerCase()) return false;
+                const ctx = refContextOf(c);
+                return ctx.formID === (meta.formID || '')
+                  && ctx.landmark === (meta.landmark || '')
+                  && ctx.rowContext === (meta.rowContext || '');
+              });
+              if (candidates.length === 1) {
+                state.refToEl.set(refTok, candidates[0]);
+                state.elToRef.set(candidates[0], refTok);
+                stampRef(candidates[0], refTok);
+                return candidates[0];
               }
+              state.lastRefError = 'BROWSER_REF_STALE_AMBIGUOUS';
+              return null;
             }
+            state.lastRefError = 'BROWSER_REF_STALE_AMBIGUOUS';
+            return null;
           }
           if (spec.index !== null && spec.index !== undefined && spec.index !== '') {
             const idxStr = String(spec.index);
-            const byIdx = document.querySelector('[data-bays-idx="' + idxStr + '"]');
-            if (byIdx && byIdx.isConnected) return byIdx;
+            const byIdxAll = Array.from(document.querySelectorAll(
+              '[data-bays-idx="' + idxStr + '"]'))
+              .filter(function(e) { return e.isConnected; });
+            if (byIdxAll.length === 1) {
+              const cand = byIdxAll[0];
+              const candRef = state.elToRef.get(cand);
+              const candMeta = candRef ? state.refMeta.get(candRef) : null;
+              if (candMeta && candMeta.idx === Number(idxStr)
+                  && refMetaMatchesElement(candMeta, cand)) return cand;
+            }
+            if (byIdxAll.length > 0) {
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
+            }
             const asRef = state.refToEl.get('e' + idxStr);
             if (asRef && asRef.isConnected) return asRef;
           }
@@ -870,6 +1054,12 @@ enum BrowserDOMEngine {
             if (maybeRef && state.refToEl.get(maybeRef)) {
               const rEl = state.refToEl.get(maybeRef);
               if (rEl && rEl.isConnected) return rEl;
+            }
+            // Selector tidak boleh memakai atribut identitas kita
+            // untuk mem-bypass guard ref di atas.
+            if (/data-bays-(ref|idx)/i.test(rawSel)) {
+              state.lastRefError = 'BROWSER_REF_FORGED_AMBIGUOUS';
+              return null;
             }
             try {
               const q = document.querySelector(rawSel);
@@ -984,13 +1174,13 @@ enum BrowserDOMEngine {
             const requestedRef = spec.ref || spec.selector || spec.text || spec.index || '?';
             return {
               ok: false,
-              error_code: 'STALE_REF',
+              error_code: state.lastRefError || 'STALE_REF',
               text: [
                 'ACTION_RESULT:',
                 '  tool: browser_click',
                 '  target: ' + requestedRef,
                 '  ok: false',
-                '  error_code: STALE_REF',
+                '  error_code: ' + (state.lastRefError || 'STALE_REF'),
                 '  detail: "Elemen tidak ditemukan atau DOM sudah berubah. Gunakan ref dari snapshot terbaru di bawah."',
                 '',
                 fresh.text
@@ -1044,11 +1234,24 @@ enum BrowserDOMEngine {
           const targetLabel = (refLabel ? (refLabel + ' ') : '') + '<' + el.tagName.toLowerCase() + '> "' + computeAccessibleName(el) + '"';
 
           if (!hit.ok && hit.code === 'OBSCURED_BY') {
-            // Pemulihan mandiri: tutup overlay aman, geser posisi, klik koordinat, klik langsung.
+            // Ronde 29 B6: overlay recovery hanya kontainer
+            // dialog/modal (role=dialog/aria-modal) dan tombol tutup
+            // non-afirmatif (close/tutup/dismiss/×); ok/accept/setuju
+            // DILARANG — itu persetujuan, bukan penutup.
             const attempts = [];
-            const closeBtns = Array.from(document.querySelectorAll('button, a[role="button"]'))
-              .filter(b => isElementVisible(b) && /^(close|tutup|dismiss|got it|ok|accept|accept all|setuju|terima|×|x)$/i
-                .test(normText(b.getAttribute('aria-label') || b.innerText || '', 30)));
+            const dialogRoots = Array.from(document.querySelectorAll(
+              'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'
+            )).filter(isElementVisible);
+            const closeBtns = [];
+            for (const root of dialogRoots) {
+              for (const b of Array.from(root.querySelectorAll('button, a[role="button"], input[type="button"]'))) {
+                if (!isElementVisible(b)) continue;
+                const label = normText(
+                  b.getAttribute('aria-label') || b.innerText || b.value || '', 30);
+                if (/^(ok|okay|accept|accept all|agree|i agree|setuju|terima|terima semua|got it|allow|izinkan)$/i.test(label)) continue;
+                if (/^(close|tutup|dismiss|×|x)$/i.test(label)) closeBtns.push(b);
+              }
+            }
             for (const b of closeBtns.slice(0, 3)) {
               try { b.click(); attempts.push('tutup-overlay'); } catch (_) {}
               await new Promise(r => setTimeout(r, 250));
@@ -1161,8 +1364,8 @@ enum BrowserDOMEngine {
             const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
             return {
               ok: false,
-              error_code: 'STALE_REF',
-              text: 'ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  error_code: STALE_REF\n  detail: "Kolom input tidak ditemukan. Pilih ref textbox/searchbox dari snapshot berikut."\n\n' + fresh.text,
+              error_code: state.lastRefError || 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  error_code: ' + (state.lastRefError || 'STALE_REF') + '\n  detail: "Kolom input tidak ditemukan. Pilih ref textbox/searchbox dari snapshot berikut."\n\n' + fresh.text,
               blocker: fresh.blocker,
               rev: fresh.rev,
               scrollBucket: fresh.scrollBucket
@@ -1233,11 +1436,31 @@ enum BrowserDOMEngine {
               el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
               el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
             };
+            // Ronde 32 (temuan 10): ronde32-scoped-send-button.
+            // Tombol kirim hanya di form/dialog yang sama, atau
+            // ancestor terdekat berisi tepat 1 kandidat; ambigu
+            // (>1) = jangan klik apa pun (fallback Enter di input).
             const clickSend = () => {
-              const sendBtn = deepQueryAll(document, 'button, [role="button"], input[type="submit"]', 200)
-                .find(b => isElementVisible(b) && !b.disabled &&
-                  /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || '')));
-              if (sendBtn) { sendBtn.click(); return true; }
+              const isSend = b => isElementVisible(b) && !b.disabled &&
+                /send|kirim|submit/i.test(String(b.getAttribute('aria-label') || b.textContent || b.value || ''));
+              const inScope = root => deepQueryAll(root,
+                'button, [role="button"], input[type="submit"]', 200).filter(isSend);
+              const formScope = el.form
+                || el.closest('form, [role="dialog"], [aria-modal="true"], dialog');
+              if (formScope) {
+                const cands = inScope(formScope);
+                if (cands.length === 1) { cands[0].click(); return true; }
+                return false;
+              }
+              let node = el.parentElement;
+              for (let depth = 0; node && depth < 8; depth++) {
+                if (node === document.body
+                    || node.tagName.toLowerCase() === 'main') break;
+                const cands = inScope(node);
+                if (cands.length === 1) { cands[0].click(); return true; }
+                if (cands.length > 1) return false;
+                node = node.parentElement;
+              }
               return false;
             };
             // Upaya 1: tombol kirim bila ada, selain itu Enter. BUKAN keduanya.
@@ -1280,7 +1503,7 @@ enum BrowserDOMEngine {
             '  ok: ' + valueVerified,
             '  verify:',
             '    input_value_verified: ' + valueVerified,
-            '    submitted: ' + (spec.submit === true) + '\n    submitted_verified: ' + submittedVerified + '\n    submit_attempts: ' + submitAttempts + '\n    submit_guard: idempotent (retry hanya tanpa bubble/stream)',
+            '    submitted: ' + submittedVerified + '\n    submitted_verified: ' + submittedVerified + '\n    submit_attempts: ' + submitAttempts + '\n    submit_guard: idempotent (retry hanya tanpa bubble/stream)',
             '    url_changed: ' + urlChanged,
             '    dom_changed: ' + (urlChanged || snap.domChanged),
             '    settle_ms: ' + settleMs,
@@ -1305,14 +1528,35 @@ enum BrowserDOMEngine {
         }
 
         async function actSelect(spec) {
-          const el = resolveTargetElement(spec);
+          // Ronde 29 B5: value kosong/whitespace ditolak sebelum mutasi.
           const targetVal = String(spec.value || '').trim();
+          if (!targetVal) {
+            return {
+              ok: false,
+              error_code: 'SELECT_VALUE_INVALID',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: SELECT_VALUE_INVALID\n  detail: "Value dropdown kosong/whitespace ditolak."'
+            };
+          }
+          const el = resolveTargetElement(spec);
+          if (el && isSensitiveField(el)) {
+            return {
+              ok: false,
+              error_code: 'AUTH_TAKEOVER_REQUIRED',
+              blocker: 'AUTH_REQUIRED',
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: AUTH_TAKEOVER_REQUIRED\n  detail: "Field sensitif terdeteksi. Minta user Ambil Alih."'
+            };
+          }
           if (!el) {
             const fresh = collectSnapshot({ mode: 'interactive', maxElements: 65 });
             return {
               ok: false,
-              error_code: 'STALE_REF',
-              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: STALE_REF\n  detail: "Elemen dropdown tidak ditemukan."\n\n' + fresh.text,
+              error_code: state.lastRefError || 'STALE_REF',
+              text: 'ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: ' + (state.lastRefError || 'STALE_REF') + '\n  detail: "Elemen dropdown tidak ditemukan."\n\n' + fresh.text,
               blocker: fresh.blocker,
               rev: fresh.rev,
               scrollBucket: fresh.scrollBucket
@@ -1400,75 +1644,158 @@ enum BrowserDOMEngine {
             };
           }
 
-          // Tutup banner cookie dulu bila ada agar tidak menutupi form
-          findCookieBannerInfo(true);
-
-          const reports = [];
-          let allOk = true;
-
+          // Ronde 29 B6 FASE 1: validasi SEMUA field (ada, tidak
+          // sensitif, bisa diisi) + target submit, dengan 0 mutasi.
+          // Satu gagal/sensitif = batal semua.
+          const planned = [];
+          const problems = [];
+          let sensitiveRef = '';
           for (const f of fields) {
-            const el = resolveTargetElement({ ref: f.ref, selector: f.selector, text: f.label });
             const fRef = f.ref || f.selector || '?';
-            if (!el) {
-              allOk = false;
-              reports.push('  - ' + fRef + ': GAGAL (STALE_REF / tidak ditemukan)');
+            const el = resolveTargetElement({ ref: f.ref, selector: f.selector, text: f.label });
+            if (!el || !el.isConnected) {
+              problems.push('  - ' + fRef + ': GAGAL (' + (state.lastRefError || 'STALE_REF') + ' / tidak ditemukan)');
               continue;
             }
             if (isSensitiveField(el)) {
-              return {
-                ok: false,
-                error_code: 'AUTH_TAKEOVER_REQUIRED',
-                blocker: 'AUTH_REQUIRED',
-                rev: state.rev,
-                scrollBucket: Math.floor((window.scrollY || 0) / 200),
-                text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: AUTH_TAKEOVER_REQUIRED\n  detail: "Field password/sensitif terdeteksi pada ' + fRef + '. Minta user Ambil Alih."'
-              };
+              sensitiveRef = String(fRef);
+              problems.push('  - ' + fRef + ': SENSITIF');
+              continue;
             }
-            el.scrollIntoView({ block: 'center', behavior: 'instant' });
-            highlightElement(el, String(fRef), '#10B981');
             const tag = el.tagName.toLowerCase();
             const inputType = String(el.type || '').toLowerCase();
             const valStr = String(f.value !== undefined ? f.value : '');
-
+            const fillable = tag === 'select' || tag === 'textarea'
+              || el.isContentEditable
+              || (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'file', 'image'].indexOf(inputType) < 0);
+            if (!fillable || el.disabled || el.getAttribute('aria-disabled') === 'true'
+                || (el.readOnly && inputType !== 'checkbox' && inputType !== 'radio' && tag !== 'select')) {
+              problems.push('  - ' + fRef + ': TIDAK_BISA_DIISI');
+              continue;
+            }
             if (tag === 'select') {
-              const opts = Array.from(el.options || []);
-              const hit = opts.find(o => o.value.toLowerCase() === valStr.toLowerCase() || normText(o.text, 80).toLowerCase().includes(valStr.toLowerCase()));
-              if (hit) {
-                el.value = hit.value;
-                hit.selected = true;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-                reports.push('  - ' + fRef + ' (select): OK -> "' + normText(hit.text, 50) + '"');
-              } else {
-                allOk = false;
-                reports.push('  - ' + fRef + ' (select): GAGAL (opsi "' + valStr + '" tidak ada)');
+              if (!valStr.trim()) {
+                problems.push('  - ' + fRef + ': SELECT_VALUE_INVALID');
+                continue;
               }
-            } else if (inputType === 'checkbox' || inputType === 'radio') {
-              const wantChecked = (f.value === true || valStr.toLowerCase() === 'true' || valStr === '1' || valStr.toLowerCase() === 'yes' || valStr.toLowerCase() === 'checked');
+              const opts = Array.from(el.options || []);
+              const hit = opts.find(o => o.value.toLowerCase() === valStr.toLowerCase()
+                || normText(o.text, 80).toLowerCase() === valStr.toLowerCase());
+              if (!hit) {
+                problems.push('  - ' + fRef + ': GAGAL (opsi "' + valStr + '" tidak ada)');
+                continue;
+              }
+              planned.push({ el: el, fRef: fRef, tag: tag, inputType: inputType, valStr: valStr, option: hit });
+            } else {
+              planned.push({ el: el, fRef: fRef, tag: tag, inputType: inputType, valStr: valStr, rawValue: f.value });
+            }
+          }
+
+          // Target submit divalidasi di fase 1 juga: hanya tombol di
+          // form/landmark yang sama dengan input + unik.
+          let submitEl = null;
+          let submitAmbiguous = false;
+          if (spec.submitRef) {
+            submitEl = resolveTargetElement({ ref: spec.submitRef, selector: spec.submitRef });
+            const containers = planned.map(function(pl) {
+              return pl.el.form || pl.el.closest('form, [role="dialog"], [aria-modal="true"], main, section');
+            });
+            const sameContainer = containers.length > 0
+              && containers.every(c => c && c === containers[0]);
+            const submitTag = submitEl ? submitEl.tagName.toLowerCase() : '';
+            const submitType = submitEl ? String(submitEl.type || '').toLowerCase() : '';
+            const submitLike = !!submitEl && (submitTag === 'button'
+              || (submitTag === 'input' && (submitType === 'submit' || submitType === 'button'))
+              || submitEl.getAttribute('role') === 'button');
+            let unique = false;
+            if (submitLike && sameContainer && containers[0].contains(submitEl)) {
+              const wanted = computeAccessibleName(submitEl).toLowerCase();
+              const peers = Array.from(containers[0].querySelectorAll(
+                'button, input[type="submit"], input[type="button"], [role="button"]'
+              )).filter(b => isElementVisible(b)
+                && computeAccessibleName(b).toLowerCase() === wanted);
+              unique = peers.length === 1 && peers[0] === submitEl;
+            }
+            if (!unique) submitAmbiguous = true;
+          }
+
+          if (sensitiveRef) {
+            return {
+              ok: false,
+              error_code: 'FILL_FORM_SENSITIVE_ABORTED',
+              blocker: 'AUTH_REQUIRED',
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: FILL_FORM_SENSITIVE_ABORTED\n  mutated: false\n  detail: "Field sensitif terdeteksi pada ' + sensitiveRef + '; seluruh form dibatalkan tanpa mutasi. Minta user Ambil Alih."\n  fields_verified:\n' + problems.join('\n')
+            };
+          }
+          if (problems.length) {
+            return {
+              ok: false,
+              error_code: 'FILL_FORM_VALIDATION_ABORTED',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: FILL_FORM_VALIDATION_ABORTED\n  mutated: false\n  detail: "Validasi fase 1 gagal; seluruh form dibatalkan tanpa mutasi."\n  fields_verified:\n' + problems.join('\n')
+            };
+          }
+          if (submitAmbiguous) {
+            return {
+              ok: false,
+              error_code: 'SUBMIT_TARGET_AMBIGUOUS',
+              blocker: detectBlockers(),
+              rev: state.rev,
+              scrollBucket: Math.floor((window.scrollY || 0) / 200),
+              text: 'ACTION_RESULT:\n  tool: browser_fill_form\n  ok: false\n  error_code: SUBMIT_TARGET_AMBIGUOUS\n  mutated: false\n  detail: "Tombol submit wajib unik di form/landmark yang sama dengan input; form dibatalkan tanpa mutasi."'
+            };
+          }
+
+          // FASE 2: semua valid, baru mutasi.
+          findCookieBannerInfo(true);
+          const reports = [];
+          let allOk = true;
+          for (const pl of planned) {
+            const el = pl.el;
+            if (!el.isConnected || isSensitiveField(el)) {
+              allOk = false;
+              reports.push('  - ' + pl.fRef + ': GAGAL (berubah saat eksekusi)');
+              continue;
+            }
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            highlightElement(el, String(pl.fRef), '#10B981');
+            if (pl.tag === 'select') {
+              el.value = pl.option.value;
+              pl.option.selected = true;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              const verified = (el.value === pl.option.value);
+              if (!verified) allOk = false;
+              reports.push('  - ' + pl.fRef + ' (select): ' + (verified ? 'OK' : 'GAGAL') + ' -> "' + normText(pl.option.text, 50) + '"');
+            } else if (pl.inputType === 'checkbox' || pl.inputType === 'radio') {
+              const wantChecked = (pl.rawValue === true || pl.valStr.toLowerCase() === 'true' || pl.valStr === '1' || pl.valStr.toLowerCase() === 'yes' || pl.valStr.toLowerCase() === 'checked');
               if (Boolean(el.checked) !== wantChecked) {
                 el.click();
               }
               const verified = (Boolean(el.checked) === wantChecked);
               if (!verified) allOk = false;
-              reports.push('  - ' + fRef + ' (' + inputType + '): ' + (verified ? 'OK' : 'GAGAL') + ' (checked=' + Boolean(el.checked) + ')');
+              reports.push('  - ' + pl.fRef + ' (' + pl.inputType + '): ' + (verified ? 'OK' : 'GAGAL') + ' (checked=' + Boolean(el.checked) + ')');
             } else {
               if (el.focus) el.focus({ preventScroll: true });
-              setNativeValue(el, valStr);
-              const verified = (String(el.value || '') === valStr);
+              setNativeValue(el, pl.valStr);
+              const verified = el.isContentEditable
+                ? (String(el.innerText || '').trim() === pl.valStr.trim())
+                : (String(el.value || '') === pl.valStr);
               if (!verified) allOk = false;
-              reports.push('  - ' + fRef + ' (textbox): ' + (verified ? 'OK' : 'PARSIAL') + ' (verified=' + verified + ')');
+              reports.push('  - ' + pl.fRef + ' (textbox): ' + (verified ? 'OK' : 'PARSIAL') + ' (verified=' + verified + ')');
             }
           }
 
           let submitted = false;
           const beforeUrl = location.href || '';
-          if (spec.submitRef && allOk) {
-            const subEl = resolveTargetElement({ ref: spec.submitRef, selector: spec.submitRef });
-            if (subEl) {
-              subEl.scrollIntoView({ block: 'center', behavior: 'instant' });
-              subEl.click();
-              submitted = true;
-            }
+          if (submitEl && allOk && submitEl.isConnected) {
+            submitEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+            submitEl.click();
+            submitted = true;
           }
 
           const settleMs = await waitForReadyAndSettle(submitted ? 480 : 260, submitted ? 2800 : 1200);
@@ -1503,6 +1830,7 @@ enum BrowserDOMEngine {
           };
         }
 
+
         function actFind(spec) {
           const rawQ = String(spec.query || '').trim();
           const roleFilter = String(spec.role || '').toLowerCase().trim();
@@ -1526,6 +1854,7 @@ enum BrowserDOMEngine {
             if (name.toLowerCase().includes(qLower) || href.toLowerCase().includes(qLower) || contextText.toLowerCase().includes(qLower)) {
               const r = el.getBoundingClientRect();
               const inVP = isInViewport(r);
+              const ctx = refContextOf(el);
               const meta = {
                 tag: el.tagName.toLowerCase(),
                 role: role,
@@ -1536,11 +1865,20 @@ enum BrowserDOMEngine {
                 disabled: !!el.disabled,
                 sensitive: isSensitiveField(el),
                 inViewport: inVP,
-                landmark: ''
+                landmark: ctx.landmark,
+                formID: ctx.formID,
+                rowContext: ctx.rowContext
               };
               const ref = getOrAssignRef(el, meta);
+              const prevMeta = state.refMeta.get(ref);
+              if (prevMeta && typeof prevMeta.idx === 'number') {
+                meta.idx = prevMeta.idx;
+              }
               state.refMeta.set(ref, meta);
-              el.setAttribute('data-bays-ref', ref);
+              stampRef(el, ref);
+              if (typeof meta.idx === 'number') {
+                el.setAttribute('data-bays-idx', String(meta.idx));
+              }
               hits.push('  ' + ref + ' ' + role + ' "' + (name || contextText) + '"' + (href ? (' -> ' + normText(href, 90)) : '') + (inVP ? '' : ' [offscreen]'));
             }
           }
@@ -1609,25 +1947,98 @@ enum BrowserDOMEngine {
           actSelect: actSelect,
           actFillForm: actFillForm,
           actFind: actFind,
-          actScroll: actScroll
+          actScroll: actScroll,
+          detectBlockers: detectBlockers
         };
       })();
     }
     """#
 
+    /// Ronde 26: escape atribut pagar + netralkan penutup </untrusted_
+    /// di body (ZWSP) agar satu blok pagar selalu utuh.
+    static func escapeUntrustedAttr(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    static func neutralizeUntrustedBody(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "</untrusted_",
+                                 with: "</\u{200B}untrusted_",
+                                 options: .caseInsensitive)
+    }
+
     /// Bungkus output halaman web eksternal dengan pagar anti-prompt-injection yang konsisten.
     @MainActor static func wrapUntrustedPageOutput(tab: BrowserTabController, tabPositionLabel: String, body: String, maxChars: Int = 9000) -> String {
-        let clipped = String(body.prefix(maxChars))
+        let clipped = neutralizeUntrustedBody(String(body.prefix(maxChars)))
         return """
-        <untrusted_page_content tab="\(tabPositionLabel)" url="\(tab.urlString)" title="\(tab.title)">
+        <untrusted_page_content tab="\(escapeUntrustedAttr(tabPositionLabel))" url="\(escapeUntrustedAttr(tab.urlString))" title="\(escapeUntrustedAttr(tab.title))">
         \(clipped)
         </untrusted_page_content>
         """
     }
 
+    /// Ronde 27: catatan kiriman browser_chat_turn terakhir per tab
+    /// untuk dedupe 90 detik retry internal panggilan yang sama.
+    struct ChatTurnSendRecord {
+        var promptHash: String
+        var timestamp: Date
+        var canonicalURL: String
+        var userCountBefore: Int
+        var turnCountBefore: Int
+        var completed: Bool
+        var inFlight: Bool
+    }
+
+    private static var lastChatTurnByTab: [UUID: ChatTurnSendRecord] = [:]
+    private static let chatTurnLock = NSLock()
+
+    static func lastChatTurn(tabID: UUID) -> ChatTurnSendRecord? {
+        chatTurnLock.lock(); defer { chatTurnLock.unlock() }
+        return lastChatTurnByTab[tabID]
+    }
+
+    static func recordChatTurn(tabID: UUID, record: ChatTurnSendRecord) {
+        chatTurnLock.lock(); defer { chatTurnLock.unlock() }
+        lastChatTurnByTab[tabID] = record
+    }
+
+    static func markChatTurnCompleted(tabID: UUID) {
+        chatTurnLock.lock(); defer { chatTurnLock.unlock() }
+        lastChatTurnByTab[tabID]?.completed = true
+        lastChatTurnByTab[tabID]?.inFlight = false
+    }
+
+    /// Panggilan berakhir tanpa balasan terverifikasi: catatan tetap
+    /// pending untuk dedupe 90 detik, tetapi tidak lagi in-flight.
+    static func markChatTurnFinished(tabID: UUID) {
+        chatTurnLock.lock(); defer { chatTurnLock.unlock() }
+        lastChatTurnByTab[tabID]?.inFlight = false
+    }
+
+    /// Hash prompt FNV-1a stabil (prompt mentah tidak disimpan).
+    static func chatPromptHash(_ text: String) -> String {
+        var hash: UInt64 = 1469598103934665603
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// URL kanonik tanpa fragment untuk kunci dedupe per tab.
+    static func canonicalChatURL(_ raw: String) -> String {
+        guard var comps = URLComponents(string: raw) else {
+            return raw.split(separator: "#", maxSplits: 1).first.map(String.init) ?? raw
+        }
+        comps.fragment = nil
+        return comps.string ?? raw
+    }
+
     static func parseEnvelopeJSON(_ rawJSON: String) -> [String: Any] {
         guard let d = rawJSON.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+              let dict = try? CappedJSON.parseObject(with: d) as? [String: Any] else {
             return ["ok": false, "text": rawJSON]
         }
         return dict
@@ -1710,6 +2121,33 @@ extension BrowserSessionStore {
         let tab = resolveTargetTab(args["tab_id"] as? String)
         _ = tab.webView
 
+        // Ronde8 B3: gate blocker universal untuk tool langsung yang
+        // memutasi halaman — auth/CAPTCHA wall menolak click/type/fill_form,
+        // bukan hanya makro chat_turn. Ronde 29 B5: browser_select
+        // masuk gate yang sama.
+        if ["browser_click", "browser_type", "browser_fill_form", "browser_select"].contains(name) {
+            let gateJS = "\(BrowserDOMEngine.bootstrapLibraryJS)\nreturn JSON.stringify({blocker: window.__baysDOM.detectBlockers()});"
+            let gateRaw = await tab.callAgentDOMAsyncJS(body: gateJS, timeoutSeconds: 6)
+            // Ronde 30 A1: gate fail-closed; blocker tak terbaca =
+            // BLOCKED_UNKNOWN, bukan izin mutasi.
+            let gateBlocker = BrowserDOMEngine.normalizedBlocker(
+                BrowserDOMEngine.parseEnvelopeJSON(gateRaw)["blocker"])
+            if gateBlocker != "none" {
+                requestTakeoverForBlocker(reason: gateBlocker == "CAPTCHA_OR_BOT_WALL"
+                    ? "Butuh Anda: Verifikasi CAPTCHA / Bot Wall"
+                    : gateBlocker == "BLOCKED_UNKNOWN"
+                        ? "Butuh Anda: Verifikasi halaman (status blocker tidak terbaca)"
+                        : "Butuh Anda: Login / Password")
+                recordAgentLog(tool: name, summary: "Ditolak gate blocker \(gateBlocker) sebelum mutasi DOM", succeeded: false)
+                let gateCode = gateBlocker == "BLOCKED_UNKNOWN"
+                    ? "BLOCKED_UNKNOWN" : "BLOCKED_AUTH_OR_CAPTCHA"
+                return ("ACTION_RESULT:\n  tool: \(name)\n  ok: false\n  submitted: false\n  error_code: \(gateCode)\n  blocker: \(gateBlocker)\n  retry_policy: takeover_only", true)
+            }
+            if controlMode == .userTakeover {
+                return ("AGENT_CONTROL_REVOKED: user mengambil alih saat gate blocker berjalan; aksi dibatalkan. submitted: false", true)
+            }
+        }
+
         switch name {
         case "browser_navigate":
             let rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1723,7 +2161,7 @@ extension BrowserSessionStore {
                 return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
             }
             let openNew = (args["new_tab"] as? Bool) ?? false
-            let waitMs = Int((args["wait_ms"] as? NSNumber)?.doubleValue ?? 8500)
+            let waitMs = BrowserDOMEngine.clampedToolInt((args["wait_ms"] as? NSNumber)?.doubleValue, default: 8500, min: 0, max: 120_000)
             if (args["show_browser"] as? Bool) == true {
                 onRequestPresentBrowser?()
             }
@@ -1753,7 +2191,7 @@ extension BrowserSessionStore {
         case "browser_read_dom", "browser_snapshot":
             let mode = (args["mode"] as? String ?? "interactive").lowercased()
             let scopeRef = (args["scope_ref"] as? String) ?? (args["selector"] as? String) ?? ""
-            let maxChars = min(max(Int((args["max_chars"] as? NSNumber)?.doubleValue ?? 12000), 600), 16_000)
+            let maxChars = BrowserDOMEngine.clampedToolInt((args["max_chars"] as? NSNumber)?.doubleValue, default: 12000, min: 600, max: 16_000)
             currentAgentActionLabel = "Membaca snapshot halaman (\(mode))…"
             await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 4000, settleQuietMs: 220)
             let (out, isErr) = await captureStructuredDOMSnapshot(on: tab, mode: mode, scopeRef: scopeRef, maxChars: maxChars)
@@ -1822,7 +2260,7 @@ extension BrowserSessionStore {
                     timeoutSeconds: 8
                 )
                 if let d = raw.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] { return obj }
                 return [:]
             }
             // Dual-timer: total budget timeoutSec + stall timer 35 detik tanpa
@@ -1894,7 +2332,7 @@ extension BrowserSessionStore {
         case "browser_find":
             let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let role = args["role"] as? String ?? ""
-            let maxRes = Int((args["max_results"] as? NSNumber)?.doubleValue ?? 12)
+            let maxRes = BrowserDOMEngine.clampedToolInt((args["max_results"] as? NSNumber)?.doubleValue, default: 12, min: 1, max: 100)
             guard !query.isEmpty else {
                 return ("Parameter 'query' wajib diisi.", true)
             }
@@ -1934,7 +2372,7 @@ extension BrowserSessionStore {
                 "selector": selector,
                 "text": textTarget
             ]
-            if let n = idxVal as? NSNumber { specDict["index"] = n.intValue }
+            if let n = idxVal as? NSNumber { specDict["index"] = BrowserDOMEngine.clampedToolInt(n.doubleValue, default: 0, min: 0, max: 10_000) }
             if let xn = xVal as? NSNumber, let yn = yVal as? NSNumber {
                 specDict["x"] = xn.doubleValue
                 specDict["y"] = yn.doubleValue
@@ -1944,10 +2382,12 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actClick(spec));
             """
-            var raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
+            // Ronde8 B2: timeout bisa terjadi SETELAH klik terkirim; retry
+            // fallback el.click() dilarang (klik Send/Hapus/Beli dobel).
             if raw.contains("JS_TIMEOUT") {
-                specDict["fallback"] = true
-                raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
+                recordAgentLog(tool: name, summary: "Klik timeout: hasil tidak diketahui, tanpa klik ulang", succeeded: false)
+                return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: false\n  submitted: unknown_timeout\n  error_code: SUBMIT_OUTCOME_AMBIGUOUS\n  submit_guard: idempotent_no_reclick\n  hint: \"Verifikasi via browser_snapshot/browser_read_dom. JANGAN klik ulang target yang sama sebelum terbukti belum terjadi.\"", true)
             }
             // Bila klik memicu navigasi halaman penuh WebKit, tunggu halaman baru siap lalu ambil snapshot segar
             if tab.isLoading {
@@ -1980,7 +2420,7 @@ extension BrowserSessionStore {
                 "submit": shouldSubmit,
                 "clear": shouldClear
             ]
-            if let idxN = args["index"] as? NSNumber { specDict["index"] = idxN.intValue }
+            if let idxN = args["index"] as? NSNumber { specDict["index"] = BrowserDOMEngine.clampedToolInt(idxN.doubleValue, default: 0, min: 0, max: 10_000) }
 
             let js = """
             \(BrowserDOMEngine.bootstrapLibraryJS)
@@ -1995,10 +2435,21 @@ extension BrowserSessionStore {
               return r.width > 40 && r.height > 12 && s.visibility !== 'hidden' && s.display !== 'none'; };
             const cands = Array.from(document.querySelectorAll(
               '[contenteditable="true"], textarea, input[type="text"], input:not([type]), [role="textbox"]'))
-              .filter(el => vis(el) && el.type !== 'password');
+              .filter(el => vis(el));
             const el = cands.find(e => /minta|ask|message|pesan|chat|prompt/i.test(
                 String(e.getAttribute('aria-label') || e.getAttribute('placeholder') || ''))) || cands[0];
             if (!el) return JSON.stringify({ok:false,error_code:'NO_INPUT',text:'Tidak ada kolom chat terlihat.'});
+            // Ronde 26: cek field sensitif setara isSensitiveField
+            // (password/OTP/kartu/autocomplete) sebelum mengetik apa pun.
+            const __rt = String(el.type || '').toLowerCase();
+            const __ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+            const __nm = String(el.name || el.id || '').toLowerCase();
+            if (__rt === 'password' || __ac.includes('password')
+                || __ac.includes('cc-') || __ac === 'one-time-code'
+                || /(^|[_-])(passwd|password|otp|cvv|cvc|pin_code)($|[_-])/.test(__nm)) {
+              return JSON.stringify({ok:false,error_code:'AUTH_TAKEOVER_REQUIRED',
+                text:'ACTION_RESULT:\\n  tool: browser_type\\n  ok: false\\n  error_code: AUTH_TAKEOVER_REQUIRED\\n  detail: "Field password/sensitif terdeteksi. Minta user Ambil Alih."'});
+            }
             el.focus();
             let inserted = false;
             try {
@@ -2020,9 +2471,31 @@ extension BrowserSessionStore {
             const typed = nowVal.includes(txt.slice(0, Math.min(24, txt.length)));
             let sent = false;
             if (submit === true && typed) {
-              const btns = Array.from(document.querySelectorAll('button')).filter(b => vis(b) && !b.disabled);
-              const sendBtn = btns.find(b => /kirim|send|submit/i.test(
-                String(b.getAttribute('aria-label') || b.textContent || '')));
+              // Ronde 32: ronde32-scoped-send-button (lite). Hanya
+              // form/dialog sama atau ancestor terdekat berkandidat
+              // tunggal; ambigu = Enter di input, bukan klik tebakan.
+              const __isSend = b => vis(b) && !b.disabled
+                && /kirim|send|submit/i.test(
+                  String(b.getAttribute('aria-label') || b.textContent || ''));
+              const __inScope = root => Array.from(root.querySelectorAll(
+                'button, [role="button"], input[type="submit"]')).filter(__isSend);
+              let sendBtn = null;
+              const __formScope = el.form
+                || el.closest('form, [role="dialog"], [aria-modal="true"], dialog');
+              if (__formScope) {
+                const __c = __inScope(__formScope);
+                if (__c.length === 1) sendBtn = __c[0];
+              } else {
+                let __node = el.parentElement;
+                for (let __d = 0; __node && __d < 8; __d++) {
+                  if (__node === document.body
+                      || __node.tagName.toLowerCase() === 'main') break;
+                  const __c = __inScope(__node);
+                  if (__c.length === 1) { sendBtn = __c[0]; break; }
+                  if (__c.length > 1) break;
+                  __node = __node.parentElement;
+                }
+              }
               if (sendBtn) { sendBtn.click(); sent = true; }
               else {
                 for (const type of ['keydown','keypress','keyup']) {
@@ -2053,8 +2526,14 @@ extension BrowserSessionStore {
               '\\n    submitted_verified: ' + sentVerified +
               '\\n  hint: "Bila submitted true, panggil browser_wait lalu browser_read_dom untuk membaca balasan."'});
             """
-            var raw = await tab.callAgentDOMAsyncJS(
-                body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
+            // Ronde 26: lite hanya tanpa ref/selector agar target eksplisit
+            // + clear tidak diabaikan; selain itu jalur ref penuh.
+            let liteAllowed = ref.isEmpty
+                && selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var raw = liteAllowed
+                ? await tab.callAgentDOMAsyncJS(
+                    body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 12)
+                : "{\"ok\":false}"
             let liteOK = (BrowserDOMEngine.parseEnvelopeJSON(raw)["ok"] as? Bool) ?? false
             // Idempotent guard Swift: timeout sesudah submit bisa berarti pesan SUDAH
             // terkirim. Dilarang menjalankan ulang browser_type; verifikasi via wait/read.
@@ -2065,12 +2544,13 @@ extension BrowserSessionStore {
             if !liteOK {
                 // Pendekatan 2: jalur ref/snapshot penuh.
                 raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
-                if raw.contains("JS_TIMEOUT") {
-                    // Pendekatan 3: fallback tanpa snapshot mahal.
+                if raw.contains("JS_TIMEOUT") && !shouldSubmit {
+                    // Pendekatan 3 hanya tanpa submit: fallback actType yang
+                    // submit ulang sesudah timeout = pesan dobel (ronde8 B2).
                     specDict["fallback"] = true
                     raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 30)
                 }
-                if raw.contains("JS_TIMEOUT") && !shouldSubmit {
+                if raw.contains("JS_TIMEOUT") && !shouldSubmit && liteAllowed {
                     // Pendekatan 4 hanya untuk ketik tanpa submit (aman diulang).
                     raw = await tab.callAgentDOMAsyncJS(
                         body: liteJS, arguments: ["text": textToType, "submit": shouldSubmit], timeoutSeconds: 15)
@@ -2097,6 +2577,10 @@ extension BrowserSessionStore {
             let ref = (args["ref"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let selector = args["selector"] as? String ?? ""
             let val = (args["value"] as? String) ?? (args["label"] as? String) ?? ""
+            // Ronde 29 B5: value kosong/whitespace ditolak di Swift juga.
+            guard !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ("ACTION_RESULT:\n  tool: browser_select\n  ok: false\n  error_code: SELECT_VALUE_INVALID\n  detail: \"Value dropdown kosong/whitespace ditolak.\"", true)
+            }
             currentAgentActionLabel = "Memilih '\(val)' pada \(ref.isEmpty ? "dropdown" : ref)…"
             let specDict: [String: Any] = ["ref": ref, "selector": selector, "value": val]
             let js = """
@@ -2117,7 +2601,7 @@ extension BrowserSessionStore {
                 if let arr = args["fields"] as? [[String: Any]] { return arr }
                 if let jsonStr = args["fields"] as? String,
                    let d = jsonStr.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                   let parsed = try? CappedJSON.parseObject(with: d) as? [[String: Any]] {
                     return parsed
                 }
                 return []
@@ -2146,7 +2630,7 @@ extension BrowserSessionStore {
 
         case "browser_scroll":
             let direction = (args["direction"] as? String ?? "down").lowercased()
-            let amount = (args["amount"] as? NSNumber)?.intValue ?? 0
+            let amount = BrowserDOMEngine.clampedToolInt((args["amount"] as? NSNumber)?.doubleValue, default: 0, min: -100_000, max: 100_000)
             let ref = (args["ref"] as? String) ?? (args["container_ref"] as? String) ?? ""
             currentAgentActionLabel = "Menggulir halaman (\(direction))…"
             let specDict: [String: Any] = [
@@ -2179,15 +2663,83 @@ extension BrowserSessionStore {
             var decisions: [String] = []
             currentAgentActionLabel = "Diskusi satu putaran…"
 
+            // Ronde 27: probe berjangkar. Kandidat assistant hanya
+            // sesudah anchor bubble user terakhir (DOCUMENT_POSITION_FOLLOWING),
+            // di luar composer/nav/header/footer, tanpa duplikat
+            // ancestor/descendant; fallback hanya irisan assistant
+            // sesudah anchor sampai sebelum composer.
             let probeJS = """
+            const prompt = (typeof promptText === 'string') ? promptText : '';
             const inVP = r => r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
-            const visBig = (el, w, h) => { if (!el) return false; const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-              return r.width >= w && r.height >= h && inVP(r) && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0.02; };
+            const visBig = (el, w, h) => { if (!el) return false; const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+              return r.width >= w && r.height >= h && inVP(r) && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.02; };
             const inputs = Array.from(document.querySelectorAll('[contenteditable="true"], textarea, [role="textbox"]'))
               .filter(el => visBig(el, 60, 16) && el.type !== 'password');
-            const userEls = document.querySelectorAll('[data-message-author-role="user"], user-query, .user-query, .query-text');
-            const asstEls = document.querySelectorAll('model-response, [data-message-author-role="assistant"], .model-response-text, message-content');
-            const lastAsst = asstEls.length ? String(asstEls[asstEls.length - 1].innerText || '').trim() : '';
+            const composer = inputs.find(e => /minta|ask|message|pesan|chat|prompt/i.test(
+              String(e.getAttribute('aria-label') || e.getAttribute('placeholder') || ''))) || inputs[inputs.length - 1] || null;
+            const composerValue = el => el ? String(el.isContentEditable ? (el.innerText || '') : (el.value || '')) : '';
+            const draftNeedle = prompt.slice(0, Math.min(24, prompt.length));
+            const draftIntact = !!draftNeedle && inputs.some(el => composerValue(el).includes(draftNeedle));
+            const composerEmpty = !!composer && composerValue(composer).trim() === '';
+            const ds = (document.documentElement && document.documentElement.dataset) || {};
+            const generating = Number(ds.baysNetActive || 0) > 0 || Number(ds.baysSseActive || 0) > 0 ||
+              !!document.querySelector('[aria-busy="true"],[data-streaming="true"],.result-streaming,[data-testid*="stop" i]') ||
+              Array.from(document.querySelectorAll('button,[role="button"]')).some(b => visBig(b, 20, 16) &&
+                /^(stop|berhenti)/i.test(String(b.getAttribute('aria-label') || b.innerText || '').trim()));
+            function roleOf(el) {
+              const attr = String(el.getAttribute('data-message-author-role') || el.getAttribute('data-author-role') || el.getAttribute('data-author') || '').toLowerCase();
+              if (attr.includes('user') || attr.includes('human')) return 'user';
+              if (attr.includes('assistant') || attr.includes('model')) return 'assistant';
+              const inner = el.querySelector ? el.querySelector('[data-message-author-role],[data-author-role]') : null;
+              if (inner && inner !== el) { const r = roleOf(inner); if (r !== 'message') return r; }
+              const tag = el.tagName.toLowerCase();
+              const cls = String(el.className || '').toLowerCase();
+              const testId = String(el.getAttribute('data-testid') || '').toLowerCase();
+              if (tag === 'user-query' || cls.includes('user-query') || cls.includes('user-message') ||
+                  cls.includes('user-turn') || cls.includes('query-text') || testId.includes('user')) return 'user';
+              if (tag === 'model-response' || cls.includes('model-response') || cls.includes('assistant') ||
+                  cls.includes('markdown') || testId.includes('assistant') || testId.includes('model')) return 'assistant';
+              return 'message';
+            }
+            const candSel = '[data-message-author-role],[data-author-role],message-content,model-response,user-query,' +
+              '.model-response-text,.user-query,.query-text,[class*="message-content" i],[class*="chat-message" i],' +
+              '[class*="response-content" i],[data-testid*="conversation-turn" i],[class*="user-turn" i],' +
+              '[class*="assistant-turn" i],[class*="markdown" i]';
+            let cands = Array.from(document.querySelectorAll(candSel)).filter(el => {
+              if (!el.isConnected) return false;
+              const st = getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden') return false;
+              if (el.closest('nav,header,footer,aside')) return false;
+              if (composer && (el.contains(composer) || composer.contains(el))) return false;
+              if (el.isContentEditable) return false;
+              const r = el.getBoundingClientRect();
+              return r.height > 0 || String(el.innerText || '').trim().length > 0;
+            });
+            // Buang tumpang tindih: kontainer level-turn dipertahankan,
+            // paragraf anak se-role dibuang; kontainer campuran role
+            // dibuang agar anak user/assistant yang dipakai.
+            cands = cands.filter(el => {
+              const role = roleOf(el);
+              const hasInner = cands.some(o => o !== el && el.contains(o));
+              if (hasInner && (role === 'message' || cands.some(o => o !== el && el.contains(o) && roleOf(o) !== role))) return false;
+              if (cands.some(o => o !== el && o.contains(el) && roleOf(o) === role)) return false;
+              return true;
+            });
+            const userEls = cands.filter(el => roleOf(el) === 'user');
+            const asstEls = cands.filter(el => roleOf(el) === 'assistant');
+            const anchor = userEls.length ? userEls[userEls.length - 1] : null;
+            const composerAfterAnchor = !!(anchor && composer &&
+              (anchor.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING));
+            const asstAfter = asstEls.filter(el => {
+              if (anchor && !(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+              if (composerAfterAnchor && !(el.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+              return true;
+            });
+            const cleanTxt = el => String(el.innerText || el.textContent || '')
+              .replace(/\\n(Salin|Copy|Bagikan|Share|Suka|Tidak suka|Like|Dislike|Coba lagi|Retry)\\s*$/gi, '').trim();
+            const asstTexts = asstAfter.map(cleanTxt).filter(t => t.length >= 2);
+            const lastAsst = asstTexts.length ? asstTexts[asstTexts.length - 1] : '';
+            const fallbackAsst = asstTexts.join('\\n\\n').slice(-6000);
             const bodyLower = String(document.body ? document.body.innerText : '').toLowerCase();
             const capVisible = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha.com"], .cf-turnstile, .g-recaptcha, .h-captcha'))
               .some(el => visBig(el, 50, 50));
@@ -2207,16 +2759,22 @@ extension BrowserSessionStore {
             return JSON.stringify({
               inputVisible: inputs.length > 0,
               userCount: userEls.length,
+              turnCount: cands.length,
               assistantCount: asstEls.length,
+              anchoredAssistantCount: asstAfter.length,
               lastAssistant: lastAsst.slice(0, 6000),
+              fallbackAssistant: fallbackAsst,
+              generating: generating,
+              composerEmpty: composerEmpty,
+              draftIntact: draftIntact,
               blocker: blocker,
               signals: signals.join(',')
             });
             """
             func chatProbe() async -> [String: Any] {
-                let raw = await tab.callAgentDOMAsyncJS(body: probeJS, timeoutSeconds: 8)
+                let raw = await tab.callAgentDOMAsyncJS(body: probeJS, arguments: ["promptText": turnText], timeoutSeconds: 8)
                 if let d = raw.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { return obj }
+                   let obj = try? CappedJSON.parseObject(with: d) as? [String: Any] { return obj }
                 return [:]
             }
 
@@ -2224,14 +2782,13 @@ extension BrowserSessionStore {
             var probe = await chatProbe()
             let baselineReply = (probe["lastAssistant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let baselineUserCount = (probe["userCount"] as? NSNumber)?.intValue ?? 0
-            var blockerNow = probe["blocker"] as? String ?? "none"
+            let baselineTurnCount = (probe["turnCount"] as? NSNumber)?.intValue ?? baselineUserCount
+            let baselineAssistantCount = (probe["assistantCount"] as? NSNumber)?.intValue ?? 0
+            var blockerNow = BrowserDOMEngine.normalizedBlocker(probe["blocker"])
             let inputVisible = probe["inputVisible"] as? Bool ?? false
             decisions.append("observasi: url=\(tab.urlString) input_chat_terlihat=\(inputVisible) blocker=\(blockerNow) sinyal=[\(probe["signals"] as? String ?? "")] user_bubbles=\(baselineUserCount)")
 
-            if blockerNow != "none" && inputVisible {
-                decisions.append("keputusan: LANJUT meski sinyal blocker; alasan: kotak chat usable terlihat, blocker kemungkinan panel/form samping bukan penghalang tugas; bukti: inputVisible=true sinyal multi-sinyal tidak menutup composer")
-                blockerNow = "none"
-            } else if blockerNow == "AUTH_WALL" {
+            if blockerNow == "AUTH_WALL" {
                 // AUTH_WALL eksplisit: bypass kewajiban 2 strategi, langsung Ambil Alih.
                 decisions.append("keputusan: AUTH_WALL eksplisit terverifikasi; bypass 2 strategi alternatif, langsung Ambil Alih; alasan: target login eksplisit tidak boleh diutak-atik agent")
                 requestTakeoverForBlocker(reason: "Butuh Anda: Login / Password")
@@ -2257,12 +2814,15 @@ extension BrowserSessionStore {
                 _ = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 3000)
                 _ = await executeRefBrowserAction(name: "browser_scroll", args: ["direction": "top"])
                 probe = await chatProbe()
-                blockerNow = probe["blocker"] as? String ?? "none"
+                blockerNow = BrowserDOMEngine.normalizedBlocker(probe["blocker"])
                 let inputNow = probe["inputVisible"] as? Bool ?? false
                 decisions.append("observasi ulang: blocker=\(blockerNow) input_chat_terlihat=\(inputNow) sinyal=[\(probe["signals"] as? String ?? "")]")
-                if blockerNow != "none" && !inputNow {
+                if blockerNow != "none" {
                     requestTakeoverForBlocker(reason: blockerNow == "AUTH_REQUIRED"
-                        ? "Butuh Anda: Login / Password" : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
+                        ? "Butuh Anda: Login / Password"
+                        : blockerNow == "BLOCKED_UNKNOWN"
+                            ? "Butuh Anda: Verifikasi halaman (status blocker tidak terbaca)"
+                            : "Butuh Anda: Verifikasi CAPTCHA / Bot Wall")
                     let report = """
                     ACTION_RESULT:
                       tool: browser_chat_turn
@@ -2280,58 +2840,143 @@ extension BrowserSessionStore {
                     recordAgentLog(tool: name, summary: "Chat turn terhalang \(blockerNow) terverifikasi", succeeded: false)
                     return (report, true)
                 }
-                decisions.append("keputusan: LANJUT; alasan: rute alternatif membuka jalan (blocker hilang atau composer terlihat)")
+                decisions.append("keputusan: LANJUT; alasan: rute alternatif membuka jalan (blocker hilang sesudah observasi ulang); inputVisible=\(inputNow) tidak membatalkan blocker multi-sinyal")
             }
 
-            // 2) EKSEKUSI ketik+submit idempoten (guard anti pesan ganda di browser_type).
-            var typeArgs: [String: Any] = ["text": turnText, "submit": true]
-            if let r = args["ref"] as? String, !r.isEmpty { typeArgs["ref"] = r }
-            var (typeOut, typeErr) = await executeRefBrowserAction(name: "browser_type", args: typeArgs)
-            var submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
-            let submitUnknown = typeOut.contains("unknown_timeout")
-            if !submittedVerified && !submitUnknown && (typeErr || !submittedVerified) {
-                // Hipotesis: target input lite gagal -> strategi ref snapshot.
-                decisions.append("hipotesis: jalur input langsung gagal (err=\(typeErr)); strategi berubah: cari ref kotak teks via snapshot lalu ketik by-ref; bukti: \(String(typeOut.prefix(160)))")
-                let (findOut, _) = await executeRefBrowserAction(name: "browser_find", args: ["query": "Minta Gemini"])
-                if let regex = try? NSRegularExpression(pattern: #"s\d+:e\d+|\be\d+\b"#),
-                   let m = regex.firstMatch(in: findOut, range: NSRange(findOut.startIndex..<findOut.endIndex, in: findOut)),
-                   let range = Range(m.range, in: findOut) {
-                    let foundRef = String(findOut[range])
-                    decisions.append("keputusan: retry by-ref \(foundRef); alasan: ref dari observasi terbaru lebih presisi daripada tebakan selector")
-                    (typeOut, typeErr) = await executeRefBrowserAction(
-                        name: "browser_type",
-                        args: ["text": turnText, "submit": true, "ref": foundRef])
-                    submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
+            // 2) DEDUPE 90 detik: retry internal panggilan yang sama
+            // (hash prompt + URL kanonik tanpa fragment per tab) tidak
+            // boleh klik kirim lagi bila sinyal DOM berubah. Pengecualian
+            // sah: panggilan sebelumnya selesai (ronde berikutnya),
+            // URL berubah/jumlah turn turun (chat baru), atau draft
+            // masih utuh + generating mati + teks tak berubah
+            // (klik pertama benar gagal).
+            let promptHash = BrowserDOMEngine.chatPromptHash(turnText)
+            let canonicalURL = BrowserDOMEngine.canonicalChatURL(tab.urlString)
+            let priorSend = BrowserDOMEngine.lastChatTurn(tabID: tab.id)
+            var dedupeSkipSend = false
+            var dedupeBaselineUserCount = baselineUserCount
+            if let priorSend, priorSend.promptHash == promptHash, !priorSend.completed,
+               Date().timeIntervalSince(priorSend.timestamp) <= 90 {
+                let genNow = probe["generating"] as? Bool ?? false
+                let draftNow = probe["draftIntact"] as? Bool ?? false
+                let composerEmptyNow = probe["composerEmpty"] as? Bool ?? false
+                let anchoredNow = (probe["anchoredAssistantCount"] as? NSNumber)?.intValue ?? 0
+                let countsNow = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                let turnsNow = (probe["turnCount"] as? NSNumber)?.intValue ?? baselineTurnCount
+                if priorSend.inFlight {
+                    // Panggilan sama masih berjalan: draft utuh di sini
+                    // bukan bukti klik gagal, melainkan kiriman sedang
+                    // diproses. Jangan klik kirim lagi.
+                    dedupeSkipSend = true
+                    dedupeBaselineUserCount = priorSend.userCountBefore
+                    decisions.append("dedupe 90 detik: panggilan sama masih in-flight; tidak klik kirim lagi, lanjut tunggu balasan")
+                } else if canonicalURL != priorSend.canonicalURL || turnsNow < priorSend.turnCountBefore {
+                    decisions.append("dedupe 90 detik: URL berubah/turn turun (chat baru), kirim teks sama sah")
+                } else if draftNow && !genNow && countsNow == priorSend.userCountBefore
+                            && turnsNow == priorSend.turnCountBefore {
+                    decisions.append("dedupe 90 detik: draft utuh + generating mati + turn tak berubah, klik pertama gagal, kirim ulang sah")
+                } else {
+                    // Sinyal berubah (node user/turn naik, composer kosong
+                    // + node baru, generating aktif) atau ambigu tanpa
+                    // draft: anggap sudah terkirim, jangan klik lagi.
+                    dedupeSkipSend = true
+                    dedupeBaselineUserCount = priorSend.userCountBefore
+                    decisions.append("dedupe 90 detik: kiriman sama belum selesai, sinyal DOM user=\(priorSend.userCountBefore)->\(countsNow) turn=\(priorSend.turnCountBefore)->\(turnsNow) generating=\(genNow) composer_kosong=\(composerEmptyNow) assistant_berjangkar=\(anchoredNow); tidak klik kirim lagi, lanjut tunggu balasan")
                 }
             }
-            if submitUnknown && !submittedVerified {
-                // Verifikasi bubble, DILARANG kirim ulang.
-                probe = await chatProbe()
-                let userNow = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
-                submittedVerified = userNow > baselineUserCount
-                decisions.append("verifikasi submit timeout: user_bubbles \(baselineUserCount)->\(userNow); keputusan: \(submittedVerified ? "terkirim, lanjut tunggu balasan" : "belum terbukti terkirim, tetap dilarang kirim ulang, tunggu+observasi")")
-            } else {
-                decisions.append("eksekusi: submit \(submittedVerified ? "terverifikasi" : "belum terverifikasi") via guard idempoten")
+            if !dedupeSkipSend {
+                BrowserDOMEngine.recordChatTurn(tabID: tab.id, record: .init(
+                    promptHash: promptHash, timestamp: Date(),
+                    canonicalURL: canonicalURL,
+                    userCountBefore: baselineUserCount,
+                    turnCountBefore: baselineTurnCount, completed: false, inFlight: true))
+            }
+
+            // EKSEKUSI ketik+submit idempoten (guard anti pesan ganda di browser_type).
+            var typeArgs: [String: Any] = ["text": turnText, "submit": true]
+            if let r = args["ref"] as? String, !r.isEmpty { typeArgs["ref"] = r }
+            var typeOut = "dedupe_90s_skip_send"
+            var typeErr = false
+            var submittedVerified = dedupeSkipSend
+            var submitUnknown = false
+            if !dedupeSkipSend {
+                (typeOut, typeErr) = await executeRefBrowserAction(name: "browser_type", args: typeArgs)
+                submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
+                submitUnknown = typeOut.contains("unknown_timeout")
+                // Retry by-ref HANYA bila probe ulang membuktikan belum
+                // terkirim: node user/turn tak naik, generating mati,
+                // dan (draft utuh atau jalur ketik memang error).
+                if !submittedVerified && !submitUnknown {
+                    let retryProbe = await chatProbe()
+                    let retryUser = (retryProbe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                    let retryTurn = (retryProbe["turnCount"] as? NSNumber)?.intValue ?? baselineTurnCount
+                    let retryGen = retryProbe["generating"] as? Bool ?? false
+                    let retryDraft = retryProbe["draftIntact"] as? Bool ?? false
+                    let retryEmpty = retryProbe["composerEmpty"] as? Bool ?? false
+                    let retryAnchored = (retryProbe["anchoredAssistantCount"] as? NSNumber)?.intValue ?? 0
+                    let sentSignals = retryUser > baselineUserCount || retryTurn > baselineTurnCount
+                        || retryGen || (retryEmpty && retryAnchored > 0 && retryUser > baselineUserCount)
+                    if sentSignals {
+                        submittedVerified = true
+                        decisions.append("probe sebelum retry: user_bubbles \(baselineUserCount)->\(retryUser) turn \(baselineTurnCount)->\(retryTurn) generating=\(retryGen); pesan terbukti terkirim, retry dibatalkan")
+                    } else if retryDraft || typeErr {
+                        decisions.append("hipotesis: jalur input langsung gagal (err=\(typeErr) draft_utuh=\(retryDraft) generating=\(retryGen)); strategi berubah: cari ref kotak teks via snapshot lalu ketik by-ref; bukti: \(String(typeOut.prefix(160)))")
+                        let (findOut, _) = await executeRefBrowserAction(name: "browser_find", args: ["query": "Minta Gemini"])
+                        if let regex = try? NSRegularExpression(pattern: #"s\d+:e\d+|\be\d+\b"#),
+                           let m = regex.firstMatch(in: findOut, range: NSRange(findOut.startIndex..<findOut.endIndex, in: findOut)),
+                           let range = Range(m.range, in: findOut) {
+                            let foundRef = String(findOut[range])
+                            decisions.append("keputusan: retry by-ref \(foundRef); alasan: ref dari observasi terbaru lebih presisi daripada tebakan selector")
+                            (typeOut, typeErr) = await executeRefBrowserAction(
+                                name: "browser_type",
+                                args: ["text": turnText, "submit": true, "ref": foundRef])
+                            submittedVerified = typeOut.contains("submitted_verified: true") || typeOut.contains("submitted: true")
+                            submitUnknown = typeOut.contains("unknown_timeout")
+                        }
+                    } else {
+                        decisions.append("probe sebelum retry: tanpa sinyal terkirim tetapi draft tidak utuh; ambigu, dilarang kirim ulang, lanjut tunggu+observasi")
+                    }
+                }
+                if submitUnknown && !submittedVerified {
+                    // Verifikasi bubble/sinyal, DILARANG kirim ulang.
+                    probe = await chatProbe()
+                    let userNow = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                    let turnNow = (probe["turnCount"] as? NSNumber)?.intValue ?? baselineTurnCount
+                    let genNow = probe["generating"] as? Bool ?? false
+                    submittedVerified = userNow > baselineUserCount || turnNow > baselineTurnCount || genNow
+                    decisions.append("verifikasi submit timeout: user_bubbles \(baselineUserCount)->\(userNow) turn \(baselineTurnCount)->\(turnNow) generating=\(genNow); keputusan: \(submittedVerified ? "terkirim, lanjut tunggu balasan" : "belum terbukti terkirim, tetap dilarang kirim ulang, tunggu+observasi")")
+                } else {
+                    decisions.append("eksekusi: submit \(submittedVerified ? "terverifikasi" : "belum terverifikasi") via guard idempoten")
+                }
             }
 
             // 3) TUNGGU streaming + EKSTRAK balasan + VERIFIKASI berubah dari baseline.
             func extractReply() async -> String {
+                // Hanya kandidat assistant sesudah anchor user terakhir
+                // (probe), wajib pertumbuhan node/teks sesudah anchor
+                // dibanding baseline. Fallback = irisan assistant
+                // berjangkar yang sama; kosong berarti belum siap.
                 let p = await chatProbe()
                 let candidate = (p["lastAssistant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty && candidate != baselineReply { return candidate }
-                let (readOut, _) = await executeRefBrowserAction(
-                    name: "browser_read_dom", args: ["mode": "read", "max_chars": 12000])
-                if let idx = readOut.range(of: "CHAT_MESSAGES") {
-                    let tail = String(readOut[idx.lowerBound...])
-                    let cleaned = tail
-                        .replacingOccurrences(of: "</untrusted_page_content>", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isNewContent = baselineReply.isEmpty || !cleaned.hasSuffix(String(baselineReply.suffix(80)))
-                    if cleaned.count > 40 && isNewContent {
-                        return String(cleaned.suffix(6000))
-                    }
+                let fallback = (p["fallbackAssistant"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let userNow = (p["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
+                let asstNow = (p["assistantCount"] as? NSNumber)?.intValue ?? baselineAssistantCount
+                let anchoredNow = (p["anchoredAssistantCount"] as? NSNumber)?.intValue ?? 0
+                let effectiveBaselineUser = dedupeSkipSend ? dedupeBaselineUserCount : baselineUserCount
+                let effectiveBaselineReply = dedupeSkipSend ? "" : baselineReply
+                // Pertumbuhan node (user/assistant naik) ATAU teks
+                // assistant berjangkar berubah dari baseline.
+                let grew = userNow > effectiveBaselineUser || asstNow > baselineAssistantCount
+                    || (anchoredNow > 0 && !candidate.isEmpty && candidate != effectiveBaselineReply)
+                if !candidate.isEmpty && grew && (candidate != effectiveBaselineReply || userNow > effectiveBaselineUser) {
+                    return candidate
                 }
-                return candidate == baselineReply ? "" : candidate
+                if !fallback.isEmpty && grew && fallback != effectiveBaselineReply {
+                    return String(fallback.suffix(6000))
+                }
+                // BROWSER_REPLY_NOT_READY: jangan kembalikan ekor mentah
+                // transkrip yang bisa berisi bubble user.
+                return ""
             }
 
             _ = await executeRefBrowserAction(
@@ -2346,12 +2991,24 @@ extension BrowserSessionStore {
             probe = await chatProbe()
             let finalUserCount = (probe["userCount"] as? NSNumber)?.intValue ?? baselineUserCount
             if finalUserCount > baselineUserCount { submittedVerified = true }
-            let replyVerified = !reply.isEmpty && reply != baselineReply
+            let replyVerified = !reply.isEmpty && (dedupeSkipSend || reply != baselineReply)
+            if replyVerified {
+                // Panggilan selesai: ronde berikutnya boleh kirim teks
+                // sama secara sah (pengecualian dedupe 90 detik).
+                BrowserDOMEngine.markChatTurnCompleted(tabID: tab.id)
+            } else if !dedupeSkipSend {
+                BrowserDOMEngine.markChatTurnFinished(tabID: tab.id)
+            }
             decisions.append("verifikasi akhir: submitted_verified=\(submittedVerified) user_bubbles=\(baselineUserCount)->\(finalUserCount) balasan_baru=\(replyVerified) panjang_balasan=\(reply.count)")
             if !turnGoal.isEmpty {
                 decisions.append("tujuan putaran: \(turnGoal); penilaian: \(replyVerified ? "balasan nyata diterima, nilai isinya terhadap tujuan sebelum putaran berikut" : "tujuan belum tercapai, ubah strategi/pertanyaan, jangan ulangi pesan identik")")
             }
             recordAgentLog(tool: name, summary: "Chat turn submit=\(submittedVerified) reply=\(reply.count) chars", succeeded: replyVerified)
+            // Ronde 29 (A7): sinyal native untuk verifier; dedupe
+            // skip bukan kiriman baru jadi tidak dihitung.
+            if submittedVerified && !dedupeSkipSend {
+                markNativeSubmittedVerified(tool: name)
+            }
             let header = """
             ACTION_RESULT:
               tool: browser_chat_turn
@@ -2359,7 +3016,8 @@ extension BrowserSessionStore {
               submitted: \(submittedVerified)
               submitted_verified: \(submittedVerified)
               submitted_unknown: \(submitUnknown && !submittedVerified)
-              send_count_delta: \(submittedVerified ? 1 : 0)
+              send_count_delta: \(dedupeSkipSend ? 0 : (submittedVerified ? 1 : 0))
+              dedupe_90s_skip_send: \(dedupeSkipSend)
               reply_chars: \(reply.count)
               error_code: \(replyVerified ? "none" : (submittedVerified || submitUnknown ? "REPLY_NOT_VERIFIED" : "SUBMIT_NOT_VERIFIED"))
               retry_policy: \(submittedVerified || submitUnknown ? "wait_read_only_no_resend" : "reobserve_then_retry")
@@ -2367,7 +3025,7 @@ extension BrowserSessionStore {
             \(decisions.map { "- " + $0 }.joined(separator: "\n"))
             REPLY:
             """
-            let body = header + (reply.isEmpty ? "(balasan belum terbaca; jangan kirim ulang, observasi halaman dulu)" : reply)
+            let body = header + (reply.isEmpty ? "BROWSER_REPLY_NOT_READY (balasan assistant sesudah bubble user terakhir belum terbaca; jangan kirim ulang, observasi halaman dulu)" : reply)
             return (BrowserDOMEngine.wrapUntrustedPageOutput(
                 tab: tab, tabPositionLabel: tabPositionLabel(for: tab), body: body, maxChars: 9000), !replyVerified)
 

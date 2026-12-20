@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 // CoreV3 — Kartu bukti kontrak kerja, persetujuan 1-tap, dan settings V3.
 // Aturan keras: hanya DeterministicVerifierEngine yang menetapkan verdict;
 // UI ini hanya MENAMPILKAN bukti, tidak pernah mengubah SUCCEEDED/FAILED.
@@ -175,11 +176,20 @@ struct V3WorkContractView: View {
 /// Satu permintaan persetujuan 1-tap. Tier dari governor: read tidak pernah
 /// masuk antrean, reversibleWrite hanya saat tainted, destructive selalu.
 struct V3ApprovalRequest: Identifiable, Equatable {
+    static let ronde31Marker = "ronde31-approval-bound-expiry"
     var id = UUID()
     var toolName: String
     var detail: String
     var tier: ApprovalTier
     var requestedAt = Date()
+    // ronde31-approval-bound-expiry: terikat hash argumen + kedaluwarsa.
+    var argumentsHash: String = ""
+    var expiresAt: Date = Date().addingTimeInterval(120)
+    var isExpired: Bool { Date() >= expiresAt }
+    static func hash(toolName: String, detail: String, argumentsJSON: String) -> String {
+        let material = toolName + "\u{1}" + detail + "\u{1}" + argumentsJSON
+        return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     var tierLabel: String {
         switch tier {
@@ -211,33 +221,65 @@ final class V3ApprovalQueue: ObservableObject {
     static let shared = V3ApprovalQueue()
     @Published private(set) var pending: [V3ApprovalRequest] = []
     private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var timeoutTasks: [UUID: Task<Void, Never>] = [:]
     private init() {}
+    static let maxPending = 20
+    static let maxDetailChars = 2_000
 
     var current: V3ApprovalRequest? { pending.first }
 
     /// Minta izin; langsung true bila governor bilang tidak perlu approval.
     func request(toolName: String, detail: String) async -> Bool {
+        await request(toolName: toolName, detail: detail, argumentsJSON: "")
+    }
+    /// ronde31: terikat hash argumen persis, timeout fail-closed,
+    /// pembatalan pemanggil = tolak, antrean+detail ber-cap.
+    func request(toolName: String, detail: String, argumentsJSON: String,
+                 timeoutSeconds: TimeInterval = 120) async -> Bool {
         let governor = PhysicalAndSecurityGovernor.shared
-        guard governor.needsApproval(tool: toolName) else { return true }
-        let req = V3ApprovalRequest(toolName: toolName,
-                                    detail: PhysicalAndSecurityGovernor.redact(detail),
-                                    tier: governor.tier(forTool: toolName))
-        return await withCheckedContinuation { cont in
-            waiters[req.id] = cont
-            pending.append(req)
+        let verdict = governor.inspect(tool: toolName, text: detail, argumentsJSON: argumentsJSON)
+        if verdict.decision == .block { return false }
+        if verdict.decision == .allow { return true }
+        guard pending.count < Self.maxPending else { return false }
+        let safeDetail = String(PhysicalAndSecurityGovernor.redact(detail).prefix(Self.maxDetailChars))
+        let safeTool = String(toolName.prefix(128))
+        let timeout = timeoutSeconds.isFinite ? min(600, max(5, timeoutSeconds)) : 120
+        var req = V3ApprovalRequest(toolName: safeTool, detail: safeDetail, tier: verdict.tier)
+        req.argumentsHash = V3ApprovalRequest.hash(toolName: safeTool, detail: safeDetail, argumentsJSON: argumentsJSON)
+        req.expiresAt = Date().addingTimeInterval(timeout)
+        let id = req.id
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                waiters[id] = cont
+                pending.append(req)
+                timeoutTasks[id] = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.resolveInternal(id: id, approved: false) // kedaluwarsa = tolak
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.resolveInternal(id: id, approved: false) }
         }
     }
-
-    func resolve(_ req: V3ApprovalRequest, approved: Bool) {
-        pending.removeAll { $0.id == req.id }
-        waiters.removeValue(forKey: req.id)?.resume(returning: approved)
+    private func resolveInternal(id: UUID, approved: Bool) {
+        pending.removeAll { $0.id == id }
+        timeoutTasks.removeValue(forKey: id)?.cancel()
+        waiters.removeValue(forKey: id)?.resume(returning: approved)
     }
-
+    /// ronde31: hanya request current, belum kedaluwarsa, hash cocok.
+    func resolve(_ req: V3ApprovalRequest, approved: Bool) {
+        guard let cur = pending.first, cur.id == req.id else { return }
+        guard !cur.isExpired, cur.argumentsHash == req.argumentsHash,
+              cur.toolName == req.toolName else {
+            resolveInternal(id: cur.id, approved: false); return
+        }
+        resolveInternal(id: cur.id, approved: approved)
+    }
     /// Tolak semua (mis. user menekan kill-switch / stop generasi).
     func rejectAll() {
         let all = pending
-        pending.removeAll()
-        for req in all { waiters.removeValue(forKey: req.id)?.resume(returning: false) }
+        for req in all { resolveInternal(id: req.id, approved: false) }
     }
 }
 
@@ -247,6 +289,8 @@ final class V3ApprovalQueue: ObservableObject {
 struct V3ApprovalView: View {
     var toolName: String
     var detail: String
+    var argumentsHash: String = ""
+    var expiresAt: Date? = nil
     var onApprove: () -> Void
     var onReject: () -> Void
 
@@ -267,7 +311,7 @@ struct V3ApprovalView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(toolName).font(.subheadline.monospaced().bold())
-                Text(PhysicalAndSecurityGovernor.redact(detail))
+                Text(String(PhysicalAndSecurityGovernor.redact(detail).prefix(V3ApprovalQueue.maxDetailChars)))
                     .font(.subheadline)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -298,6 +342,10 @@ struct V3ApprovalView: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+            if !argumentsHash.isEmpty {
+                Text("Hash argumen \(String(argumentsHash.prefix(12)))… · kedaluwarsa \(expiresAt?.formatted(date: .omitted, time: .standard) ?? "-") (ronde31-approval-bound-expiry)")
+                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
+            }
             Text("Persetujuan hanya untuk aksi ini, bukan izin permanen.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
@@ -323,6 +371,7 @@ struct V3ApprovalQueueHost: View {
     var body: some View {
         if let req = queue.current {
             V3ApprovalView(toolName: req.toolName, detail: req.detail,
+                           argumentsHash: req.argumentsHash, expiresAt: req.expiresAt,
                            onApprove: { queue.resolve(req, approved: true) },
                            onReject: { queue.resolve(req, approved: false) })
                 .padding(.horizontal, 12)

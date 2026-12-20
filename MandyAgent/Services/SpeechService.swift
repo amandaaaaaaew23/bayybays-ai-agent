@@ -3,12 +3,31 @@ import Observation
 import AVFoundation
 import Speech
 
+/// RONDE35_C5: resume tepat sekali untuk race timeout izin.
+private final class OnceBoolBox: @unchecked Sendable {
+    private let lock = NSLock(); private var claimed = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if claimed { return false }; claimed = true; return true
+    }
+}
+
 @Observable
 @MainActor
 final class SpeechService: NSObject {
     var isRecording = false
+    /// RONDE46_DICTATION_PENDING_CANCEL: start menunggu izin bisa
+    /// dibatalkan (tap mic kedua / stop) sebelum mic menyala.
+    private(set) var isStartingDictation = false
+    private var startingDictationGeneration = 0
     var transcript = ""
     var isUsingOnDeviceRecognition = true
+    /// Ronde 27: status dikte terlihat (on-device vs cloud Apple vs ditolak
+    /// Secret) agar fallback cloud tidak pernah diam-diam.
+    var dictationStatusText: String = ""
+    /// Level privasi dikte terkunci saat startDictation (rotasi segmen
+    /// memakai level yang sama, tidak bisa turun di tengah dikte).
+    private(set) var dictationPrivacyLevel: PrivacyLevel = .publicMode
     var isSpeaking = false
     var speakingMessageID: UUID?
 
@@ -23,9 +42,16 @@ final class SpeechService: NSObject {
     private var currentSegmentText: String = ""
     private var isRotatingSegment = false
     private var activeLanguage: String = "id-ID"
+    // Ronde 9: generasi anti double-start + identitas utterance delegate.
+    private var dictationGeneration = 0
+    private var currentUtterance: AVSpeechUtterance?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
+    // RONDE35_C1_TTS_WATCHDOG
+    private var ttsWatchdogTask: Task<Void, Never>?
+    private var rotationsWithoutSpeech = 0
 
     override init() {
         super.init()
@@ -50,6 +76,18 @@ final class SpeechService: NSObject {
             }
         }
 
+        // RONDE35_C1_TTS_WATCHDOG: media services reset = stop bersih,
+        // isSpeaking tidak boleh stuck selamanya.
+        mediaResetObserver = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isRecording { self.stopDictation() }
+                if self.isSpeaking { self.stopSpeaking() }
+            }
+        }
         routeChangeObserver = nc.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
@@ -68,54 +106,113 @@ final class SpeechService: NSObject {
     }
 
     func speak(_ text: String, language: String, rate: Double, messageID: UUID? = nil) {
+        // Ronde 9 (V5): TTS chat ditolak, bukan antre, selama panggilan
+        // suara memegang sesi audio.
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
         if isRecording {
             stopDictation()
         }
         stopSpeaking()
+        // stopSpeaking melepas claim di atas; ambil lagi untuk utterance ini.
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
         let clean = text
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: " blok kode ", options: .regularExpression)
             .replacingOccurrences(of: "[#*_>`]", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty else {
+            AudioSessionArbiter.shared.release(.speechTTS)
+            return
+        }
         let utterance = AVSpeechUtterance(string: clean)
         utterance.voice = AVSpeechSynthesisVoice(language: language)
         utterance.rate = Float(rate)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try? AVAudioSession.sharedInstance().setActive(true)
         speakingMessageID = messageID
         isSpeaking = true
+        currentUtterance = utterance
         synthesizer.speak(utterance)
+        // RONDE35_C1_TTS_WATCHDOG: delegate hilang/synthesizer diam =
+        // bersihkan state + lepas claim sesudah batas wajar.
+        ttsWatchdogTask?.cancel()
+        let watchdogSeconds = min(max(Double(clean.count) / 6.0 + 10, 15), 240)
+        ttsWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(watchdogSeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled,
+                  self.currentUtterance === utterance else { return }
+            self.stopSpeaking()
+        }
     }
 
     func stopSpeaking() {
+        ttsWatchdogTask?.cancel(); ttsWatchdogTask = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        currentUtterance = nil
         isSpeaking = false
         speakingMessageID = nil
+        AudioSessionArbiter.shared.release(.speechTTS)
     }
 
-    func startDictation(language: String) async -> Bool {
+    /// Ronde 27: pemanggil wajib meneruskan level privasi chat aktif;
+    /// default .publicMode hanya untuk pemanggil lama di file lain yang
+    /// belum meneruskan (lihat laporan ronde 27 klaster D).
+    func startDictation(language: String, privacyLevel: PrivacyLevel = .publicMode) async -> Bool {
+        // Ronde 9 (V5): dikte ditolak selama panggilan suara aktif.
+        guard !AudioSessionArbiter.shared.isHeld(by: .voiceCall) else { return false }
         if isSpeaking { stopSpeaking() }
         if isRecording || audioEngine != nil { stopDictation() }
-
-        let speechAuth = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0 == .authorized) }
+        dictationGeneration += 1
+        let generation = dictationGeneration
+        // RONDE46_DICTATION_PENDING_CANCEL
+        startingDictationGeneration = generation
+        isStartingDictation = true
+        defer {
+            if startingDictationGeneration == generation {
+                isStartingDictation = false
+            }
         }
-        guard speechAuth else { return false }
+
+        // RONDE35_C5_PERMISSION_TIMEOUT: callback izin hilang tidak
+        // boleh menggantung startDictation selamanya (15 dtk).
+        let speechAuth = await Self.withTimeout15 {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0 == .authorized) }
+            }
+        }
+        guard speechAuth, generation == dictationGeneration else { return false }
         let micAuth = await AVAudioApplication.requestRecordPermission()
-        guard micAuth else { return false }
+        // Panggilan kedua yang menang selama await izin: yang ini batal,
+        // tidak menimpa task/engine pemenang (V3 double-start).
+        guard micAuth, generation == dictationGeneration, !isRecording else { return false }
 
         let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "id-ID" : language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cleanLang)) ?? self.fallbackRecognizer
-        guard let recognizer, recognizer.isAvailable else { return false }
+        guard let recognizer, recognizer.isAvailable else {
+            if privacyLevel == .secret {
+                dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: pengenalan suara bahasa \(cleanLang) tidak tersedia; dikte Secret tidak dimulai."
+            }
+            return false
+        }
+        // Ronde 27 gerbang Secret dikte (fail-closed): hanya Apple on-device;
+        // bila tidak didukung, tolak — jangan fallback cloud Apple diam-diam.
+        if privacyLevel == .secret, !recognizer.supportsOnDeviceRecognition {
+            dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: dikte Secret butuh pengenalan suara on-device bahasa \(cleanLang); dikte tidak dimulai."
+            isUsingOnDeviceRecognition = false
+            return false
+        }
 
+        // Kunci level hanya untuk sesi yang benar-benar mulai (pemenang
+        // double-start), agar panggilan kalah tidak menurunkan level sesi aktif.
+        dictationPrivacyLevel = privacyLevel
         activeLanguage = cleanLang
         activeRecognizer = recognizer
         accumulatedPrefix = ""
         currentSegmentText = ""
         transcript = ""
         isRotatingSegment = false
+        // RONDE43_DICTATION_COUNTER: counter rotasi senyap tidak
+        // terbawa antar sesi dikte.
+        rotationsWithoutSpeech = 0
 
         guard startCaptureSegment(with: recognizer, recreateEngine: true) else {
             stopDictation()
@@ -128,29 +225,48 @@ final class SpeechService: NSObject {
 
     private func startCaptureSegment(with recognizer: SFSpeechRecognizer, recreateEngine: Bool) -> Bool {
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            guard AudioSessionArbiter.shared.claim(.dictation) else { return false }
+            // Task/request segmen lama dibatalkan sebelum ditimpa (V3).
+            request?.endAudio()
+            task?.cancel()
+            request = nil
+            task = nil
 
             let engine: AVAudioEngine
-            if recreateEngine || audioEngine == nil {
+            if recreateEngine {
                 audioEngine?.stop()
                 audioEngine?.inputNode.removeTap(onBus: 0)
                 engine = AVAudioEngine()
-            } else {
-                engine = audioEngine!
+            } else if let existing = audioEngine {
+                engine = existing
                 engine.inputNode.removeTap(onBus: 0)
+            } else {
+                engine = AVAudioEngine()
             }
 
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
-            // Privasi ASR (#23): wajibkan pengenalan on-device bila didukung perangkat
-            if recognizer.supportsOnDeviceRecognition {
+            // Privasi ASR (#23): wajibkan pengenalan on-device bila didukung perangkat.
+            // Ronde 27: Secret fail-closed di setiap segmen (termasuk rotasi) —
+            // tanpa dukungan on-device segmen ditolak, bukan cloud Apple.
+            if dictationPrivacyLevel == .secret {
+                guard recognizer.supportsOnDeviceRecognition else {
+                    dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: dikte Secret dihentikan, on-device tidak tersedia."
+                    return false
+                }
                 req.requiresOnDeviceRecognition = true
                 isUsingOnDeviceRecognition = true
+                dictationStatusText = "Dikte Secret (on-device)"
+            } else if recognizer.supportsOnDeviceRecognition {
+                req.requiresOnDeviceRecognition = true
+                isUsingOnDeviceRecognition = true
+                dictationStatusText = "Dikte on-device"
             } else {
+                // Publik/personal: perilaku existing, tetapi fallback cloud
+                // Apple kini berstatus terlihat, tidak diam-diam.
                 req.requiresOnDeviceRecognition = false
                 isUsingOnDeviceRecognition = false
+                dictationStatusText = "Dikte cloud Apple (bahasa belum tersedia on-device)"
             }
 
             let input = engine.inputNode
@@ -201,7 +317,28 @@ final class SpeechService: NSObject {
     }
 
     private func rotateRecognitionSegment(recreateEngine: Bool) {
-        guard isRecording, let recognizer = activeRecognizer, recognizer.isAvailable else { return }
+        guard isRecording else { return }
+        guard let recognizer = activeRecognizer, recognizer.isAvailable else {
+            // RONDE35_C3_NO_SPEECH_CAP: recognizer mati = stop jujur,
+            // bukan isRecording zombie.
+            dictationStatusText = "Pengenalan suara tidak tersedia; dikte dihentikan."
+            stopDictation(); return
+        }
+        // RONDE35_C3_NO_SPEECH_CAP: 6 rotasi (~5 mnt) tanpa ucapan =
+        // stop, mic tidak menyala selamanya.
+        if currentSegmentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rotationsWithoutSpeech += 1
+            if rotationsWithoutSpeech >= 6 {
+                dictationStatusText = "Tidak terdengar ucapan; dikte dihentikan. Ketuk mic untuk coba lagi."
+                stopDictation(); return
+            }
+        } else { rotationsWithoutSpeech = 0 }
+        // RONDE46_DICTATION_TRANSCRIPT_CAP: prefix tanpa batas =
+        // mic/transkrip tumbuh selamanya + salinan O(n^2) per partial.
+        if accumulatedPrefix.count + currentSegmentText.count > 20_000 {
+            dictationStatusText = "Batas transkrip dikte tercapai; dikte dihentikan."
+            stopDictation(); return
+        }
         isRotatingSegment = true
         let latest = currentSegmentText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !latest.isEmpty {
@@ -233,7 +370,25 @@ final class SpeechService: NSObject {
         }
     }
 
+    /// RONDE35_C5_PERMISSION_TIMEOUT helper: race operasi vs 15 dtk,
+    /// resume tepat sekali.
+    private static func withTimeout15(
+        _ op: @escaping @Sendable () async -> Bool) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let box = OnceBoolBox()
+            Task { let v = await op(); if box.claim() { cont.resume(returning: v) } }
+            Task {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if box.claim() { cont.resume(returning: false) }
+            }
+        }
+    }
+
     func stopDictation() {
+        // RONDE46_DICTATION_PENDING_CANCEL: stop membatalkan start
+        // yang masih menunggu izin, bukan hanya sesi aktif.
+        dictationGeneration += 1
+        isStartingDictation = false
         rotationTask?.cancel()
         rotationTask = nil
         isRotatingSegment = false
@@ -245,21 +400,44 @@ final class SpeechService: NSObject {
         request = nil
         task = nil
         isRecording = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        // Ronde 27: sisa transkrip Secret dibersihkan saat berhenti
+        // (teks yang sudah masuk composer tidak disentuh).
+        if dictationPrivacyLevel == .secret {
+            transcript = ""
+            accumulatedPrefix = ""
+            currentSegmentText = ""
+        }
+        AudioSessionArbiter.shared.release(.dictation)
     }
 }
 
 extension SpeechService: AVSpeechSynthesizerDelegate {
+    // Identitas utterance: didFinish/didCancel lama tidak mengosongkan
+    // status utterance baru.
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
-            self.speakingMessageID = nil
+            guard self.currentUtterance === utterance else { return }
+            self.stopSpeaking()
+        }
+    }
+    // RONDE35_C1_TTS_WATCHDOG: pause sistem tanpa continue = stop
+    // sesudah 10 dtk agar isSpeaking tidak stuck.
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            guard self.currentUtterance === utterance else { return }
+            self.ttsWatchdogTask?.cancel()
+            self.ttsWatchdogTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, !Task.isCancelled,
+                      self.currentUtterance === utterance else { return }
+                self.stopSpeaking()
+            }
         }
     }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
-            self.speakingMessageID = nil
+            guard self.currentUtterance === utterance else { return }
+            self.stopSpeaking()
         }
     }
 }

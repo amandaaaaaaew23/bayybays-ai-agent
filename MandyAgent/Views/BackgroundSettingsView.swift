@@ -23,6 +23,19 @@ struct BackgroundSettingsView: View {
 
             Section {
                 Toggle("Dynamic Island / Live Activity", isOn: $bg.liveActivityEnabled)
+                    // RONDE48_LA_TOGGLE_IMMEDIATE: toggle ini satu-
+                    // satunya penulis liveActivityEnabled; matikan =
+                    // activity diakhiri sekarang juga, bukan menunggu
+                    // update agent berikutnya (agent menunggu LLM lama
+                    // = Dynamic Island membeku; selesai sebelum update
+                    // = "Selesai" tampil 20 dtk meski toggle off).
+                    .onChange(of: bg.liveActivityEnabled) { _, enabled in
+                        if !enabled {
+                            store.liveActivity.end(
+                                finishedStatus: nil, isError: false,
+                                immediate: true)
+                        }
+                    }
                 LabeledContent("Izin Live Activity", value: store.liveActivity.authorizationLabel)
                 LabeledContent("Sedang tampil", value: store.liveActivity.isActivityRunning ? "Ya" : "Tidak")
                 Toggle("Notifikasi Tugas Selesai/Gagal", isOn: $bg.notifyOnFinish)

@@ -34,7 +34,7 @@ Jangan pernah mem-port-forward port daemon ke internet publik secara telanjang. 
    ```
 2. Pasang aplikasi resmi **Tailscale** dari App Store di iPhone dan login ke akun yang sama.
 3. Masukkan IP Tailscale (`100.x.y.z`) dan Port `8788` di aplikasi `bays.Ai` -> tab **PC Saya**.
-4. *(Opsional lebih ketat)* Ubah `"bind_host"` di `~/.config/bays-daemon/config.json` menjadi IP Tailscale Ubuntu kamu lalu `systemctl --user restart bays-daemon` supaya daemon hanya mendengarkan di interface terenkripsi WireGuard Tailscale.
+4. Daemon default bind `127.0.0.1` (ronde32); installer menulis `"bind_host"` eksplisit IP Tailscale/LAN privat di `~/.config/bays-daemon/config.json`. Bind `0.0.0.0`/publik ditolak tanpa opt-in eksplisit `BAYS_ALLOW_PUBLIC_BIND=1` / `--allow-public-bind` (plaintext, tidak disarankan). Sesudah ubah bind_host: `systemctl --user restart bays-daemon`.
 
 ---
 

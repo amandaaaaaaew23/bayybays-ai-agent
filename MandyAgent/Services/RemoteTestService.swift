@@ -1,14 +1,21 @@
 import Foundation
 import Observation
+import CryptoKit
 
 /// Remote Test/Kontrol bays: MQTT 3.1.1 minimal over WebSocket (broker publik),
 /// nol dependensi. Default mati; Bayu menyalakan manual dan memberi kode pairing ke penguji.
-/// Topik: baysai/<kode>/cmd (masuk) dan baysai/<kode>/result (keluar).
+/// Ronde 11: nama topik = SHA-256(kode) terpotong, BUKAN kode itu sendiri —
+/// broker publik bisa di-subscribe wildcard (baysai/#), jadi kode di nama
+/// topik = token bocor ke siapa pun. Kode disimpan di Keychain.
 @Observable
 @MainActor
 final class RemoteTestService {
     private(set) var isEnabled: Bool = UserDefaults.standard.bool(forKey: "remote_test_enabled")
-    private(set) var pairingCode: String = UserDefaults.standard.string(forKey: "remote_test_code") ?? ""
+    private(set) var pairingCode: String =
+        KeychainStore.loadStatus(account: "remote-test-pairing-code").value ?? ""
+    /// Ronde 27: true bila kode mungkin ada tetapi Keychain terkunci
+    /// sementara; pairing nonaktif, kode baru tidak dibuat/disimpan.
+    private(set) var pairingCodeTemporarilyUnavailable = false
     private(set) var statusLabel: String = "Mati"
     private(set) var isConnected: Bool = false
     private(set) var commandLog: [String] = []
@@ -26,35 +33,103 @@ final class RemoteTestService {
     private var promptTask: Task<Void, Never>?
     private var lastResultObject: [String: Any]? = {
         guard let data = UserDefaults.standard.data(forKey: "remote_test_last_result"),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { return nil }
         return obj
     }()
     private var generation = 0
+    // Ronde 32: nonce perintah yang sudah diterima (anti-replay).
+    private var seenRemoteNonces: [String: Date] = [:]
     private var isSocketOpen = false
     private var reconnectScheduled = false
     private var socketDelegate: RemoteSocketDelegate?
 
     private let brokerURL = URL(string: "wss://broker.hivemq.com:8884/mqtt")!
 
+    /// Ronde 27: kode baru (termasuk migrasi legacy) HANYA bila
+    /// .notFound. Terkunci -> false, tanpa generate/save/hapus legacy.
+    /// Kode .ok yang terlalu pendek juga false (tidak ditimpa diam-diam).
+    @discardableResult
+    private func refreshPairingCode() -> Bool {
+        switch KeychainStore.loadStatus(account: "remote-test-pairing-code") {
+        case .ok(let code):
+            pairingCodeTemporarilyUnavailable = false
+            pairingCode = code
+            return code.count >= 16
+        case .notFound:
+            pairingCodeTemporarilyUnavailable = false
+            // Migrasi kode lama dari UserDefaults ke Keychain lalu hapus plaintext.
+            let legacy = UserDefaults.standard.string(forKey: "remote_test_code") ?? ""
+            // RONDE39_KEYCHAIN_BOOL: legacy plaintext hanya dihapus
+            // sesudah salinan Keychain terbukti tersimpan+terbaca.
+            // Save gagal = kode+legacy lama dipertahankan, pairing
+            // dinyatakan nonaktif terang (bukan jalan dgn kode in-memory
+            // yang hilang diam-diam sesudah restart).
+            let candidate = legacy.count >= 16 ? legacy : Self.makeCode()
+            guard KeychainStore.save(candidate, account: "remote-test-pairing-code"),
+                  KeychainStore.loadStatus(account: "remote-test-pairing-code").value == candidate
+            else {
+                pairingCodeTemporarilyUnavailable = true
+                log("Migrasi kode pairing ke Keychain gagal; legacy dipertahankan")
+                return false
+            }
+            pairingCode = candidate
+            UserDefaults.standard.removeObject(forKey: "remote_test_code")
+            return true
+        case .temporarilyUnavailable:
+            pairingCodeTemporarilyUnavailable = true
+            return false
+        }
+    }
+
+    private var pairingUnavailableLabel: String {
+        pairingCodeTemporarilyUnavailable
+            ? "Keychain terkunci sementara — pairing nonaktif"
+            : "Kode pairing tidak valid — pairing nonaktif"
+    }
+
     func attach(store: AppStore) {
         self.store = store
-        if pairingCode.count < 16 {
-            pairingCode = Self.makeCode()
-            UserDefaults.standard.set(pairingCode, forKey: "remote_test_code")
-        }
-        if isEnabled { connect(); store.background.acquire(reason: "Remote Test") }
+        let usable = refreshPairingCode()
+        if isEnabled && usable { connect(); store.background.acquire(reason: "Remote Test") }
+        else if isEnabled { statusLabel = pairingUnavailableLabel }
     }
 
     func setEnabled(_ on: Bool) {
         isEnabled = on
         UserDefaults.standard.set(on, forKey: "remote_test_enabled")
-        if on { reconnectAttempt = 0; connect(); store?.background.acquire(reason: "Remote Test") }
+        if on {
+            reconnectAttempt = 0
+            if refreshPairingCode() { connect(); store?.background.acquire(reason: "Remote Test") }
+            else { statusLabel = pairingUnavailableLabel }
+        }
         else { disconnect(reason: "Mati"); store?.background.release(reason: "Remote Test") }
     }
 
     func regenerateCode() {
-        pairingCode = Self.makeCode()
-        UserDefaults.standard.set(pairingCode, forKey: "remote_test_code")
+        // Ronde 27: rotate eksplisit boleh bila kode terbaca/belum ada,
+        // tetapi terkunci sementara = jangan buat/simpan kode baru.
+        if KeychainStore.loadStatus(account: "remote-test-pairing-code")
+            .isTemporarilyUnavailable {
+            pairingCodeTemporarilyUnavailable = true
+            statusLabel = pairingUnavailableLabel
+            log("Ganti kode ditolak: Keychain terkunci sementara")
+            return
+        }
+        // RONDE39_KEYCHAIN_BOOL: rotasi hanya diklaim+disambungkan
+        // sesudah kode baru terbukti tersimpan. Gagal = kode lama tetap
+        // berlaku (tidak bangkit diam-diam sesudah restart) dan user
+        // diberi tahu terang.
+        let candidate = Self.makeCode()
+        guard KeychainStore.save(candidate, account: "remote-test-pairing-code"),
+              KeychainStore.loadStatus(account: "remote-test-pairing-code").value == candidate
+        else {
+            statusLabel = "Ganti kode gagal: Keychain menolak menyimpan; kode lama tetap berlaku"
+            log("Ganti kode gagal: save Keychain ditolak, kode lama dipertahankan")
+            return
+        }
+        pairingCodeTemporarilyUnavailable = false
+        pairingCode = candidate
+        UserDefaults.standard.removeObject(forKey: "remote_test_code")
         log("Kode pairing diganti")
         if isEnabled { disconnect(reason: "Kode diganti"); connect() }
     }
@@ -64,18 +139,122 @@ final class RemoteTestService {
         return String((0..<20).map { _ in chars[Int.random(in: 0..<chars.count)] })
     }
 
-    private var cmdTopic: String { "baysai/\(pairingCode)/cmd" }
-    private var resultTopic: String { "baysai/\(pairingCode)/result" }
+    /// ID topik tak bisa dibalik ke kode pairing (SHA-256, 128 bit pertama).
+    private var topicID: String {
+        SHA256.hash(data: Data(pairingCode.utf8)).prefix(16)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    private var cmdTopic: String { "baysai/\(topicID)/cmd" }
+    private var resultTopic: String { "baysai/\(topicID)/result" }
+
+    static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        var diff = x.count ^ y.count
+        for i in 0..<max(x.count, y.count) {
+            diff |= Int(i < x.count ? x[i] : 0) ^ Int(i < y.count ? y[i] : 0)
+        }
+        return diff == 0
+    }
+
+    // MARK: - Ronde 32: autentikasi + enkripsi broker publik
+    // ronde32-remote-hmac-nonce-replay: kode pairing TIDAK pernah
+    // dikirim; perintah wajib {nonce, ts, mac=HMAC-SHA256(kunci
+    // turunan kode, kanonik nonce+timestamp+payload)}. Token
+    // plaintext legacy ditolak. Replay nonce / ts basi ditolak.
+    // ronde32-remote-answer-aesgcm: hasil (termasuk answer) hanya
+    // keluar sebagai envelope AES-GCM kunci turunan kode.
+    private func remoteDerivedKey(label: String) -> SymmetricKey {
+        let digest = SHA256.hash(
+            data: Data("bays-remote-v2:\(label):\(pairingCode)".utf8))
+        return SymmetricKey(data: Data(digest))
+    }
+
+    private static func remoteCanonicalPayload(_ obj: [String: Any]) -> String? {
+        var parts: [String] = ["bays-remote-v2"]
+        for key in obj.keys.sorted() where key != "mac" && key != "token" {
+            let value = obj[key]!
+            if let str = value as? String {
+                parts.append("\(key)=s:\(str)")
+            } else if let num = value as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    parts.append("\(key)=b:\(num.boolValue)")
+                } else {
+                    parts.append("\(key)=n:\(num.stringValue)")
+                }
+            } else if value is NSNull {
+                parts.append("\(key)=null")
+            } else {
+                return nil // payload bersarang tidak didukung, fail-closed
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func verifyRemoteCommandMAC(_ obj: [String: Any]) -> Bool {
+        guard pairingCode.count >= 16,
+              obj["token"] == nil,
+              let nonce = obj["nonce"] as? String,
+              (16...128).contains(nonce.count),
+              nonce.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+              let ts = (obj["ts"] as? NSNumber)?.doubleValue,
+              abs(Date().timeIntervalSince1970 - ts) <= 120,
+              let macHex = obj["mac"] as? String, macHex.count == 64,
+              let canonical = Self.remoteCanonicalPayload(obj)
+        else { return false }
+        let expected = HMAC<SHA256>.authenticationCode(
+            for: Data(canonical.utf8), using: remoteDerivedKey(label: "hmac"))
+            .map { String(format: "%02x", $0) }.joined()
+        guard Self.constantTimeEqual(macHex.lowercased(), expected) else {
+            return false
+        }
+        let now = Date()
+        seenRemoteNonces = seenRemoteNonces.filter {
+            now.timeIntervalSince($0.value) <= 300
+        }
+        guard seenRemoteNonces[nonce] == nil,
+              seenRemoteNonces.count < 512 else { return false }
+        seenRemoteNonces[nonce] = now
+        return true
+    }
+
+    private func encryptedResultEnvelope(_ obj: [String: Any]) -> Data? {
+        guard pairingCode.count >= 16,
+              let plain = try? JSONSerialization.data(withJSONObject: obj),
+              let sealed = try? AES.GCM.seal(
+                  plain, using: remoteDerivedKey(label: "aes")),
+              let combined = sealed.combined else { return nil }
+        let envelope: [String: Any] = [
+            "id": obj["id"] as? String ?? "",
+            "v": 2, "enc": "aesgcm",
+            "ct": combined.base64EncodedString(),
+        ]
+        return try? JSONSerialization.data(withJSONObject: envelope)
+    }
 
     // MARK: - Koneksi
 
     private func connect() {
         guard isEnabled, task == nil, !reconnectScheduled else { return }
+        // Ronde 27: tanpa kode valid terbaca, pairing nonaktif sementara.
+        guard refreshPairingCode() else {
+            statusLabel = pairingUnavailableLabel
+            return
+        }
         generation += 1
         let gen = generation
         isSocketOpen = false
+        // RONDE34_B2_REMOTE_BROKER_PUBLIC_GATE: broker hardcode
+        // publik wajib me-resolve publik semua A/AAAA; rebinding
+        // ke LAN/loopback ditahan + retry backoff tetap hidup.
+        guard let brokerHost = brokerURL.host,
+              LocalTools.hostResolvesPublicSync(brokerHost) else {
+            scheduleReconnect(gen: gen)
+            statusLabel = "BROKER_DNS_BLOCKED: broker me-resolve non-publik, coba lagi otomatis"
+            return
+        }
         statusLabel = "Menghubungkan ke broker…"
         var req = URLRequest(url: brokerURL)
+        req.timeoutInterval = 30
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
         let delegate = RemoteSocketDelegate(
             onOpen: { [weak self] in
@@ -105,7 +284,7 @@ final class RemoteTestService {
     private func socketDidOpen(gen: Int) {
         guard gen == generation, isEnabled, task != nil, !isSocketOpen else { return }
         isSocketOpen = true
-        sendRaw(Self.connectPacket(clientID: "baysai-\(pairingCode.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
+        sendRaw(Self.connectPacket(clientID: "baysai-\(topicID.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
         receiveLoop(gen: gen)
         startPing(gen: gen)
     }
@@ -262,6 +441,13 @@ final class RemoteTestService {
     /// Parse stream paket dari buffer (bisa terpotong/bergabung antar frame WS).
     private func ingest(_ data: Data) {
         receiveBuffer.append(data)
+        // Cap buffer: paket MQTT tak lengkap/raksasa tidak boleh menahan memori.
+        if receiveBuffer.count > 1_048_576 {
+            receiveBuffer.removeAll()
+            log("Buffer MQTT melebihi 1MB, koneksi diputus")
+            scheduleReconnect(gen: generation)
+            return
+        }
         while true {
             guard receiveBuffer.count >= 2 else { return }
             var idx = 1; var multiplier = 1; var remaining = 0; var complete = false
@@ -304,6 +490,11 @@ final class RemoteTestService {
             var offset = 2 + topicLen
             if qos > 0 { offset += 2 }
             guard body.count >= offset else { return }
+            let topic = String(decoding: body.subdata(in: 2..<(2 + topicLen)), as: UTF8.self)
+            guard topic == cmdTopic else {
+                log("PUBLISH topik asing ditolak")
+                return
+            }
             let payload = body.subdata(in: offset..<body.count)
             handleCommand(payload)
         default:
@@ -326,19 +517,25 @@ final class RemoteTestService {
                 UserDefaults.standard.set(data, forKey: "remote_test_last_result")
             }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        // Ronde 32: plaintext hasil tidak pernah ke broker publik.
+        guard let data = encryptedResultEnvelope(obj) else {
+            log("Hasil ditahan: enkripsi AES-GCM gagal")
+            return
+        }
         sendRaw(Self.publishPacket(topic: resultTopic, payload: data))
     }
 
     private func handleCommand(_ payload: Data) {
-        guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+        guard let obj = try? CappedJSON.parseObject(with: payload) as? [String: Any] else {
             log("Perintah bukan JSON, ditolak"); return
         }
         let id = obj["id"] as? String ?? UUID().uuidString
         let type = obj["type"] as? String ?? ""
-        guard (obj["token"] as? String) == pairingCode else {
-            log("Token salah, perintah \(type) ditolak")
-            publishResult(["id": id, "ok": false, "error": "token salah"])
+        // Ronde 32: HMAC+nonce+timestamp, tanpa token plaintext.
+        guard verifyRemoteCommandMAC(obj) else {
+            log("MAC/nonce/timestamp tidak valid, perintah \(type) ditolak")
+            publishResult(["id": id, "ok": false,
+                           "error": "autentikasi perintah tidak valid (wajib HMAC v2)"])
             return
         }
         log("Perintah masuk: \(type)")
@@ -386,6 +583,9 @@ final class RemoteTestService {
             let newChat = obj["newChat"] as? Bool ?? false
             guard !text.isEmpty else {
                 publishResult(["id": id, "ok": false, "error": "text kosong"]); return
+            }
+            guard text.count <= 20_000 else {
+                publishResult(["id": id, "ok": false, "error": "text melebihi 20000 karakter"]); return
             }
             promptTask?.cancel()
             promptTask = Task { [weak self] in await self?.runPrompt(id: id, text: text, newChat: newChat) }

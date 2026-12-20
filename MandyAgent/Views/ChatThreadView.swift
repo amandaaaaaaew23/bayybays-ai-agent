@@ -1,5 +1,25 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+// ronde33-clipboard-secret-expiry: teks berpola secret disalin dengan
+// kadaluarsa 120 detik + localOnly; teks bersih salin biasa.
+private enum Ronde33ClipboardChat {
+    static func copy(_ text: String) {
+        let looksSecret = text.count > 500_000
+            || PrivacyGate.redactForDiagnosticExport(text) != text
+            || text.range(of: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+\S+)"#,
+                          options: .regularExpression) != nil
+        if looksSecret {
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [.expirationDate: Date().addingTimeInterval(120),
+                          .localOnly: true])
+        } else {
+            UIPasteboard.general.string = text
+        }
+    }
+}
+
 
 private struct ChatBottomMaxYKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -1044,7 +1064,7 @@ private struct UserMessageBubble: View {
         .contextMenu {
             if !message.content.isEmpty {
                 Button {
-                    UIPasteboard.general.string = message.content
+                    Ronde33ClipboardChat.copy(message.content) // ronde33-clipboard-secret-expiry
                     store.hapticSuccess()
                 } label: {
                     Label("Salin Pesan", systemImage: "doc.on.doc")
@@ -1430,7 +1450,7 @@ private struct AssistantTurnView: View {
     }
 
     private func copyTurnToClipboard(_ text: String) {
-        UIPasteboard.general.string = text
+        Ronde33ClipboardChat.copy(text) // ronde33-clipboard-secret-expiry
         showCopiedCheck = true
         store.hapticSuccess()
         Task {
@@ -1587,7 +1607,9 @@ struct BrowserChatCardView: View {
             }
             if browserCalls.contains(where: { $0.name == "browser_screenshot" && !$0.isError }) {
                 let fileURL = PersistenceStore.agentWorkspace.appendingPathComponent("browser_snapshot.jpg")
-                if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
+                if let data = try? CappedFile.data(at: fileURL, maxBytes: CappedFile.snapshotMaxBytes),
+                   let img = CappedImage.decode(data, maxPixelSize: CappedImage.chatMediaMaxPixel,
+                                                maxInputBytes: CappedFile.snapshotMaxBytes) {
                     return img
                 }
             }
@@ -1991,7 +2013,7 @@ struct ToolConfirmationSheet: View {
     private var formattedArguments: String {
         let trimmed = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data),
+              let obj = try? CappedJSON.parseObject(with: data),
               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: pretty, encoding: .utf8) else {
             return trimmed.isEmpty ? "{}" : trimmed
@@ -2083,6 +2105,12 @@ struct ToolConfirmationSheet: View {
         .interactiveDismissDisabled()
     }
 
+    // ronde33-approve-disabled-when-blocked
+    private var policyBlocked: Bool {
+        PCCommandPolicyGate.evaluateAgentCall(toolName: call.name,
+                                              argumentsJSON: call.argumentsJSON).blockReason != nil
+    }
+
     private var denyButton: some View {
         Button(role: .cancel, action: onDeny) {
             Text("Tolak")
@@ -2093,12 +2121,14 @@ struct ToolConfirmationSheet: View {
     }
 
     private var approveButton: some View {
+        // ronde33-approve-disabled-when-blocked
         Button(action: onApprove) {
-            Text("Setujui & Jalankan")
+            Text(policyBlocked ? "Terblokir Policy Gate" : "Setujui & Jalankan")
                 .fontWeight(.bold)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(.borderedProminent)
         .tint(isRemotePCTool ? .orange : store.prominentTint)
+        .disabled(policyBlocked)
     }
 }

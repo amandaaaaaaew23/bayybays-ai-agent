@@ -302,7 +302,7 @@ enum ToolCallFallbackParser {
                 let fnName = String(rawContent[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard validToolNames.contains(fnName) else { continue }
                 let argsStr = String(rawContent[argsRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) != nil {
+                if (try? CappedJSON.parseObject(with: Data(argsStr.utf8)) as? [String: Any]) != nil {
                     extracted.append(ToolCallRecord(
                         id: "fncall_\(idx)_\(UUID().uuidString.prefix(6))",
                         name: fnName,
@@ -361,7 +361,7 @@ enum ToolCallFallbackParser {
         validToolNames: Set<String>
     ) -> ToolCallRecord? {
         guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
             return nil
         }
         let rawName = (obj["name"] as? String)
@@ -413,6 +413,15 @@ enum AgentVerifierGate {
         var rejectAndRetry: Bool
         var correctionPrompt: String
         var reasonLog: String
+    }
+
+    /// Ronde 29 (A7): sinyal verifier HANYA dari field struct
+    /// internal native — tidak pernah substring search atas output
+    /// tool/halaman (konten tak tepercaya bisa memalsukannya).
+    struct NativeToolSignals {
+        var submittedVerified: Bool = false
+        var authTakeoverRequired: Bool = false
+        static let none = NativeToolSignals()
     }
 
     private static let prematureRefusalPhrases: [String] = [
@@ -708,24 +717,18 @@ enum AgentVerifierGate {
         output: String,
         isError: Bool,
         browserURL: String,
-        browserRev: Int
+        browserRev: Int,
+        signals: NativeToolSignals = .none
     ) {
         if call.name != "agent_plan" {
             state.executedToolCount += 1
         }
 
-        // Deteksi blocker Ambil Alih dari output tool browser
-        if output.contains("blocker_verified_multi_signal:") ||
-           output.contains("AUTH_TAKEOVER_REQUIRED") ||
-           output.contains("AMBILL_ALIH_AKTIF") ||
-           output.contains("blockers: AUTH_REQUIRED") ||
-           output.contains("blockers: CAPTCHA_OR_BOT_WALL") {
+        // Ronde 29 (A7): blocker Ambil Alih hanya dari sinyal native
+        // struct (authTakeoverRequired), bukan substring output.
+        if signals.authTakeoverRequired {
             state.isWaitingUserTakeover = true
-            if output.contains("CAPTCHA") {
-                state.takeoverReason = "Terdeteksi CAPTCHA / Verifikasi Bot — butuh Ambil Alih user"
-            } else {
-                state.takeoverReason = "Halaman membutuhkan Login / Password — butuh Ambil Alih user"
-            }
+            state.takeoverReason = "Halaman membutuhkan Login / Verifikasi — butuh Ambil Alih user"
             if let idx = state.todos.firstIndex(where: { $0.status == .inProgress || $0.status == .pending }) {
                 state.todos[idx].status = .blocked
                 state.todos[idx].note = state.takeoverReason
@@ -733,19 +736,15 @@ enum AgentVerifierGate {
             }
         }
 
-        // Kiriman macro terverifikasi tetap dihitung walau ekstraksi balasan gagal.
-        if call.name == "browser_chat_turn" && output.contains("submitted_verified: true") {
+        // Ronde 29 (A7): kiriman terverifikasi hanya dari sinyal
+        // native submittedVerified, bukan substring output tool.
+        if (call.name == "browser_chat_turn" || call.name == "browser_type"
+            || call.name == "browser_fill_form") && signals.submittedVerified {
             state.discussionSendCount += 1
         }
 
         // Catat bukti nyata
         if !isError {
-            if call.name == "browser_type" || call.name == "browser_fill_form" {
-                // Hanya kiriman TERKIRIM terverifikasi yang dihitung putaran.
-                let submittedVerified = output.contains("submitted_verified: true")
-                    || output.contains("submitted: true")
-                if submittedVerified { state.discussionSendCount += 1 }
-            }
             if call.name.hasPrefix("browser_") {
                 if !browserURL.isEmpty && browserURL != "about:blank" {
                     state.appendEvidence("\(call.name) -> \(browserURL) (r\(browserRev))")
@@ -772,18 +771,16 @@ enum AgentVerifierGate {
                 }
             }
 
-            // Majukan todo aktif secara cerdas bila model tidak memanggil agent_plan manual
+            // Ronde 29 (A7): todo hanya maju bila tool + evidence
+            // cocok dengan langkahnya; tool lain tidak menutup todo.
             if call.name != "agent_plan" && !state.isWaitingUserTakeover {
+                let evidenceText = (!browserURL.isEmpty && call.name.hasPrefix("browser_"))
+                    ? "\(browserURL) (r\(browserRev))" : call.name
                 if let activeIdx = state.todos.firstIndex(where: { $0.status == .inProgress }) {
-                    // Tandai langkah aktif selesai bila tool sukses dan bukan sekadar scroll eksplorasi tengah
-                    let isFinalReadStep = (activeIdx == state.todos.count - 1)
-                    if !isFinalReadStep {
+                    if toolEvidenceMatchesTodo(toolName: call.name,
+                                               todoTitle: state.todos[activeIdx].title) {
                         state.todos[activeIdx].status = .done
-                        if !browserURL.isEmpty && call.name.hasPrefix("browser_") {
-                            state.todos[activeIdx].evidence = "\(browserURL) (r\(browserRev))"
-                        } else {
-                            state.todos[activeIdx].evidence = call.name
-                        }
+                        state.todos[activeIdx].evidence = evidenceText
                         state.todos[activeIdx].updatedAt = Date()
                         if let nextPending = state.todos.firstIndex(where: { $0.status == .pending }) {
                             state.todos[nextPending].status = .inProgress
@@ -824,19 +821,53 @@ enum AgentVerifierGate {
             .replacingOccurrences(of: " .", with: ".")
     }
 
-    /// Tandai seluruh todo aktif selesai saat jawaban akhir terverifikasi dikirim ke user.
+    /// Ronde 29 (A7): kecocokan tool+evidence terhadap langkah todo.
+    static func toolEvidenceMatchesTodo(toolName: String,
+                                        todoTitle: String) -> Bool {
+        let title = todoTitle.lowercased()
+        if title.contains(toolName.lowercased()) { return true }
+        let keywords: [String]
+        switch toolName {
+        case "browser_navigate", "browser_open", "browser_snapshot",
+             "browser_read_dom", "browser_find", "browser_wait",
+             "browser_scroll", "browser_tabs":
+            keywords = ["buka", "snapshot", "baca", "ekstrak", "halaman",
+                        "situs", "dom", "sumber", "verifikasi"]
+        case "browser_chat_turn", "browser_type", "browser_fill_form":
+            keywords = ["ketik", "kirim", "diskusi", "balasan", "pesan",
+                        "isi", "putaran", "form"]
+        case "browser_click", "browser_select":
+            keywords = ["klik", "pilih", "interaksi", "elemen", "form", "isi"]
+        case "app_control":
+            keywords = ["app_control", "kontrol", "kustomisasi",
+                        "pengaturan", "terapkan", "verifikasi"]
+        case "web_search", "web_fetch":
+            keywords = ["cari", "ekstrak", "sumber", "riset", "data",
+                        "verifikasi", "rangkum"]
+        default:
+            keywords = ["eksekusi", "verifikasi", "hasil", "data", "laporan"]
+        }
+        return keywords.contains { title.contains($0) }
+    }
+
+    /// Ronde 29 (A7): TIDAK menutup todo pending massal — hanya todo
+    /// ber-evidence eksplisit yang ditandai done; pending tanpa
+    /// evidence tetap pending, blocked tetap blocked.
     static func markRunCompleted(state: inout AgentRunState, finalAnswer: String) {
         guard !state.isWaitingUserTakeover else { return }
         for idx in state.todos.indices {
-            if state.todos[idx].status == .inProgress || (state.todos[idx].status == .pending && state.executedToolCount > 0) {
+            let hasExplicitEvidence = !state.todos[idx].evidence
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasExplicitEvidence
+                && (state.todos[idx].status == .inProgress
+                    || state.todos[idx].status == .pending) {
                 state.todos[idx].status = .done
-                if state.todos[idx].evidence.isEmpty, let lastEv = state.evidenceItems.last {
-                    state.todos[idx].evidence = lastEv
-                }
                 state.todos[idx].updatedAt = Date()
             }
         }
-        state.isCompleted = true
+        state.isCompleted = state.todos.allSatisfy {
+            $0.status == .done || $0.status == .cancelled
+        }
         state.updatedAt = Date()
     }
 

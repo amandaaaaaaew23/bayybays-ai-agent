@@ -1,6 +1,26 @@
 import SwiftUI
 import Observation
 import UIKit
+import UniformTypeIdentifiers
+// ronde33-clipboard-secret-expiry: teks berpola secret disalin dengan
+// kadaluarsa 120 detik + localOnly; teks bersih salin biasa.
+private enum Ronde33ClipboardNav {
+    static func copy(_ text: String) {
+        let looksSecret = text.count > 500_000
+            || PrivacyGate.redactForDiagnosticExport(text) != text
+            || text.range(of: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+\S+)"#,
+                          options: .regularExpression) != nil
+        if looksSecret {
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [.expirationDate: Date().addingTimeInterval(120),
+                          .localOnly: true])
+        } else {
+            UIPasteboard.general.string = text
+        }
+    }
+}
+
 
 // MARK: - 1. Keyboard Helper & Observer Ringan
 
@@ -649,7 +669,7 @@ struct SelectableTextSheet: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
-                            UIPasteboard.general.string = text
+                            Ronde33ClipboardNav.copy(text) // ronde33-clipboard-secret-expiry
                             copiedAll = true
                             UINotificationFeedbackGenerator().notificationOccurred(.success)
                         } label: {

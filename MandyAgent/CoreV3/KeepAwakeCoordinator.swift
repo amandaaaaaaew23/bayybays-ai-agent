@@ -28,6 +28,7 @@ import UIKit
 final class KeepAwakeCoordinator {
 
     static let shared = KeepAwakeCoordinator()
+    static let ronde31Marker = "ronde31-keepawake-clamp-token"
 
     /// Mode yang sedang benar-benar aktif saat ini.
     enum Mode: String {
@@ -44,8 +45,18 @@ final class KeepAwakeCoordinator {
     private var background: BackgroundKeepAliveService?
     /// Nilai idle timer sebelum kita sentuh; dipulihkan saat kosong.
     private var idleTimerWasDisabled = false
-    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    /// nonisolated(unsafe) agar expiration handler UIKit bisa
+    /// endBackgroundTask SINKRON sebelum handler kembali (kontrak UIKit;
+    /// ronde 7). Akses lain tetap MainActor; handler UIKit jalan di
+    /// main thread, jadi tidak ada balapan nyata.
+    nonisolated(unsafe) private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    /// Timeout per pegangan, bukan per alasan (ronde 7): acquire timeout
+    /// kedua dengan alasan sama dulu menimpa task pertama sehingga satu
+    /// hold menggantung selamanya.
+    private var timeoutTasks: [UUID: Task<Void, Never>] = [:]
+    /// ronde31-keepawake-clamp-token: token per-hold; timeout melepas
+    /// hold-nya sendiri, release manual melepas hold tanpa-timeout dulu.
+    private var holds: [(id: UUID, reason: String, timed: Bool)] = []
     private var observers: [NSObjectProtocol] = []
     private(set) var lastChangeAt: Date?
     private(set) var lastReleaseReason: String?
@@ -111,7 +122,13 @@ final class KeepAwakeCoordinator {
     /// Pegang keep-awake untuk satu alasan. Aman dipanggil berulang
     /// dengan alasan sama (ref-count); layanan latar hanya di-acquire
     /// pada transisi 0 -> 1 karena ia sendiri berbasis Set.
-    func acquire(reason: String) {
+    func acquire(reason: String) { _ = acquireToken(reason: reason, timed: false) }
+    // RONDE44_KEEPALIVE_GENERATION: expiration async tidak menyapu
+    // acquire yang masuk sesudah handler expiration terpasang.
+    private var acquireGeneration44 = 0
+    @discardableResult
+    func acquireToken(reason: String, timed: Bool = false) -> UUID {
+        acquireGeneration44 += 1
         let key = normalize(reason)
         let wasEmpty = counts.isEmpty
         if wasEmpty {
@@ -120,36 +137,25 @@ final class KeepAwakeCoordinator {
         let previous = counts[key] ?? 0
         counts[key] = previous + 1
         if previous == 0 { background?.acquire(reason: key) }
+        let token = UUID()
+        holds.append((id: token, reason: key, timed: timed))
         applyIdleTimer()
         if wasEmpty { beginBackgroundTask() }
         lastChangeAt = Date()
+        return token
     }
-
-    /// Acquire dengan batas waktu: alasan dilepas otomatis setelah
-    /// `seconds` kecuali sudah dilepas manual lebih dulu. Melindungi
-    /// dari tugas yang lupa release dan menguras baterai semalaman.
-    func acquire(reason: String, timeout seconds: TimeInterval) {
-        acquire(reason: reason)
-        let key = normalize(reason)
-        timeoutTasks[key]?.cancel()
-        guard seconds > 0 else { return }
-        timeoutTasks[key] = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.release(reason: key)
-        }
+    /// Lepas hold persis token ini (jalur timeout/withKeepAwake).
+    func release(token: UUID) {
+        guard let idx = holds.firstIndex(where: { $0.id == token }) else { return }
+        let hold = holds.remove(at: idx)
+        timeoutTasks.removeValue(forKey: token)?.cancel()
+        decrement(reason: hold.reason)
     }
-
-    /// Lepas satu pegangan alasan. Melepas alasan yang tidak dipegang
-    /// adalah no-op (bukan crash, bukan negatif).
-    func release(reason: String) {
-        let key = normalize(reason)
+    private func decrement(reason key: String) {
         guard let current = counts[key], current > 0 else { return }
         if current == 1 {
             counts.removeValue(forKey: key)
             background?.release(reason: key)
-            timeoutTasks[key]?.cancel()
-            timeoutTasks.removeValue(forKey: key)
         } else {
             counts[key] = current - 1
         }
@@ -158,6 +164,37 @@ final class KeepAwakeCoordinator {
         if counts.isEmpty {
             restoreIdleTimer()
             endBackgroundTask()
+        }
+    }
+
+    /// Acquire dengan batas waktu: alasan dilepas otomatis setelah
+    /// `seconds` kecuali sudah dilepas manual lebih dulu. Melindungi
+    /// dari tugas yang lupa release dan menguras baterai semalaman.
+    func acquire(reason: String, timeout seconds: TimeInterval) {
+        // ronde31: validasi+clamp 1..14400 SEBELUM acquire; 0/negatif/
+        // NaN -> 1 dtk, inf/berlebih -> 14400, tak ada hold bocor/crash.
+        let clamped: TimeInterval = seconds.isFinite ? min(14_400, max(1, seconds)) : (seconds > 0 ? 14_400 : 1)
+        let token = acquireToken(reason: reason, timed: true)
+        timeoutTasks[token] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.release(token: token)
+        }
+    }
+
+    /// Lepas satu pegangan alasan. Melepas alasan yang tidak dipegang
+    /// adalah no-op (bukan crash, bukan negatif).
+    func release(reason: String) {
+        let key = normalize(reason)
+        guard counts[key] != nil else { return }
+        // ronde31: lepas hold tanpa-timeout dulu agar hold ber-timeout
+        // campuran tetap punya batasnya; bila semua timed, tertua lepas.
+        let idx = holds.firstIndex(where: { $0.reason == key && !$0.timed })
+            ?? holds.firstIndex(where: { $0.reason == key })
+        if let idx {
+            release(token: holds[idx].id)
+        } else {
+            decrement(reason: key)
         }
     }
 
@@ -171,6 +208,7 @@ final class KeepAwakeCoordinator {
         }
         for reason in counts.keys { background?.release(reason: reason) }
         counts.removeAll()
+        holds.removeAll()
         for task in timeoutTasks.values { task.cancel() }
         timeoutTasks.removeAll()
         restoreIdleTimer()
@@ -183,16 +221,16 @@ final class KeepAwakeCoordinator {
     /// jalur keluar: selesai normal, throw, maupun pembatalan task.
     func withKeepAwake<T>(reason: String,
                           _ work: () async throws -> T) async rethrows -> T {
-        acquire(reason: reason)
-        defer { release(reason: reason) }
+        let token = acquireToken(reason: reason)
+        defer { release(token: token) }
         return try await work()
     }
 
     /// Varian sinkron dari `withKeepAwake`.
     func withKeepAwakeSync<T>(reason: String,
                               _ work: () throws -> T) rethrows -> T {
-        acquire(reason: reason)
-        defer { release(reason: reason) }
+        let token = acquireToken(reason: reason)
+        defer { release(token: token) }
         return try work()
     }
 
@@ -212,12 +250,25 @@ final class KeepAwakeCoordinator {
 
     private func beginBackgroundTask() {
         guard backgroundTaskID == .invalid else { return }
+        let generation44 = acquireGeneration44
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(
             withName: "bays.keepawake"
         ) { [weak self] in
-            // iOS akan men-suspend: lepas semuanya sekarang juga,
-            // jangan tinggalkan idle timer/audio menggantung.
-            Task { @MainActor in self?.releaseAll() }
+            // Kontrak UIKit: endBackgroundTask wajib SINKRON sebelum
+            // expiration handler kembali, kalau tidak watchdog membunuh
+            // proses (0x8badf00d). Pembersihan state menyusul di MainActor.
+            if let self, self.backgroundTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
+                self.backgroundTaskID = .invalid
+            }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.acquireGeneration44 == generation44 {
+                    self.releaseAll()
+                } else if self.isActive {
+                    self.beginBackgroundTask()
+                }
+            }
         }
     }
 
@@ -263,7 +314,7 @@ final class KeepAwakeCoordinator {
     }
 
     private func normalize(_ reason: String) -> String {
-        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
         return trimmed.isEmpty ? "tugas agent" : trimmed
     }
 }

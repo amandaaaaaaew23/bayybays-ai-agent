@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -5,6 +6,42 @@ import Security
 import UIKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+
+/// Kotak koneksi thread-safe (cap 16 + tanda sudah di-route untuk timeout baca).
+final class MCPConnectionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: Set<UUID> = []
+    private var routed: Set<UUID> = []
+    func tryAcquire(_ id: UUID, cap: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if active.count >= cap { return false }
+        active.insert(id); return true
+    }
+    func markRouted(_ id: UUID) { lock.lock(); routed.insert(id); lock.unlock() }
+    func isUnrouted(_ id: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active.contains(id) && !routed.contains(id)
+    }
+    func release(_ id: UUID) {
+        lock.lock(); active.remove(id); routed.remove(id); lock.unlock()
+    }
+}
+
+/// Kotak resume-sekali untuk race timeout eksekusi tool (Ronde 30 A4).
+private final class MCPOnceBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+    func resumeOnce(with value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+}
 
 /// Server MCP lokal (NWListener HTTP/1.1 Dual-Era + REST) & Outbound WebSocket Relay.
 @Observable
@@ -32,12 +69,89 @@ final class MCPServerService {
     private let networkQueue = DispatchQueue(label: "com.bayybays.mandyagent.mcpserver")
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
     private var approvalTimerTask: Task<Void, Never>?
-    private var approvalWaiters: [CheckedContinuation<Void, Never>] = []
+    private struct ApprovalWaiter {
+        let id: UUID
+        let connectionId: String
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private var approvalWaiters: [ApprovalWaiter] = []
     private var isApprovalBusy = false
+    private var pendingApprovalConnectionId = ""
+    // Ronde 10 (M1-M5): generasi listener/relay, epoch token, cap & rate-limit.
+    private var listenerGeneration: UInt64 = 0
+    private var relayGeneration: UInt64 = 0
+    private var tokenEpoch: UInt64 = 0
+    private var isPanicActive = false
+    private var isBackgroundSuspended = false
+    private var activeToolExecutions = 0
+    private var allowBucketTokens: Double = 20
+    private var allowBucketLastRefill = Date()
+    private var relayDispatchActive = 0
+    /// Ronde 29 B8a: dedupe relay per (authFingerprint, reqId) +
+    /// payloadHash; in-flight tidak pernah di-evict, LRU hanya
+    /// completed. B8b ditunda: lanEnabled tetap false (fail-closed).
+    private struct RelayDedupeKey: Hashable {
+        let authFingerprint: String
+        let reqId: String
+    }
+    private struct RelayDedupeEntry {
+        let payloadHash: String
+        var lastUsedAt: Date
+        var reply: String? // nil = in-flight
+    }
+    private var relaySeenReqIds: [RelayDedupeKey: RelayDedupeEntry] = [:]
+    private static let relayInFlightCap = 32
+    private static let relayCompletedCap = 256
+    // Ronde 30 A5: reqId dan total byte cache dedupe dibatasi;
+    // cap jumlah entri saja tidak membatasi reply raksasa.
+    private static let relayReqIdMaxBytes = 128
+    private static let relayDedupeMaxBytes = 4_194_304
+    // Ronde 30 A4: eksekusi tool berjalan terdaftar agar timeout,
+    // panic, dan disconnect bisa membatalkannya.
+    private static let toolExecutionTimeoutSeconds: UInt64 = 120
+    private var activeExecutionTasks: [UUID: (connectionId: String, source: String,
+                                              task: Task<(String, Bool), Never>)] = [:]
+
+    private func relayDedupeTotalBytes() -> Int {
+        relaySeenReqIds.reduce(0) { sum, pair in
+            sum + pair.key.authFingerprint.utf8.count
+                + pair.key.reqId.utf8.count
+                + pair.value.payloadHash.utf8.count
+                + (pair.value.reply?.utf8.count ?? 0)
+        }
+    }
+
+    /// Eviksi LRU completed sampai total byte cache di bawah cap.
+    /// In-flight tidak pernah di-evict.
+    private func evictRelayDedupeOverByteCap() {
+        while relayDedupeTotalBytes() > Self.relayDedupeMaxBytes,
+              let oldest = relaySeenReqIds
+                .filter({ $0.value.reply != nil })
+                .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
+            relaySeenReqIds.removeValue(forKey: oldest)
+        }
+    }
+
+    private func cancelActiveExecutions(where matches: (String, String) -> Bool) {
+        let doomed = activeExecutionTasks.filter {
+            matches($0.value.connectionId, $0.value.source)
+        }
+        for (id, entry) in doomed {
+            entry.task.cancel()
+            activeExecutionTasks.removeValue(forKey: id)
+        }
+    }
+
+    private static func relaySHA256Hex(_ raw: String) -> String {
+        SHA256.hash(data: Data(raw.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    private let connectionBox = MCPConnectionBox()
 
     // Outbound Relay
     private var relayTask: URLSessionWebSocketTask?
     private var relayLoopTask: Task<Void, Never>?
+    private var relayPingTask: Task<Void, Never>? // RONDE36_A1_RELAY_HEARTBEAT
     private var currentConfig = MCPServerConfig()
 
     init() {
@@ -49,19 +163,58 @@ final class MCPServerService {
     // MARK: - Token 256-bit di Keychain & Constant-Time Compare
 
     func ensureToken() -> String {
-        let existing = KeychainStore.load(account: Self.tokenKeychainAccount)
-        if existing.count >= 32 { return existing }
-        return rotateToken()
+        // Ronde 27: token baru hanya bila notFound, atau existing terbaca
+        // dan memang <32. Terkunci sementara: kembalikan kosong
+        // (fail-closed), JANGAN rotate/menimpa token yang mungkin ada.
+        switch KeychainStore.loadStatus(account: Self.tokenKeychainAccount) {
+        case .ok(let existing) where existing.count >= 32:
+            return existing
+        case .ok, .notFound:
+            return rotateToken()
+        case .temporarilyUnavailable:
+            return ""
+        }
+    }
+
+    /// RONDE39_KEYCHAIN_BOOL: pembeda hasil rotasi — pemanggil UI/audit
+    /// hanya boleh mengklaim "token baru/token lama mati" bila
+    /// rotated=true. token = token yang benar-benar berlaku sesudahnya
+    /// (lama bila rotasi gagal, kosong bila terkunci/tidak ada).
+    func rotateTokenReporting() -> (token: String, rotated: Bool) {
+        // Fail-closed: RNG/Keychain gagal = token lama yang valid dipertahankan.
+        // Ronde 27: terkunci sementara = jangan rotate, jangan timpa.
+        let old: String
+        switch KeychainStore.loadStatus(account: Self.tokenKeychainAccount) {
+        case .ok(let existing): old = existing
+        case .notFound: old = ""
+        case .temporarilyUnavailable: return ("", false)
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return (old, false)
+        }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        let saved = KeychainStore.save(hex, account: Self.tokenKeychainAccount)
+        let verify = KeychainStore.loadStatus(account: Self.tokenKeychainAccount)
+        guard saved, verify.value == hex else {
+            // Verifikasi terkunci: jangan timpa lagi (token baru mungkin
+            // sudah tersimpan; ensureToken berikutnya membacanya).
+            if verify.isTemporarilyUnavailable { return ("", false) }
+            if old.count >= 32,
+               !KeychainStore.save(old, account: Self.tokenKeychainAccount) {
+                // Rollback pun gagal: token berlaku tak diketahui pasti,
+                // fail-closed kosong, rotasi TIDAK diklaim.
+                return ("", false)
+            }
+            return (old, false)
+        }
+        tokenEpoch &+= 1
+        cancelCurrentApproval()
+        return (hex, true)
     }
 
     @discardableResult
-    func rotateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let hex = bytes.map { String(format: "%02x", $0) }.joined()
-        KeychainStore.save(hex, account: Self.tokenKeychainAccount)
-        return hex
-    }
+    func rotateToken() -> String { rotateTokenReporting().token }
 
     nonisolated private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let aBytes = Array(a.utf8)
@@ -78,6 +231,8 @@ final class MCPServerService {
 
     func applyConfig(_ config: MCPServerConfig) {
         currentConfig = config
+        if config.enabled { isPanicActive = false }
+        if !config.enabled { cancelAllApprovals() }
         refreshLocalAddresses()
 
         if config.enabled {
@@ -96,6 +251,7 @@ final class MCPServerService {
     }
 
     func handleSceneBecameActive() {
+        isBackgroundSuspended = false
         refreshLocalAddresses()
         if currentConfig.enabled && !isListening {
             startServer(port: currentConfig.port)
@@ -107,13 +263,22 @@ final class MCPServerService {
     }
 
     func handleSceneDidEnterBackground() {
+        isBackgroundSuspended = true
+        listenerGeneration &+= 1
+        // RONDE43_BG_CLEANUP: batalkan SEMUA approval (aktif+antre);
+        // cancelCurrentApproval saja mempromosikan waiter berikutnya
+        // lewat defer, melahirkan pendingApproval baru di background.
+        cancelAllApprovals()
         if isListening {
+            ConnectorSecurityPolicy.activeMCPServerPort = nil
             listener?.cancel()
             listener = nil
             isListening = false
             serverStatusText = "Dijeda di background iOS (otomatis aktif saat kembali)"
         }
-        if relayConnected {
+        // RONDE43_BG_CLEANUP: relay yang masih connecting
+        // (relayConnected false) juga wajib diputus di background.
+        if relayConnected || relayTask != nil {
             disconnectRelay()
             relayStatusText = "Dijeda di background"
         }
@@ -121,24 +286,46 @@ final class MCPServerService {
     }
 
     func panicKillSwitch(rotateAuthToken: Bool = true) -> MCPServerConfig {
+        isPanicActive = true
+        cancelActiveExecutions { _, _ in true }
         stopServer()
         disconnectRelay()
-        resolvePendingApproval(false)
-        for waiter in approvalWaiters { waiter.resume() }
-        approvalWaiters.removeAll()
+        cancelAllApprovals()
         showOLEDDimmer = false
         updateKeepAwake(enabled: false)
+        // RONDE39_KEYCHAIN_BOOL: audit hanya mengklaim rotasi bila terbukti.
+        var didRotate = false
         if rotateAuthToken {
-            rotateToken()
+            didRotate = rotateTokenReporting().rotated
         }
         var updated = currentConfig
         updated.enabled = false
         updated.relayEnabled = false
         currentConfig = updated
         recordAudit(source: "LOCAL-KILLSWITCH", toolName: "PANIC_KILL",
-                    argsPreview: rotateAuthToken ? "Server dimatikan & token dirotasi" : "Server dimatikan",
+                    argsPreview: didRotate ? "Server dimatikan & token dirotasi"
+                        : (rotateAuthToken ? "Server dimatikan; rotasi token GAGAL, token lama masih berlaku" : "Server dimatikan"),
                     decision: "killed", durationMs: 0)
         return updated
+    }
+
+    private func cancelAllApprovals() {
+        cancelCurrentApproval()
+        let waiters = approvalWaiters
+        approvalWaiters.removeAll()
+        for waiter in waiters { waiter.continuation.resume(returning: false) }
+    }
+
+    /// Client disconnect sebelum respons: approval antre/aktif koneksi itu batal.
+    func abortApprovals(connectionId: String) {
+        guard !connectionId.isEmpty else { return }
+        cancelActiveExecutions { conn, _ in conn == connectionId }
+        let dropped = approvalWaiters.filter { $0.connectionId == connectionId }
+        approvalWaiters.removeAll { $0.connectionId == connectionId }
+        for waiter in dropped { waiter.continuation.resume(returning: false) }
+        if pendingApprovalConnectionId == connectionId {
+            cancelCurrentApproval()
+        }
     }
 
     private func updateKeepAwake(enabled: Bool) {
@@ -150,6 +337,8 @@ final class MCPServerService {
 
     private func startServer(port: Int, retryOffset: Int = 0) {
         stopServer()
+        listenerGeneration &+= 1
+        let expectedGen = listenerGeneration
         let candidate = min(max(port + retryOffset, 1024), 65535)
         let clampedPort = UInt16(candidate)
         guard let nwPort = NWEndpoint.Port(rawValue: clampedPort) else {
@@ -158,6 +347,12 @@ final class MCPServerService {
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 15
+            tcp.keepaliveInterval = 5
+            tcp.keepaliveCount = 3
+        }
         let lanEnabled = false // M-Patch: NWListener loopback 127.0.0.1 saja
         if !lanEnabled {
             // Default ketat sesuai spec MCP 2026-07-28: hanya bind ke loopback 127.0.0.1
@@ -172,25 +367,33 @@ final class MCPServerService {
             } else {
                 nwListener = try NWListener(using: params)
             }
-            nwListener.stateUpdateHandler = { [weak self] state in
+            nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, expectedGen == self.listenerGeneration,
+                          nwListener === self.listener else { return }
                     switch state {
                     case .ready:
                         self.isListening = true
                         self.activePort = Int(clampedPort)
+                        ConnectorSecurityPolicy.activeMCPServerPort = Int(clampedPort)
                         let scopeLabel = lanEnabled ? "LAN/Tailscale" : "127.0.0.1"
                         let fallbackNote = retryOffset > 0 ? " (port cadangan)" : ""
                         self.serverStatusText = "Aktif di \(scopeLabel):\(clampedPort)\(fallbackNote)"
                     case .failed(let err):
                         self.isListening = false
-                        if case .posix(let code) = err, code == .EADDRINUSE, retryOffset < 3 {
+                        ConnectorSecurityPolicy.activeMCPServerPort = nil // Ronde 26
+                        self.activePort = 0
+                        if case .posix(let code) = err, code == .EADDRINUSE, retryOffset < 2,
+                           self.currentConfig.enabled, !self.isPanicActive,
+                           !self.isBackgroundSuspended {
                             self.startServer(port: port, retryOffset: retryOffset + 1)
                         } else {
                             self.serverStatusText = "Gagal: \(err.localizedDescription)"
                         }
                     case .cancelled:
                         self.isListening = false
+                        ConnectorSecurityPolicy.activeMCPServerPort = nil // Ronde 26
+                        self.activePort = 0
                         self.serverStatusText = "Nonaktif"
                     default:
                         break
@@ -203,7 +406,7 @@ final class MCPServerService {
             listener = nwListener
             nwListener.start(queue: networkQueue)
         } catch {
-            if retryOffset < 3 {
+            if retryOffset < 2, currentConfig.enabled, !isPanicActive, !isBackgroundSuspended {
                 startServer(port: port, retryOffset: retryOffset + 1)
             } else {
                 isListening = false
@@ -213,16 +416,46 @@ final class MCPServerService {
     }
 
     private func stopServer() {
+        listenerGeneration &+= 1
         listener?.cancel()
         listener = nil
         isListening = false
+        // Ronde 26: port aktif dikosongkan agar policy konektor tidak
+        // memakai port basi sesudah server berhenti.
+        ConnectorSecurityPolicy.activeMCPServerPort = nil
+        activePort = 0
         serverStatusText = "Nonaktif"
     }
 
     nonisolated private func handleNewConnection(_ connection: NWConnection) {
         let remoteDesc = "\(connection.endpoint)"
+        let connectionId = UUID()
+        guard connectionBox.tryAcquire(connectionId, cap: 16) else {
+            connection.start(queue: networkQueue)
+            sendHTTPResponse(conn: connection, response: HTTPResponsePayload(
+                statusCode: 503, statusText: "Service Unavailable",
+                contentType: "application/json", extraHeaders: [:],
+                body: Data(#"{"error":"Terlalu banyak koneksi MCP bersamaan (maks 16)"}"#.utf8)))
+            return
+        }
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.connectionBox.release(connectionId)
+                Task { @MainActor in self?.abortApprovals(connectionId: connectionId.uuidString) }
+            default:
+                break
+            }
+        }
         connection.start(queue: networkQueue)
-        readHTTPRequest(from: connection, accumulated: Data(), remoteDesc: remoteDesc)
+        // Timeout baca total 15 dtk sampai request di-route (approval sesudahnya bebas).
+        networkQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            if self?.connectionBox.isUnrouted(connectionId) == true {
+                connection.cancel()
+            }
+        }
+        readHTTPRequest(from: connection, accumulated: Data(), remoteDesc: remoteDesc,
+                        connectionId: connectionId)
     }
 
     // MARK: - Parser HTTP/1.1 Defensif (Cap Header 16KB, Body 1MB, Chunked & Content-Length)
@@ -233,6 +466,7 @@ final class MCPServerService {
         let headers: [String: String]
         let body: Data
         let remoteSource: String
+        var connectionId: String = ""
     }
 
     private struct HTTPResponsePayload: Sendable {
@@ -243,7 +477,8 @@ final class MCPServerService {
         let body: Data
     }
 
-    nonisolated private func readHTTPRequest(from conn: NWConnection, accumulated: Data, remoteDesc: String) {
+    nonisolated private func readHTTPRequest(from conn: NWConnection, accumulated: Data, remoteDesc: String,
+                                             connectionId: UUID) {
         let maxHeaderBytes = 16 * 1024
         let maxBodyBytes = 1024 * 1024
 
@@ -267,7 +502,7 @@ final class MCPServerService {
                 if isComplete {
                     conn.cancel()
                 } else {
-                    self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc)
+                    self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc, connectionId: connectionId)
                 }
                 return
             }
@@ -291,13 +526,32 @@ final class MCPServerService {
             let rawTarget = String(reqParts[1])
             let cleanPath = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
 
+            if lines.count > 65 {
+                self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                    statusCode: 431, statusText: "Request Header Fields Too Large",
+                    contentType: "application/json", extraHeaders: [:],
+                    body: Data(#"{"error":"Terlalu banyak baris header (maks 64)"}"#.utf8)))
+                return
+            }
             var headers: [String: String] = [:]
+            var duplicateSensitive = false
             for line in lines.dropFirst() {
                 if let colon = line.firstIndex(of: ":") {
                     let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
                     let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    if headers[k] != nil,
+                       ["content-length", "transfer-encoding", "host"].contains(k) {
+                        duplicateSensitive = true
+                    }
                     headers[k] = v
                 }
+            }
+            if duplicateSensitive {
+                self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                    statusCode: 400, statusText: "Bad Request",
+                    contentType: "application/json", extraHeaders: [:],
+                    body: Data(#"{"error":"Header Content-Length/Transfer-Encoding/Host duplikat ditolak"}"#.utf8)))
+                return
             }
 
             let bodyBuffer = Data(buffer[delimRange.upperBound...])
@@ -310,12 +564,30 @@ final class MCPServerService {
                 return
             }
 
-            let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
+            let teRaw = headers["transfer-encoding"]?.lowercased().trimmingCharacters(in: .whitespaces)
+            let isChunked = teRaw == "chunked"
+            if teRaw != nil && (!isChunked || headers["content-length"] != nil) {
+                self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                    statusCode: 400, statusText: "Bad Request",
+                    contentType: "application/json", extraHeaders: [:],
+                    body: Data(#"{"error":"Transfer-Encoding tidak valid atau bersama Content-Length"}"#.utf8)))
+                return
+            }
             if isChunked {
                 switch Self.tryDecodeChunkedBody(bodyBuffer, maxBytes: maxBodyBytes) {
+                case .invalid:
+                    self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                        statusCode: 400, statusText: "Bad Request",
+                        contentType: "application/json", extraHeaders: [:],
+                        body: Data(#"{"error":"Chunked body tidak valid"}"#.utf8)))
+                    return
                 case .needMore:
-                    if isComplete { conn.cancel() }
-                    else { self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc) }
+                    if isComplete {
+                        self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                            statusCode: 400, statusText: "Bad Request",
+                            contentType: "application/json", extraHeaders: [:],
+                            body: Data(#"{"error":"Chunked body terpotong"}"#.utf8)))
+                    } else { self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc, connectionId: connectionId) }
                     return
                 case .tooLarge:
                     self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
@@ -325,8 +597,10 @@ final class MCPServerService {
                     ))
                     return
                 case .complete(let decodedBody):
-                    let parsed = ParsedHTTPRequest(method: method, path: cleanPath,
+                    var parsed = ParsedHTTPRequest(method: method, path: cleanPath,
                                                    headers: headers, body: decodedBody, remoteSource: "LAN:\(remoteDesc)")
+                    parsed.connectionId = connectionId.uuidString
+                    self.connectionBox.markRouted(connectionId)
                     Task { @MainActor in
                         let resp = await self.routeRequest(parsed)
                         self.sendHTTPResponse(conn: conn, response: resp)
@@ -334,7 +608,15 @@ final class MCPServerService {
                     return
                 }
             } else {
-                let contentLen = headers["content-length"].flatMap(Int.init) ?? 0
+                let clRaw = headers["content-length"]
+                if let clRaw, clRaw.isEmpty || !clRaw.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                        statusCode: 400, statusText: "Bad Request",
+                        contentType: "application/json", extraHeaders: [:],
+                        body: Data(#"{"error":"Content-Length harus digit non-negatif"}"#.utf8)))
+                    return
+                }
+                let contentLen = clRaw.flatMap(Int.init) ?? 0
                 if contentLen > maxBodyBytes {
                     self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
                         statusCode: 413, statusText: "Payload Too Large",
@@ -344,12 +626,21 @@ final class MCPServerService {
                     return
                 }
                 if bodyBuffer.count < contentLen && !isComplete {
-                    self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc)
+                    self.readHTTPRequest(from: conn, accumulated: buffer, remoteDesc: remoteDesc, connectionId: connectionId)
+                    return
+                }
+                if bodyBuffer.count < contentLen {
+                    self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                        statusCode: 400, statusText: "Bad Request",
+                        contentType: "application/json", extraHeaders: [:],
+                        body: Data(#"{"error":"Body terpotong sebelum Content-Length terpenuhi"}"#.utf8)))
                     return
                 }
                 let finalBody = bodyBuffer.prefix(contentLen)
-                let parsed = ParsedHTTPRequest(method: method, path: cleanPath,
+                var parsed = ParsedHTTPRequest(method: method, path: cleanPath,
                                                headers: headers, body: Data(finalBody), remoteSource: "LAN:\(remoteDesc)")
+                parsed.connectionId = connectionId.uuidString
+                self.connectionBox.markRouted(connectionId)
                 Task { @MainActor in
                     let resp = await self.routeRequest(parsed)
                     self.sendHTTPResponse(conn: conn, response: resp)
@@ -361,6 +652,7 @@ final class MCPServerService {
     private enum ChunkedDecodeState {
         case needMore
         case tooLarge
+        case invalid
         case complete(Data)
     }
 
@@ -375,12 +667,18 @@ final class MCPServerService {
             }
             let sizeLine = String(decoding: raw[cursor..<lineEnd.lowerBound], as: UTF8.self)
             let hexPart = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
-                return .complete(out)
+            guard (1...6).contains(hexPart.count),
+                  hexPart.allSatisfy({ $0.isHexDigit }),
+                  let chunkSize = Int(hexPart, radix: 16) else {
+                return .invalid
             }
             let dataStart = lineEnd.upperBound
             if chunkSize == 0 {
-                return .complete(out)
+                let rest = raw[dataStart...]
+                if rest.count >= 2 {
+                    return rest.prefix(2) == crlf ? .complete(out) : .invalid
+                }
+                return .needMore
             }
             if out.count + chunkSize > maxBytes {
                 return .tooLarge
@@ -389,6 +687,9 @@ final class MCPServerService {
                 return .needMore
             }
             let dataEnd = raw.index(dataStart, offsetBy: chunkSize)
+            guard raw[dataEnd..<raw.index(dataEnd, offsetBy: 2)] == crlf else {
+                return .invalid
+            }
             out.append(raw[dataStart..<dataEnd])
             cursor = raw.index(dataEnd, offsetBy: 2)
         }
@@ -425,28 +726,24 @@ final class MCPServerService {
                 return jsonHTTP(403, "Forbidden", ["error": "Origin tidak diizinkan: \(origin)"])
             }
         }
-        if req.remoteSource.hasPrefix("LAN:"),
-           let rawHostHeader = req.headers["host"], !rawHostHeader.isEmpty {
-            let hostOnly = rawHostHeader.split(separator: ":").first.map(String.init)?.lowercased() ?? ""
-            if !currentConfig.allowLANAccess {
-                if hostOnly != "127.0.0.1" && hostOnly != "localhost" && hostOnly != "[::1]" {
-                    recordAudit(source: req.remoteSource, toolName: "HOST_REBIND_BLOCK",
-                                argsPreview: rawHostHeader, decision: "forbidden_host", durationMs: 0)
-                    return jsonHTTP(403, "Forbidden", ["error": "Host header ditolak (proteksi DNS Rebinding): \(rawHostHeader)"])
-                }
+        // Bind selalu loopback (lanEnabled=false): Host wajib ada di jalur langsung
+        // dan harus persis loopback; jalur relay Host dievaluasi bila dikirim.
+        let rawHostHeader = req.headers["host"]?.trimmingCharacters(in: .whitespaces) ?? ""
+        if req.remoteSource.hasPrefix("LAN:"), rawHostHeader.isEmpty {
+            return jsonHTTP(400, "Bad Request", ["error": "Header Host wajib ada."])
+        }
+        if !rawHostHeader.isEmpty {
+            let hostOnly = Self.parseHostHeader(rawHostHeader)
+            if hostOnly != "127.0.0.1" && hostOnly != "localhost" && hostOnly != "::1" {
+                recordAudit(source: req.remoteSource, toolName: "HOST_REBIND_BLOCK",
+                            argsPreview: rawHostHeader, decision: "forbidden_host", durationMs: 0)
+                return jsonHTTP(403, "Forbidden", ["error": "Host header ditolak (proteksi DNS Rebinding): \(rawHostHeader)"])
             }
         }
 
         // 2. GET /health (tanpa data sensitif)
         if req.method == "GET" && req.path == "/health" {
-            let exposedCount = exposedToolSpecs().count
-            return jsonHTTP(200, "OK", [
-                "ok": true,
-                "server": "BAYYBAYS-iOS-MCP",
-                "version": "2.0.0",
-                "mode": "foreground",
-                "exposedTools": exposedCount,
-            ])
+            return jsonHTTP(200, "OK", ["ok": true])
         }
 
         // 3. Validasi Bearer Token 256-bit untuk semua endpoint selain /health
@@ -490,7 +787,8 @@ final class MCPServerService {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             let argsStr = req.body.isEmpty ? "{}" : String(decoding: req.body, as: UTF8.self)
             let (out, isErr, httpCode) = await dispatchExposableTool(
-                name: toolName, argumentsJSON: argsStr, source: req.remoteSource)
+                name: toolName, argumentsJSON: argsStr, source: req.remoteSource,
+                connectionId: req.connectionId)
             return jsonHTTP(httpCode, httpCode == 200 ? "OK" : "Forbidden", [
                 "ok": !isErr,
                 "tool": toolName,
@@ -503,38 +801,134 @@ final class MCPServerService {
     }
 
     private func isOriginAllowed(_ origin: String) -> Bool {
-        let lower = origin.lowercased()
-        if lower.hasPrefix("http://localhost") || lower.hasPrefix("http://127.0.0.1") ||
-           lower.hasPrefix("https://localhost") || lower.hasPrefix("https://127.0.0.1") {
+        // Persis, bukan prefix: http://localhost.evil.com harus ditolak.
+        if let comps = URLComponents(string: origin),
+           let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https",
+           comps.user == nil, comps.password == nil,
+           let host = comps.host?.lowercased(),
+           ["localhost", "127.0.0.1", "::1"].contains(host) {
             return true
         }
         let allowedList = currentConfig.allowedOrigins
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
-        return allowedList.contains(lower)
+        return allowedList.contains(origin.lowercased())
+    }
+
+    /// Parse Host header: "127.0.0.1:8765" -> 127.0.0.1, "[::1]:8765" -> ::1.
+    nonisolated static func parseHostHeader(_ raw: String) -> String {
+        let h = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if h.hasPrefix("[") {
+            guard let close = h.firstIndex(of: "]") else { return "" }
+            let inside = String(h[h.index(after: h.startIndex)..<close])
+            let rest = String(h[h.index(after: close)...])
+            if rest.isEmpty { return inside }
+            if rest.hasPrefix(":"), let port = Int(rest.dropFirst()), (1...65535).contains(port) {
+                return inside
+            }
+            return ""
+        }
+        let parts = h.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count == 1 { return h }
+        if parts.count == 2, let port = Int(parts[1]), (1...65535).contains(port) {
+            return String(parts[0])
+        }
+        return ""
     }
 
     private func handleMCPPost(_ req: ParsedHTTPRequest) async -> HTTPResponsePayload {
-        guard let rpc = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
+        guard let rawObj = try? CappedJSON.parseObject(with: req.body) else {
             return jsonHTTP(400, "Bad Request", [
                 "jsonrpc": "2.0",
                 "id": NSNull(),
-                "error": ["code": -32700, "message": "Parse error: body bukan JSON object valid."],
+                "error": ["code": -32700, "message": "Parse error: body bukan JSON valid."],
+            ])
+        }
+        guard let rpc = rawObj as? [String: Any] else {
+            // Batch array / bukan object: -32600, tidak dieksekusi sebagian.
+            return jsonHTTP(400, "Bad Request", [
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid Request: batch/bukan object tidak didukung."],
             ])
         }
 
-        let rpcID: Any = rpc["id"] ?? NSNull()
-        let hasID = rpc["id"] != nil
-        let method = rpc["method"] as? String ?? ""
+        // Ronde 18 (Carbon): method 1...128 byte; id hanya string
+        // <=128 byte atau integer murni (bukan Bool/Double pecahan/
+        // array/object). Id ilegal tidak pernah di-echo: -32600 id null.
+        let rawID = rpc["id"]
+        let hasID = rawID != nil && !(rawID is NSNull)
+        guard rpc["jsonrpc"] as? String == "2.0",
+              let method = rpc["method"] as? String,
+              !method.isEmpty, method.utf8.count <= 128 else {
+            return jsonHTTP(400, "Bad Request", [
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid Request: jsonrpc harus 2.0 dan method string 1...128 byte."],
+            ])
+        }
+        if let rawID, !(rawID is NSNull) {
+            let idOK: Bool
+            if let s = rawID as? String {
+                idOK = s.utf8.count <= 128
+            } else if let num = rawID as? NSNumber {
+                let d = num.doubleValue
+                idOK = CFGetTypeID(num) != CFBooleanGetTypeID()
+                    && d.isFinite && d.rounded() == d
+                    && d >= -9_223_372_036_854_775_808.0
+                    && d < 9_223_372_036_854_775_808.0
+            } else {
+                idOK = false
+            }
+            guard idOK else {
+                return jsonHTTP(400, "Bad Request", [
+                    "jsonrpc": "2.0",
+                    "id": NSNull(),
+                    "error": ["code": -32600, "message": "Invalid Request: id harus string <=128 byte atau integer."],
+                ])
+            }
+        }
+        let rpcID: Any = rawID ?? NSNull()
         let params = rpc["params"] as? [String: Any] ?? [:]
+        if method.hasPrefix("notifications/"), hasID {
+            return jsonHTTP(400, "Bad Request", [
+                "jsonrpc": "2.0",
+                "id": rpcID,
+                "error": ["code": -32600, "message": "Invalid Request: notification tidak boleh membawa id."],
+            ])
+        }
+        if method == "tools/call" {
+            guard hasID else {
+                return jsonHTTP(400, "Bad Request", [
+                    "jsonrpc": "2.0",
+                    "id": rpcID,
+                    "error": ["code": -32600, "message": "Invalid Request: tools/call wajib id string/angka."],
+                ])
+            }
+            if let rawArgs = params["arguments"], !(rawArgs is [String: Any]) {
+                return jsonHTTP(200, "OK", [
+                    "jsonrpc": "2.0",
+                    "id": rpcID,
+                    "error": ["code": -32602, "message": "Invalid params: arguments harus object JSON."],
+                ])
+            }
+            let wantedTool = params["name"] as? String ?? ""
+            if !allControllableMCPTools().contains(where: { $0.name == wantedTool }) {
+                return jsonHTTP(200, "OK", [
+                    "jsonrpc": "2.0",
+                    "id": rpcID,
+                    "error": ["code": -32602, "message": "Invalid params: tool tidak dikenal/diblokir: \(PersistenceStore.capUTF8(wantedTool, maxBytes: 64))"],
+                ])
+            }
+        }
 
         // Validasi header MCP 2026-07-28 bila dikirim klien modern
         if let hdrMethod = req.headers["mcp-method"], !hdrMethod.isEmpty, hdrMethod != method {
             return jsonHTTP(400, "Bad Request", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
-                "error": ["code": -32020, "message": "Header Mcp-Method (\(hdrMethod)) tidak cocok dengan body method (\(method))."],
+                "error": ["code": -32020, "message": "Header Mcp-Method (\(PersistenceStore.capUTF8(hdrMethod, maxBytes: 64))) tidak cocok dengan body method (\(PersistenceStore.capUTF8(method, maxBytes: 64)))."],
             ])
         }
         if method == "tools/call",
@@ -544,7 +938,7 @@ final class MCPServerService {
                 return jsonHTTP(400, "Bad Request", [
                     "jsonrpc": "2.0",
                     "id": rpcID,
-                    "error": ["code": -32020, "message": "Header Mcp-Name (\(hdrName)) tidak cocok dengan tool name (\(bodyName))."],
+                    "error": ["code": -32020, "message": "Header Mcp-Name (\(PersistenceStore.capUTF8(hdrName, maxBytes: 64))) tidak cocok dengan tool name (\(PersistenceStore.capUTF8(bodyName, maxBytes: 64)))."],
                 ])
             }
         }
@@ -613,7 +1007,8 @@ final class MCPServerService {
             let argsJSON = String(decoding: argsData, as: UTF8.self)
 
             let (output, isErr, _) = await dispatchExposableTool(
-                name: toolName, argumentsJSON: argsJSON, source: req.remoteSource)
+                name: toolName, argumentsJSON: argsJSON, source: req.remoteSource,
+                connectionId: req.connectionId)
             return jsonHTTP(200, "OK", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
@@ -627,7 +1022,7 @@ final class MCPServerService {
             return jsonHTTP(200, "OK", [
                 "jsonrpc": "2.0",
                 "id": rpcID,
-                "error": ["code": -32601, "message": "Method tidak ditemukan: \(method)"],
+                "error": ["code": -32601, "message": "Method tidak ditemukan: \(PersistenceStore.capUTF8(method, maxBytes: 64))"],
             ])
         }
     }
@@ -638,7 +1033,7 @@ final class MCPServerService {
     func allControllableMCPTools() -> [ToolSpec] {
         let base = availableToolsProvider?() ?? LocalTools.all
         var result: [ToolSpec] = []
-        let blockedNames: Set<String> = ["connector_request", "mcp_call", "pc_exec", "vm_action", "vm_sandbox_exec"]
+        let blockedNames: Set<String> = Self.hardBlockedTools
         for spec in base {
             if blockedNames.contains(spec.name) { continue }
             if spec.name == "memory" {
@@ -657,8 +1052,28 @@ final class MCPServerService {
         return result
     }
 
+    /// Tidak pernah diekspos ke MCP sama sekali.
+    static let hardBlockedTools: Set<String> = [
+        "connector_request", "mcp_call", "pc_exec", "vm_action", "vm_sandbox_exec",
+        "shell_exec", "js_eval", "subagent_run", "pc_file", "gmail_pc",
+    ]
+    /// Hanya tool ini yang boleh dipromosikan user ke .allow; sisanya
+    /// (app_control, http_request, clipboard, kontak, lokasi, file_write,
+    /// custom JS, tool MCP hasil discovery, dst.) terkunci di .confirm
+    /// walau konfigurasi tersimpan bilang .allow.
+    static let allowEligibleTools: Set<String> = [
+        "get_datetime", "app_knowledge", "agent_plan", "calculator",
+        "web_fetch", "web_search", "file_list", "file_read", "memory_read",
+        "device_info", "job_list", "browser_read_dom", "browser_snapshot",
+        "browser_wait", "browser_find", "browser_scroll", "browser_screenshot",
+        "pc_list", "pc_status", "vm_list", "benchmark_core6", "benchmark_apex12",
+    ]
+
     func permission(for toolName: String) -> MCPToolPermission {
         if let explicit = currentConfig.toolPermissions[toolName] {
+            if explicit == .allow && !Self.allowEligibleTools.contains(toolName) {
+                return .confirm
+            }
             return explicit
         }
         // Custom JS tools atau tool baru default-nya wajib Konfirmasi
@@ -669,8 +1084,10 @@ final class MCPServerService {
         allControllableMCPTools().filter { permission(for: $0.name) != .deny }
     }
 
-    private func dispatchExposableTool(name: String, argumentsJSON: String, source: String) async -> (String, Bool, Int) {
+    private func dispatchExposableTool(name: String, argumentsJSON: String, source: String,
+                                       connectionId: String = "") async -> (String, Bool, Int) {
         let start = Date()
+        let epochAtStart = tokenEpoch
         let allowedSpecs = allControllableMCPTools()
         guard allowedSpecs.contains(where: { $0.name == name }) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -679,6 +1096,18 @@ final class MCPServerService {
         }
 
         let perm = permission(for: name)
+        if perm == .allow {
+            // Token bucket .allow: burst 20, isi ulang 5/dtk.
+            let now = Date()
+            allowBucketTokens = min(20, allowBucketTokens + now.timeIntervalSince(allowBucketLastRefill) * 5)
+            allowBucketLastRefill = now
+            if allowBucketTokens < 1 {
+                recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                            decision: "rate_limited", durationMs: 0)
+                return ("RATE_LIMITED: terlalu banyak panggilan tool bebas.", true, 429)
+            }
+            allowBucketTokens -= 1
+        }
         switch perm {
         case .deny:
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -686,19 +1115,31 @@ final class MCPServerService {
             return ("Tool '\(name)' dilarang oleh kebijakan izin konektor di iPhone.", true, 403)
 
         case .confirm:
-            let approved = await requestUserApprovalWithTimeout(
-                source: source, toolName: name, argumentsJSON: argumentsJSON)
+            let (approved, reason) = await requestUserApprovalWithTimeout(
+                source: source, toolName: name, argumentsJSON: argumentsJSON,
+                connectionId: connectionId)
             if !approved {
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
-                            decision: "user_denied_or_timeout", durationMs: ms)
-                return ("Eksekusi tool '\(name)' ditolak atau melewati batas waktu konfirmasi 60 detik di iPhone.", true, 403)
+                            decision: reason, durationMs: ms)
+                let code = reason == "approval_queue_full" ? 429 : 403
+                return ("Eksekusi tool '\(name)' tidak dijalankan (\(reason)).", true, code)
             }
 
         case .allow:
             break
         }
 
+        // Cek ulang atomik sesudah approval, tanpa await di antaranya (anti-TOCTOU):
+        guard currentConfig.enabled, !isPanicActive, !isBackgroundSuspended,
+              tokenEpoch == epochAtStart, permission(for: name) != .deny else {
+            recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                        decision: "execution_aborted_state_changed", durationMs: 0)
+            return ("EXECUTION_ABORTED_STATE_CHANGED: keadaan MCP berubah sebelum eksekusi.", true, 403)
+        }
+        guard activeToolExecutions < 4 else {
+            return ("Terlalu banyak eksekusi tool MCP bersamaan (maks 4).", true, 429)
+        }
         guard let executor = executeToolHandler else {
             return ("Executor tool belum siap.", true, 500)
         }
@@ -713,35 +1154,92 @@ final class MCPServerService {
             actualArgs = argumentsJSON
         }
 
-        let (output, isErr) = await executor(actualToolName, actualArgs)
+        activeToolExecutions += 1
+        // RONDE43_TIMEOUT_ORPHAN: slot cap + entri registry TIDAK
+        // dilepas saat timeout; executor yang mengabaikan cancellation
+        // tetap terjangkau panic/disconnect dan cap 4 tidak ditembus.
+        // Keduanya dilepas saat executor benar-benar selesai.
+        let execID = UUID()
+        let execTask = Task { await executor(actualToolName, actualArgs) }
+        activeExecutionTasks[execID] = (connectionId, source, execTask)
+        // Race timeout: executor yang mengabaikan cancellation tidak
+        // boleh memegang slot selamanya; slot lepas via defer di atas.
+        let result: (String, Bool)? = await withCheckedContinuation {
+            (cont: CheckedContinuation<(String, Bool)?, Never>) in
+            let box = MCPOnceBox(cont)
+            Task { box.resumeOnce(with: await execTask.value) }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: Self.toolExecutionTimeoutSeconds * 1_000_000_000)
+                box.resumeOnce(with: nil)
+            }
+        }
+        guard let (output, isErr) = result else {
+            execTask.cancel()
+            // RONDE43_TIMEOUT_ORPHAN: cleanup tertunda sampai executor
+            // yatim selesai; registry/slot bertahan selama itu.
+            Task { @MainActor [weak self] in
+                _ = await execTask.value
+                self?.activeExecutionTasks.removeValue(forKey: execID)
+                if let self, self.activeToolExecutions > 0 {
+                    self.activeToolExecutions -= 1
+                }
+            }
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                        decision: "tool_timeout", durationMs: ms)
+            return ("MCP_TOOL_TIMEOUT: tool '\(name)' melewati batas \(Self.toolExecutionTimeoutSeconds) detik; eksekusi dibatalkan.", true, 504)
+        }
+        activeExecutionTasks.removeValue(forKey: execID)
+        activeToolExecutions -= 1 // RONDE43_TIMEOUT_ORPHAN
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                     decision: perm == .confirm ? "user_approved" : "auto_allowed", durationMs: ms)
         return (output, isErr, 200)
     }
 
-    private func requestUserApprovalWithTimeout(source: String, toolName: String, argumentsJSON: String) async -> Bool {
-        // Antre satu per satu bila ada beberapa request bersamaan
+    private func requestUserApprovalWithTimeout(source: String, toolName: String,
+                                                argumentsJSON: String,
+                                                connectionId: String) async -> (Bool, String) {
+        // Cap total pending 8 (1 aktif + 7 antre); antre maks 30 dtk.
+        if (isApprovalBusy ? 1 : 0) + approvalWaiters.count >= 8 {
+            return (false, "approval_queue_full")
+        }
         while isApprovalBusy {
-            await withCheckedContinuation { (waitCont: CheckedContinuation<Void, Never>) in
-                approvalWaiters.append(waitCont)
+            let waiterId = UUID()
+            let proceed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                approvalWaiters.append(ApprovalWaiter(id: waiterId, connectionId: connectionId,
+                                                      continuation: cont))
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    guard let self,
+                          let idx = self.approvalWaiters.firstIndex(where: { $0.id == waiterId })
+                    else { return }
+                    let timedOut = self.approvalWaiters.remove(at: idx)
+                    timedOut.continuation.resume(returning: false)
+                }
             }
-            if !currentConfig.enabled { return false }
+            if !proceed { return (false, "approval_queue_timeout_or_aborted") }
+            if !currentConfig.enabled || isPanicActive || isBackgroundSuspended {
+                return (false, "mcp_disabled") // RONDE43_BG_CLEANUP
+            }
         }
         isApprovalBusy = true
         defer {
             isApprovalBusy = false
+            pendingApprovalConnectionId = ""
             if !approvalWaiters.isEmpty {
                 let next = approvalWaiters.removeFirst()
-                next.resume()
+                next.continuation.resume(returning: true)
             }
         }
 
         let item = MCPPendingApproval(source: source, toolName: toolName, argumentsJSON: argumentsJSON)
         pendingApproval = item
+        pendingApprovalConnectionId = connectionId
         approvalCountdown = 60
 
-        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+        let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             self.approvalContinuation = cont
             self.approvalTimerTask?.cancel()
             self.approvalTimerTask = Task { @MainActor [weak self] in
@@ -751,13 +1249,19 @@ final class MCPServerService {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 if !Task.isCancelled {
-                    self?.resolvePendingApproval(false)
+                    // Ronde 28 B4: timeout hanya menolak request-nya
+                    // sendiri, tidak menyentuh pengganti yang lebih baru.
+                    self?.resolvePendingApproval(false, requestID: item.id)
                 }
             }
         }
+        return (approved, approved ? "user_approved" : "user_denied_or_timeout")
     }
 
-    func resolvePendingApproval(_ approved: Bool) {
+    /// Ronde 28 B4: persetujuan hanya sah untuk request yang dirender
+    /// sheet; id tidak cocok dengan pending saat ini = diabaikan.
+    func resolvePendingApproval(_ approved: Bool, requestID: UUID) {
+        guard pendingApproval?.id == requestID else { return }
         approvalTimerTask?.cancel()
         approvalTimerTask = nil
         pendingApproval = nil
@@ -767,9 +1271,32 @@ final class MCPServerService {
         }
     }
 
-    func clearAuditLogs() {
+    /// Pembatalan internal (panic/background/rotasi/disconnect): menolak
+    /// pending yang ada SAAT pemanggilan, terikat id-nya.
+    private func cancelCurrentApproval() {
+        guard let current = pendingApproval else {
+            approvalTimerTask?.cancel()
+            approvalTimerTask = nil
+            if let cont = approvalContinuation {
+                approvalContinuation = nil
+                cont.resume(returning: false)
+            }
+            return
+        }
+        resolvePendingApproval(false, requestID: current.id)
+    }
+
+    /// RONDE39_SAVE_BOOL: clear dipertahankan di memori; false =
+    /// belum persisten, pemanggil wajib memberi tahu user.
+    @discardableResult
+    func clearAuditLogs() -> Bool {
         auditLogs.removeAll()
-        PersistenceStore.saveMCPAudit([])
+        return PersistenceStore.saveMCPAudit([])
+    }
+
+    /// RONDE39_RELOAD_ALL_RESTORE
+    func reloadAuditAfterRestore() {
+        auditLogs = PersistenceStore.loadMCPAudit()
     }
 
     private func recordAudit(source: String, toolName: String, argsPreview: String, decision: String, durationMs: Int) {
@@ -801,29 +1328,94 @@ final class MCPServerService {
 
     private func connectRelay(urlString: String) {
         disconnectRelay()
+        relayGeneration &+= 1
+        let expectedGen = relayGeneration
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(), (scheme == "wss" || scheme == "ws") else {
-            relayStatusText = "URL Relay harus ws:// atau wss://"
+              url.scheme?.lowercased() == "wss" else {
+            // Fail-closed: ws:// plaintext ditolak, token inbound tidak pernah
+            // dikirim ke relay sebagai kredensial transport.
+            relayStatusText = "RELAY_TLS_REQUIRED: URL Relay harus wss://"
+            return
+        }
+        // RONDE34_B1_MCP_RELAY_BUCKET_MATCH: hostname relay wajib
+        // me-resolve sekelas bucket namanya (publik->publik,
+        // .local/LAN->privat, .ts.net->CGNAT); nama publik yang
+        // rebinding ke LAN/loopback ditolak sebelum dial.
+        // Userinfo ditolak agar host asli tidak tersamar.
+        guard let relayHost = url.host, !relayHost.isEmpty,
+              url.user == nil, url.password == nil,
+              LocalTools.resolvedBucketMatchesSync(host: relayHost) else {
+            relayStatusText = "RELAY_RESOLVED_BUCKET_MISMATCH: host relay me-resolve ke kelas jaringan lain (rebinding?) — pakai nama .local/.ts.net untuk relay LAN/Tailscale"
             return
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
-        req.setValue("Bearer \(ensureToken())", forHTTPHeaderField: "Authorization")
 
         relayStatusText = "Menghubungkan ke relay…"
         let task = URLSession.shared.webSocketTask(with: req)
         relayTask = task
         task.resume()
-        relayConnected = true
-        relayStatusText = "Terhubung ke relay"
+        relayConnected = false
+        relayStatusText = "Menunggu konfirmasi relay…"
+        task.sendPing { [weak self] error in
+            Task { @MainActor in
+                guard let self, expectedGen == self.relayGeneration, error == nil else { return }
+                self.relayConnected = true
+                self.relayStatusText = "Terhubung ke relay"
+            }
+        }
 
         relayLoopTask = Task { [weak self] in
-            await self?.runRelayLoop(task: task, urlString: trimmed)
+            await self?.runRelayLoop(task: task, urlString: trimmed, generation: expectedGen)
+        }
+        startRelayHeartbeat(task: task, generation: expectedGen)
+    }
+
+    /// RONDE36_A1_RELAY_HEARTBEAT: relay half-open (NAT drop/relay mati
+    /// tanpa FIN) membuat receive() menggantung dan relayConnected
+    /// bohong selamanya. Ping berkala 20 dtk + timeout callback 10 dtk;
+    /// gagal = cancel task agar runRelayLoop throw dan reconnect jalan.
+    /// JANGAN disconnectRelay() di sini: generation++ membatalkan
+    /// reconnect itu.
+    private func startRelayHeartbeat(task: URLSessionWebSocketTask,
+                                     generation: UInt64) {
+        relayPingTask?.cancel()
+        relayPingTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled,
+                  generation == relayGeneration, relayTask === task {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, generation == relayGeneration,
+                      relayTask === task else { break }
+                let alive = await withCheckedContinuation {
+                    (cont: CheckedContinuation<Bool, Never>) in
+                    let box = MCPOnceBox<Bool>(cont)
+                    task.sendPing { box.resumeOnce(with: $0 == nil) }
+                    Task {
+                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        box.resumeOnce(with: false)
+                    }
+                }
+                guard !Task.isCancelled, generation == relayGeneration,
+                      relayTask === task else { break }
+                if !alive {
+                    relayConnected = false
+                    relayStatusText = "Heartbeat relay terputus, mencoba sambung ulang…"
+                    task.cancel(with: .goingAway, reason: nil)
+                    break
+                }
+            }
         }
     }
 
     private func disconnectRelay() {
+        relayGeneration &+= 1
+        cancelActiveExecutions { _, source in source == "RELAY" }
+        // Ronde 29 B8a: in-flight generasi lama tidak akan pernah
+        // selesai; buang agar reqId tidak terkunci selamanya.
+        relaySeenReqIds = relaySeenReqIds.filter { $0.value.reply != nil }
+        relayPingTask?.cancel()
+        relayPingTask = nil
         relayLoopTask?.cancel()
         relayLoopTask = nil
         relayTask?.cancel(with: .goingAway, reason: nil)
@@ -832,61 +1424,171 @@ final class MCPServerService {
         relayStatusText = "Nonaktif"
     }
 
-    private func runRelayLoop(task: URLSessionWebSocketTask, urlString: String) async {
+    private func runRelayLoop(task: URLSessionWebSocketTask, urlString: String,
+                              generation: UInt64) async {
         while !Task.isCancelled {
             do {
                 let incoming = try await task.receive()
+                if generation != relayGeneration { break }
+                if !relayConnected {
+                    relayConnected = true
+                    relayStatusText = "Terhubung ke relay"
+                }
                 let rawText: String
                 switch incoming {
                 case .string(let s): rawText = s
                 case .data(let d): rawText = String(decoding: d, as: UTF8.self)
                 @unknown default: rawText = ""
                 }
+                if rawText.utf8.count > 1_048_576 {
+                    recordAudit(source: "RELAY", toolName: "RELAY_FRAME_TOO_LARGE",
+                                argsPreview: "\(rawText.utf8.count) byte",
+                                decision: "rejected", durationMs: 0)
+                    continue
+                }
                 guard let data = rawText.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                      let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { continue }
 
-                // Mode 1: Envelope HTTP Tunnel { reqId, method, path, headers, body }
-                if let reqId = obj["reqId"] as? String {
+                if let reqId = obj["reqId"] as? String, !reqId.isEmpty {
+                    // Mode 1: envelope HTTP tunnel. Header mulai dari kosong:
+                    // kredensial client wajib datang di envelope, tidak diinjeksi lokal.
                     let method = (obj["method"] as? String ?? "POST").uppercased()
                     let path = obj["path"] as? String ?? "/mcp"
-                    var hdrs: [String: String] = ["authorization": "Bearer \(ensureToken())"]
+                    var hdrs: [String: String] = [:]
                     if let incomingHdrs = obj["headers"] as? [String: Any] {
                         for (k, v) in incomingHdrs { hdrs[k.lowercased()] = "\(v)" }
                     }
                     let bodyStr = obj["body"] as? String ?? "{}"
-                    let parsed = ParsedHTTPRequest(method: method, path: path, headers: hdrs,
-                                                   body: Data(bodyStr.utf8), remoteSource: "RELAY")
-                    let resp = await routeRequest(parsed)
-                    let replyObj: [String: Any] = [
-                        "reqId": reqId,
-                        "status": resp.statusCode,
-                        "headers": ["Content-Type": resp.contentType],
-                        "body": String(decoding: resp.body, as: UTF8.self),
-                    ]
-                    if let replyData = try? JSONSerialization.data(withJSONObject: replyObj) {
-                        try? await task.send(.string(String(decoding: replyData, as: UTF8.self)))
+                    // Ronde 29 B8a: kunci dedupe (authFingerprint, reqId)
+                    // + payloadHash sha256(method+path+body). reqId sama
+                    // dari kredensial sama tetapi payload beda = konflik,
+                    // bukan replay diam-diam.
+                    let authFingerprint = Self.relaySHA256Hex(
+                        (hdrs["authorization"] ?? "") + "|" + (hdrs["x-api-key"] ?? ""))
+                    let payloadHash = Self.relaySHA256Hex(method + "\n" + path + "\n" + bodyStr)
+                    let dedupeKey = RelayDedupeKey(authFingerprint: authFingerprint,
+                                                   reqId: reqId)
+                    let now = Date()
+                    // Kedaluwarsa hanya completed; in-flight tidak di-evict.
+                    relaySeenReqIds = relaySeenReqIds.filter {
+                        $0.value.reply == nil
+                            || now.timeIntervalSince($0.value.lastUsedAt) < 300
                     }
-                }
-                // Mode 2: Envelope JSON-RPC MCP langsung di atas WebSocket
-                else if obj["jsonrpc"] as? String == "2.0" {
-                    let parsed = ParsedHTTPRequest(
-                        method: "POST",
-                        path: "/mcp",
-                        headers: ["authorization": "Bearer \(ensureToken())"],
-                        body: data,
-                        remoteSource: "RELAY-WS"
-                    )
-                    let resp = await handleMCPPost(parsed)
-                    if !resp.body.isEmpty {
-                        try? await task.send(.string(String(decoding: resp.body, as: UTF8.self)))
+                    func sendRelayError(status: Int, code: Int, message: String) async {
+                        let bodyObj: [String: Any] = [
+                            "jsonrpc": "2.0", "id": NSNull(),
+                            "error": ["code": code, "message": message],
+                        ]
+                        let bodyText = (try? JSONSerialization.data(withJSONObject: bodyObj))
+                            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                        let envelope: [String: Any] = [
+                            "reqId": reqId, "status": status,
+                            "headers": ["Content-Type": "application/json"],
+                            "body": bodyText,
+                        ]
+                        if let d = try? JSONSerialization.data(withJSONObject: envelope) {
+                            try? await task.send(.string(String(decoding: d, as: UTF8.self)))
+                        }
+                    }
+                    if reqId.utf8.count > Self.relayReqIdMaxBytes {
+                        await sendRelayError(
+                            status: 400, code: -32600,
+                            message: "MCP_REQID_TOO_LONG: reqId melebihi relayReqIdMaxBytes=\(Self.relayReqIdMaxBytes) byte.")
+                        continue
+                    }
+                    if var seen = relaySeenReqIds[dedupeKey] {
+                        if seen.payloadHash != payloadHash {
+                            await sendRelayError(
+                                status: 400, code: -32600,
+                                message: "MCP_REQID_PAYLOAD_CONFLICT: reqId sama dengan payload berbeda.")
+                        } else if let cachedReply = seen.reply {
+                            seen.lastUsedAt = now
+                            relaySeenReqIds[dedupeKey] = seen
+                            try? await task.send(.string(cachedReply))
+                        } else {
+                            let busy: [String: Any] = ["reqId": reqId, "status": 409,
+                                "headers": ["Content-Type": "application/json"],
+                                "body": "{\"error\":\"reqId duplikat sedang diproses\"}"]
+                            if let d = try? JSONSerialization.data(withJSONObject: busy) {
+                                try? await task.send(.string(String(decoding: d, as: UTF8.self)))
+                            }
+                        }
+                        continue
+                    }
+                    // In-flight cap 32, tidak pernah di-evict; ke-33 ditolak.
+                    let inFlightCount = relaySeenReqIds.values.filter { $0.reply == nil }.count
+                    if inFlightCount >= Self.relayInFlightCap {
+                        await sendRelayError(
+                            status: 503, code: -32000,
+                            message: "MCP_INFLIGHT_SATURATED: relay in-flight penuh (maks \(Self.relayInFlightCap)).")
+                        continue
+                    }
+                    // Eviksi LRU hanya completed.
+                    while relaySeenReqIds.count >= Self.relayCompletedCap,
+                          let oldest = relaySeenReqIds
+                            .filter({ $0.value.reply != nil })
+                            .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key {
+                        relaySeenReqIds.removeValue(forKey: oldest)
+                    }
+                    evictRelayDedupeOverByteCap()
+                    relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
+                        payloadHash: payloadHash, lastUsedAt: now, reply: nil)
+                    // RONDE43_DEDUPE_GENERATION: cap waktu insert agar
+                    // dispatch generasi lama tidak menghapus entri
+                    // in-flight generasi baru ber-key sama.
+                    let insertedAt = now
+                    relayDispatchActive += 1
+                    // Dispatch di child task: approval 60 dtk tidak memblokir receive loop.
+                    Task { [weak self] in
+                        guard let self else { return }
+                        let parsed = ParsedHTTPRequest(method: method, path: path, headers: hdrs,
+                                                       body: Data(bodyStr.utf8), remoteSource: "RELAY")
+                        let resp = await self.routeRequest(parsed)
+                        self.relayDispatchActive -= 1
+                        let replyObj: [String: Any] = [
+                            "reqId": reqId,
+                            "status": resp.statusCode,
+                            "headers": ["Content-Type": resp.contentType],
+                            "body": String(decoding: resp.body, as: UTF8.self),
+                        ]
+                        if let replyData = try? JSONSerialization.data(withJSONObject: replyObj) {
+                            let replyText = String(decoding: replyData, as: UTF8.self)
+                            if generation == self.relayGeneration {
+                                self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
+                                    payloadHash: payloadHash, lastUsedAt: Date(),
+                                    reply: replyText)
+                                self.evictRelayDedupeOverByteCap()
+                                try? await task.send(.string(replyText))
+                            } else if self.relaySeenReqIds[dedupeKey]?.reply == nil,
+                                      self.relaySeenReqIds[dedupeKey]?.lastUsedAt == insertedAt {
+                                // RONDE43_DEDUPE_GENERATION
+                                self.relaySeenReqIds.removeValue(forKey: dedupeKey)
+                            }
+                        }
+                    }
+                } else if obj["jsonrpc"] as? String == "2.0" {
+                    // Mode 2 mentah ditolak fail-closed (melewati auth routeRequest).
+                    recordAudit(source: "RELAY-WS", toolName: "RELAY_RAW_MODE_DISABLED",
+                                argsPreview: obj["method"] as? String ?? "",
+                                decision: "rejected", durationMs: 0)
+                    let errObj: [String: Any] = [
+                        "jsonrpc": "2.0",
+                        "id": obj["id"] ?? NSNull(),
+                        "error": ["code": -32000,
+                                  "message": "RELAY_RAW_MODE_DISABLED: gunakan envelope reqId dengan kredensial client."],
+                    ]
+                    if let d = try? JSONSerialization.data(withJSONObject: errObj) {
+                        try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                     }
                 }
             } catch {
-                if Task.isCancelled { break }
+                if Task.isCancelled || generation != relayGeneration { break }
                 relayConnected = false
                 relayStatusText = "Terputus, mencoba sambung ulang…"
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if !Task.isCancelled && currentConfig.enabled && currentConfig.relayEnabled {
+                if !Task.isCancelled, generation == relayGeneration,
+                   currentConfig.enabled, currentConfig.relayEnabled, !isPanicActive,
+                   !isBackgroundSuspended { // RONDE43_BG_CLEANUP
                     connectRelay(urlString: urlString)
                 }
                 break
@@ -930,12 +1632,10 @@ final class MCPServerService {
     }
 
     func primaryEndpointURL(port: Int) -> String {
+        // Bind nyata selalu 127.0.0.1 (LAN belum diaktifkan): endpoint/QR/config
+        // tidak boleh mengiklankan IP LAN yang tidak dilayani.
         let effectivePort = isListening ? activePort : port
-        if !currentConfig.allowLANAccess {
-            return "http://127.0.0.1:\(effectivePort)/mcp"
-        }
-        let firstIP = localAddresses.first?.split(separator: " ").first.map(String.init) ?? "127.0.0.1"
-        return "http://\(firstIP):\(effectivePort)/mcp"
+        return "http://127.0.0.1:\(effectivePort)/mcp"
     }
 
     func openCodeConfigJSON(config: MCPServerConfig) -> String {

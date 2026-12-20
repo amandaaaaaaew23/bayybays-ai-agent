@@ -10,7 +10,7 @@ import SwiftUI
         case "mcp-server": return store.settings.mcpServer.enabled
         case "memory": return store.settings.memoryEnabled && !store.settings.disabledTools.contains("memory")
         case "voice": return store.settings.advanced.autoSpeakReplies
-        case "js-plugins": return store.settings.customJSTools.contains(where: \.enabled)
+        case "js-plugins": return store.settings.toolsEnabled && store.settings.jsPluginsEnabled
         case "remote-test": return store.remoteTest.isEnabled
         default:
             guard store.settings.toolsEnabled else { return false }
@@ -34,9 +34,9 @@ import SwiftUI
         case "voice":
             store.settings.advanced.autoSpeakReplies = on
         case "js-plugins":
-            for i in store.settings.customJSTools.indices {
-                store.settings.customJSTools[i].enabled = on
-            }
+            // Ronde 25: master switch; state individual tidak disentuh.
+            if on { store.settings.toolsEnabled = true }
+            store.settings.jsPluginsEnabled = on
         case "remote-test":
             store.remoteTest.setEnabled(on)
         default:
@@ -197,6 +197,19 @@ struct HermesSkillsView: View {
     }
 
     private func install(_ entry: HermesSkillCatalogEntry) {
+        // Ronde 25: idempoten (double-tap / nama sama UUID lain) + cap 64.
+        if let existing = store.settings.skills.first(where: {
+            $0.id == entry.id
+                || $0.name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    == entry.name.uppercased()
+        }) {
+            if !store.settings.activeSkillIDs.contains(existing.id) {
+                store.settings.activeSkillIDs.append(existing.id)
+            }
+            store.hapticSuccess()
+            return
+        }
+        guard store.settings.skills.count < PersonaAndCatalogPolicy.maxSkills else { return }
         let skill = entry.makeSkill()
         store.settings.skills.append(skill)
         if !store.settings.activeSkillIDs.contains(skill.id) {
