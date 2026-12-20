@@ -12,11 +12,23 @@ struct GoogleProfileSettingsView: View {
 
     private var google: GoogleBackupService { store.googleBackup }
 
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        store.isGenerating || store.pendingToolConfirmation != nil
+    }
+
+    // RONDE33_C20_PROFILE_IMAGE_HOST_GATE: hanya https host publik.
+    private var profileImageURL: URL? {
+        guard let url = URL(string: google.profilePictureURL),
+              UserscriptSecurityPolicy.isPublicHTTPSURL(url) else { return nil }
+        return url
+    }
+
     var body: some View {
         List {
             Section("Profil Google") {
                 HStack(spacing: 14) {
-                    if !google.profilePictureURL.isEmpty, let url = URL(string: google.profilePictureURL) {
+                    if let url = profileImageURL {
                         AsyncImage(url: url) { image in
                             image.resizable().scaledToFill()
                         } placeholder: { Color.gray.opacity(0.3) }
@@ -79,9 +91,15 @@ struct GoogleProfileSettingsView: View {
                 } label: { Label("Backup Sekarang", systemImage: "icloud.and.arrow.up") }
                 .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked)
                 Button {
+                    // ronde33-restore-blocked-while-generating
+                    guard !restoreBlocked else { return }
                     Task { await google.restoreFromDrive(store: store) }
                 } label: { Label("Restore dari Drive", systemImage: "icloud.and.arrow.down") }
-                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked)
+                .disabled(!google.isLoggedIn || google.isBusy || google.isKeychainLocked || restoreBlocked)
+                if restoreBlocked {
+                    Text("Restore nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Text("Backup mirror seluruh folder Documents/bays: file asli dengan subfolder sama. API key/token Keychain tidak ikut. Data utama tetap di iPhone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -121,7 +139,12 @@ struct GoogleProfileSettingsView: View {
         .alert("Konfirmasi Restore", isPresented: Binding(
             get: { google.showRestoreConfirmation },
             set: { google.showRestoreConfirmation = $0 })) {
-            Button("Tetap Restore", role: .destructive) { google.confirmPendingRestore(store: store) }
+            Button("Tetap Restore", role: .destructive) {
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { google.cancelPendingRestore(); return }
+                google.confirmPendingRestore(store: store)
+            }
+            .disabled(restoreBlocked)
             Button("Batal", role: .cancel) { google.cancelPendingRestore() }
         } message: {
             // Ronde 27: domain lokal + freshness per domain, bukan generik.

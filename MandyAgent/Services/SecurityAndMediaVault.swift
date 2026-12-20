@@ -241,6 +241,28 @@ enum PCCommandPolicyGate {
     /// `/Users/bayu//.aws/./credentials` tidak lolos dari pola.
     static func canonicalizePCExecCommand(_ raw: String) -> String {
         var cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // RONDE33_C3_SWIFT_BACKSLASH_VAR_NORMALIZE: selaraskan union
+        // policy daemon (bays_daemon.py/bayybays_pcd.py). Backslash
+        // escape dibuka paling awal, sebelum kutip: r\m, \rm,
+        // rm\ -rf, \"...\" terbaca apa adanya. Lalu $IFS/${IFS...}
+        // menjadi spasi pemisah, ${HOME...} menjadi <HOME>, dan
+        // variabel lain ${VAR...}/$VAR menjadi <VAR> (kecuali
+        // $HOME persis) agar command/target rm lewat variabel
+        // terdeteksi di pcExecForbiddenTarget.
+        cmd = cmd.replacingOccurrences(
+            of: #"\\(.)"#, with: "$1", options: .regularExpression)
+        cmd = cmd.replacingOccurrences(
+            of: #"\$\{IFS[^}]*\}|\$IFS\b"#, with: " ",
+            options: .regularExpression)
+        cmd = cmd.replacingOccurrences(
+            of: #"\$\{HOME[^}]*\}"#, with: "<HOME>",
+            options: .regularExpression)
+        cmd = cmd.replacingOccurrences(
+            of: #"\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}"#, with: "<VAR>",
+            options: .regularExpression)
+        cmd = cmd.replacingOccurrences(
+            of: #"\$(?!HOME\b)[A-Za-z_][A-Za-z0-9_]*"#, with: "<VAR>",
+            options: .regularExpression)
         // Buka kutip pembungkus keseluruhan (berulang, maks 3 lapis).
         for _ in 0..<3 {
             if cmd.count >= 2,
@@ -271,7 +293,16 @@ enum PCCommandPolicyGate {
             cmd = cmd.replacingOccurrences(
                 of: #"/[^/\s;|&()<>`]+/\.\.(?=/|\s|$|[;&|)`])"#,
                 with: "", options: .regularExpression)
-            if cmd.hasSuffix("/.") { cmd = String(cmd.dropLast(2)) }
+            // RONDE33_C3_SWIFT_RM_DOT_STAR: "/." di akhir perintah
+            // hanya dipangkas bila menempel pada path (mis.
+            // /tmp/. -> /tmp); token "/." yang berdiri sendiri
+            // (rm -rf /.) dipertahankan agar tertangkap daftar
+            // target berbahaya, bukan hilang terpangkas.
+            if cmd.hasSuffix("/."),
+               let before = cmd.dropLast(2).last,
+               !" \t\n;&|(`".contains(before) {
+                cmd = String(cmd.dropLast(2))
+            }
             if cmd == before { break }
         }
         return cmd
@@ -282,40 +313,126 @@ enum PCCommandPolicyGate {
     /// $(...)/backtick) = hard-block PC_EXEC_FORBIDDEN_TARGET,
     /// bukan sekadar warning.
     static func pcExecForbiddenTarget(inCanonical cmd: String) -> Bool {
-        // Ronde 30 (B2): tambah .env*/.netrc/.npmrc/.pypirc/.envrc,
+        // Ronde 30 (B2): .env*/.netrc/.npmrc/.pypirc/.envrc,
         // credentials*, .config/gcloud, .config/gh (relatif maupun
         // <HOME>). .env.example/.sample/.template dikecualikan.
-        let sensitive = #"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure)(?:/|\s|$|[;&|)`])|<HOME>/\.config/(?:bays-daemon|gcloud|gh)(?:/|\s|$|[;&|)`])|/etc/(?:shadow|sudoers)(?:\s|$|[;&|)`])|\.config/(?:gcloud|gh)(?:/|\s|$|[;&|)`])|(?:^|[\s=:(/])\.(?:netrc|npmrc|pypirc|envrc)(?:\s|$|[;&|)`])|(?:^|[\s=:(/])credentials[a-z0-9._-]*(?:\s|$|[;&|)`])|\.env(?!\.(?:example|sample|template)\b)(?:\.[a-z0-9_-]+)?(?:\s|$|[;&|)`])"#
+        // RONDE33_C2_SWIFT_SECRET_PREFIX_EXEC: prefix secret
+        // diperluas persis union daemon: .config/{bayybays-pcd,
+        // google-chrome,chromium,BraveSoftware,microsoft-edge},
+        // .local/share/{bays-daemon,bayybays-pcd,keyrings},
+        // .mozilla, .password-store (relatif .config/.local/share
+        // ikut ditutup seperti pola gcloud/gh lama). Nama secret:
+        // id_rsa*/id_ed25519*/id_ecdsa* telanjang, *.pem/*.key/
+        // *.p12/*.pfx, .git-credentials. Keunggulan Swift lama
+        // (credentials*/.netrc/.pypirc/.env) dipertahankan.
+        let sensitive = #"<HOME>/\.(?:ssh|aws|gnupg|kube|docker|azure|mozilla|password-store)(?:/|\s|$|[;&|)`])|<HOME>/\.config/(?:bays-daemon|bayybays-pcd|gcloud|gh|google-chrome|chromium|bravesoftware|microsoft-edge)(?:/|\s|$|[;&|)`])|<HOME>/\.local/share/(?:bays-daemon|bayybays-pcd|keyrings)(?:/|\s|$|[;&|)`])|/etc/(?:shadow|sudoers|gshadow)(?:\s|$|[;&|)`])|\.config/(?:gcloud|gh|bayybays-pcd|google-chrome|chromium|bravesoftware|microsoft-edge)(?:/|\s|$|[;&|)`])|\.local/share/(?:bays-daemon|bayybays-pcd|keyrings)(?:/|\s|$|[;&|)`])|(?:^|[\s=:(/])\.(?:mozilla|password-store)(?:/|\s|$|[;&|)`])|(?:^|[\s=:(/])\.(?:netrc|npmrc|pypirc|envrc)(?:\s|$|[;&|)`])|(?:^|[\s=:(/])credentials[a-z0-9._-]*(?:\s|$|[;&|)`])|\.env(?!\.(?:example|sample|template)\b)(?:\.[a-z0-9_-]+)?(?:\s|$|[;&|)`])|(?:^|[\s/])(?:\.git-credentials|id_(?:rsa|ed25519|ecdsa)[a-z0-9._-]*|[^/\s]*\.(?:pem|key|p12|pfx))(?:\s|$|[;&|)`])"#
         if cmd.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
-        // Pindai token: rm rekursif dengan target / atau <HOME>.
-        let separators = CharacterSet(charactersIn: " \t\n;&|")
-        let tokens = cmd.components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "()`$")) }
-            .filter { !$0.isEmpty }
-        var idx = 0
-        while idx < tokens.count {
-            let base = (tokens[idx] as NSString).lastPathComponent.lowercased()
-            if base == "rm" {
+        let lower = cmd.lowercased()
+        // RONDE33_C3_SWIFT_FIND_DELETE: find -delete dan
+        // find -exec/-execdir rm|shred hard-block (union daemon).
+        if lower.range(of: #"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*\s-delete\b"#,
+                       options: .regularExpression) != nil {
+            return true
+        }
+        if lower.range(of: #"(?:^|[\s;&|(`])(?:\S*/)?find\b[^;&|]*-exec(?:dir)?\s+(?:\S*/)?(?:rm|shred)\b"#,
+                       options: .regularExpression) != nil {
+            return true
+        }
+        // <VAR> di posisi command (awal segmen, sesudah assignment
+        // atau wrapper sudo/command/exec/xargs/dll) hard-block;
+        // <VAR> sebagai argumen biasa (echo <VAR>) tetap sah.
+        if cmd.range(of: #"(?:^|[;&|(`\n]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*\s+)*(?:(?:sudo|command|builtin|exec|nohup|time|xargs)\s+(?:-\S+\s+)*)?<VAR>(?:\s|$|[;&|)])"#,
+                     options: .regularExpression) != nil {
+            return true
+        }
+        // RONDE33_C3_SWIFT_RM_DOT_STAR: pindai rm per segmen
+        // ;&| (dan baris baru) agar target segmen lain tidak
+        // memicu false-positive lintas segmen (rm -rf /tmp/x;
+        // echo / lolos). Logika -- (seenDashDash): flag sesudah
+        // -- adalah target, bukan opsi (rm -- -rf / lolos).
+        // Target rekursif berbahaya: /, /*, /., <HOME> dan
+        // variannya, ., ./, *. Token rm <VAR>/<VAR>/... selalu
+        // ditolak (target lewat variabel tak terverifikasi).
+        let dangerousTargets: Set<String> = [
+            "/", "/*", "/.", "<HOME>", "<HOME>/", "<HOME>/.",
+            "<HOME>/*", ".", "./", "*",
+        ]
+        for segment in cmd.components(
+            separatedBy: CharacterSet(charactersIn: ";&|\n")) {
+            let tokens = segment
+                .components(separatedBy: CharacterSet(charactersIn: " \t"))
+                .map { $0.trimmingCharacters(
+                    in: CharacterSet(charactersIn: "()`$")) }
+                .filter { !$0.isEmpty }
+            for idx in tokens.indices {
+                let base = (tokens[idx] as NSString)
+                    .lastPathComponent.lowercased()
+                guard base == "rm" else { continue }
                 var recursive = false
-                var j = idx + 1
-                while j < tokens.count {
-                    let tok = tokens[j]
-                    if tok == "--recursive" { recursive = true }
-                    else if tok.hasPrefix("-"), tok.count > 1,
-                            tok.dropFirst().contains(where: { $0 == "r" || $0 == "R" }) {
+                var seenDashDash = false
+                for tok in tokens.dropFirst(idx + 1) {
+                    if tok == "--", !seenDashDash {
+                        seenDashDash = true
+                    } else if !seenDashDash, tok == "--recursive" {
                         recursive = true
-                    } else if ["/", "/*", "<HOME>", "<HOME>/", "<HOME>/*"].contains(tok),
-                              recursive {
+                    } else if !seenDashDash, tok.hasPrefix("-"),
+                              tok.count > 1,
+                              tok.dropFirst().contains(
+                                where: { $0 == "r" || $0 == "R" }) {
+                        recursive = true
+                    } else if tok == "<VAR>" || tok.hasPrefix("<VAR>/") {
+                        return true
+                    } else if recursive, dangerousTargets.contains(tok) {
                         return true
                     }
-                    j += 1
                 }
             }
-            idx += 1
         }
         return false
+    }
+
+    /// RONDE33_C2_SWIFT_CWD_PROTECTED: cwd agent yang sensitif
+    /// atau induk terproteksi ditolak gate (daemon menilai ulang
+    /// dengan path ter-resolve). cwd <HOME> sendiri tetap sah
+    /// (default daemon, memblokirnya hanya friksi tanpa gain),
+    /// tetapi /, /etc, <HOME>/.config, <HOME>/.local,
+    /// <HOME>/.local/share dan semua prefix/komponen secret
+    /// (termasuk bentuk relatif .ssh, .config/google-chrome)
+    /// ditolak agar path relatif tidak mengitari pola <HOME>.
+    static func pcCwdProtected(inCanonical rawCwd: String) -> Bool {
+        var cwd = rawCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while cwd.count > 1, cwd.hasSuffix("/") {
+            cwd = String(cwd.dropLast())
+        }
+        if cwd.isEmpty || cwd == "<home>" || cwd == "." { return false }
+        let ancestors: Set<String> = [
+            "/", "/etc", "<home>/.config", "<home>/.local",
+            "<home>/.local/share", ".config", ".local",
+            ".local/share",
+        ]
+        if ancestors.contains(cwd) { return true }
+        let protectedComponents: Set<String> = [
+            ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure",
+            ".mozilla", ".password-store", "google-chrome",
+            "chromium", "bravesoftware", "microsoft-edge",
+            "keyrings", "bays-daemon", "bayybays-pcd", "gcloud",
+            "gh", "systemd",
+        ]
+        // "gh"/"systemd" hanya sensitif di bawah .config; komponen
+        // telanjang bernama sama di tempat lain tidak diblokir.
+        let components = cwd.split(separator: "/").map(String.init)
+        for (i, comp) in components.enumerated() {
+            if comp == "gh" || comp == "systemd" {
+                if i > 0, components[i - 1] == ".config" { return true }
+            } else if protectedComponents.contains(comp) {
+                return true
+            }
+        }
+        return cwd == "/etc/shadow" || cwd == "/etc/gshadow"
+            || cwd == "/etc/sudoers"
     }
 
     /// Ronde 30 (B2): dump environment hanya di posisi perintah
@@ -396,6 +513,18 @@ enum PCCommandPolicyGate {
                     blockReason: "PC_EXEC_FORBIDDEN_TARGET: perintah menyentuh target sensitif (kredensial <HOME> atau rm rekursif / / <HOME>) dan diblokir keras oleh Policy Gate.",
                     riskWarnings: [])
             }
+            // RONDE33_C2_SWIFT_CWD_PROTECTED: cwd ikut dinilai
+            // gate (pemanggil menyertakannya di JSON argumen).
+            if let cwdRaw = args["cwd"] as? String,
+               !cwdRaw.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty,
+               pcCwdProtected(
+                   inCanonical: canonicalizePCExecCommand(cwdRaw)) {
+                return PolicyAssessment(
+                    allowed: false,
+                    blockReason: "PC_CWD_PROTECTED: direktori kerja '\(cwdRaw)' sensitif/induk terproteksi dan diblokir keras oleh Policy Gate.",
+                    riskWarnings: [])
+            }
             for rule in fatalDestructivePatterns {
                 if canonical.range(of: rule.regex, options: [.regularExpression, .caseInsensitive]) != nil {
                     return PolicyAssessment(allowed: false, blockReason: rule.reason, riskWarnings: [])
@@ -414,18 +543,57 @@ enum PCCommandPolicyGate {
             let op = (args["op"] as? String ?? "").lowercased()
             let path = (args["path"] as? String ?? "")
             let lowerPath = canonicalizePCExecCommand(path).lowercased()
+            var normalizedPath = lowerPath
+            while normalizedPath.count > 1, normalizedPath.hasSuffix("/") {
+                normalizedPath = String(normalizedPath.dropLast())
+            }
             // Ronde 30 (B2): target kredensial yang sama seperti exec.
+            // RONDE33_C2_SWIFT_PC_FILE_SECRET_PREFIX: forbiddenFile
+            // diperluas union daemon: komponen profil browser/
+            // keyring/daemon, suffix kunci .pem/.key/.p12/.pfx/
+            // .keystore, prefix id_rsa/id_ed25519/id_ecdsa/id_dsa,
+            // .git-credentials/.dockercfg/.bashrc/.profile/.zshrc,
+            // prefix .docker/.azure/.config/systemd. Keunggulan
+            // Swift lama (.env* kecuali example/sample/template,
+            // credentials*, .netrc/.npmrc/.pypirc/.envrc) tetap.
             let components = lowerPath.split(separator: "/").map(String.init)
-            let forbiddenFile = components.contains {
-                    ($0.hasPrefix(".env")
-                        && ![".env.example", ".env.sample", ".env.template"].contains($0))
-                    || [".netrc", ".npmrc", ".pypirc", ".envrc"].contains($0)
-                    || $0.hasPrefix("credentials")
+            let protectedComponents: Set<String> = [
+                "google-chrome", "chromium", "bravesoftware",
+                "microsoft-edge", ".mozilla", "keyrings",
+                ".password-store", "bays-daemon", "bayybays-pcd",
+            ]
+            let secretSuffixes = [".pem", ".key", ".p12", ".pfx", ".keystore"]
+            let secretPrefixes = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            let secretNames: Set<String> = [
+                ".netrc", ".npmrc", ".pypirc", ".envrc",
+                ".git-credentials", ".dockercfg", ".bashrc",
+                ".profile", ".zshrc",
+            ]
+            let forbiddenFile = components.contains { comp in
+                    protectedComponents.contains(comp)
+                    || secretNames.contains(comp)
+                    || secretSuffixes.contains { comp.hasSuffix($0) }
+                    || secretPrefixes.contains { comp.hasPrefix($0) }
+                    || (comp.hasPrefix(".env")
+                        && ![".env.example", ".env.sample", ".env.template"].contains(comp))
+                    || comp.hasPrefix("credentials")
                 }
                 || lowerPath.contains("/.config/gcloud")
                 || lowerPath.contains("/.config/gh")
                 || lowerPath.hasPrefix(".config/gcloud")
                 || lowerPath.hasPrefix(".config/gh")
+                || normalizedPath == "<home>/.docker"
+                || normalizedPath.hasPrefix("<home>/.docker/")
+                || normalizedPath == ".docker"
+                || normalizedPath.hasPrefix(".docker/")
+                || normalizedPath == "<home>/.azure"
+                || normalizedPath.hasPrefix("<home>/.azure/")
+                || normalizedPath == ".azure"
+                || normalizedPath.hasPrefix(".azure/")
+                || normalizedPath == "<home>/.config/systemd"
+                || normalizedPath.hasPrefix("<home>/.config/systemd/")
+                || normalizedPath == ".config/systemd"
+                || normalizedPath.hasPrefix(".config/systemd/")
             if forbiddenFile
                 || lowerPath.contains("bays-daemon/config.json")
                 || lowerPath.contains("<home>/.ssh")
@@ -434,12 +602,41 @@ enum PCCommandPolicyGate {
                 || lowerPath.contains("<home>/.kube")
                 || lowerPath.contains(".ssh/id_")
                 || lowerPath.contains(".ssh/authorized_keys")
-                || lowerPath == "/etc/shadow" {
+                || normalizedPath == "/etc/shadow"
+                || normalizedPath == "/etc/gshadow"
+                || normalizedPath == "/etc/sudoers" {
                 return PolicyAssessment(
                     allowed: false,
                     blockReason: "Path sensitif '\(path)' dilindungi oleh Policy Gate dan tidak boleh disentuh agent.",
                     riskWarnings: []
                 )
+            }
+            // RONDE33_C2_SWIFT_PC_FILE_ANCESTOR_ETC: mutasi induk
+            // terproteksi {home, ~/.config, ~/.local,
+            // ~/.local/share, /} ditolak; write/delete (dan
+            // mkdir/upload) /etc/* ditolak; baca /etc/gshadow
+            // sudah ditolak di atas untuk semua op. Baca/list
+            // induk tetap sah.
+            let mutatingOps: Set<String> = ["write", "delete", "mkdir", "upload"]
+            if mutatingOps.contains(op) {
+                let ancestors: Set<String> = [
+                    "/", "<home>", "<home>/.config", "<home>/.local",
+                    "<home>/.local/share", ".config", ".local",
+                    ".local/share", ".",
+                ]
+                if ancestors.contains(normalizedPath) {
+                    return PolicyAssessment(
+                        allowed: false,
+                        blockReason: "PROTECTED_ANCESTOR_MUTATION_BLOCKED: '\(path)' adalah induk path terproteksi, mutasi agent ditolak oleh Policy Gate.",
+                        riskWarnings: [])
+                }
+                if normalizedPath == "/etc"
+                    || normalizedPath.hasPrefix("/etc/") {
+                    return PolicyAssessment(
+                        allowed: false,
+                        blockReason: "ETC_MUTATION_BLOCKED: agent tidak diizinkan memodifikasi /etc ('\(path)').",
+                        riskWarnings: [])
+                }
             }
             var warnings: [String] = []
             if op == "delete" {
@@ -453,8 +650,17 @@ enum PCCommandPolicyGate {
         if toolName == "vm_action" {
             let act = (args["action"] as? String ?? "").lowercased()
             let vmName = args["name"] as? String ?? ""
+            // RONDE33_C4_SWIFT_VM_DELETE_AGENT_FORBIDDEN: delete VM
+            // lewat gate agent selalu ditolak (daemon: origin agent
+            // tidak boleh delete-VM); stop tetap warning.
+            if act == "delete" {
+                return PolicyAssessment(
+                    allowed: false,
+                    blockReason: "VM_DELETE_AGENT_FORBIDDEN: menghapus instance VM/Container '\(vmName)' hanya untuk origin user, ditolak untuk agent oleh Policy Gate.",
+                    riskWarnings: [])
+            }
             var warnings: [String] = []
-            if act == "delete" || act == "stop" {
+            if act == "stop" {
                 warnings.append("Aksi '\(act)' pada instance VM/Container '\(vmName)'.")
             }
             return PolicyAssessment(allowed: true, blockReason: nil, riskWarnings: warnings)

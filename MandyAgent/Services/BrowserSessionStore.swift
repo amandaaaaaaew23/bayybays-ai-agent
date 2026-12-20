@@ -803,6 +803,63 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 decisionHandler(.cancel, preferences)
                 return
             }
+            // RONDE33_C8_WKWEBVIEW_DNS_NAV_GATE: mode agent + blokir aktif
+            // (takeover bypass utuh): resolusi async dgn timeout 5 dtk;
+            // gagal/timeout = cancel. decisionHandler dipanggil tepat
+            // sekali: jalur ini return, kelanjutannya hanya di Task ini
+            // (cancel) atau finishNavigationDecision (satu panggilan).
+            if (scheme == "http" || scheme == "https"),
+               let host = url.host,
+               owner?.blockPrivateHosts == true,
+               owner?.controlMode != .userTakeover {
+                Task { @MainActor [weak self] in
+                    let ok = await Self.resolvePublicWithTimeout(host: host)
+                    guard let self else {
+                        decisionHandler(.cancel, preferences)
+                        return
+                    }
+                    guard ok else {
+                        self.owner?.recordAgentLog(tool: "ssrf_blocked",
+                            summary: "Navigasi ke \(host) dibatalkan: resolusi DNS tidak murni publik/gagal/timeout (RONDE33_C8)",
+                            succeeded: false)
+                        decisionHandler(.cancel, preferences)
+                        return
+                    }
+                    self.finishNavigationDecision(
+                        url: url, navigationAction: navigationAction,
+                        preferences: preferences, decisionHandler: decisionHandler)
+                }
+                return
+            }
+            finishNavigationDecision(
+                url: url, navigationAction: navigationAction,
+                preferences: preferences, decisionHandler: decisionHandler)
+            return
+        }
+        decisionHandler(.allow, preferences)
+    }
+
+    /// RONDE33_C8_WKWEBVIEW_DNS_NAV_GATE: getaddrinfo di queue global,
+    /// timeout 5 dtk via OnceContinuationBox (resume tepat sekali;
+    /// thread resolver yang terlambat dibiarkan selesai sendiri).
+    private static func resolvePublicWithTimeout(host: String) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let box = OnceContinuationBox(cont)
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.resumeOnce(with: LocalTools.hostResolvesPublicSync(host))
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5) {
+                box.resumeOnce(with: false)
+            }
+        }
+    }
+
+    /// Sisa keputusan navigasi sesudah gate scheme/privat/DNS lolos.
+    /// Wajib memanggil decisionHandler tepat sekali di semua cabang.
+    private func finishNavigationDecision(
+        url: URL, navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
             // Auto-deteksi instalasi Userscript .user.js seperti Tampermonkey / Mises.
             // Hanya https publik tanpa userinfo; selain itu dibatalkan,
             // tidak jatuh ke navigasi/unduhan biasa.
@@ -827,7 +884,6 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 }
                 return
             }
-        }
         decisionHandler(.allow, preferences)
     }
 
@@ -2193,13 +2249,16 @@ final class BrowserSessionStore {
                 req.httpBody = Data(body.utf8)
             }
             do {
+                // RONDE33_C11_GM_USERSCRIPT_DNS_GATE: preflight publik.
+                try await LocalTools.assertHostResolvesPublic(host)
                 // Ronde 30 A2: redirect GM XHR tidak diikuti sama
                 // sekali (maxRedirectHops 0). Mengikuti hop dulu baru
                 // menolak final URL berarti host di luar @connect
                 // sudah menerima body/header custom. Cap respons
                 // 512KB (lebih ketat dari keputusan Carbon 2MB).
                 let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes,
-                    blockPrivateRedirects: true, maxRedirectHops: 0)
+                    blockPrivateRedirects: true, maxRedirectHops: 0,
+                    hostPolicy: .publicOnly) // RONDE33_C11_GM_USERSCRIPT_DNS_GATE
                 if let code = (resp as? HTTPURLResponse)?.statusCode,
                    [301, 302, 303, 307, 308].contains(code) {
                     reply.resolve(value: nil, error: "GM_XHR_REDIRECT_BLOCKED: redirect \(code) tidak diikuti untuk GM_xmlhttpRequest.")
@@ -2421,8 +2480,19 @@ final class BrowserSessionStore {
                 reply.resolve(value: nil, error: "Method Web3 '\(method)' tidak didukung oleh bridge lokal.")
                 return
             }
-            guard let rpcURL = URL(string: walletConfig.rpcEndpoint()) else {
-                reply.resolve(value: nil, error: "RPC URL tidak valid.")
+            // RONDE33_C17_WEB3_RPC_VALIDATE: scheme https (http hanya
+            // bucket loopback/LAN/tailscale), bucket bukan reserved,
+            // tanpa userinfo; resolusi wajib sekelas bucket.
+            guard let rpcURL = URL(string: walletConfig.rpcEndpoint()),
+                  let rpcScheme = rpcURL.scheme?.lowercased(),
+                  let rpcHost = rpcURL.host, !rpcHost.isEmpty,
+                  rpcURL.user == nil, rpcURL.password == nil,
+                  ModelEndpointPolicy.classifyHost(rpcHost) != .specialReserved,
+                  rpcScheme == "https"
+                    || (rpcScheme == "http"
+                        && ModelEndpointPolicy.classifyHost(rpcHost) != .publicInternet)
+            else {
+                reply.resolve(value: nil, error: "RPC URL tidak valid/ditolak policy (RONDE33_C17).")
                 return
             }
             var req = URLRequest(url: rpcURL)
@@ -2437,7 +2507,9 @@ final class BrowserSessionStore {
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: rpcBody)
             do {
-                let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.browserRPCMaxBytes)
+                try await LocalTools.assertResolvedBucketMatches(host: rpcHost) // RONDE33_C17_WEB3_RPC_VALIDATE
+                let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.browserRPCMaxBytes,
+                    maxRedirectHops: 0, hostPolicy: .bucketMatch) // RONDE33_C17_WEB3_RPC_VALIDATE
                 if let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
                     if let errObj = obj["error"] as? [String: Any],
                        let msg = errObj["message"] as? String {
@@ -2639,6 +2711,10 @@ final class BrowserSessionStore {
             return
         }
         do {
+            // RONDE33_C11_GM_USERSCRIPT_DNS_GATE: preflight publik.
+            if let host = url.host {
+                try await LocalTools.assertHostResolvesPublic(host)
+            }
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
             // Ronde 26: unduh .user.js selalu blokir redirect privat.
@@ -2646,7 +2722,8 @@ final class BrowserSessionStore {
             // dan ditolak, bukan terpotong diam-diam di 512KB.
             let (data, resp) = try await CappedNetwork.truncatedData(for: req,
                 maxBytes: UserscriptSecurityPolicy.maxCodeBytes + 1,
-                blockPrivateRedirects: true, maxRedirectHops: 3)
+                blockPrivateRedirects: true, maxRedirectHops: 3,
+                hostPolicy: .publicOnly) // RONDE33_C11_GM_USERSCRIPT_DNS_GATE
             // Ronde 29 B3: wajib HTTP 2xx; halaman error tidak diparse.
             guard let http = resp as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {

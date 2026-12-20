@@ -368,6 +368,8 @@ struct PCProfileEditorSheet: View {
     @State private var tokenTemporarilyUnavailable = false
     @State private var savedToken = ""
     @State private var pendingTokenDeletion = false
+    // ronde33-confirm-delete-secret
+    @State private var confirmDeletePC = false
 
     var body: some View {
         Form {
@@ -420,13 +422,9 @@ struct PCProfileEditorSheet: View {
             }
             if let existing {
                 Section {
+                    // ronde33-confirm-delete-secret
                     Button(role: .destructive) {
-                        KeychainStore.delete(account: existing.keychainAccount)
-                        store.settings.pcProfiles.removeAll { $0.id == existing.id }
-                        if store.settings.activePCID == existing.id {
-                            store.settings.activePCID = store.settings.pcProfiles.first?.id
-                        }
-                        dismiss()
+                        confirmDeletePC = true
                     } label: {
                         Label("Hapus PC ini", systemImage: "trash")
                     }
@@ -435,6 +433,22 @@ struct PCProfileEditorSheet: View {
                     .disabled(tokenTemporarilyUnavailable)
                 }
             }
+        }
+        .confirmationDialog("Hapus PC \(existing?.name ?? "")?",
+                            isPresented: $confirmDeletePC,
+                            titleVisibility: .visible) {
+            Button("Hapus PC & Token Pairing", role: .destructive) {
+                guard let existing else { return }
+                KeychainStore.delete(account: existing.keychainAccount)
+                store.settings.pcProfiles.removeAll { $0.id == existing.id }
+                if store.settings.activePCID == existing.id {
+                    store.settings.activePCID = store.settings.pcProfiles.first?.id
+                }
+                dismiss()
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Profil PC \(existing?.name ?? "") beserta token pairing-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
         }
         .navigationTitle(existing == nil ? "Tambah PC" : "Edit PC")
         .navigationBarTitleDisplayMode(.inline)
@@ -1013,6 +1027,8 @@ struct VMOrchestratorView: View {
     @State private var statusBanner: String?
     @State private var pendingDeleteVM: VMInstanceInfo?
     @State private var vmBusyKeys: Set<String> = []
+    // ronde33-confirm-vm-stop
+    @State private var pendingVMAction: (vm: VMInstanceInfo, action: String)?
 
     private var activePC: PCProfile? { store.settings.activePC }
     private var instances: [VMInstanceInfo] {
@@ -1056,8 +1072,9 @@ struct VMOrchestratorView: View {
                                 let vmBusy = vmBusyKeys.contains("\(vm.engine):\(vm.name)")
                                 HStack(spacing: 10) {
                                     Button("Start") { vmAct(vm, "start") }
-                                    Button("Stop") { vmAct(vm, "stop") }
-                                    Button("Restart") { vmAct(vm, "restart") }
+                                    // ronde33-confirm-vm-stop
+                                    Button("Stop") { pendingVMAction = (vm, "stop") }
+                                    Button("Restart") { pendingVMAction = (vm, "restart") }
                                     Button("Console") {
                                         consoleTarget = "\(vm.engine):\(vm.name)"
                                     }
@@ -1157,6 +1174,22 @@ struct VMOrchestratorView: View {
                 Text("Instance \(pendingDeleteVM?.engine ?? "") \(pendingDeleteVM?.name ?? "") akan dihapus permanen dari PC.")
             }
             .accessibilityIdentifier("ronde31-confirm-delete-vm")
+            .confirmationDialog(
+                "\(pendingVMAction?.action == "restart" ? "Restart" : "Stop") VM \(pendingVMAction?.vm.name ?? "")?",
+                isPresented: Binding(get: { pendingVMAction != nil },
+                                     set: { if !$0 { pendingVMAction = nil } }),
+                titleVisibility: .visible) {
+                Button(pendingVMAction?.action == "restart" ? "Restart Sekarang" : "Stop Sekarang",
+                       role: .destructive) {
+                    if let pending = pendingVMAction {
+                        pendingVMAction = nil
+                        vmAct(pending.vm, pending.action)
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingVMAction = nil }
+            } message: {
+                Text("Instance \(pendingVMAction?.vm.engine ?? "") \(pendingVMAction?.vm.name ?? "") akan di-\(pendingVMAction?.action ?? "stop"); proses di dalamnya terputus.")
+            }
             .sheet(isPresented: $showAddPC) {
                 NavigationStack { PCProfileEditorSheet(existing: nil) }
             }

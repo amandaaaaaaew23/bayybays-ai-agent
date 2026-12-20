@@ -109,9 +109,14 @@ extension LocalTools {
                 }
             }
         }
+        // RONDE33_C12_CONNECTOR_BUCKET_MATCH: host konektor (publik/LAN/
+        // loopback/.ts.net) wajib me-resolve sekelas bucket namanya.
+        if let host = validated.request.url?.host {
+            try await assertResolvedBucketMatches(host: host)
+        }
         let (data, status, respHeaders) = try await fetchLimitedWithHeaders(
             req: validated.request, maxKB: context.maxFetchKB,
-            maxRedirectHops: validated.maxRedirectHops)
+            maxRedirectHops: validated.maxRedirectHops, hostPolicy: .bucketMatch)
         return (String(decoding: data, as: UTF8.self), status, respHeaders)
     }
 
@@ -438,6 +443,8 @@ extension LocalTools {
                 throw NSError(domain: "search", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "Host search endpoint lokal/private diblokir."])
             }
+            // RONDE33_C4_SEARCH_ENDPOINT_DNS_GATE
+            if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
             var req = URLRequest(url: url)
             req.timeoutInterval = context.timeoutSeconds
             req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
@@ -456,7 +463,8 @@ extension LocalTools {
             let (data, status) = try await fetchLimited(
                 req: req, maxKB: context.maxFetchKB,
                 blockPrivateRedirects: context.blockPrivateHosts,
-                maxRedirectHops: 3)
+                maxRedirectHops: 3,
+                hostPolicy: context.blockPrivateHosts ? .publicOnly : .any) // RONDE33_C4_SEARCH_ENDPOINT_DNS_GATE
             return ("HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))",
                     !(200...299).contains(status))
         }

@@ -1300,6 +1300,11 @@ final class MiniShellEngine {
         if (blockPrivateHostsProvider?() ?? true) && LocalTools.isPrivateHost(host) {
             return ("curl: host lokal/private (\(host)) diblokir oleh pengaturan keamanan web.", true)
         }
+        // RONDE33_C6_CURL_DNS_AND_HOP_CAP: preflight resolusi publik.
+        if (blockPrivateHostsProvider?() ?? true)
+            && !LocalTools.hostResolvesPublicSync(host) {
+            return ("curl: DNS_SSRF_BLOCKED host \(host) tidak ter-resolve murni publik.", true)
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -1317,7 +1322,9 @@ final class MiniShellEngine {
             // bukan hanya host awal.
             let (data, status) = try await LocalTools.fetchLimited(
                 req: req, maxKB: 512,
-                blockPrivateRedirects: blockPrivateHostsProvider?() ?? true)
+                blockPrivateRedirects: blockPrivateHostsProvider?() ?? true,
+                maxRedirectHops: 3,
+                hostPolicy: (blockPrivateHostsProvider?() ?? true) ? .publicOnly : .any) // RONDE33_C6_CURL_DNS_AND_HOP_CAP
             let text = String(decoding: data, as: UTF8.self)
             if includeHeaders {
                 return ("HTTP \(status)\n\n\(text)", false)

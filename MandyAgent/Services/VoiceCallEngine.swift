@@ -1096,6 +1096,12 @@ final class VoiceCallEngine: NSObject {
             throw NSError(domain: "bays.voice", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: plaintextCode])
         }
+        // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET: resolusi endpoint wajib
+        // sekelas bucket namanya sebelum key/audio/teks keluar.
+        guard LocalTools.resolvedBucketMatchesSync(host: endpoint.host) else {
+            throw NSError(domain: "bays.voice", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "DNS_BUCKET_MISMATCH: endpoint voice ditolak (RONDE33_C14)."])
+        }
         let base = endpoint.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + path),
               exactHost(of: url.absoluteString) == endpoint.host else {
@@ -1133,7 +1139,7 @@ final class VoiceCallEngine: NSObject {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
 
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let text = obj["text"] as? String else { return "" }
@@ -1166,7 +1172,7 @@ final class VoiceCallEngine: NSObject {
             "generationConfig": ["temperature": 0.0],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -1205,7 +1211,7 @@ final class VoiceCallEngine: NSObject {
             ],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -1253,7 +1259,7 @@ final class VoiceCallEngine: NSObject {
             "voice": chosenVoice,
             "response_format": "mp3",
         ])
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0), !data.isEmpty else { return nil }
         return data
     }

@@ -857,7 +857,16 @@ private struct SimpleRemoteWebView: UIViewRepresentable {
         cfg.allowsInlineMediaPlayback = true
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.scrollView.keyboardDismissMode = .interactive
-        wv.load(URLRequest(url: url))
+        // RONDE33_C10_MISES_CLOUD_HOST_BUCKET: Mises Cloud hanya
+        // http/https ke bucket loopback/privateLAN/tailscale (PC user);
+        // host publik/reserved/scheme lain tidak dirender sama sekali.
+        let scheme = url.scheme?.lowercased() ?? ""
+        if (scheme == "http" || scheme == "https"),
+           let host = url.host,
+           [.loopback, .privateLAN, .tailscaleOrCGNAT]
+               .contains(ModelEndpointPolicy.classifyHost(host)) {
+            wv.load(URLRequest(url: url))
+        }
         return wv
     }
 

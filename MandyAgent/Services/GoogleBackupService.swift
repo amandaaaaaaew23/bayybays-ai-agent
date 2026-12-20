@@ -283,7 +283,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = params.map { "\($0.key)=\($0.value.urlFormEncoded)" }.joined(separator: "&").data(using: .utf8)
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+        // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST: token endpoint tanpa
+        // redirect sama sekali + host wajib publik murni.
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes,
+            maxRedirectHops: 0, hostPolicy: .publicOnly)
         let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard statusCode == 200,
               let json = try CappedJSON.parseObject(with: data) as? [String: Any] else {
@@ -332,7 +335,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var req = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
         let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         profileName = json["name"] as? String ?? ""
         profileEmail = json["email"] as? String ?? ""
@@ -417,7 +420,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw NSError(domain: "bays.google", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Drive error \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
@@ -523,7 +526,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
             "appProperties": ["managedBy": "bays.Ai"],
         ])
-        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
         let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         guard let id = json["id"] as? String else {
             throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
@@ -608,7 +611,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             req.httpBody = try JSONSerialization.data(withJSONObject: [
                 "appProperties": ["managedBy": "bays.Ai"],
             ])
-            let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes)
+            let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                 rootScanHadError = true
                 throw Self.driveError(30, "DRIVE_AMBIGUOUS_ROOT_FOLDER: adopsi folder root legacy '\(Self.folderName)' gagal menandai appProperties (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)); operasi dibatalkan, tidak ada orphan yang dihapus.")
@@ -1261,7 +1264,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        let (respData, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes)
+        let (respData, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
         guard [200, 201].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
             throw NSError(domain: "bays.google", code: 9,
                           userInfo: [NSLocalizedDescriptionKey: "Upload \(name) gagal: \(String(decoding: respData, as: UTF8.self).prefix(160))"])
@@ -1275,7 +1278,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.timeoutInterval = 30
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        guard let (_, resp) = try? await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes) else { return false }
+        guard let (_, resp) = try? await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, hostPolicy: .publicOnly) else { return false } // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         return code == 200 || code == 204 || code == 404
     }
@@ -1890,7 +1893,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     mReq.timeoutInterval = 60
                     mReq.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
                     let (mData, mResp) = try await CappedNetwork.data(
-                        for: mReq, maxBytes: CappedNetwork.driveDownloadMaxBytes)
+                        for: mReq, maxBytes: CappedNetwork.driveDownloadMaxBytes,
+                        hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST: redirect googleusercontent publik tetap boleh
                     guard (mResp as? HTTPURLResponse)?.statusCode == 200,
                           Int64(mData.count) == manifestEntry.item.sizeBytes,
                           manifestEntry.item.md5.isEmpty
@@ -1947,7 +1951,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         query: [.init(name: "alt", value: "media")]))
                     req.timeoutInterval = 120
                     req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-                    let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes)
+                    let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                         throw NSError(domain: "bays.google", code: 10,
                                       userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])

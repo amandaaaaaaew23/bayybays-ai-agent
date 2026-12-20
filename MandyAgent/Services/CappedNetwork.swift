@@ -21,6 +21,9 @@ import Foundation
 /// di-invalidate sesudah selesai. Timeout tetap milik `URLRequest`
 /// pemanggil; helper ini tidak mengubahnya.
 enum CappedNetwork {
+    /// RONDE33_C2_CAPPEDNETWORK_HOST_POLICY: kebijakan DNS host awal +
+    /// tiap hop redirect. .any = perilaku lama (pemanggil lama utuh).
+    enum HostPolicy { case publicOnly, bucketMatch, any }
     // Cap per kelas jalur (byte). Longgar untuk pemakaian normal,
     // cukup kecil untuk mencegah OOM di iPhone.
     static let llmResponseMaxBytes = 16 * 1024 * 1024        // singleRequest non-stream
@@ -47,18 +50,20 @@ enum CappedNetwork {
 
     /// Mode strict: throw bila respons melebihi `maxBytes`.
     static func data(for req: URLRequest, maxBytes: Int,
-                     maxRedirectHops: Int? = nil) async throws -> (Data, URLResponse) {
+                     maxRedirectHops: Int? = nil,
+                     hostPolicy: HostPolicy = .any) async throws -> (Data, URLResponse) {
         try await run(req: req, maxBytes: max(1, maxBytes), truncating: false,
-                      maxRedirectHops: maxRedirectHops)
+                      maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
     }
 
     /// Mode truncating: kembalikan prefix `maxBytes` pertama.
     static func truncatedData(for req: URLRequest, maxBytes: Int,
                               blockPrivateRedirects: Bool = false,
-                              maxRedirectHops: Int? = nil) async throws -> (Data, URLResponse) {
+                              maxRedirectHops: Int? = nil,
+                              hostPolicy: HostPolicy = .any) async throws -> (Data, URLResponse) {
         try await run(req: req, maxBytes: max(1, maxBytes), truncating: true,
                       blockPrivateRedirects: blockPrivateRedirects,
-                      maxRedirectHops: maxRedirectHops)
+                      maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
     }
 
 
@@ -130,14 +135,30 @@ enum CappedNetwork {
     private static func run(req: URLRequest, maxBytes: Int,
                             truncating: Bool,
                             blockPrivateRedirects: Bool = false,
-                            maxRedirectHops: Int? = nil) async throws -> (Data, URLResponse) {
+                            maxRedirectHops: Int? = nil,
+                            hostPolicy: HostPolicy = .any) async throws -> (Data, URLResponse) {
+        // RONDE33_C2_CAPPEDNETWORK_HOST_POLICY: preflight DNS sebelum
+        // task dibuat/resume; gagal = throw, request tidak pernah keluar.
+        if hostPolicy != .any {
+            guard let host = req.url?.host, !host.isEmpty else {
+                throw NSError(domain: "bays.dns", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "DNS_SSRF_BLOCKED: URL tanpa host ditolak hostPolicy."])
+            }
+            switch hostPolicy {
+            case .publicOnly: try await LocalTools.assertHostResolvesPublic(host)
+            case .bucketMatch: try await LocalTools.assertResolvedBucketMatches(host: host)
+            case .any: break
+            }
+        }
         let box = CappedTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, URLResponse), Error>) in
                 let delegate = CappedDataDelegate(
                     maxBytes: maxBytes, truncating: truncating,
                     blockPrivateRedirects: blockPrivateRedirects,
-                    maxRedirectHops: maxRedirectHops) { result in
+                    maxRedirectHops: maxRedirectHops,
+                    hostPolicy: hostPolicy,
+                    originalHost: req.url?.host) { result in
                     cont.resume(with: result)
                 }
                 let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
@@ -181,6 +202,8 @@ private final class CappedDataDelegate: NSObject, URLSessionDataDelegate {
     private let truncating: Bool
     private let blockPrivateRedirects: Bool
     private let maxRedirectHops: Int?
+    private let hostPolicy: CappedNetwork.HostPolicy
+    private let originalHost: String?
     private var redirectHops = 0
     private let finish: (Result<(Data, URLResponse), Error>) -> Void
     var session: URLSession?
@@ -192,11 +215,15 @@ private final class CappedDataDelegate: NSObject, URLSessionDataDelegate {
     init(maxBytes: Int, truncating: Bool,
          blockPrivateRedirects: Bool = false,
          maxRedirectHops: Int? = nil,
+         hostPolicy: CappedNetwork.HostPolicy = .any,
+         originalHost: String? = nil,
          finish: @escaping (Result<(Data, URLResponse), Error>) -> Void) {
         self.maxBytes = maxBytes
         self.truncating = truncating
         self.blockPrivateRedirects = blockPrivateRedirects
         self.maxRedirectHops = maxRedirectHops
+        self.hostPolicy = hostPolicy
+        self.originalHost = originalHost
         self.finish = finish
     }
 
@@ -212,6 +239,32 @@ private final class CappedDataDelegate: NSObject, URLSessionDataDelegate {
            LocalTools.isPrivateHost(host) {
             completionHandler(nil)
             return
+        }
+        // RONDE33_C2_CAPPEDNETWORK_HOST_POLICY: cek DNS sync per hop
+        // (delegate queue background, getaddrinfo sync di sini aman).
+        // bucketMatch: bucket host tujuan wajib sama bucket host awal
+        // DAN resolusinya sekelas bucket itu (publik->nama LAN ditolak
+        // walau nama LAN itu konsisten privat).
+        if hostPolicy != .any {
+            guard let host = request.url?.host, !host.isEmpty else {
+                completionHandler(nil)
+                return
+            }
+            let ok: Bool
+            switch hostPolicy {
+            case .publicOnly:
+                ok = LocalTools.hostResolvesPublicSync(host)
+            case .bucketMatch:
+                ok = ModelEndpointPolicy.classifyHost(host)
+                        == ModelEndpointPolicy.classifyHost(originalHost ?? host)
+                    && LocalTools.resolvedBucketMatchesSync(host: host)
+            case .any:
+                ok = true
+            }
+            if !ok {
+                completionHandler(nil) // DNS_SSRF_BLOCKED per hop
+                return
+            }
         }
         // Ronde 22: redirect LLM same-origin saja, maks maxRedirectHops.
         if let maxRedirectHops {

@@ -1,8 +1,12 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct RemoteTestSettingsView: View {
     @Environment(AppStore.self) private var store
+    // ronde33-remote-code-masked
+    @State private var showCode = false
+    @State private var confirmRegenerate = false
 
     var body: some View {
         Form {
@@ -25,17 +29,31 @@ struct RemoteTestSettingsView: View {
             }
 
             Section("Kode Pairing") {
-                Text(store.remoteTest.pairingCode)
+                // ronde33-remote-code-masked: default tersembunyi,
+                // reveal otomatis sembunyi lagi dalam 30 detik.
+                Text(showCode ? store.remoteTest.pairingCode
+                              : String(repeating: "•", count: 12))
                     .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
+                    .textSelection(showCode ? .enabled : .disabled)
                 Button {
-                    UIPasteboard.general.string = store.remoteTest.pairingCode
-                    store.showToast("Kode pairing disalin", icon: "doc.on.doc")
+                    showCode.toggle()
+                } label: {
+                    Label(showCode ? "Sembunyikan kode" : "Tampilkan kode (30 detik)",
+                          systemImage: showCode ? "eye.slash" : "eye")
+                }
+                Button {
+                    // ronde33-remote-code-masked: salinan kadaluarsa
+                    // 120 detik + tidak ikut Universal Clipboard.
+                    UIPasteboard.general.setItems(
+                        [[UTType.plainText.identifier: store.remoteTest.pairingCode]],
+                        options: [.expirationDate: Date().addingTimeInterval(120),
+                                  .localOnly: true])
+                    store.showToast("Kode pairing disalin (kadaluarsa 120 dtk)", icon: "doc.on.doc")
                 } label: {
                     Label("Salin kode", systemImage: "doc.on.doc")
                 }
                 Button(role: .destructive) {
-                    store.remoteTest.regenerateCode()
+                    confirmRegenerate = true
                 } label: {
                     Label("Ganti kode baru", systemImage: "arrow.triangle.2.circlepath")
                 }
@@ -63,5 +81,21 @@ struct RemoteTestSettingsView: View {
         }
         .navigationTitle("Remote Test bays")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: showCode) {
+            guard showCode else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if !Task.isCancelled { showCode = false }
+        }
+        .onDisappear { showCode = false }
+        .confirmationDialog("Ganti kode pairing?", isPresented: $confirmRegenerate,
+                            titleVisibility: .visible) {
+            Button("Ganti Kode (Penguji Lama Terputus)", role: .destructive) {
+                showCode = false
+                store.remoteTest.regenerateCode()
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Kode lama langsung tidak berlaku; semua penguji harus pairing ulang dengan kode baru.")
+        }
     }
 }

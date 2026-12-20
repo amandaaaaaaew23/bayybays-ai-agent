@@ -136,6 +136,18 @@ final class PCRemoteService {
             throw NSError(domain: "pc", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "PC_PLAINTEXT_BLOCKED: transport ke \(pc.host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext. Aktifkan TLS atau pakai alamat Tailscale."])
         }
+        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH: bucket hasil
+        // resolusi DNS wajib cocok dengan bucket host yang
+        // dideklarasikan sebelum request HTTP dibuat (token
+        // belum ditempel); .ts.net wajib resolve ke 100.64/10
+        // (ditangani helper klaster B). makeRequest sinkron dan
+        // pemanggilnya banyak, jadi memakai versi Sync.
+        let bucketHost = pc.host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[] ")).lowercased()
+        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
+            throw NSError(domain: "pc", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; request ditolak sebelum token dikirim."])
+        }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
@@ -209,8 +221,11 @@ final class PCRemoteService {
         // yang sama (PC_EXEC_FORBIDDEN_TARGET hard-block) sebelum
         // perintah meninggalkan perangkat; daemon menilai ulang.
         if origin.lowercased() == "agent" {
+            // RONDE33_C2_SWIFT_CWD_PROTECTED: cwd disertakan ke
+            // JSON gate agar gate bisa menolak cwd sensitif/
+            // ancestor, bukan hanya perintahnya.
             let argsData = (try? JSONSerialization.data(
-                withJSONObject: ["command": command])) ?? Data()
+                withJSONObject: ["command": command, "cwd": cwd])) ?? Data()
             let assessment = PCCommandPolicyGate.evaluateAgentCall(
                 toolName: "pc_exec",
                 argumentsJSON: String(decoding: argsData, as: UTF8.self))
@@ -599,6 +614,21 @@ final class PCPTYSession {
             currentTarget = ""
             isConnected = false
             statusMessage = blockReason
+            return
+        }
+        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH: bucket resolusi
+        // DNS wajib cocok sebelum webSocketTask dibuat dan
+        // sebelum token/snapshot profil disimpan (.ts.net wajib
+        // resolve 100.64/10, ditangani helper klaster B). Jalur
+        // connect sinkron, jadi memakai versi Sync.
+        let bucketHost = pc.host.trimmingCharacters(
+            in: CharacterSet(charactersIn: "[] ")).lowercased()
+        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
+            currentPC = nil
+            currentToken = ""
+            currentTarget = ""
+            isConnected = false
+            statusMessage = "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; koneksi PTY ditolak sebelum token dikirim."
             return
         }
         self.currentPC = pc

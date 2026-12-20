@@ -698,6 +698,12 @@ struct ConnectorsHubView: View {
         .sheet(isPresented: $showGmailSheet) {
             GmailPCDaemonSetupSheet { msg in statusBanner = msg }
         }
+        .onDisappear {
+            // ronde33-clear-secret-state
+            gmailAppPassword = ""
+            quickTokenDraft = ""
+            newMCPToken = ""
+        }
     }
 
     private func oneClickRow(icon: String, title: String, subtitle: String, presetKey: String) -> some View {
@@ -1117,6 +1123,7 @@ struct GmailPCDaemonSetupSheet: View {
             }
             .navigationTitle("Gmail via PC Daemon")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear { appPassword = "" } // ronde33-clear-secret-state
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Tutup") { dismiss() }
@@ -1126,6 +1133,8 @@ struct GmailPCDaemonSetupSheet: View {
     }
 
     private func configureAndTest(pc: PCProfile) async {
+        // ronde33-clear-secret-state
+        defer { appPassword = ""; busy = false }
         busy = true
         do {
             _ = try await store.pcService.gmailProxyRequest(pc: pc, op: "configure", params: [
@@ -1138,7 +1147,6 @@ struct GmailPCDaemonSetupSheet: View {
         } catch {
             statusText = "⚠️ Gagal: \(error.localizedDescription)"
         }
-        busy = false
     }
 }
 
@@ -1154,6 +1162,8 @@ struct JobsView: View {
     @State private var selectedJobForRuns: PCJobItem?
     @State private var statusBanner: String?
     @State private var loading = false
+    // ronde33-confirm-pc-job
+    @State private var pendingJobAction: (job: PCJobItem, op: String)?
 
     private var activePC: PCProfile? { store.settings.activePC }
     private var pcJobs: [PCJobItem] {
@@ -1251,6 +1261,26 @@ struct JobsView: View {
                     PCJobRunsHistorySheet(pc: pc, job: job)
                 }
             }
+            // ronde33-confirm-pc-job: command utuh di dialog.
+            .confirmationDialog(
+                "\(pendingJobAction?.op == "delete" ? "Hapus" : pendingJobAction?.op == "approve" ? "Approve" : "Jalankan") job \(pendingJobAction?.job.name ?? "")?",
+                isPresented: Binding(get: { pendingJobAction != nil },
+                                     set: { if !$0 { pendingJobAction = nil } }),
+                titleVisibility: .visible) {
+                Button(pendingJobAction?.op == "delete" ? "Hapus Job" :
+                       pendingJobAction?.op == "approve" ? "Approve & Aktifkan" : "Jalankan Sekarang",
+                       role: pendingJobAction?.op == "delete" ? .destructive : nil) {
+                    if let pending = pendingJobAction, let pc = activePC {
+                        pendingJobAction = nil
+                        Task { await mutate(pc: pc, op: pending.op, id: pending.job.id) }
+                    } else {
+                        pendingJobAction = nil
+                    }
+                }
+                Button("Batal", role: .cancel) { pendingJobAction = nil }
+            } message: {
+                Text("[\(pendingJobAction?.job.kind ?? "")] \(pendingJobAction?.job.schedule ?? "")\n\(pendingJobAction?.job.command ?? "")")
+            }
         }
     }
 
@@ -1270,10 +1300,11 @@ struct JobsView: View {
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }
+            // ronde33-confirm-pc-job: command utuh terlihat.
             Text("[\(job.kind)] \(job.command)")
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .textSelection(.enabled)
 
             if let preview = job.lastOutputPreview, !preview.isEmpty {
                 Text("Hasil: \(preview)")
@@ -1285,7 +1316,7 @@ struct JobsView: View {
             HStack(spacing: 10) {
                 if job.status == "awaiting_approval" {
                     Button("Approve") {
-                        Task { await mutate(pc: pc, op: "approve", id: job.id) }
+                        pendingJobAction = (job, "approve")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
@@ -1299,7 +1330,7 @@ struct JobsView: View {
                     .controlSize(.small)
                 } else {
                     Button("Jalankan") {
-                        Task { await mutate(pc: pc, op: "run_now", id: job.id) }
+                        pendingJobAction = (job, "run_now")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1320,7 +1351,7 @@ struct JobsView: View {
                 Spacer()
 
                 Button(role: .destructive) {
-                    Task { await mutate(pc: pc, op: "delete", id: job.id) }
+                    pendingJobAction = (job, "delete")
                 } label: { Image(systemName: "trash") }
                 .buttonStyle(.borderless)
             }
@@ -1553,6 +1584,14 @@ struct SyncBackupView: View {
     @State private var pendingBundle: FullAppBackupBundle?
     @State private var pendingFromPC = false
     @State private var showRestoreConfirm = false
+    // ronde33-clear-secret-state: konfirmasi ekspor tanpa enkripsi.
+    @State private var showUnencryptedExportConfirm = false
+    @State private var showUnencryptedPCBackupConfirm = false
+
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        store.isGenerating || store.pendingToolConfirmation != nil
+    }
 
     var body: some View {
         @Bindable var store = store
@@ -1611,7 +1650,9 @@ struct SyncBackupView: View {
                 }
 
                 Button {
-                    exportWholeApp()
+                    // ronde33-clear-secret-state
+                    if encryptBackup { exportWholeApp() }
+                    else { showUnencryptedExportConfirm = true }
                 } label: {
                     Label("Ekspor Seluruh Data App (Vault Backup)", systemImage: "square.and.arrow.up")
                 }
@@ -1620,6 +1661,11 @@ struct SyncBackupView: View {
                     showImporter = true
                 } label: {
                     Label("Impor Seluruh Data App (File Backup)", systemImage: "square.and.arrow.down")
+                }
+                .disabled(restoreBlocked)
+                if restoreBlocked {
+                    Text("Impor / restore nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
                 }
             } header: { Text("Ekspor / Impor Lengkap (Settings + Chat + Memori + Skill + Tema)") }
             footer: { Text("Saat enkripsi AES-256-GCM aktif, kamu bisa menyertakan API key & token Keychain secara terenkripsi agar tetap pulih sempurna meski ganti Apple ID / Team ID di AltStore.") }
@@ -1647,7 +1693,9 @@ struct SyncBackupView: View {
             Section("Backup & Restore ke PC Ubuntu via Daemon") {
                 if let pc = store.settings.activePC {
                     Button {
-                        Task { await backupToPC(pc: pc) }
+                        // ronde33-clear-secret-state
+                        if encryptBackup { Task { await backupToPC(pc: pc) } }
+                        else { showUnencryptedPCBackupConfirm = true }
                     } label: {
                         if busyPC { ProgressView() }
                         else { Label("Backup Sekarang ke PC (\(pc.name))", systemImage: "externaldrive.fill.badge.icloud") }
@@ -1659,7 +1707,7 @@ struct SyncBackupView: View {
                     } label: {
                         Label("Pulihkan Cadangan Terakhir dari PC (\(pc.name))", systemImage: "arrow.down.doc.fill")
                     }
-                    .disabled(busyPC)
+                    .disabled(busyPC || restoreBlocked)
                 } else {
                     Text("Hubungkan PC di tab 'PC Saya' untuk backup 1-klik ke server rumahmu lewat Tailscale.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1668,7 +1716,33 @@ struct SyncBackupView: View {
         }
         .navigationTitle("Sinkronisasi & Offline")
         .sheet(item: $exportFile) { f in ShareSheet(items: [f.url]) }
+        .onDisappear { passphrase = "" } // ronde33-clear-secret-state
+        .confirmationDialog("Ekspor backup TANPA enkripsi?",
+                            isPresented: $showUnencryptedExportConfirm,
+                            titleVisibility: .visible) {
+            Button("Ekspor Tanpa Enkripsi", role: .destructive) { exportWholeApp() }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("File backup tidak terenkripsi: siapa pun yang memegang file bisa membaca chat, memori, dan pengaturan di dalamnya. Aktifkan enkripsi Vault bila file akan dibagikan/disimpan di luar perangkat.")
+        }
+        .confirmationDialog("Backup ke PC TANPA enkripsi?",
+                            isPresented: $showUnencryptedPCBackupConfirm,
+                            titleVisibility: .visible) {
+            Button("Backup Tanpa Enkripsi", role: .destructive) {
+                if let pc = store.settings.activePC {
+                    Task { await backupToPC(pc: pc) }
+                }
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Payload backup dikirim dan disimpan di PC tanpa enkripsi Vault; siapa pun dengan akses file di PC bisa membacanya.")
+        }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json, .data]) { res in
+            // ronde33-restore-blocked-while-generating
+            guard !restoreBlocked else {
+                statusMsg = "⚠️ Impor dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+                return
+            }
             guard case .success(let url) = res else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -1680,6 +1754,7 @@ struct SyncBackupView: View {
         }
         .confirmationDialog("Pulihkan cadangan ini?", isPresented: $showRestoreConfirm, titleVisibility: .visible) {
             Button("Pulihkan & Timpa Data Saat Ini", role: .destructive) { applyPendingBundle() }
+                .disabled(restoreBlocked)
             Button("Batal", role: .cancel) { pendingBundle = nil }
         } message: {
             Text("Cadangan berisi \(pendingBundle?.chats.count ?? 0) chat, \(pendingBundle?.memories.count ?? 0) memori, \(pendingBundle?.settings.skills.count ?? 0) skill, \(pendingBundle?.settings.personas.count ?? 0) persona\(pendingBundle?.keychainVault == nil ? "" : ", termasuk vault Keychain terenkripsi"). Data saat ini (\(store.chats.count) chat) akan ditimpa.")
@@ -1707,6 +1782,8 @@ struct SyncBackupView: View {
     }
 
     private func exportWholeApp() {
+        // ronde33-clear-secret-state
+        defer { passphrase = "" }
         do {
             let data = try buildExportPayload()
             let ext = encryptBackup ? "baysbackup.json" : "json"
@@ -1723,6 +1800,12 @@ struct SyncBackupView: View {
 
     /// Parse/dekripsi saja; penerapan menunggu konfirmasi user.
     private func importWholeAppData(_ raw: Data, fromPC: Bool) {
+        // ronde33-clear-secret-state + ronde33-restore-blocked-while-generating
+        defer { passphrase = "" }
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         do {
             let decrypted = try NetworkSyncService.decryptAESGCMIfNeeded(rawData: raw, passphrase: passphrase)
             guard let bundle = PersistenceStore.importFullBundle(data: decrypted) else {
@@ -1738,6 +1821,11 @@ struct SyncBackupView: View {
     }
 
     private func applyPendingBundle() {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         guard let bundle = pendingBundle else { return }
         let fromPC = pendingFromPC
         pendingBundle = nil
@@ -1758,6 +1846,8 @@ struct SyncBackupView: View {
     }
 
     private func backupToPC(pc: PCProfile) async {
+        // ronde33-clear-secret-state
+        defer { passphrase = "" }
         busyPC = true
         do {
             let payload = try buildExportPayload()
@@ -1771,6 +1861,11 @@ struct SyncBackupView: View {
     }
 
     private func restoreFromPC(pc: PCProfile) async {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            statusMsg = "⚠️ Restore dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         busyPC = true
         do {
             let raw = try await store.pcService.pullLatestAppBackup(pc: pc)
@@ -1931,6 +2026,25 @@ struct MarketplaceManifestConfirmSheet: View {
     var onInstalled: (String) -> Void
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    // ronde33-marketplace-unsigned-ack
+    @State private var acknowledgedRisk = false
+
+    private var conflictingNames: [String] {
+        var names: [String] = []
+        if let skill = pkg.skill,
+           store.settings.skills.contains(where: { $0.name == skill.name }) {
+            names.append("skill '\(skill.name)'")
+        }
+        if let tool = pkg.jsTool,
+           store.settings.customJSTools.contains(where: { $0.sanitizedName == tool.sanitizedName }) {
+            names.append("tool '\(tool.sanitizedName)'")
+        }
+        return names
+    }
+
+    private var needsAcknowledgement: Bool {
+        pkg.sha256.isEmpty || !conflictingNames.isEmpty
+    }
 
     var body: some View {
         let check = pkg.verifyIntegrity()
@@ -1980,6 +2094,26 @@ struct MarketplaceManifestConfirmSheet: View {
                     }
                 }
 
+                if needsAcknowledgement {
+                    // ronde33-marketplace-unsigned-ack
+                    Section("Pengakuan Risiko") {
+                        if pkg.sha256.isEmpty {
+                            Label("Paket ini TANPA checksum SHA-256: integritasnya tidak terverifikasi.",
+                                  systemImage: "exclamationmark.shield")
+                                .foregroundStyle(.orange)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        if !conflictingNames.isEmpty {
+                            Label("Pemasangan akan MENIMPA \(conflictingNames.joined(separator: " dan ")) yang sudah ada.",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Toggle("Saya paham risiko di atas dan tetap memasang paket ini",
+                               isOn: $acknowledgedRisk)
+                    }
+                }
+
                 Section {
                     Button {
                         installNow()
@@ -1988,7 +2122,7 @@ struct MarketplaceManifestConfirmSheet: View {
                             .fontWeight(.bold)
                             .frame(maxWidth: .infinity)
                     }
-                    .disabled(!check.ok)
+                    .disabled(!check.ok || (needsAcknowledgement && !acknowledgedRisk))
                 }
             }
             .navigationTitle("Tinjau Izin Paket")
@@ -2001,7 +2135,8 @@ struct MarketplaceManifestConfirmSheet: View {
 
     private func installNow() {
         let check = pkg.verifyIntegrity()
-        guard check.ok else { return }
+        // ronde33-marketplace-unsigned-ack
+        guard check.ok, !needsAcknowledgement || acknowledgedRisk else { return }
         if let skill = pkg.skill {
             store.settings.skills.removeAll { $0.name == skill.name }
             store.settings.skills.append(skill)

@@ -1,5 +1,25 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+// ronde33-clipboard-secret-expiry: teks berpola secret disalin dengan
+// kadaluarsa 120 detik + localOnly; teks bersih salin biasa.
+private enum Ronde33ClipboardTerminal {
+    static func copy(_ text: String) {
+        let looksSecret = text.count > 500_000
+            || PrivacyGate.redactForDiagnosticExport(text) != text
+            || text.range(of: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+\S+)"#,
+                          options: .regularExpression) != nil
+        if looksSecret {
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [.expirationDate: Date().addingTimeInterval(120),
+                          .localOnly: true])
+        } else {
+            UIPasteboard.general.string = text
+        }
+    }
+}
+
 
 // MARK: - Tab Terminal Agent Realtime + Mini-Shell Manual
 
@@ -110,7 +130,7 @@ private struct AgentTerminalView: View {
                 store.haptic()
             }
             controlButton(title: "Copy", icon: "doc.on.doc") {
-                UIPasteboard.general.string = terminal.copyText()
+                Ronde33ClipboardTerminal.copy(terminal.copyText()) // ronde33-clipboard-secret-expiry
                 store.haptic()
             }
             controlButton(title: "Clear", icon: "trash") {
@@ -287,7 +307,7 @@ struct ManualTerminalView: View {
                         let allText = shell.entries.map {
                             ($0.command.isEmpty ? "" : "\($0.prompt) \($0.command)\n") + MiniShellEngine.stripANSI($0.output)
                         }.joined(separator: "\n\n")
-                        UIPasteboard.general.string = allText
+                        Ronde33ClipboardTerminal.copy(allText) // ronde33-clipboard-secret-expiry
                         store.haptic()
                     } label: {
                         Image(systemName: "doc.on.doc")

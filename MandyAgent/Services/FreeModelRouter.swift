@@ -60,7 +60,9 @@ final class FreeModelRouter {
         }
         let start = Date()
         do {
-            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0)
+            // RONDE33_C13_LLM_BUCKET_MATCH: kandidat gratis publik murni.
+            if let host = url.host { try await LocalTools.assertHostResolvesPublic(host) }
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
@@ -499,7 +501,9 @@ final class FreeModelRouter {
         if let kiloURL = URL(string: "https://api.kilo.ai/api/gateway/v1/models") {
             var req = URLRequest(url: kiloURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0),
+            if let host = req.url?.host,
+               (try? await LocalTools.assertHostResolvesPublic(host)) != nil,
+               let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0, hostPolicy: .publicOnly), // RONDE33_C13_LLM_BUCKET_MATCH
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
@@ -538,7 +542,9 @@ final class FreeModelRouter {
         if let ovhURL = URL(string: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models") {
             var req = URLRequest(url: ovhURL)
             req.timeoutInterval = 15
-            if let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0),
+            if let host = req.url?.host,
+               (try? await LocalTools.assertHostResolvesPublic(host)) != nil,
+               let (data, resp) = try? await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152), maxRedirectHops: 0, hostPolicy: .publicOnly), // RONDE33_C13_LLM_BUCKET_MATCH
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
@@ -593,7 +599,9 @@ final class FreeModelRouter {
         }
         let start = Date()
         do {
-            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0)
+            // RONDE33_C13_LLM_BUCKET_MATCH: kandidat gratis publik murni.
+            if let host = url.host { try await LocalTools.assertHostResolvesPublic(host) }
+            let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {

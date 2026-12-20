@@ -69,6 +69,8 @@ struct SettingsView: View {
 
 struct ProviderSettingsView: View {
     @Environment(AppStore.self) private var store
+    // ronde33-confirm-delete-secret
+    @State private var pendingDeleteProfile: ProviderProfile?
 
     var body: some View {
         List {
@@ -100,7 +102,8 @@ struct ProviderSettingsView: View {
                         Button("Pakai") { store.settings.activeProfileID = profile.id }
                             .tint(store.prominentTint)
                         if store.settings.profiles.count > 1 {
-                            Button(role: .destructive) { delete(profile) } label: { Text("Hapus") }
+                            // ronde33-confirm-delete-secret
+                            Button(role: .destructive) { pendingDeleteProfile = profile } label: { Text("Hapus") }
                         }
                     }
                 }
@@ -117,6 +120,21 @@ struct ProviderSettingsView: View {
             }
         }
         .navigationTitle("Provider & API")
+        .confirmationDialog(
+            "Hapus profil \(pendingDeleteProfile?.name ?? "")?",
+            isPresented: Binding(get: { pendingDeleteProfile != nil },
+                                 set: { if !$0 { pendingDeleteProfile = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Profil & API Key", role: .destructive) {
+                if let profile = pendingDeleteProfile {
+                    pendingDeleteProfile = nil
+                    delete(profile)
+                }
+            }
+            Button("Batal", role: .cancel) { pendingDeleteProfile = nil }
+        } message: {
+            Text("Profil \(pendingDeleteProfile?.name ?? "") beserta API key-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
+        }
     }
 
     private func delete(_ profile: ProviderProfile) {
@@ -964,6 +982,11 @@ struct DataSettingsView: View {
     @State private var pendingImportChats: [Chat] = []
     @State private var showImportConfirm = false
 
+    // ronde33-restore-blocked-while-generating
+    private var restoreBlocked: Bool {
+        store.isGenerating || store.pendingToolConfirmation != nil
+    }
+
     var body: some View {
         Form {
             Section("Cadangan") {
@@ -985,6 +1008,11 @@ struct DataSettingsView: View {
                 Button { showImporter = true } label: {
                     Label("Import cadangan", systemImage: "square.and.arrow.down")
                 }
+                .disabled(restoreBlocked)
+                if restoreBlocked {
+                    Text("Import / hapus / reset nonaktif saat agent sedang bekerja / ada persetujuan tool menunggu.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Text("API key tidak ikut export (tetap di Keychain).")
                     .font(.caption).foregroundStyle(.secondary)
                 if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
@@ -1000,14 +1028,21 @@ struct DataSettingsView: View {
                 Button(role: .destructive) { confirmWipe = true } label: {
                     Label("Hapus semua chat", systemImage: "trash")
                 }
+                .disabled(restoreBlocked)
                 Button(role: .destructive) { confirmReset = true } label: {
                     Label("Reset semua pengaturan", systemImage: "arrow.counterclockwise")
                 }
+                .disabled(restoreBlocked)
             }
         }
         .navigationTitle("Data")
         .sheet(item: $exportFile) { file in ShareSheet(items: [file.url]) }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
+            // ronde33-restore-blocked-while-generating
+            guard !restoreBlocked else {
+                status = "Import dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+                return
+            }
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -1023,6 +1058,7 @@ struct DataSettingsView: View {
         }
         .confirmationDialog("Impor cadangan ini?", isPresented: $showImportConfirm, titleVisibility: .visible) {
             Button("Impor & Timpa Data Saat Ini", role: .destructive) { applyPendingImport() }
+                .disabled(restoreBlocked)
             Button("Batal", role: .cancel) {
                 pendingImportSettings = nil
                 pendingImportChats = []
@@ -1033,6 +1069,8 @@ struct DataSettingsView: View {
         .accessibilityIdentifier("ronde31-pending-import")
         .confirmationDialog("Hapus semua chat?", isPresented: $confirmWipe, titleVisibility: .visible) {
             Button("Hapus semua", role: .destructive) {
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { return }
                 for chat in store.chats { PersistenceStore.deleteChat(id: chat.id) }
                 store.chats = []
                 store.newChat()
@@ -1040,6 +1078,8 @@ struct DataSettingsView: View {
         }
         .confirmationDialog("Reset semua pengaturan ke bawaan?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Reset", role: .destructive) {
+                // ronde33-restore-blocked-while-generating
+                guard !restoreBlocked else { return }
                 store.settings = AppSettings()
                 store.settings.activeProfileID = store.settings.profiles.first?.id
                 store.settings.activePersonaID = store.settings.personas.first?.id
@@ -1052,6 +1092,11 @@ extension DataSettingsView {
     /// Ronde31: simpan + verifikasi chat baru terbaca dari disk
     /// SEBELUM chat lama (yang id-nya tidak ada di cadangan) dihapus.
     fileprivate func applyPendingImport() {
+        // ronde33-restore-blocked-while-generating
+        guard !restoreBlocked else {
+            status = "Import dibatalkan: agent sedang bekerja / ada persetujuan tool menunggu."
+            return
+        }
         guard let settings = pendingImportSettings else { return }
         let newChats = pendingImportChats
         pendingImportSettings = nil

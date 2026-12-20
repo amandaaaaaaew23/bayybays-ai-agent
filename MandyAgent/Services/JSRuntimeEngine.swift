@@ -778,6 +778,10 @@ final class JSRuntimeEngine {
             if blockPrivateHosts && LocalTools.isPrivateHost(host) {
                 return jsonEncode(["ok": false, "error": "Host lokal/private (\(host)) diblokir di pengaturan."])
             }
+            // RONDE33_C5_JS_HTTP_DNS_GATE: preflight sync (blok JS sinkron).
+            if blockPrivateHosts && !LocalTools.hostResolvesPublicSync(host) {
+                return jsonEncode(["ok": false, "error": "DNS_SSRF_BLOCKED: host \(host) tidak ter-resolve murni publik."])
+            }
             let remaining = collector.deadline.timeIntervalSinceNow
             guard remaining > 0.2 else {
                 return jsonEncode(["ok": false, "error": "Waktu eksekusi habis sebelum HTTP selesai."])
@@ -813,7 +817,8 @@ final class JSRuntimeEngine {
                     // Ronde 26: http.* JS redirect privat diblokir konteks.
                     let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes,
                         blockPrivateRedirects: blockPrivateHosts,
-                        maxRedirectHops: 3)
+                        maxRedirectHops: 3,
+                        hostPolicy: blockPrivateHosts ? .publicOnly : .any) // RONDE33_C5_JS_HTTP_DNS_GATE
                     respData = data
                     statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 } catch {

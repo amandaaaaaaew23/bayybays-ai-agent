@@ -1,5 +1,25 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+// ronde33-clipboard-secret-expiry: teks berpola secret disalin dengan
+// kadaluarsa 120 detik + localOnly; teks bersih salin biasa.
+private enum Ronde33ClipboardMarkdown {
+    static func copy(_ text: String) {
+        let looksSecret = text.count > 500_000
+            || PrivacyGate.redactForDiagnosticExport(text) != text
+            || text.range(of: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_-]?key|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+\S+)"#,
+                          options: .regularExpression) != nil
+        if looksSecret {
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [.expirationDate: Date().addingTimeInterval(120),
+                          .localOnly: true])
+        } else {
+            UIPasteboard.general.string = text
+        }
+    }
+}
+
 
 /// Cache inline AttributedString berbatas memori agar baris Markdown lama 0x di-parse ulang saat streaming.
 private enum InlineMarkdownCache {
@@ -358,7 +378,7 @@ struct CodeBlockView: View, Equatable {
                 .accessibilityLabel(wrapLines ? "Gunakan gulir horizontal kode" : "Bungkus baris kode panjang")
 
                 Button {
-                    UIPasteboard.general.string = code
+                    Ronde33ClipboardMarkdown.copy(code) // ronde33-clipboard-secret-expiry
                     copied = true
                     store.hapticSuccess()
                     Task {

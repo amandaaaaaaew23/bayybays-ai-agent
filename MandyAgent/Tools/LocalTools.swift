@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import UIKit
 import UserNotifications
 import CoreLocation
@@ -775,6 +776,11 @@ enum LocalTools {
         if h.isEmpty || h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || h.hasSuffix(".internal") || h == "0.0.0.0" {
             return true
         }
+        // RONDE33_C0_PRIVATE_HOSTNAME_SUFFIXES: .ts.net (Tailscale/CGNAT)
+        // dan hostname satu label (intranet/search-domain) = privat,
+        // selaras bucket ModelEndpointPolicy.classifyHost.
+        if h == "ts.net" || h.hasSuffix(".ts.net") { return true }
+        if !h.contains(".") && !h.contains(":") { return true }
         // Bentuk IP tersamar: integer desimal (2130706433), hex (0x7f000001 / 0x7f.1),
         // oktal leading-zero (0177.0.0.1) — semua ditolak sebagai host privat.
         if h.allSatisfy({ $0.isNumber }) || h.hasPrefix("0x") {
@@ -903,6 +909,180 @@ enum LocalTools {
         return false
     }
 
+    // MARK: - RONDE33_C1_DNS_RESOLVE_ALL_A_AAAA
+    // Resolusi DNS fail-closed anti DNS-rebinding/SSRF: SEMUA alamat
+    // A/AAAA hasil getaddrinfo (cap 32, dedupe) wajib sekelas; satu pun
+    // privat/reserved/loopback/link-local/CGNAT menggugurkan publicOnly.
+    // SISA TOCTOU: URLSession/WKWebView me-resolve ulang saat konek;
+    // penyerang TTL-0 bisa menjawab beda pada resolusi kedua. Helper ini
+    // mempersempit jendela (preflight + cek per hop redirect), TIDAK
+    // menutup TOCTOU tuntas (butuh pin IP + Host/SNI manual).
+
+    private enum ResolvedClass { case loopback, privateLAN, tailscaleCGNAT, specialReserved, publicInternet }
+
+    private static func classifyResolvedIPv4(_ b: [UInt8]) -> ResolvedClass {
+        guard b.count == 4 else { return .specialReserved }
+        let (a, c, d) = (Int(b[0]), Int(b[1]), Int(b[2]))
+        if a == 127 { return .loopback }
+        if a == 100 && (64...127).contains(c) { return .tailscaleCGNAT }
+        if a == 10 || (a == 172 && (16...31).contains(c)) || (a == 192 && c == 168) {
+            return .privateLAN
+        }
+        if a == 0 || (a == 169 && c == 254) || (a == 192 && c == 0)
+            || (a == 192 && c == 88 && d == 99) || (a == 198 && (c == 18 || c == 19))
+            || (a == 198 && c == 51 && d == 100) || (a == 203 && c == 0 && d == 113)
+            || a >= 224 {
+            return .specialReserved
+        }
+        return .publicInternet
+    }
+
+    private static func classifyResolvedIPv6(_ b: [UInt8]) -> ResolvedClass {
+        guard b.count == 16 else { return .specialReserved }
+        if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 { return .loopback }
+        if b.allSatisfy({ $0 == 0 }) { return .specialReserved } // ::
+        if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return .privateLAN } // fe80::/10
+        // AAAA Tailscale fd7a:115c:a1e0::/48 wajib sekelas CGNAT agar
+        // .ts.net yang resolve A+AAAA tidak kena bucket-mismatch palsu.
+        if b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C
+            && b[4] == 0xA1 && b[5] == 0xE0 { return .tailscaleCGNAT }
+        if (b[0] & 0xFE) == 0xFC { return .privateLAN } // fc00::/7 ULA
+        if b[0] == 0xFF { return .specialReserved } // multicast
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8 {
+            return .specialReserved // 2001:db8::/32 dokumentasi
+        }
+        if b[0] == 0x01 && b[1] == 0 && b[2] == 0 && b[3] == 0
+            && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 {
+            return .specialReserved // 100::/64 discard-only
+        }
+        if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0 {
+            return .specialReserved // Teredo 2001::/32
+        }
+        // IPv4-mapped ::ffff:a.b.c.d + compatible ::a.b.c.d
+        if b[0..<10].allSatisfy({ $0 == 0 })
+            && ((b[10] == 0xFF && b[11] == 0xFF) || (b[10] == 0 && b[11] == 0)) {
+            return classifyResolvedIPv4(Array(b[12..<16]))
+        }
+        // NAT64 64:ff9b::/96 & 64:ff9b:1::/48: IPv4 di 32 bit akhir
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B {
+            return classifyResolvedIPv4(Array(b[12..<16]))
+        }
+        // 6to4 2002::/16: IPv4 relay di byte 2-5
+        if b[0] == 0x20 && b[1] == 0x02 {
+            return classifyResolvedIPv4(Array(b[2..<6]))
+        }
+        return .publicInternet
+    }
+
+    /// Kelas semua alamat host; nil = resolusi gagal/kosong (fail-closed
+    /// untuk nama non-literal). IP literal + localhost diklasifikasikan
+    /// langsung tanpa DNS.
+    private static func resolvedClassesSync(_ rawHost: String) -> [ResolvedClass]? {
+        var h = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        while h.hasSuffix(".") { h.removeLast() }
+        guard !h.isEmpty else { return nil }
+        if h == "localhost" || h.hasSuffix(".localhost") { return [.loopback] }
+        if h.contains(":") { // literal IPv6 (zone-id dibuang parser)
+            guard let g = parseIPv6Groups(h) else { return nil }
+            var bytes: [UInt8] = []
+            for grp in g { bytes.append(UInt8(grp >> 8)); bytes.append(UInt8(grp & 0xFF)) }
+            return [classifyResolvedIPv6(bytes)]
+        }
+        // Literal IPv4 kanonik maupun shorthand/hex/oktal/integer:
+        // kelas dari classifyHost (parser isPrivateHost), tanpa DNS.
+        let numericLike = (h.split(separator: ".").count <= 4
+                && h.allSatisfy({ $0.isNumber || $0 == "." }))
+            || h.hasPrefix("0x")
+        if numericLike {
+            switch ModelEndpointPolicy.classifyHost(h) {
+            case .loopback: return [.loopback]
+            case .privateLAN: return [.privateLAN]
+            case .tailscaleOrCGNAT: return [.tailscaleCGNAT]
+            case .specialReserved: return [.specialReserved]
+            case .publicInternet: return [.publicInternet]
+            }
+        }
+        var hints = addrinfo()
+        hints.ai_family = Int32(AF_UNSPEC)
+        hints.ai_socktype = 1 // SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(h, nil, &hints, &result) == 0, let first = result else {
+            return nil
+        }
+        defer { freeaddrinfo(first) }
+        var seen = Set<String>()
+        var classes: [ResolvedClass] = []
+        var node: UnsafeMutablePointer<addrinfo>? = first
+        while let cur = node, classes.count < 32 {
+            node = cur.pointee.ai_next
+            guard let addr = cur.pointee.ai_addr else { continue }
+            let family = Int(addr.pointee.sa_family)
+            let bytes: [UInt8]?
+            if family == 2 { // AF_INET (Darwin)
+                bytes = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { ptr in
+                    var sinAddr = ptr.pointee.sin_addr
+                    return withUnsafeBytes(of: &sinAddr) { Array($0) }
+                }
+            } else if family == 30 { // AF_INET6 (Darwin)
+                bytes = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ptr in
+                    var sin6Addr = ptr.pointee.sin6_addr
+                    return withUnsafeBytes(of: &sin6Addr) { Array($0) }
+                }
+            } else {
+                bytes = nil
+            }
+            guard let bytes, bytes.count == 4 || bytes.count == 16 else { continue }
+            let key = bytes.map(String.init).joined(separator: ".")
+            guard seen.insert(key).inserted else { continue }
+            classes.append(bytes.count == 4
+                ? classifyResolvedIPv4(bytes) : classifyResolvedIPv6(bytes))
+        }
+        return classes.isEmpty ? nil : classes
+    }
+
+    static func hostResolvesPublicSync(_ host: String) -> Bool {
+        guard let classes = resolvedClassesSync(host) else { return false }
+        return classes.allSatisfy { $0 == .publicInternet }
+    }
+
+    static func resolvedBucketMatchesSync(host: String) -> Bool {
+        guard let classes = resolvedClassesSync(host) else { return false }
+        switch ModelEndpointPolicy.classifyHost(host) {
+        case .publicInternet:
+            return classes.allSatisfy { $0 == .publicInternet }
+        case .tailscaleOrCGNAT: // .ts.net / 100.64 wajib CGNAT
+            return classes.allSatisfy { $0 == .tailscaleCGNAT }
+        case .loopback:
+            return classes.allSatisfy { $0 == .loopback }
+        case .privateLAN:
+            return classes.allSatisfy { $0 == .privateLAN }
+        case .specialReserved:
+            return false
+        }
+    }
+
+    static func assertHostResolvesPublic(_ host: String) async throws {
+        let ok = await Task.detached(priority: .userInitiated) {
+            hostResolvesPublicSync(host)
+        }.value
+        guard ok else {
+            throw NSError(domain: "bays.dns", code: 1, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "DNS_SSRF_BLOCKED: host \(host) tidak ter-resolve murni publik (privat/reserved/CGNAT/gagal), request tidak dikirim."])
+        }
+    }
+
+    static func assertResolvedBucketMatches(host: String) async throws {
+        let ok = await Task.detached(priority: .userInitiated) {
+            resolvedBucketMatchesSync(host: host)
+        }.value
+        guard ok else {
+            throw NSError(domain: "bays.dns", code: 2, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "DNS_BUCKET_MISMATCH: hasil resolusi host \(host) tidak sekelas bucket namanya, request tidak dikirim."])
+        }
+    }
+
     static func effectiveUserAgent(_ custom: String) -> String {
         let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty
@@ -912,16 +1092,18 @@ enum LocalTools {
 
     static func fetchLimited(req: URLRequest, maxKB: Int,
                              blockPrivateRedirects: Bool = false,
-                             maxRedirectHops: Int? = nil) async throws -> (Data, Int) {
+                             maxRedirectHops: Int? = nil,
+                             hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int) {
         let (data, status, _) = try await fetchLimitedWithHeaders(
             req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects,
-            maxRedirectHops: maxRedirectHops)
+            maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
         return (data, status)
     }
 
     static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int,
                                         blockPrivateRedirects: Bool = false,
-                                        maxRedirectHops: Int? = nil) async throws -> (Data, Int, [String: String]) {
+                                        maxRedirectHops: Int? = nil,
+                                        hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int, [String: String]) {
         // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
         // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
         // bukan byte-by-byte AsyncBytes. Ronde 23: redirect konektor
@@ -930,7 +1112,7 @@ enum LocalTools {
         let (buffer, response) = try await CappedNetwork.truncatedData(
             for: req, maxBytes: limitBytes,
             blockPrivateRedirects: blockPrivateRedirects,
-            maxRedirectHops: maxRedirectHops)
+            maxRedirectHops: maxRedirectHops, hostPolicy: hostPolicy)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]
@@ -949,13 +1131,17 @@ enum LocalTools {
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) ditolak karena blokir host private aktif."])
         }
+        // RONDE33_C3_TOOL_WEB_DNS_GATE: nama publik yang me-resolve ke
+        // privat (rebinding) ditolak sebelum request dibuat.
+        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
         var req = URLRequest(url: url)
         req.timeoutInterval = context.timeoutSeconds
         req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
         // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
         let (data, status) = try await fetchLimited(
             req: req, maxKB: context.maxFetchKB,
-            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3)
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3,
+            hostPolicy: context.blockPrivateHosts ? .publicOnly : .any) // RONDE33_C3_TOOL_WEB_DNS_GATE
         var text = String(decoding: data, as: UTF8.self)
         if text.contains("<html") || text.contains("<HTML") || text.contains("<body") {
             text = stripHTML(text)
@@ -992,6 +1178,8 @@ enum LocalTools {
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) diblokir. Matikan 'Blokir host lokal/private' di Pengaturan > Browser & web bila ingin mengakses jaringan lokal."])
         }
+        // RONDE33_C3_TOOL_WEB_DNS_GATE
+        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
         var req = URLRequest(url: url)
         req.httpMethod = (args["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = context.timeoutSeconds
@@ -1008,7 +1196,8 @@ enum LocalTools {
         // Ronde 26: redirect ke host privat diblokir mengikuti konteks.
         let (data, status) = try await fetchLimited(
             req: req, maxKB: context.maxFetchKB,
-            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3)
+            blockPrivateRedirects: context.blockPrivateHosts, maxRedirectHops: 3,
+            hostPolicy: context.blockPrivateHosts ? .publicOnly : .any) // RONDE33_C3_TOOL_WEB_DNS_GATE
         return ("HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))",
                 !(200...299).contains(status))
     }

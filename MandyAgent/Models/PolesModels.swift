@@ -628,7 +628,20 @@ struct Web3WalletConfig: Codable, Equatable {
     func rpcEndpoint(for chainHex: String? = nil) -> String {
         let hex = (chainHex ?? activeChainHex).lowercased()
         if let custom = customRPCByChain[hex], !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return custom
+            // RONDE33_C17_WEB3_RPC_VALIDATE: custom RPC tak valid
+            // (scheme/bucket reserved/userinfo/http publik) jatuh ke
+            // preset, tidak pernah dipakai apa adanya.
+            let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let u = URL(string: trimmed),
+               let scheme = u.scheme?.lowercased(),
+               let host = u.host, !host.isEmpty,
+               u.user == nil, u.password == nil,
+               ModelEndpointPolicy.classifyHost(host) != .specialReserved,
+               scheme == "https"
+                || (scheme == "http"
+                    && ModelEndpointPolicy.classifyHost(host) != .publicInternet) {
+                return trimmed
+            }
         }
         return Web3ChainConfig.presets.first(where: { $0.chainIdHex.lowercased() == hex })?.rpcURL ?? "https://cloudflare-eth.com"
     }

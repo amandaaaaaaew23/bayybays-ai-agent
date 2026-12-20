@@ -1001,6 +1001,14 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
+        // RONDE33_C13_LLM_BUCKET_MATCH: sebelum prompt/key keluar,
+        // gratis wajib publik murni, profil user wajib sekelas bucket
+        // (publik->privat rebinding ditolak; LAN/ts.net sah tetap jalan).
+        // Redirect per hop dijaga LLMRedirectGuard same-origin di bawah.
+        if let host = req.url?.host {
+            if isFreeGateway { try await LocalTools.assertHostResolvesPublic(host) }
+            else { try await LocalTools.assertResolvedBucketMatches(host: host) }
+        }
         // Ronde 22: redirect gratis 0 hop, profil user maks 2 same-origin.
         let redirectGuard = LLMRedirectGuard(maxHops: isFreeGateway ? 0 : 2)
         let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: redirectGuard)
@@ -1483,9 +1491,15 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
+        // RONDE33_C13_LLM_BUCKET_MATCH (lihat streamRequest).
+        if let host = req.url?.host {
+            if isFreeGateway { try await LocalTools.assertHostResolvesPublic(host) }
+            else { try await LocalTools.assertResolvedBucketMatches(host: host) }
+        }
         // Ronde 12: cap 16MB strict, respons raksasa tidak OOM.
         let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.llmResponseMaxBytes,
-            maxRedirectHops: isFreeGateway ? 0 : 2)
+            maxRedirectHops: isFreeGateway ? 0 : 2,
+            hostPolicy: isFreeGateway ? .publicOnly : .bucketMatch) // RONDE33_C13_LLM_BUCKET_MATCH
         let httpResp = response as? HTTPURLResponse
         let status = httpResp?.statusCode ?? 0
         let rawText = String(decoding: data, as: UTF8.self)
@@ -1761,8 +1775,10 @@ enum LLMClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         try PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
+        // RONDE33_C13_LLM_BUCKET_MATCH: /models bawa key, bucket-match.
+        if let host = url.host { try await LocalTools.assertResolvedBucketMatches(host: host) }
         let (data, response) = try await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152),
-            maxRedirectHops: 2)
+            maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C13_LLM_BUCKET_MATCH
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw LLMError(message: "HTTP \(status): \(String(String(decoding: data, as: UTF8.self).prefix(500)))",

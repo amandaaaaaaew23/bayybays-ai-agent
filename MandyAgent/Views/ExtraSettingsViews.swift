@@ -38,6 +38,8 @@ func ronde31MigrateWebhookSecrets(_ connectors: inout [ConnectorProfile]) {
 struct ConnectorSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var banner: String?
+    // ronde33-confirm-delete-secret
+    @State private var pendingDeleteConnector: ConnectorProfile?
 
     var body: some View {
         List {
@@ -77,10 +79,9 @@ struct ConnectorSettingsView: View {
                         }
                     }
                     .swipeActions {
+                        // ronde33-confirm-delete-secret
                         Button(role: .destructive) {
-                            KeychainStore.delete(account: connector.keychainAccount)
-                            LocalTools.mcpSessions.clearConnector(connector.id)
-                            store.settings.connectors.removeAll { $0.id == connector.id }
+                            pendingDeleteConnector = connector
                         } label: { Text("Hapus") }
                     }
                 }
@@ -112,6 +113,23 @@ struct ConnectorSettingsView: View {
             }
         }
         .navigationTitle("Konektor")
+        .confirmationDialog(
+            "Hapus konektor \(pendingDeleteConnector?.name ?? "")?",
+            isPresented: Binding(get: { pendingDeleteConnector != nil },
+                                 set: { if !$0 { pendingDeleteConnector = nil } }),
+            titleVisibility: .visible) {
+            Button("Hapus Konektor & Token", role: .destructive) {
+                if let connector = pendingDeleteConnector {
+                    pendingDeleteConnector = nil
+                    KeychainStore.delete(account: connector.keychainAccount)
+                    LocalTools.mcpSessions.clearConnector(connector.id)
+                    store.settings.connectors.removeAll { $0.id == connector.id }
+                }
+            }
+            Button("Batal", role: .cancel) { pendingDeleteConnector = nil }
+        } message: {
+            Text("Konektor \(pendingDeleteConnector?.name ?? "") beserta token/secret-nya di Keychain ikut terhapus permanen dan tidak bisa dipulihkan.")
+        }
         .onAppear { ronde31MigrateWebhookSecrets(&store.settings.connectors) }
     }
 }
@@ -127,6 +145,8 @@ struct BrowserSettingsView: View {
     @State private var suppressNextSearchKeySave = false
     @State private var showBrowser = false
     @State private var cacheClearedNotice: String?
+    // ronde33-confirm-vm-stop (konfirmasi aksi destruktif browser)
+    @State private var confirmClearBrowser = false
 
     var body: some View {
         @Bindable var store = store
@@ -154,7 +174,7 @@ struct BrowserSettingsView: View {
                     Label("Buka Browser Rasa Mises Sekarang", systemImage: "globe")
                 }
                 Button(role: .destructive) {
-                    clearBrowserData()
+                    confirmClearBrowser = true
                 } label: {
                     Label("Hapus cookie & cache browser", systemImage: "trash")
                 }
@@ -191,6 +211,16 @@ struct BrowserSettingsView: View {
             footer: { Text("Kosongkan endpoint untuk memakai mesin pencari pilihan di atas tanpa API key. Contoh Brave API: https://api.search.brave.com/res/v1/web/search?q={query}") }
         }
         .navigationTitle("Browser & web")
+        .confirmationDialog("Hapus cookie & cache browser?",
+                            isPresented: $confirmClearBrowser,
+                            titleVisibility: .visible) {
+            Button("Hapus Cookie, Cache & Data Situs", role: .destructive) {
+                clearBrowserData()
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Semua cookie, cache, dan data situs browser dalam aplikasi dihapus; sesi login situs akan keluar dan harus login ulang.")
+        }
         .sheet(isPresented: $showBrowser) {
             BrowserView(initialURL: store.settings.advanced.browserHomepage)
         }

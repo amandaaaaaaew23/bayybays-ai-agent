@@ -1217,6 +1217,8 @@ struct MCPServerSettingsView: View {
     @State private var showPairingQR = false
     @State private var revealedToken = ""
     @State private var copiedBanner: String?
+    // ronde33-mcp-token-autohide
+    @State private var confirmRotateToken = false
 
     private var mcp: MCPServerService { store.mcpServer }
 
@@ -1324,11 +1326,7 @@ struct MCPServerSettingsView: View {
                         Image(systemName: showToken ? "eye.slash" : "eye")
                     }
                     Button("Rotasi") {
-                        mcp.rotateToken()
-                        showToken = false
-                        revealedToken = ""
-                        showPairingQR = false
-                        copiedBanner = "Token 256-bit baru dibuat di Keychain."
+                        confirmRotateToken = true
                     }
                     .font(.caption.weight(.semibold))
                 }
@@ -1447,6 +1445,28 @@ struct MCPServerSettingsView: View {
             try? await Task.sleep(nanoseconds: 60_000_000_000)
             if !Task.isCancelled { showPairingQR = false }
         }
+        // ronde33-mcp-token-autohide: token reveal sembunyi 30 detik.
+        .task(id: showToken) {
+            guard showToken else { return }
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            if !Task.isCancelled {
+                showToken = false
+                revealedToken = ""
+            }
+        }
+        .confirmationDialog("Rotasi token MCP?", isPresented: $confirmRotateToken,
+                            titleVisibility: .visible) {
+            Button("Rotasi Token (Klien Lama Terputus)", role: .destructive) {
+                mcp.rotateToken()
+                showToken = false
+                revealedToken = ""
+                showPairingQR = false
+                copiedBanner = "Token 256-bit baru dibuat di Keychain."
+            }
+            Button("Batal", role: .cancel) {}
+        } message: {
+            Text("Token lama langsung tidak berlaku; OpenCode / Claude / relay yang memakai token lama harus pairing ulang.")
+        }
         .onDisappear {
             showPairingQR = false
             showToken = false
@@ -1542,6 +1562,8 @@ struct MCPApprovalSheet: View {
 
 struct AutomationSettingsView: View {
     @Environment(AppStore.self) private var store
+    // ronde33-confirm-automation-run
+    @State private var pendingRunRule: AutomationRule?
 
     var body: some View {
         List {
@@ -1563,13 +1585,27 @@ struct AutomationSettingsView: View {
                                     ProgressView().controlSize(.small)
                                 }
                                 Button("Jalankan") {
-                                    Task { await store.automation.runNow(rule) }
+                                    // ronde33-confirm-automation-run
+                                    if ["shellCommand", "jsCode", "toolCall"].contains(rule.actionKind) {
+                                        pendingRunRule = rule
+                                    } else {
+                                        Task { await store.automation.runNow(rule) }
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
                             Text("Trigger: \(rule.triggerKind) · Aksi: \(rule.actionKind)")
                                 .font(.caption).foregroundStyle(.secondary)
+                            // ronde33-confirm-automation-run: cuplikan payload.
+                            if !rule.payload.isEmpty {
+                                Text(rule.actionKind == "toolCall"
+                                     ? "\(rule.toolName): \(rule.payload)"
+                                     : rule.payload)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                             if let summary = rule.lastResultSummary {
                                 Text("Terakhir: \(summary)")
                                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
@@ -1606,6 +1642,21 @@ struct AutomationSettingsView: View {
         }
         .navigationTitle("Automation")
         .baysScrollBottomInset()
+        .confirmationDialog(
+            "Jalankan automation \(pendingRunRule?.name ?? "")?",
+            isPresented: Binding(get: { pendingRunRule != nil },
+                                 set: { if !$0 { pendingRunRule = nil } }),
+            titleVisibility: .visible) {
+            Button("Jalankan Sekarang", role: .destructive) {
+                if let rule = pendingRunRule {
+                    pendingRunRule = nil
+                    Task { await store.automation.runNow(rule) }
+                }
+            }
+            Button("Batal", role: .cancel) { pendingRunRule = nil }
+        } message: {
+            Text("Aksi: \(pendingRunRule?.actionKind ?? "")\(pendingRunRule?.actionKind == "toolCall" ? " (\(pendingRunRule?.toolName ?? ""))" : "")\n\(pendingRunRule?.payload ?? "")")
+        }
     }
 }
 
