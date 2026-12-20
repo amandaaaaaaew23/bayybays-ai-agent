@@ -31,10 +31,15 @@ struct RemoteTestSettingsView: View {
             Section("Kode Pairing") {
                 // ronde33-remote-code-masked: default tersembunyi,
                 // reveal otomatis sembunyi lagi dalam 30 detik.
-                Text(showCode ? store.remoteTest.pairingCode
-                              : String(repeating: "•", count: 12))
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(showCode ? .enabled : .disabled)
+                if showCode {
+                    Text(store.remoteTest.pairingCode)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                } else {
+                    Text(String(repeating: "•", count: 12))
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.disabled)
+                }
                 Button {
                     showCode.toggle()
                 } label: {

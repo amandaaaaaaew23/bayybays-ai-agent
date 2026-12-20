@@ -466,6 +466,9 @@ enum MCPClientHub {
             ],
             context: ctx
         )
+        // RONDE56_MCP_OUTBOUND_CANCEL_GATE: initialize try? menelan
+        // cancel; jangan lanjut tools/list sesudah user membatalkan.
+        try Task.checkCancellation()
 
         let rawResponse = try await LocalTools.mcpCall(
             args: [

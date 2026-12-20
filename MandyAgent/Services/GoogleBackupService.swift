@@ -1453,7 +1453,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         let hashes: [String: String]
         let totalStagedBytes: Int64
     }
-    private struct PreservedStageFailure: Sendable {
+    private struct PreservedStageFailure: Sendable, Error {
         let domain: String
         let code: Int
         let message: String
@@ -2121,7 +2121,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                             // terbukti dari md5 data kosong); selain
                             // itu gagal-konsistensi.
                             let emptyMD5 = "d41d8cd98f00b204e9800998ecf8427e"
+                            // RONDE56_MANIFEST_SIZE_CAP: retained
+                            // > cap unduh restore tidak boleh masuk
+                            // manifest (backup sukses palsu).
                             if !existing.md5.isEmpty,
+                               existing.sizeBytes <= Int64(CappedNetwork.driveDownloadMaxBytes),
                                existing.sizeBytes > 0
                                 || (existing.sizeBytes == 0
                                     && existing.md5.lowercased() == emptyMD5) {
@@ -2561,8 +2565,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         func numberSize(_ v: Any?) -> Int64? {
             guard let n = v as? NSNumber, !isBool(v) else { return nil }
             let d = n.doubleValue
+            // RONDE56_MANIFEST_SIZE_CAP: entri > cap unduh restore
+            // bukan generasi sah (juga menutup tepi 2^63 int64Value).
             guard d.isFinite, d >= 0, d == d.rounded(),
-                  d <= Double(Int64.max) else { return nil }
+                  d <= Double(CappedNetwork.driveDownloadMaxBytes) else { return nil }
             return n.int64Value
         }
         func isMD5Hex(_ s: String) -> Bool {

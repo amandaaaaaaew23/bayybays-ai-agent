@@ -12,6 +12,20 @@ final class MCPConnectionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var active: Set<UUID> = []
     private var routed: Set<UUID> = []
+    // RONDE56_MCP_PEER_GONE_TOMBSTONE: koneksi yang sudah putus
+    // dicatat walau approval/eksekusi belum terdaftar (race abort
+    // vs route Task); dibersihkan wrapper route sesudah selesai.
+    private var dead: Set<UUID> = []
+    func markDead(_ id: UUID) { lock.lock(); dead.insert(id); lock.unlock() }
+    func isDead(_ id: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return dead.contains(id)
+    }
+    func clearDead(_ id: UUID) { lock.lock(); dead.remove(id); lock.unlock() }
+    func isActive(_ id: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active.contains(id)
+    }
     func tryAcquire(_ id: UUID, cap: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if active.count >= cap { return false }
@@ -23,7 +37,14 @@ final class MCPConnectionBox: @unchecked Sendable {
         return active.contains(id) && !routed.contains(id)
     }
     func release(_ id: UUID) {
-        lock.lock(); active.remove(id); routed.remove(id); lock.unlock()
+        lock.lock()
+        let wasRouted = routed.contains(id)
+        active.remove(id); routed.remove(id)
+        // Tombstone koneksi ter-route dipertahankan sampai wrapper
+        // route selesai (clearDead); yang belum ter-route tidak
+        // akan pernah di-route, jadi langsung dibersihkan.
+        if !wasRouted { dead.remove(id) }
+        lock.unlock()
     }
 }
 
@@ -111,6 +132,10 @@ final class MCPServerService {
     private static let toolExecutionTimeoutSeconds: UInt64 = 120
     private var activeExecutionTasks: [UUID: (connectionId: String, source: String,
                                               task: Task<(String, Bool), Never>)] = [:]
+    // RONDE56_MCP_EXEC_CANCEL_RESUME: closure resume race dispatch
+    // per eksekusi + penanda cancel (bedakan dari timeout 504).
+    private var execRaceResumes56: [UUID: () -> Void] = [:]
+    private var cancelledExecIDs56: Set<UUID> = []
 
     private func relayDedupeTotalBytes() -> Int {
         relaySeenReqIds.reduce(0) { sum, pair in
@@ -139,6 +164,11 @@ final class MCPServerService {
         for (id, entry) in doomed {
             entry.task.cancel()
             activeExecutionTasks.removeValue(forKey: id)
+            // RONDE56_MCP_EXEC_CANCEL_RESUME: dispatch yang menunggu
+            // race langsung bebas (499), slot cap tetap lepas hanya
+            // saat executor benar-benar selesai (invarian orphan).
+            cancelledExecIDs56.insert(id)
+            execRaceResumes56.removeValue(forKey: id)?()
         }
     }
 
@@ -461,16 +491,35 @@ final class MCPServerService {
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:
+                // RONDE56_MCP_PEER_GONE_TOMBSTONE: tandai mati DULU
+                // sebelum abort, agar route yang belum mendaftarkan
+                // approval/eksekusi tetap tertolak di dispatch.
+                self?.connectionBox.markDead(connectionId)
                 self?.connectionBox.release(connectionId)
                 Task { @MainActor in self?.abortApprovals(connectionId: connectionId.uuidString) }
             default:
                 break
             }
         }
+        // RONDE56_MCP_PEER_GONE_TOMBSTONE: jalur tidak viable =
+        // peer pergi walau state belum .failed/.cancelled.
+        connection.viabilityUpdateHandler = { [weak self] viable in
+            guard !viable else { return }
+            self?.connectionBox.markDead(connectionId)
+            Task { @MainActor in self?.abortApprovals(connectionId: connectionId.uuidString) }
+        }
         connection.start(queue: networkQueue)
         // Timeout baca total 15 dtk sampai request di-route (approval sesudahnya bebas).
         networkQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
             if self?.connectionBox.isUnrouted(connectionId) == true {
+                connection.cancel()
+            }
+        }
+        // RONDE56_MCP_ROUTED_DEADLINE: batas total ter-route 240 dtk
+        // (antre approval 30 + approval 60 + eksekusi 120 + margin)
+        // agar slot cap 16 bebas dari send/approval yang menggantung.
+        networkQueue.asyncAfter(deadline: .now() + 240) { [weak self] in
+            if self?.connectionBox.isActive(connectionId) == true {
                 connection.cancel()
             }
         }
@@ -624,6 +673,7 @@ final class MCPServerService {
                     Task { @MainActor in
                         let resp = await self.routeRequest(parsed)
                         self.sendHTTPResponse(conn: conn, response: resp)
+                        self.connectionBox.clearDead(connectionId) // RONDE56_MCP_PEER_GONE_TOMBSTONE
                     }
                     return
                 }
@@ -664,6 +714,7 @@ final class MCPServerService {
                 Task { @MainActor in
                     let resp = await self.routeRequest(parsed)
                     self.sendHTTPResponse(conn: conn, response: resp)
+                    self.connectionBox.clearDead(connectionId) // RONDE56_MCP_PEER_GONE_TOMBSTONE
                 }
             }
         }
@@ -1104,6 +1155,14 @@ final class MCPServerService {
         allControllableMCPTools().filter { permission(for: $0.name) != .deny }
     }
 
+    /// RONDE56_MCP_PEER_GONE_TOMBSTONE: true bila klien LAN koneksi
+    /// ini sudah putus (tombstone), walau abort datang sebelum
+    /// approval/eksekusi terdaftar. Id relay/bukan-UUID = false.
+    private func peerGone56(_ connectionId: String) -> Bool {
+        guard let uuid = UUID(uuidString: connectionId) else { return false }
+        return connectionBox.isDead(uuid)
+    }
+
     private func dispatchExposableTool(name: String, argumentsJSON: String, source: String,
                                        connectionId: String = "") async -> (String, Bool, Int) {
         let start = Date()
@@ -1135,6 +1194,13 @@ final class MCPServerService {
             return ("Tool '\(name)' dilarang oleh kebijakan izin konektor di iPhone.", true, 403)
 
         case .confirm:
+            // RONDE56_MCP_PEER_GONE_TOMBSTONE: jangan tampilkan
+            // approval untuk klien yang sudah pergi.
+            if peerGone56(connectionId) {
+                recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                            decision: "client_gone", durationMs: 0)
+                return ("CLIENT_GONE: klien MCP sudah putus sebelum approval.", true, 499)
+            }
             let (approved, reason) = await requestUserApprovalWithTimeout(
                 source: source, toolName: name, argumentsJSON: argumentsJSON,
                 connectionId: connectionId)
@@ -1154,6 +1220,7 @@ final class MCPServerService {
         // RONDE53_RELAY_GUARD: approval relay yang relay-nya sudah
         // putus/dimatikan tidak boleh tetap dieksekusi.
         guard currentConfig.enabled, !isPanicActive, !isBackgroundSuspended,
+              !peerGone56(connectionId), // RONDE56_MCP_PEER_GONE_TOMBSTONE
               tokenEpoch == epochAtStart, permission(for: name) != .deny,
               source != "RELAY" || (currentConfig.relayEnabled && relayConnected) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -1177,6 +1244,13 @@ final class MCPServerService {
             actualArgs = argumentsJSON
         }
 
+        // RONDE56_MCP_PEER_GONE_TOMBSTONE: cek terakhir tepat
+        // sebelum slot eksekusi diambil.
+        guard !peerGone56(connectionId) else {
+            recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                        decision: "client_gone", durationMs: 0)
+            return ("CLIENT_GONE: klien MCP sudah putus sebelum eksekusi.", true, 499)
+        }
         activeToolExecutions += 1
         // RONDE43_TIMEOUT_ORPHAN: slot cap + entri registry TIDAK
         // dilepas saat timeout; executor yang mengabaikan cancellation
@@ -1187,18 +1261,35 @@ final class MCPServerService {
         activeExecutionTasks[execID] = (connectionId, source, execTask)
         // Race timeout: executor yang mengabaikan cancellation tidak
         // boleh memegang slot selamanya; slot lepas via defer di atas.
-        let result: (String, Bool)? = await withCheckedContinuation {
-            (cont: CheckedContinuation<(String, Bool)?, Never>) in
-            let box = MCPOnceBox(cont)
-            Task { box.resumeOnce(with: await execTask.value) }
-            Task {
-                try? await Task.sleep(
-                    nanoseconds: Self.toolExecutionTimeoutSeconds * 1_000_000_000)
-                box.resumeOnce(with: nil)
+        // RONDE56_MCP_EXEC_CANCEL_RESUME: cancel Task dispatch juga
+        // membatalkan executor + me-resume race, bukan menunggu 120 dtk.
+        let result: (String, Bool)? = await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (cont: CheckedContinuation<(String, Bool)?, Never>) in
+                let box = MCPOnceBox(cont)
+                self.execRaceResumes56[execID] = { box.resumeOnce(with: nil) }
+                if Task.isCancelled {
+                    self.cancelledExecIDs56.insert(execID)
+                    box.resumeOnce(with: nil)
+                }
+                Task { box.resumeOnce(with: await execTask.value) }
+                Task {
+                    try? await Task.sleep(
+                        nanoseconds: Self.toolExecutionTimeoutSeconds * 1_000_000_000)
+                    box.resumeOnce(with: nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                execTask.cancel()
+                self?.cancelledExecIDs56.insert(execID)
+                self?.execRaceResumes56.removeValue(forKey: execID)?()
             }
         }
+        execRaceResumes56.removeValue(forKey: execID)
         guard let (output, isErr) = result else {
             execTask.cancel()
+            let wasCancelled56 = cancelledExecIDs56.remove(execID) != nil
             // RONDE43_TIMEOUT_ORPHAN: cleanup tertunda sampai executor
             // yatim selesai; registry/slot bertahan selama itu.
             Task { @MainActor [weak self] in
@@ -1209,11 +1300,18 @@ final class MCPServerService {
                 }
             }
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            // RONDE56_MCP_EXEC_CANCEL_RESUME: cancel != timeout.
+            if wasCancelled56 {
+                recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                            decision: "mcp_exec_cancelled", durationMs: ms)
+                return ("MCP_EXEC_CANCELLED: eksekusi tool '\(name)' dibatalkan.", true, 499)
+            }
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                         decision: "tool_timeout", durationMs: ms)
             return ("MCP_TOOL_TIMEOUT: tool '\(name)' melewati batas \(Self.toolExecutionTimeoutSeconds) detik; eksekusi dibatalkan.", true, 504)
         }
         activeExecutionTasks.removeValue(forKey: execID)
+        cancelledExecIDs56.remove(execID) // RONDE56_MCP_EXEC_CANCEL_RESUME
         activeToolExecutions -= 1 // RONDE43_TIMEOUT_ORPHAN
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -1230,7 +1328,10 @@ final class MCPServerService {
         }
         while isApprovalBusy {
             let waiterId = UUID()
-            let proceed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            // RONDE56_MCP_APPROVAL_CANCEL_HANDLER: cancel Task
+            // pemanggil mengeluarkan waiter dari antrean.
+            let proceed = await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
                 approvalWaiters.append(ApprovalWaiter(id: waiterId, connectionId: connectionId,
                                                       continuation: cont))
                 Task { @MainActor [weak self] in
@@ -1240,6 +1341,11 @@ final class MCPServerService {
                     else { return }
                     let timedOut = self.approvalWaiters.remove(at: idx)
                     timedOut.continuation.resume(returning: false)
+                }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.abortApprovals(connectionId: connectionId)
                 }
             }
             if !proceed { return (false, "approval_queue_timeout_or_aborted") }
@@ -1262,7 +1368,10 @@ final class MCPServerService {
         pendingApprovalConnectionId = connectionId
         approvalCountdown = 60
 
-        let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+        // RONDE56_MCP_APPROVAL_CANCEL_HANDLER: cancel Task pemanggil
+        // menutup sheet approval aktif, bukan menunggu 60 dtk.
+        let approved = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             self.approvalContinuation = cont
             self.approvalTimerTask?.cancel()
             self.approvalTimerTask = Task { @MainActor [weak self] in
@@ -1276,6 +1385,11 @@ final class MCPServerService {
                     // sendiri, tidak menyentuh pengganti yang lebih baru.
                     self?.resolvePendingApproval(false, requestID: item.id)
                 }
+            }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.abortApprovals(connectionId: connectionId)
             }
         }
         return (approved, approved ? "user_approved" : "user_denied_or_timeout")

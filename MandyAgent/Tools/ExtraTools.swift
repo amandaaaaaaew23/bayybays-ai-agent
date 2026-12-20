@@ -350,6 +350,10 @@ extension LocalTools {
                 // Server stateless/tanpa handshake: tandai agar tidak dicoba tiap panggilan.
                 mcpSessions.store("", for: sessionKey, fingerprint: sessionFingerprint)
             }
+            // RONDE56_MCP_OUTBOUND_CANCEL_GATE: try? handshake menelan
+            // CancellationError; cancel user tidak boleh lanjut ke
+            // kiriman utama (tools/call mutasi).
+            try Task.checkCancellation()
         }
 
         let requestId = mcpSessions.nextId()
@@ -380,6 +384,7 @@ extension LocalTools {
                 return mcpAmbiguousJSON(method: method,
                                         detail: "HTTP 404 sesi kedaluwarsa sesudah tools/call terkirim; tidak diulang otomatis.")
             }
+            try Task.checkCancellation() // RONDE56_MCP_OUTBOUND_CANCEL_GATE
             return try await mcpCallInternal(args: args, context: context, allowReinit: false)
         }
         // Ronde 28 B6: 5xx sesudah tools/call = hasil tak diketahui

@@ -1061,10 +1061,52 @@ enum LocalTools {
         }
     }
 
+    /// RONDE56_DNS_TIMEOUT_CANCEL: kotak resume-sekali yang bisa
+    /// di-resume sebelum continuation terpasang (cancel dini).
+    private final class DNSRaceBox56: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cont: CheckedContinuation<Bool, Never>?
+        private var done = false
+        func attach(_ c: CheckedContinuation<Bool, Never>) {
+            lock.lock()
+            if done { lock.unlock(); c.resume(returning: false); return }
+            cont = c; lock.unlock()
+        }
+        func resumeOnce(_ v: Bool) {
+            lock.lock()
+            if done { lock.unlock(); return }
+            done = true
+            let c = cont; cont = nil
+            lock.unlock()
+            c?.resume(returning: v)
+        }
+    }
+
+    /// RONDE56_DNS_TIMEOUT_CANCEL: getaddrinfo di queue global
+    /// (bukan cooperative pool), race timeout 5 dtk fail-closed,
+    /// dan cancel pemanggil langsung resume false. Thread resolver
+    /// yang terlambat dibiarkan selesai, hasilnya dibuang.
+    static func resolveWithTimeout56(
+        _ work: @escaping @Sendable () -> Bool) async -> Bool {
+        let box = DNSRaceBox56()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                box.attach(cont)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    box.resumeOnce(work())
+                }
+                DispatchQueue.global(qos: .userInitiated)
+                    .asyncAfter(deadline: .now() + 5) {
+                        box.resumeOnce(false)
+                    }
+            }
+        } onCancel: {
+            box.resumeOnce(false)
+        }
+    }
+
     static func assertHostResolvesPublic(_ host: String) async throws {
-        let ok = await Task.detached(priority: .userInitiated) {
-            hostResolvesPublicSync(host)
-        }.value
+        let ok = await resolveWithTimeout56 { hostResolvesPublicSync(host) }
         guard ok else {
             throw NSError(domain: "bays.dns", code: 1, userInfo: [
                 NSLocalizedDescriptionKey:
@@ -1073,9 +1115,8 @@ enum LocalTools {
     }
 
     static func assertResolvedBucketMatches(host: String) async throws {
-        let ok = await Task.detached(priority: .userInitiated) {
-            resolvedBucketMatchesSync(host: host)
-        }.value
+        // RONDE56_DNS_TIMEOUT_CANCEL: jalur yang sama, tanpa detached.
+        let ok = await resolveWithTimeout56 { resolvedBucketMatchesSync(host: host) }
         guard ok else {
             throw NSError(domain: "bays.dns", code: 2, userInfo: [
                 NSLocalizedDescriptionKey:

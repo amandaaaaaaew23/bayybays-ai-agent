@@ -167,7 +167,8 @@ enum ApexBenchmarkSuite {
         // RONDE39_CAP_TULIS_BACA: encode dipangkas ke cap baca 8MB.
         let saved = PersistenceStore.encodeCappedArray(
             history, label: "apex12_history",
-            maxBytes: CappedFile.smallJSONMaxBytes).map {
+            maxBytes: CappedFile.smallJSONMaxBytes,
+            keep: .suffix).map { // RONDE56_CAPPED_KEEP_SUFFIX
             PersistenceStore.saveDataReporting(
                 $0, to: historyURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
         } ?? false

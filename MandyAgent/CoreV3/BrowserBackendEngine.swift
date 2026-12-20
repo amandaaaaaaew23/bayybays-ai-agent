@@ -414,7 +414,8 @@ final class V3SubmitJournal: ObservableObject {
     private func save() -> Bool {
         guard let data = PersistenceStore.encodeCappedArray(
             entries, label: "submit_journal",
-            maxBytes: CappedFile.smallJSONMaxBytes) else { return false }
+            maxBytes: CappedFile.smallJSONMaxBytes,
+            requireAll: true) else { return false } // RONDE56_SUBMIT_JOURNAL_REQUIRE_ALL
         return PersistenceStore.saveDataReporting(
             data, to: fileURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
     }

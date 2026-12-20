@@ -385,7 +385,8 @@ enum SkillForgeEngine {
         if all.count > maxDrafts { all.removeFirst(all.count - maxDrafts) }
         guard let data = PersistenceStore.encodeCappedArray(
             all, label: "v3_forged_skills",
-            maxBytes: CappedFile.smallJSONMaxBytes) else { return false }
+            maxBytes: CappedFile.smallJSONMaxBytes,
+            keep: .suffix) else { return false } // RONDE56_CAPPED_KEEP_SUFFIX
         return PersistenceStore.saveDataReporting(
             data, to: draftsURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
     }

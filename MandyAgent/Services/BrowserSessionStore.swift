@@ -1722,7 +1722,7 @@ final class BrowserSessionStore {
         }
         let compiled: WKContentRuleList? = await withCheckedContinuation { cont in
             store.compileContentRuleList(
-                forIdentifier: "baysPrivateHostBlockV2" // RONDE35_A1_RULELIST_V2,
+                forIdentifier: "baysPrivateHostBlockV2", // RONDE35_A1_RULELIST_V2
                 encodedContentRuleList: jsonString) { list, _ in
                 cont.resume(returning: list)
             }

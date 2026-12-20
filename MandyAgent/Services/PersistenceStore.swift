@@ -465,9 +465,21 @@ enum PersistenceStore {
     /// muat (halving lama membuang 50% padahal cukup buang sedikit);
     /// satu item tunggal > cap = gagal terang nil, BUKAN [] sukses
     /// yang menghapus seluruh koleksi dari disk diam-diam.
-    nonisolated static func encodeCappedArray<T: Encodable>(_ items: [T], label: String, maxBytes: Int = CappedFile.stateJSONMaxBytes) -> Data? {
+    /// RONDE56_CAPPED_KEEP_SUFFIX: koleksi append-order (terbaru di
+    /// ekor) wajib keep .suffix; prefix membuang yang terbaru.
+    enum CappedKeep56 { case prefix, suffix }
+
+    nonisolated static func encodeCappedArray<T: Encodable>(_ items: [T], label: String, maxBytes: Int = CappedFile.stateJSONMaxBytes, requireAll: Bool = false, keep: CappedKeep56 = .prefix) -> Data? {
         guard let full = try? encoder.encode(items) else { return nil }
         if full.count <= maxBytes { return full }
+        // RONDE56_CAPPED_REQUIRE_ALL: koleksi yang tidak boleh
+        // kehilangan item diam-diam (outbox/jurnal submit) gagal
+        // terang utuh, pemanggil rollback + banner.
+        if requireAll {
+            NSLog("PersistenceStore: RONDE56_CAPPED_REQUIRE_ALL %@ %d byte > cap %d, ditolak utuh",
+                  label, full.count, maxBytes)
+            return nil
+        }
         guard items.count > 1 else {
             NSLog("PersistenceStore: RONDE55_CAPPED_ARRAY_BINARY %@ 1 item %d byte > cap %d, gagal terang",
                   label, full.count, maxBytes)
@@ -478,7 +490,9 @@ enum PersistenceStore {
         var best: Data? = nil
         while lo <= hi {
             let mid = (lo + hi) / 2
-            guard let data = try? encoder.encode(Array(items.prefix(mid))) else { return nil }
+            let slice56 = keep == .prefix
+                ? Array(items.prefix(mid)) : Array(items.suffix(mid)) // RONDE56_CAPPED_KEEP_SUFFIX
+            guard let data = try? encoder.encode(slice56) else { return nil }
             if data.count <= maxBytes {
                 best = data
                 lo = mid + 1
@@ -823,7 +837,7 @@ enum PersistenceStore {
         let url = root.appendingPathComponent("outbox.json")
         let encoded = strict
             ? encodeArrayStrict(items, label: "outbox")
-            : encodeCappedArray(items, label: "outbox")
+            : encodeCappedArray(items, label: "outbox", requireAll: true) // RONDE56_OUTBOX_REQUIRE_ALL
         guard let data = encoded else { return false }
         return writeProtectedAtomic(data, to: url)
     }

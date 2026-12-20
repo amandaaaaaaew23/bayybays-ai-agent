@@ -718,6 +718,11 @@ final class PCPTYSession {
 
     func forceKillSwitchDisconnect() {
         manualDisconnect = true
+        // RONDE56_PTY_KILLSWITCH_CLEAR: token/profil dicabut agar
+        // tombol Reconnect tidak menghidupkan sesi yang dikunci.
+        currentToken = ""
+        currentPC = nil
+        currentTarget = ""
         stopActiveTasksAndSocket()
         statusMessage = "🛑 Diputus oleh Kill-Switch Darurat"
     }
@@ -800,11 +805,15 @@ final class PCPTYSession {
                 toSend = String(ctrlChar) + rest
             }
         }
-        wsTask.send(.string(toSend)) { [weak self] err in
+        // RONDE56_PTY_TASK_IDENTITY: error socket lama tidak boleh
+        // menandai sesi baru sebagai terputus.
+        let task56 = wsTask
+        task56.send(.string(toSend)) { [weak self] err in
             if let err {
                 Task { @MainActor in
-                    self?.isConnected = false
-                    self?.statusMessage = "Terputus: \(err.localizedDescription)"
+                    guard let self, self.wsTask === task56 else { return }
+                    self.isConnected = false
+                    self.statusMessage = "Terputus: \(err.localizedDescription)"
                 }
             }
         }
@@ -858,7 +867,9 @@ final class PCPTYSession {
                     enqueuePTYChunkForBatchedRender(chunk)
                 }
             } catch {
-                if !Task.isCancelled {
+                // RONDE56_PTY_TASK_IDENTITY: drop basi dari socket
+                // lama tidak membatalkan socket baru/reconnect.
+                if !Task.isCancelled, wsTask === task {
                     flushPendingPTYNow()
                     handleUnexpectedDrop(reason: "Koneksi PTY terputus")
                 }
