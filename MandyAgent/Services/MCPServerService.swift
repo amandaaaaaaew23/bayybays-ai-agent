@@ -232,7 +232,12 @@ final class MCPServerService {
     func applyConfig(_ config: MCPServerConfig) {
         currentConfig = config
         if config.enabled { isPanicActive = false }
-        if !config.enabled { cancelAllApprovals() }
+        if !config.enabled {
+            cancelAllApprovals()
+            // RONDE53_DISABLE_CANCELS_EXEC: mematikan MCP membatalkan
+            // eksekusi loopback in-flight, bukan cuma approval/relay.
+            cancelActiveExecutions { _, _ in true }
+        }
         refreshLocalAddresses()
 
         if config.enabled {
@@ -269,6 +274,7 @@ final class MCPServerService {
         // cancelCurrentApproval saja mempromosikan waiter berikutnya
         // lewat defer, melahirkan pendingApproval baru di background.
         cancelAllApprovals()
+        cancelActiveExecutions { _, _ in true } // RONDE53_DISABLE_CANCELS_EXEC
         if isListening {
             ConnectorSecurityPolicy.activeMCPServerPort = nil
             listener?.cancel()
@@ -319,17 +325,31 @@ final class MCPServerService {
     /// Client disconnect sebelum respons: approval antre/aktif koneksi itu batal.
     func abortApprovals(connectionId: String) {
         guard !connectionId.isEmpty else { return }
-        cancelActiveExecutions { conn, _ in conn == connectionId }
-        let dropped = approvalWaiters.filter { $0.connectionId == connectionId }
-        approvalWaiters.removeAll { $0.connectionId == connectionId }
+        abortApprovalsWhere { $0 == connectionId }
+    }
+
+    /// RONDE53_RELAY_CONNECTION_ID: pembatalan approval+eksekusi
+    /// per predikat connectionId (dipakai relay per generasi).
+    private func abortApprovalsWhere(_ matches: (String) -> Bool) {
+        cancelActiveExecutions { conn, _ in matches(conn) }
+        let dropped = approvalWaiters.filter { matches($0.connectionId) }
+        approvalWaiters.removeAll { matches($0.connectionId) }
         for waiter in dropped { waiter.continuation.resume(returning: false) }
-        if pendingApprovalConnectionId == connectionId {
+        if matches(pendingApprovalConnectionId) {
             cancelCurrentApproval()
         }
     }
 
+    private var mcpKeepAwakeHeld53 = false
     private func updateKeepAwake(enabled: Bool) {
-        UIApplication.shared.isIdleTimerDisabled = enabled
+        // RONDE53_IDLE_ONLY: lewat koordinator, tidak menimpa browser/agent.
+        if enabled && !mcpKeepAwakeHeld53 {
+            KeepAwakeCoordinator.shared.acquireIdleOnly(reason: "server MCP")
+            mcpKeepAwakeHeld53 = true
+        } else if !enabled && mcpKeepAwakeHeld53 {
+            KeepAwakeCoordinator.shared.releaseIdleOnly(reason: "server MCP")
+            mcpKeepAwakeHeld53 = false
+        }
         if !enabled { showOLEDDimmer = false }
     }
 
@@ -1131,8 +1151,11 @@ final class MCPServerService {
         }
 
         // Cek ulang atomik sesudah approval, tanpa await di antaranya (anti-TOCTOU):
+        // RONDE53_RELAY_GUARD: approval relay yang relay-nya sudah
+        // putus/dimatikan tidak boleh tetap dieksekusi.
         guard currentConfig.enabled, !isPanicActive, !isBackgroundSuspended,
-              tokenEpoch == epochAtStart, permission(for: name) != .deny else {
+              tokenEpoch == epochAtStart, permission(for: name) != .deny,
+              source != "RELAY" || (currentConfig.relayEnabled && relayConnected) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                         decision: "execution_aborted_state_changed", durationMs: 0)
             return ("EXECUTION_ABORTED_STATE_CHANGED: keadaan MCP berubah sebelum eksekusi.", true, 403)
@@ -1344,11 +1367,28 @@ final class MCPServerService {
         // rebinding ke LAN/loopback ditolak sebelum dial.
         // Userinfo ditolak agar host asli tidak tersamar.
         guard let relayHost = url.host, !relayHost.isEmpty,
-              url.user == nil, url.password == nil,
-              LocalTools.resolvedBucketMatchesSync(host: relayHost) else {
+              url.user == nil, url.password == nil else {
             relayStatusText = "RELAY_RESOLVED_BUCKET_MISMATCH: host relay me-resolve ke kelas jaringan lain (rebinding?) — pakai nama .local/.ts.net untuk relay LAN/Tailscale"
             return
         }
+        // RONDE53_DNS_ASYNC: getaddrinfo tidak lagi memblokir MainActor.
+        relayStatusText = "Memeriksa DNS relay…"
+        Task { @MainActor [weak self] in
+            do {
+                try await LocalTools.assertResolvedBucketMatches(host: relayHost)
+            } catch {
+                guard let self, expectedGen == self.relayGeneration else { return }
+                self.relayStatusText = "RELAY_RESOLVED_BUCKET_MISMATCH: host relay me-resolve ke kelas jaringan lain (rebinding?) — pakai nama .local/.ts.net untuk relay LAN/Tailscale"
+                return
+            }
+            guard let self, expectedGen == self.relayGeneration,
+                  self.currentConfig.enabled, self.currentConfig.relayEnabled,
+                  !self.isBackgroundSuspended else { return }
+            self.beginRelaySocket53(url: url, trimmed: trimmed, expectedGen: expectedGen)
+        }
+    }
+
+    private func beginRelaySocket53(url: URL, trimmed: String, expectedGen: UInt64) {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
 
@@ -1411,6 +1451,7 @@ final class MCPServerService {
     private func disconnectRelay() {
         relayGeneration &+= 1
         cancelActiveExecutions { _, source in source == "RELAY" }
+        abortApprovalsWhere { $0.hasPrefix("relay:") } // RONDE53_RELAY_CONNECTION_ID
         // Ronde 29 B8a: in-flight generasi lama tidak akan pernah
         // selesai; buang agar reqId tidak terkunci selamanya.
         relaySeenReqIds = relaySeenReqIds.filter { $0.value.reply != nil }
@@ -1542,7 +1583,8 @@ final class MCPServerService {
                     Task { [weak self] in
                         guard let self else { return }
                         let parsed = ParsedHTTPRequest(method: method, path: path, headers: hdrs,
-                                                       body: Data(bodyStr.utf8), remoteSource: "RELAY")
+                                                       body: Data(bodyStr.utf8), remoteSource: "RELAY",
+                                                       connectionId: "relay:\(generation):\(reqId)")
                         let resp = await self.routeRequest(parsed)
                         self.relayDispatchActive -= 1
                         let replyObj: [String: Any] = [
@@ -1583,6 +1625,9 @@ final class MCPServerService {
                 }
             } catch {
                 if Task.isCancelled || generation != relayGeneration { break }
+                // RONDE53_RELAY_CONNECTION_ID: putus alami membatalkan
+                // approval+eksekusi generasi ini sebelum reconnect.
+                abortApprovalsWhere { $0.hasPrefix("relay:\(generation):") }
                 relayConnected = false
                 relayStatusText = "Terputus, mencoba sambung ulang…"
                 try? await Task.sleep(nanoseconds: 4_000_000_000)

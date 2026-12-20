@@ -964,9 +964,20 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         let hasSensitive = items.contains {
             sensitiveNames.contains($0.name.lowercased())
         }
-        guard stripAllQuery || hasSensitive
+        // RONDE55_WEBHOOK_REDACT: token webhook di path URL wajib
+        // diredaksi walau tanpa query/userinfo sensitif.
+        let isWebhook55 = c.path.contains("/webhooks/")
+            || c.path.contains("/services/")
+        guard stripAllQuery || hasSensitive || isWebhook55
                 || c.user != nil || c.password != nil else { return raw }
         c.user = nil; c.password = nil; c.fragment = nil
+        if isWebhook55 {
+            var segments55 = c.path.split(separator: "/").map(String.init)
+            if segments55.count >= 2 {
+                segments55[segments55.count - 1] = redactedSentinel
+                c.path = "/" + segments55.joined(separator: "/")
+            }
+        }
         if stripAllQuery {
             // Placeholder templat ({query}) tanpa nama sensitif boleh
             // dipertahankan agar searchEndpoint tetap berfungsi.
@@ -2353,7 +2364,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func restoreDomain(of relativePath: String) -> String {
+    private nonisolated static func restoreDomain(of relativePath: String) -> String { // RONDE51_REPORT_STAT_DETACHED
         if relativePath.hasPrefix("chats/") { return "Chat" }
         if relativePath == "settings.json" { return "Pengaturan" }
         if relativePath == "memories_v3.json" { return "Memori" }
@@ -2368,19 +2379,54 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
     /// Konfirmasi wajib bila domain mana pun tidak kosong (bukan hanya
     /// chat); domain lokal lebih baru dari padanan remotenya ditandai
     /// eksplisit per domain dengan jumlah/tanggal.
-    private func localRestoreReport(
-        store: AppStore, entries: [RestoreSnapshotEntry]
-    ) async -> (hasLocalData: Bool, message: String) {
-        struct Domain { var count = 0; var newest: Date?; var detail = "" }
-        var local: [String: Domain] = [:]
+    /// RONDE51_REPORT_STAT_DETACHED: agregat domain laporan
+    /// restore; Sendable agar loop stat (maks 20.001 file) jalan
+    /// detached, bukan membekukan MainActor.
+    private struct RestoreDomainStat51: Sendable {
+        var count = 0; var newest: Date?; var detail = ""
+    }
+    /// Loop stat verbatim pra-ronde51: filter skip sebelum stat,
+    /// size>4 hanya domain JSON, Pengaturan digerbangi non-default,
+    /// stat gagal = mtime nil/size 0 tetap bump domain default.
+    private nonisolated static func localDomainStats51(
+        files: [LocalFileEntry], settingsNonDefault: Bool
+    ) -> [String: RestoreDomainStat51] {
+        var local: [String: RestoreDomainStat51] = [:]
         func bump(_ name: String, _ mtime: Date?) {
-            var d = local[name] ?? Domain()
+            var d = local[name] ?? RestoreDomainStat51()
             d.count += 1
             if let mtime, mtime > (d.newest ?? .distantPast) { d.newest = mtime }
             local[name] = d
         }
-        // RONDE50_LOCAL_SCAN_DETACHED: scan detached; loop stat +
-        // baca store di bawah tetap MainActor (utang tercatat).
+        for file in files {
+            let rel = file.relative
+            if isHiddenPath(rel) || secretTier(relativePath: rel) != .none
+                || isTransientSQLiteSidecar(rel)
+                || (rel as NSString).lastPathComponent == ".DS_Store" { continue }
+            let vals = try? file.url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mtime = vals?.contentModificationDate
+            let size = vals?.fileSize ?? 0
+            let domain = restoreDomain(of: rel)
+            switch domain {
+            case "Pengaturan":
+                if settingsNonDefault { bump(domain, mtime) }
+            case "Memori", "Userscript browser", "File lokal lain":
+                if size > 4 { bump(domain, mtime) }
+            default:
+                bump(domain, mtime)
+            }
+        }
+        return local
+    }
+
+    private func localRestoreReport(
+        store: AppStore, entries: [RestoreSnapshotEntry]
+    ) async -> (hasLocalData: Bool, message: String) {
+        // RONDE50_LOCAL_SCAN_DETACHED + RONDE51_REPORT_STAT_DETACHED:
+        // scan + loop stat detached; baca store + merge + format
+        // tetap MainActor (chats ditangkap sesudah await, seperti
+        // sebelumnya, agar jendela race tidak bergeser).
         let reportRoot50 = PersistenceStore.root
         let reportScan50 = await Task.detached(priority: .utility) {
             Self.localFiles(root: reportRoot50)
@@ -2397,44 +2443,31 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         if nonDefault.isEmpty, store.settings != AppSettings() {
             nonDefault.append("pengaturan lain")
         }
-        for file in files {
-            let rel = file.relative
-            if Self.isHiddenPath(rel) || Self.secretTier(relativePath: rel) != .none
-                || Self.isTransientSQLiteSidecar(rel)
-                || (rel as NSString).lastPathComponent == ".DS_Store" { continue }
-            let vals = try? file.url.resourceValues(
-                forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let mtime = vals?.contentModificationDate
-            let size = vals?.fileSize ?? 0
-            switch Self.restoreDomain(of: rel) {
-            case "Pengaturan":
-                if !nonDefault.isEmpty { bump("Pengaturan", mtime) }
-            case "Memori", "Userscript browser", "File lokal lain":
-                // JSON/teks nyaris kosong ("[]"/"{}") bukan data nyata.
-                if size > 4 { bump(Self.restoreDomain(of: rel), mtime) }
-            default:
-                bump(Self.restoreDomain(of: rel), mtime)
-            }
-        }
+        let settingsNonDefault51 = !nonDefault.isEmpty
+        var local = await Task.detached(priority: .utility) {
+            Self.localDomainStats51(files: files,
+                                    settingsNonDefault: settingsNonDefault51)
+        }.value
         if !store.chats.isEmpty {
-            var d = local["Chat"] ?? Domain()
+            var d = local["Chat"] ?? RestoreDomainStat51()
             d.count = max(d.count, store.chats.count)
             if let newest = store.chats.map(\.updatedAt).max(),
                newest > (d.newest ?? .distantPast) { d.newest = newest }
             local["Chat"] = d
         }
         if !nonDefault.isEmpty {
-            var d = local["Pengaturan"] ?? Domain()
+            var d = local["Pengaturan"] ?? RestoreDomainStat51()
             d.count = max(d.count, 1)
             d.detail = nonDefault.joined(separator: ", ")
             local["Pengaturan"] = d
         }
-        var remote: [String: Domain] = [:]
+        var remote: [String: RestoreDomainStat51] = [:]
         for e in entries {
-            var d = remote[Self.restoreDomain(of: e.path)] ?? Domain()
+            let domain = Self.restoreDomain(of: e.path)
+            var d = remote[domain] ?? RestoreDomainStat51()
             d.count += 1
             if let m = e.item.modified, m > (d.newest ?? .distantPast) { d.newest = m }
-            remote[Self.restoreDomain(of: e.path)] = d
+            remote[domain] = d
         }
         func fmt(_ date: Date?) -> String {
             date?.formatted(date: .abbreviated, time: .shortened) ?? "tanggal tidak diketahui"
@@ -3433,6 +3466,21 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 // Keychain + izin secret/insecure lokal.
                 Self.applyRestoreHostSwapGuard(&reloaded,
                                                previous: previousSettings)
+                // RONDE54_RESTORE_SETTINGS_DURABLE: settings tersanitasi
+                // wajib durable SEBELUM jurnal committed/rollback
+                // dihapus/fence lepas; gagal = rollback terang, bukan
+                // commit dengan settings mentah di disk.
+                guard PersistenceStore.saveSettingsAsRestoreOwner54(
+                        reloaded, token: restoreFenceToken) else {
+                    try? fm.removeItem(at: root)
+                    if fm.fileExists(atPath: rollback.path) {
+                        try? fm.moveItem(at: rollback, to: root)
+                    }
+                    store.settings = PersistenceStore.loadSettings()
+                    store.chats = PersistenceStore.loadChats()
+                    store.memoriesV3 = PersistenceStore.loadMemoriesV3()
+                    throw Self.driveError(32, "RESTORE_SANITIZED_SETTINGS_NOT_DURABLE: settings tersanitasi gagal ditulis sebelum commit (RONDE54_RESTORE_SETTINGS_DURABLE); data lokal dipulihkan dari rollback")
+                }
                 store.settings = reloaded
                 store.chats = reloadedChats
                 store.memoriesV3 = reloadedMemories
@@ -3505,7 +3553,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             PersistenceStore.releaseRestoreFence(restoreFenceToken); restoreFenceToken = nil // RONDE49_FENCE_TOKEN
             if let restoredSettings {
                 store.browser.reloadUserscriptsAfterRestore()
-                PersistenceStore.saveSettings(restoredSettings)
+                // RONDE54_RESTORE_SETTINGS_DURABLE: hasil simpan akhir
+                // dicek; gagal ditandai dirty agar flush berikutnya
+                // mencoba lagi, bukan sukses palsu.
+                store.settingsPersistDirty =
+                    !PersistenceStore.saveSettings(restoredSettings)
                 LocalTools.mcpSessions.clearAll()
             }
             lastRestoreAt = Date()

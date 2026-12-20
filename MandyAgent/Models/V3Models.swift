@@ -403,9 +403,15 @@ struct MarketplacePackage: Identifiable, Codable, Equatable {
     }
 
     static func canonicalPayload(for pkg: MarketplacePackage) -> String {
-        let skillPart = pkg.skill.map { "\($0.name)|\($0.instruction)|\($0.allowedTools.sorted().joined(separator: ","))" } ?? "-"
-        let jsPart = pkg.jsTool.map { "\($0.sanitizedName)|\($0.code)" } ?? "-"
-        return "v1|\(pkg.id)|\(pkg.version)|\(skillPart)|\(jsPart)"
+        // RONDE54_MARKETPLACE_CHECKSUM_V2: checksum mencakup manifest
+        // izin + enabled/requireConfirmation/timeout/restrictTools;
+        // paket lama ber-checksum v1 ditolak mismatch (terang), paket
+        // tanpa checksum tetap jalur pengakuan risiko.
+        let skillPart = pkg.skill.map { "\($0.name)|\($0.instruction)|\($0.allowedTools.sorted().joined(separator: ","))|restrict=\($0.restrictTools)" } ?? "-"
+        let jsPart = pkg.jsTool.map { "\($0.sanitizedName)|\($0.code)|enabled=\($0.enabled)|confirm=\($0.requireConfirmation)|timeout=\($0.timeoutSeconds)" } ?? "-"
+        let p = pkg.permissions
+        let permPart = "fs=\(p.filesystemWorkspace)|http=\(p.networkHTTP)|dom=\(p.networkDomains.sorted().joined(separator: ","))|shell=\(p.localShell)|pc=\(p.remotePC)|sensor=\(p.deviceSensors.sorted().joined(separator: ","))"
+        return "v2|\(pkg.id)|\(pkg.version)|\(skillPart)|\(jsPart)|\(permPart)"
     }
 
     static func computeSHA256(for pkg: MarketplacePackage) -> String {

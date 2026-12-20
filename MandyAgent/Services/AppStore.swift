@@ -13,6 +13,9 @@ final class AppStore {
     /// diam-diam sesudah restart.
     var settingsPersistDirty = false
     var memoriesPersistDirty = false
+    /// RONDE55_CHAT_PRUNE_DIRTY: chat yang persist terakhirnya gagal;
+    /// di-retry di flushStateToDisk, bukan hilang senyap saat restart.
+    var chatPersistDirtyIDs: Set<UUID> = []
     var settings: AppSettings {
         didSet {
             settingsPersistDirty = !PersistenceStore.saveSettings(settings)
@@ -216,7 +219,13 @@ final class AppStore {
     /// automation/import/export/wipe/backup dilarang jalan di atas
     /// riwayat kosong (activity tertimpa [], outbox salah chat,
     /// import/wipe dibangkitkan merge, export tanpa chat).
-    private(set) var historyLoaded = false
+    private(set) var historyLoaded = false {
+        // RONDE51_HISTORY_STATE: cerminkan ke state bersama proses
+        // agar intent headless tahu jendela merge sudah tutup.
+        didSet {
+            if historyLoaded { PersistenceStore.markHistoryLoaded51() }
+        }
+    }
     /// Ronde32: idempotency commit tool per chat (call.id).
     private var committedToolCallKeys: Set<String> = []
     private var outboxDrainInFlight = false
@@ -405,6 +414,7 @@ final class AppStore {
 
     /// Muat riwayat chat & aktivitas secara asinkron di background agar frame pertama cold start tampil instan tanpa membekukan MainActor.
     private func scheduleAsyncHistoryLoad() {
+        PersistenceStore.markHistoryLoadStarted51() // RONDE51_HISTORY_STATE
         // Ronde32: tangkap epoch; restore menaikkan epoch sehingga
         // merge basi ini dibuang utuh (tombstone anti-resurrect).
         let loadEpoch = restoreEpoch
@@ -772,6 +782,10 @@ final class AppStore {
         if memoriesPersistDirty {
             memoriesPersistDirty = !PersistenceStore.saveMemoriesV3(memoriesV3)
         }
+        // RONDE55_CHAT_PRUNE_DIRTY: retry chat kotor saat flush.
+        for dirtyID55 in Array(chatPersistDirtyIDs) {
+            _ = persistChat(id: dirtyID55)
+        }
         PersistenceStore.saveChatDrafts(chatDrafts)
         // Ronde32: yang persisten selalu versi teredaksi+tercap.
         // RONDE50_HISTORY_GATE: sebelum merge, activityItems masih
@@ -882,6 +896,56 @@ final class AppStore {
             if let reasoning = chat.messages[i].reasoning {
                 chat.messages[i].reasoning = LocalSentinel.censor(reasoning)
             }
+            // RONDE55_CENSOR_TOOL_ARGS: argumen tool tulisan model +
+            // hasil tool ikut disensor sebelum persist/history/export.
+            for j in chat.messages[i].toolCalls.indices {
+                chat.messages[i].toolCalls[j].argumentsJSON =
+                    LocalSentinel.censor(chat.messages[i].toolCalls[j].argumentsJSON)
+                if let result55 = chat.messages[i].toolCalls[j].result {
+                    chat.messages[i].toolCalls[j].result =
+                        LocalSentinel.censor(result55)
+                }
+            }
+            // Blok thinking yang mengandung secret dibuang utuh:
+            // mengubah teksnya membatalkan signature Anthropic.
+            if let blocks55 = chat.messages[i].thinkingBlocks {
+                chat.messages[i].thinkingBlocks = blocks55.filter { block55 in
+                    guard let thinking55 = block55.thinking else { return true }
+                    return LocalSentinel.censor(thinking55) == thinking55
+                }
+            }
+        }
+        // RONDE55_CHAT_PRUNE_DIRTY: chat biasa sangat panjang dipangkas
+        // pesan tertuanya sebelum melewati cap file 32MB, agar persist
+        // tidak gagal permanen senyap. Sejajar awal giliran user agar
+        // pasangan tool_call/result tidak yatim; penanda sistem jujur.
+        func estimatedBytes55(_ m: Message) -> Int {
+            var n = m.content.utf8.count + (m.reasoning?.utf8.count ?? 0)
+            for tc in m.toolCalls {
+                n += tc.argumentsJSON.utf8.count + (tc.result?.utf8.count ?? 0)
+            }
+            for b in m.thinkingBlocks ?? [] { n += b.thinking?.utf8.count ?? 0 }
+            for a in m.attachments { n += a.imageBase64?.utf8.count ?? 0 }
+            return n + 256
+        }
+        var totalBytes55 = chat.messages.reduce(0) { $0 + estimatedBytes55($1) }
+        if totalBytes55 > 24 * 1024 * 1024 {
+            var drop55 = 0
+            while drop55 < chat.messages.count - 1
+                    && totalBytes55 > 20 * 1024 * 1024 {
+                totalBytes55 -= estimatedBytes55(chat.messages[drop55])
+                drop55 += 1
+            }
+            while drop55 < chat.messages.count - 1
+                    && chat.messages[drop55].role != .user {
+                drop55 += 1
+            }
+            if drop55 > 0 {
+                chat.messages.removeFirst(drop55)
+                chat.messages.insert(Message(
+                    role: .system,
+                    content: "RONDE55_CHAT_PRUNE_DIRTY: \(drop55) pesan tertua dipangkas agar chat tetap tersimpan di disk (batas ukuran file)."), at: 0)
+            }
         }
         chat.updatedAt = Date()
         if chat.title == "Chat baru",
@@ -897,6 +961,12 @@ final class AppStore {
         if saved {
             chats[idx] = chat
             sortChats()
+            chatPersistDirtyIDs.remove(id)
+        } else {
+            // RONDE55_CHAT_PRUNE_DIRTY: kegagalan persist chat terlihat
+            // + di-retry flush, bukan UI normal lalu ekor hilang.
+            chatPersistDirtyIDs.insert(id)
+            errorBanner = "CHAT_NOT_PERSISTED: chat belum tertulis ke disk; akan dicoba lagi saat aplikasi ke background."
         }
         return saved
     }
@@ -1374,13 +1444,26 @@ final class AppStore {
                 attachments: attachments,
                 bypassSecretWarning: bypassSecretWarning,
                 action: .steering(chatID: targetID)) else { return }
-            mutateChat(id: targetID) {
-                $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
-            }
             let decision: IntentClassifier.SteeringDecision = attachments.isEmpty
                 ? IntentClassifier.steeringDecision(
                     trimmed, benchmarkActive: isBenchmarkActive)
                 : .steer
+            // RONDE54_STEERING_CAP: antrean maks 20 arahan / total
+            // 32KB teks; penolakan sebelum pesan masuk chat agar
+            // prompt + persist tidak meledak oleh spam steering.
+            if case .steer = decision {
+                let queuedBytes54 = queuedSteeringMessages
+                    .reduce(0) { $0 + $1.text.utf8.count }
+                guard queuedSteeringMessages.count < 20,
+                      queuedBytes54 + trimmed.utf8.count <= 32_768 else {
+                    showToast("Antrean arahan penuh (maks 20 / 32KB); tunggu agent selesai",
+                              icon: "exclamationmark.triangle.fill")
+                    return
+                }
+            }
+            mutateChat(id: targetID) {
+                $0.messages.append(Message(role: .user, content: trimmed, attachments: attachments))
+            }
             switch decision {
             case .cancelBenchmark(let followUp):
                 let dropped = queuedSteeringMessages.count
@@ -3511,6 +3594,17 @@ final class AppStore {
             }
             msgs.append(Message(role: .assistant, content: stepText, toolCalls: allowedCalls))
             for tc in allowedCalls.prefix(3) {
+                // RONDE55_CANCEL_BETWEEN_TOOLS: Stop user di tengah tool
+                // sebelumnya / sheet konfirmasi tidak boleh lanjut
+                // mengeksekusi tool berikutnya (termasuk mutasi). Hasil
+                // tool tetap diisi agar pasangan tool_call utuh.
+                if Task.isCancelled {
+                    let denied = "SUBAGENT_CANCELLED: dibatalkan user; tool \(tc.name) tidak dijalankan."
+                    failedTrace.append(tc.name)
+                    msgs.append(Message(role: .tool, content: denied,
+                                        toolCallID: tc.id, toolName: tc.name, isError: true))
+                    continue
+                }
                 // A1: app_control selalu ditolak untuk sub-agen.
                 if tc.name == "app_control" {
                     let denied = "SUBAGENT_APP_CONTROL_FORBIDDEN: sub-agen tidak boleh menjalankan app_control; minta agent utama/user melakukannya."
@@ -3736,6 +3830,12 @@ final class AppStore {
             let wave = orchestrator.readyWave()
             if wave.isEmpty { break }
             for node in wave {
+                // RONDE55_CANCEL_BETWEEN_TOOLS: cancel antar-node graf;
+                // node berikutnya tidak spawn sub-agen sesudah Stop.
+                if Task.isCancelled {
+                    agentTerminal.status("Graf dibatalkan user antar-node", actor: "graph", isError: true)
+                    break graphLoop
+                }
                 agentTerminal.status("Node \(node.id) [\(node.profile)] mulai: \(node.title.isEmpty ? node.task : node.title)", actor: "graph")
                 let deps = node.dependsOn.compactMap { artifacts[$0] }
                 // RONDE45_V3_SCOPE_ENFORCED: allowlist ter-scope
@@ -4477,10 +4577,18 @@ final class AppStore {
             isErr = headless.isError
             // Catat hasil ke chat khusus Automation agar user bisa membaca riwayat lengkapnya
             let autoTitle = "⚡ \(rule.name)"
+            // RONDE54_AUTOMATION_CHAT_CAP: riwayat automation dicap
+            // 200 pesan terakhir; tanpa cap chat job interval tumbuh
+            // sampai persist gagal diam-diam di cap file 32MB.
+            var automationPersistFailed54 = false
             if let idx = chats.firstIndex(where: { $0.title == autoTitle }) {
                 chats[idx].messages.append(Message(role: .user, content: prompt))
                 chats[idx].messages.append(Message(role: .assistant, content: reply, modelUsed: activeModelPillTitle))
-                persistChat(id: chats[idx].id)
+                if chats[idx].messages.count > 200 {
+                    chats[idx].messages.removeFirst(
+                        chats[idx].messages.count - 200)
+                }
+                automationPersistFailed54 = !persistChat(id: chats[idx].id)
             } else {
                 var newAutoChat = Chat(
                     title: autoTitle,
@@ -4492,10 +4600,13 @@ final class AppStore {
                 )
                 newAutoChat.updatedAt = Date()
                 chats.insert(newAutoChat, at: 0)
-                PersistenceStore.saveChat(newAutoChat)
+                automationPersistFailed54 =
+                    !PersistenceStore.saveChat(newAutoChat)
                 sortChats()
             }
-            finalOutput = reply
+            finalOutput = automationPersistFailed54
+                ? reply + "\n\n⚠️ RONDE54_AUTOMATION_CHAT_CAP: riwayat automation gagal disimpan ke disk (cap/disk/fence); hasil run ini hanya ada di memori."
+                : reply
         }
 
         let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
@@ -4780,6 +4891,15 @@ final class AppStore {
         switch action {
         case "save":
             guard !text.isEmpty else { return "Teks memori kosong." }
+            // RONDE54_MEMORY_CAPS: cap per item + jumlah fail-closed;
+            // tanpa ini encodeCappedArray membuang separuh memori di
+            // disk diam-diam sambil handler klaim sukses.
+            guard text.utf8.count <= 4_096 else {
+                return "MEMORY_TOO_LARGE_RONDE54: satu memori maks 4096 byte; ringkas dulu, tidak ada yang disimpan."
+            }
+            if memoriesV3.count >= 2_000 || settings.memories.count >= 2_000 {
+                return "MEMORY_LIMIT_RONDE54: batas 2000 memori tercapai; hapus memori lama dulu, tidak ada yang disimpan."
+            }
             if chatPrivacy == .secret {
                 if !memoriesV3.contains(where: {
                     $0.content.lowercased() == text.lowercased()
@@ -4903,6 +5023,17 @@ final class AppStore {
         switch action {
         case "save", "add":
             guard !text.isEmpty else { return "Teks memori kosong." }
+            // RONDE54_MEMORY_CAPS (lihat handleMemory).
+            guard text.utf8.count <= 4_096 else {
+                return "MEMORY_TOO_LARGE_RONDE54: satu memori maks 4096 byte; ringkas dulu, tidak ada yang disimpan."
+            }
+            let isExistingMemory54 = memoriesV3.contains {
+                $0.content.lowercased() == text.lowercased()
+            }
+            if !isExistingMemory54,
+               memoriesV3.count >= 2_000 || settings.memories.count >= 2_000 {
+                return "MEMORY_LIMIT_RONDE54: batas 2000 memori tercapai; hapus memori lama dulu, tidak ada yang disimpan."
+            }
             if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) {
                 // Ronde 29 (A3): ratchet max(existing, baru, privasi
                 // chat) — sensitivitas tidak pernah turun.

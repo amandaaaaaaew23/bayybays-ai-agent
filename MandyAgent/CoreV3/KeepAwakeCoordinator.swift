@@ -9,8 +9,10 @@ import UIKit
 //   Mode 2 (background): silent audio lewat BackgroundKeepAliveService
 //     yang sudah ada, agar proses tetap hidup saat aplikasi di latar.
 // Ditambah satu background task UIKit sebagai jembatan transisi
-// foreground -> background, dengan expiration handler yang melepas
-// semuanya bila iOS kehabisan kesabaran.
+// foreground -> background. RONDE52_EXPIRATION_KEEPS_HOLD:
+// expiration jembatan hanya mengakhiri bg-task itu sendiri, TIDAK
+// melepas hold — melepas semua membunuh silent audio yang justru
+// menjaga proses hidup di latar (tugas agent >30 dtk dibekukan).
 //
 // Kontrak pelepasan (semua jalur wajib bersih):
 //   - release(reason:) menyeimbangkan acquire(reason:) per alasan,
@@ -18,7 +20,8 @@ import UIKit
 //   - releaseAll() melepas semua alasan sekaligus (stop darurat).
 //   - Timeout per alasan (acquire dengan batas waktu) melepas sendiri.
 //   - Notifikasi willTerminate melepas semua sebelum proses mati.
-//   - Expiration background task melepas semua, tidak menggantung.
+//   - Expiration background task hanya mengakhiri jembatan;
+        //     hold + silent audio tetap (ronde52).
 //   - Nilai isIdleTimerDisabled SEBELUM acquire pertama dipulihkan,
 //     bukan dipaksa false — menghormati pengaturan pemanggil lain.
 //
@@ -42,6 +45,9 @@ final class KeepAwakeCoordinator {
 
     /// Ref-count per alasan: alasan -> berapa kali di-acquire.
     private var counts: [String: Int] = [:]
+    /// RONDE53_IDLE_ONLY: pegangan idle-timer saja (browser/MCP),
+    /// tanpa silent audio; satu refcount idle bersama counts.
+    private var idleOnlyCounts: [String: Int] = [:]
     private var background: BackgroundKeepAliveService?
     /// Nilai idle timer sebelum kita sentuh; dipulihkan saat kosong.
     private var idleTimerWasDisabled = false
@@ -130,7 +136,7 @@ final class KeepAwakeCoordinator {
     func acquireToken(reason: String, timed: Bool = false) -> UUID {
         acquireGeneration44 += 1
         let key = normalize(reason)
-        let wasEmpty = counts.isEmpty
+        let wasEmpty = counts.isEmpty && idleOnlyCounts.isEmpty
         if wasEmpty {
             idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled
         }
@@ -140,7 +146,9 @@ final class KeepAwakeCoordinator {
         let token = UUID()
         holds.append((id: token, reason: key, timed: timed))
         applyIdleTimer()
-        if wasEmpty { beginBackgroundTask() }
+        // RONDE52_EXPIRATION_KEEPS_HOLD: acquire baru sesudah
+        // expiration memasang jembatan lagi walau hold lama ada.
+        if backgroundTaskID == .invalid { beginBackgroundTask() }
         lastChangeAt = Date()
         return token
     }
@@ -162,7 +170,7 @@ final class KeepAwakeCoordinator {
         lastReleaseReason = key
         lastChangeAt = Date()
         if counts.isEmpty {
-            restoreIdleTimer()
+            if idleOnlyCounts.isEmpty { restoreIdleTimer() }
             endBackgroundTask()
         }
     }
@@ -202,16 +210,17 @@ final class KeepAwakeCoordinator {
     /// audio berhenti, background task diakhiri, timeout dibatalkan.
     /// Idempoten — aman dipanggil dari jalur error mana pun.
     func releaseAll() {
-        guard isActive || backgroundTaskID != .invalid else {
-            restoreIdleTimer()
-            return
-        }
+        // RONDE52_RELEASEALL_NOOP: tidak aktif = no-op penuh; jangan
+        // restoreIdleTimer menimpa pemilik idle timer lain.
+        guard isActive || backgroundTaskID != .invalid else { return }
         for reason in counts.keys { background?.release(reason: reason) }
         counts.removeAll()
         holds.removeAll()
         for task in timeoutTasks.values { task.cancel() }
         timeoutTasks.removeAll()
-        restoreIdleTimer()
+        // RONDE53_IDLE_ONLY: releaseAll tidak mencuri pegangan
+        // idle-only pemilik lain yang flag-nya masih terpasang.
+        if idleOnlyCounts.isEmpty { restoreIdleTimer() } else { applyIdleTimer() }
         endBackgroundTask()
         lastReleaseReason = "semua"
         lastChangeAt = Date()
@@ -237,8 +246,32 @@ final class KeepAwakeCoordinator {
     // MARK: Idle timer
 
     private func applyIdleTimer() {
-        if isActive {
+        if isActive || !idleOnlyCounts.isEmpty {
             UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
+    /// RONDE53_IDLE_ONLY: acquire/release idle timer tanpa silent
+    /// audio/background task, untuk browser dan server MCP.
+    func acquireIdleOnly(reason: String) {
+        let key = normalize(reason)
+        if counts.isEmpty && idleOnlyCounts.isEmpty {
+            idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled
+        }
+        idleOnlyCounts[key, default: 0] += 1
+        applyIdleTimer()
+    }
+
+    func releaseIdleOnly(reason: String) {
+        let key = normalize(reason)
+        guard let current = idleOnlyCounts[key] else { return }
+        if current == 1 {
+            idleOnlyCounts.removeValue(forKey: key)
+        } else {
+            idleOnlyCounts[key] = current - 1
+        }
+        if counts.isEmpty && idleOnlyCounts.isEmpty {
+            restoreIdleTimer()
         }
     }
 
@@ -261,14 +294,13 @@ final class KeepAwakeCoordinator {
                 UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
                 self.backgroundTaskID = .invalid
             }
-            Task { @MainActor in
-                guard let self else { return }
-                if self.acquireGeneration44 == generation44 {
-                    self.releaseAll()
-                } else if self.isActive {
-                    self.beginBackgroundTask()
-                }
-            }
+            // RONDE52_EXPIRATION_KEEPS_HOLD: hold/silent audio/idle
+            // timer TIDAK dilepas di sini. Jembatan baru dipasang
+            // pada acquire berikutnya atau transisi latar berikutnya
+            // (didEnterBackground); memperbarui bg-task berulang di
+            // latar tidak dilakukan. generation44 dipertahankan
+            // sebagai penanda acquire sesudah handler terpasang.
+            _ = generation44
         }
     }
 

@@ -41,8 +41,19 @@ extension ConnectorSecurityPolicy {
                 p.headersJSON, authHeaderName: p.authHeaderName,
                 rejectReserved: false)) ?? [:]
             headers = headers.filter {
-                !reservedHeaders.contains($0.key.lowercased())
+                // RONDE54_EXPORT_HEADER_NAMES: nama header mengandung
+                // komponen auth/token/secret/key/session/credential/
+                // private/password/cookie tidak ikut ekspor "Tanpa
+                // Token" walau nilainya generik tak berpola.
+                let parts54 = $0.key.lowercased()
+                    .split(whereSeparator: { $0 == "-" || $0 == "_" })
+                    .map(String.init)
+                let sensitive54: Set<String> = ["auth", "token", "secret",
+                    "key", "session", "credential", "credentials",
+                    "private", "password", "cookie"]
+                return !reservedHeaders.contains($0.key.lowercased())
                     && $0.key.lowercased() != p.authHeaderName.lowercased()
+                    && Set(parts54).isDisjoint(with: sensitive54)
                     && !PhysicalAndSecurityGovernor.containsRawSecret($0.value)
             }
             let comps = URLComponents(string: p.baseURL)
@@ -80,6 +91,23 @@ extension ConnectorSecurityPolicy {
         return false
     }
 
+    /// RONDE53_IMPORT_SENTINEL_REJECT: placeholder secret dari file
+    /// impor tidak boleh tertanam ke host mana pun; placeholder sah
+    /// hanya yang diketik user sendiri di editor.
+    private static func containsSentinelPlaceholder(_ value: Any) -> Bool {
+        if let text = value as? String {
+            let lower = text.lowercased()
+            return lower.contains("{{secret:") || lower.contains("{{surrogate:")
+        }
+        if let dict = value as? [String: Any] {
+            return dict.values.contains(where: containsSentinelPlaceholder)
+        }
+        if let array = value as? [Any] {
+            return array.contains(where: containsSentinelPlaceholder)
+        }
+        return false
+    }
+
     static func importConnectorsJSON(_ data: Data,
                                      existing: [ConnectorProfile]) throws
         -> [ConnectorProfile] {
@@ -100,7 +128,7 @@ extension ConnectorSecurityPolicy {
         var taken = Set(existing.map { $0.name.lowercased() })
         var out: [ConnectorProfile] = []
         for item in items {
-            if containsForbiddenKey(item) {
+            if containsForbiddenKey(item) || containsSentinelPlaceholder(item) {
                 throw error("CONNECTOR_IMPORT_SECRET_REJECTED")
             }
             guard let rawName = item["name"] as? String,

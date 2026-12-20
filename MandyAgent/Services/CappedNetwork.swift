@@ -161,7 +161,14 @@ enum CappedNetwork {
                     originalHost: req.url?.host) { result in
                     cont.resume(with: result)
                 }
-                let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+                // RONDE55_RESOURCE_DEADLINE: timeoutInterval request
+                // hanya idle antar-byte; server slow-drip 1 byte berkala
+                // menggantung tanpa batas. Deadline total sumber dibatasi
+                // 6x timeout request, lantai 120 dtk, langit 900 dtk.
+                let config55 = URLSessionConfiguration.default
+                let idle55 = req.timeoutInterval > 0 ? req.timeoutInterval : 60
+                config55.timeoutIntervalForResource = min(max(idle55 * 6, 120), 900)
+                let session = URLSession(configuration: config55, delegate: delegate, delegateQueue: nil)
                 delegate.session = session
                 let task = session.dataTask(with: req)
                 box.attach(task)

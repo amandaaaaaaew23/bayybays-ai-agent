@@ -293,6 +293,11 @@ enum PrivacyGate {
         if allTokens.count >= 12 {
             var streak = 0
             for tok in allTokens {
+                // RONDE54_SEED_NUMBERED: token penomoran murni
+                // ("1", "2.", "3)") tidak memutus streak BIP39.
+                if tok.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil {
+                    continue
+                }
                 if tok.count >= 3 && tok.count <= 8 && commonBIP39Words.contains(tok) {
                     streak += 1
                     if streak >= 12 { return true }
@@ -368,6 +373,10 @@ enum PrivacyGate {
                 .filter { !$0.isEmpty }
             if words.isEmpty { continue }
             for word in words {
+                // RONDE54_SEED_NUMBERED: penomoran per baris dilewati.
+                if word.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil {
+                    continue
+                }
                 if word.count >= 3 && word.count <= 8
                     && commonBIP39Words.contains(word) {
                     streak += 1
@@ -481,6 +490,13 @@ enum PrivacyGate {
         // Blok PEM private key multi-baris
         out = out.replacingOccurrences(
             of: #"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+            with: "[REDACTED_PRIVATE_KEY_PEM]",
+            options: .regularExpression
+        )
+        // RONDE54_PEM_TRUNCATED_REDACT: BEGIN tanpa END (terpotong
+        // output tool/file) diredaksi sampai akhir teks.
+        out = out.replacingOccurrences(
+            of: #"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$"#,
             with: "[REDACTED_PRIVATE_KEY_PEM]",
             options: .regularExpression
         )

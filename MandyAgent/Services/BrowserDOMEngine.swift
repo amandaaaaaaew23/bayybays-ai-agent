@@ -2118,7 +2118,12 @@ extension BrowserSessionStore {
     }
 
     func executeRefBrowserAction(name: String, args: [String: Any]) async -> (String, Bool) {
-        let tab = resolveTargetTab(args["tab_id"] as? String)
+        // RONDE54_TAB_ID_STRICT: tab_id salah/ambigu ditolak, tidak
+        // memutasi tab lain.
+        let (resolvedTab54, tabErr54) = resolveTargetTab(args["tab_id"] as? String)
+        guard let tab = resolvedTab54 else {
+            return ("ACTION_RESULT:\n  tool: \(name)\n  ok: false\n  submitted: false\n  error_code: TAB_ID_INVALID_RONDE54\n  detail: \(tabErr54 ?? "tab_id tidak valid")", true)
+        }
         _ = tab.webView
 
         // Ronde8 B3: gate blocker universal untuk tool langsung yang

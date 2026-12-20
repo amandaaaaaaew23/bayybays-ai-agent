@@ -526,9 +526,17 @@ extension AppStore {
             if actionKind == "toolCall" && LocalTools.spec(toolName, settings: settings) == nil {
                 return ("tool_name tidak dikenal: \(toolName).", true)
             }
-            let interval = min(max(Int((args["interval_minutes"] as? NSNumber)?.doubleValue ?? 60), 1), 10_080)
-            let dailyHour = min(max(Int((args["daily_hour"] as? NSNumber)?.doubleValue ?? 8), 0), 23)
-            let dailyMinute = min(max(Int((args["daily_minute"] as? NSNumber)?.doubleValue ?? 0), 0), 59)
+            // RONDE55_JOB_NUMBER_CLAMP: clamp di domain Double + finite
+            // dulu; Int(1e30) trap crash sebelum clamp lama sempat jalan.
+            func clampedJobInt55(_ key: String, _ fallback: Double,
+                                 _ lo: Double, _ hi: Double) -> Int {
+                let raw = (args[key] as? NSNumber)?.doubleValue ?? fallback
+                guard raw.isFinite else { return Int(fallback) }
+                return Int(min(max(raw, lo), hi))
+            }
+            let interval = clampedJobInt55("interval_minutes", 60, 1, 10_080)
+            let dailyHour = clampedJobInt55("daily_hour", 8, 0, 23)
+            let dailyMinute = clampedJobInt55("daily_minute", 0, 0, 59)
             let rule = AutomationRule(
                 name: jobName,
                 enabled: (args["enabled"] as? Bool) ?? true,

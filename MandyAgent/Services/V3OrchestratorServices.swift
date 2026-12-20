@@ -318,9 +318,11 @@ final class EvaluationService {
         var added = 0
         for item in arr.prefix(3) {
             let kind = (item["targetKind"] as? String ?? "persona").lowercased()
-            let tName = (item["targetName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let reason = (item["reason"] as? String ?? "Usulan optimasi instruksi berdasarkan evaluasi log.").trimmingCharacters(in: .whitespacesAndNewlines)
-            let proposed = (item["proposedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tName = String((item["targetName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+            // RONDE55_PROPOSALS_CAP: field dari balasan model dicap byte
+            // agar koleksi tidak tumbuh tanpa batas.
+            let reason = String((item["reason"] as? String ?? "Usulan optimasi instruksi berdasarkan evaluasi log.").trimmingCharacters(in: .whitespacesAndNewlines).prefix(2_048))
+            let proposed = String((item["proposedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(65_536))
             guard proposed.count >= 20 else { continue }
 
             if kind == "skill" {
@@ -351,6 +353,21 @@ final class EvaluationService {
                     previousSnapshot: matchedPersona.systemPrompt
                 ), at: 0)
                 added += 1
+            }
+        }
+        // RONDE55_PROPOSALS_CAP: maks 100 proposal; buang status final
+        // tertua dulu, lalu tertua umum. Insert di depan = ekor tertua.
+        if proposals.count > 100 {
+            var excess55 = proposals.count - 100
+            proposals = proposals.reversed().filter { p in
+                if excess55 > 0 && p.status != "pending" {
+                    excess55 -= 1
+                    return false
+                }
+                return true
+            }.reversed()
+            if proposals.count > 100 {
+                proposals = Array(proposals.prefix(100))
             }
         }
         PersistenceStore.saveProposals(proposals)

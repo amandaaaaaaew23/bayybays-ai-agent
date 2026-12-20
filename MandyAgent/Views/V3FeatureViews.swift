@@ -748,9 +748,16 @@ struct ConnectorsHubView: View {
             return
         }
         discoveringID = connector.id
+        // RONDE55_DISCOVERY_FINGERPRINT: hasil discovery basi (endpoint
+        // sudah diedit user selama await) tidak boleh menimpa hasil baru.
+        let fingerprint55 = connector.baseURL + "|" + connector.auth.rawValue
+            + "|" + connector.headersJSON
         do {
             let tools = try await MCPClientHub.discoverTools(connector: connector)
-            if let idx = store.settings.connectors.firstIndex(where: { $0.id == connector.id }) {
+            if let idx = store.settings.connectors.firstIndex(where: { $0.id == connector.id }),
+               store.settings.connectors[idx].baseURL + "|"
+                   + store.settings.connectors[idx].auth.rawValue + "|"
+                   + store.settings.connectors[idx].headersJSON == fingerprint55 {
                 store.settings.connectors[idx].discoveredTools = tools
                 // Ronde 23: discovery sukses user = boleh aktif hanya bila
                 // terkonfigurasi nyata (URL/token), bukan paksa enabled.
@@ -765,7 +772,9 @@ struct ConnectorsHubView: View {
         } catch {
             statusBanner = "⚠️ Gagal tools/list '\(connector.name)': \(error.localizedDescription)"
         }
-        discoveringID = nil
+        // RONDE55_DISCOVERY_FINGERPRINT: hanya pemilik indikator yang
+        // mematikannya; discovery lama tidak mematikan yang baru.
+        if discoveringID == connector.id { discoveringID = nil }
     }
 
     private func addCustomMCPServer() {
@@ -2096,7 +2105,12 @@ struct MarketplaceManifestConfirmSheet: View {
                 }
 
                 Section("Izin yang Diminta (Permission Manifest)") {
-                    ForEach(pkg.permissions.summaryLines, id: \.self) { line in
+                    // RONDE54_MARKETPLACE_INSTALL_SANITIZE: izin ditampilkan
+                    // dari hasil hitung ulang kode, bukan manifest kiriman
+                    // paket yang bisa mengaku tanpa izin.
+                    ForEach(MarketplacePackage.detectPermissions(
+                        skill: pkg.skill, jsTool: pkg.jsTool).summaryLines,
+                        id: \.self) { line in
                         Text(line).font(.callout)
                     }
                     if let tool = pkg.jsTool {
@@ -2154,14 +2168,37 @@ struct MarketplaceManifestConfirmSheet: View {
         let check = pkg.verifyIntegrity()
         // ronde33-marketplace-unsigned-ack
         guard check.ok, !needsAcknowledgement || acknowledgedRisk else { return }
+        // RONDE54_MARKETPLACE_INSTALL_SANITIZE: kandidat disanitasi
+        // seperti boot (cap, rename tabrakan native/mcp_ + nonaktif,
+        // cap kode) SEBELUM diterapkan; item terpotong cap = gagal
+        // terang, bukan terpasang mentah lalu hilang saat restart.
+        var candidate = store.settings
         if let skill = pkg.skill {
-            store.settings.skills.removeAll { $0.name == skill.name }
-            store.settings.skills.append(skill)
+            candidate.skills.removeAll { $0.name == skill.name }
+            candidate.skills.append(skill)
         }
         if let js = pkg.jsTool {
-            store.settings.customJSTools.removeAll { $0.sanitizedName == js.sanitizedName }
-            store.settings.customJSTools.append(js)
+            candidate.customJSTools.removeAll { $0.sanitizedName == js.sanitizedName }
+            candidate.customJSTools.append(js)
         }
+        candidate.skills = PersonaAndCatalogPolicy
+            .sanitizedSkills(candidate.skills).skills
+        candidate.customJSTools = PersonaAndCatalogPolicy
+            .sanitizedCustomJSTools(candidate.customJSTools,
+                                    externalRestore: false)
+        if let skill = pkg.skill,
+           !candidate.skills.contains(where: { $0.id == skill.id }) {
+            onInstalled("❌ Paket '\(pkg.name)' ditolak: skill melebihi batas \(PersonaAndCatalogPolicy.maxSkills) skill.")
+            dismiss()
+            return
+        }
+        if let js = pkg.jsTool,
+           !candidate.customJSTools.contains(where: { $0.id == js.id }) {
+            onInstalled("❌ Paket '\(pkg.name)' ditolak: JS tool melebihi batas \(PersonaAndCatalogPolicy.maxCustomJSTools) tool.")
+            dismiss()
+            return
+        }
+        store.settings = candidate
         store.haptic()
         onInstalled("✅ Paket '\(pkg.name)' berhasil dipasang!")
         dismiss()

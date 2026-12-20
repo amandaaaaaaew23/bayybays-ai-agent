@@ -389,9 +389,7 @@ struct VoiceCallView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                vc.turns.removeAll()
-                                vc.liveTranscript = ""
-                                vc.assistantLiveText = ""
+                                vc.clearTranscript55()
                             } label: {
                                 VStack(spacing: 4) {
                                     Image(systemName: "trash")

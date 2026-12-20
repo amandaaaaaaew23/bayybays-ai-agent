@@ -164,6 +164,45 @@ enum PersistenceStore {
         fenceLock.lock(); defer { fenceLock.unlock() }
         return !_fenceOwners.isEmpty // RONDE49_FENCE_TOKEN
     }
+    /// RONDE51_INTENT_RECOVERY_GATE: artefak recovery launch yang
+    /// belum diputuskan (staging/rollback/jurnal restore Drive +
+    /// jurnal bundle) atau fence aktif. Murni fileExists dari URL
+    /// tanpa menciptakan root — getter root/agentWorkspace justru
+    /// menciptakan root kosong yang mengubah cabang recovery
+    /// (staging satu-satunya salinan bisa terhapus, rollback kalah
+    /// dari root kosong). Jalur headless (intent Shortcut) wajib
+    /// fail-closed selama ini true; recovery hanya di launch UI.
+    nonisolated static var launchRecoveryPending51: Bool {
+        if isRestoreFenced || bundleJournalPending { return true }
+        let docs = rootURLWithoutCreating.deletingLastPathComponent()
+        let fm = FileManager.default
+        return fm.fileExists(atPath: docs.appendingPathComponent(
+                ".bays-restore-staging").path)
+            || fm.fileExists(atPath: docs.appendingPathComponent(
+                ".bays-restore-rollback").path)
+            || fm.fileExists(atPath: docs.appendingPathComponent(
+                ".bays-restore-journal.json").path)
+    }
+    /// RONDE51_HISTORY_STATE: keadaan load riwayat async bersama
+    /// proses (0 belum mulai, 1 memuat, 2 termuat). Intent headless
+    /// tidak punya instance AppStore; selama 1, appendActivityItem
+    /// RMW di luar pengetahuan store bisa tertimpa flush sesudah
+    /// merge. 0 tanpa artefak pending tetap boleh: RMW disk
+    /// otoritatif, merge launch berikutnya membacanya.
+    private static let historyStateLock51 = NSLock()
+    private static var _historyLoadState51 = 0
+    nonisolated static func markHistoryLoadStarted51() {
+        historyStateLock51.lock(); _historyLoadState51 = 1
+        historyStateLock51.unlock()
+    }
+    nonisolated static func markHistoryLoaded51() {
+        historyStateLock51.lock(); _historyLoadState51 = 2
+        historyStateLock51.unlock()
+    }
+    nonisolated static var historyLoadInProgress51: Bool {
+        historyStateLock51.lock(); defer { historyStateLock51.unlock() }
+        return _historyLoadState51 == 1
+    }
     private static let activityLock = NSRecursiveLock()
     /// RONDE35_B2_ROOT_PURE: URL root tanpa menciptakan direktori/
     /// migrasi — recovery restore wajib bisa membedakan root hilang
@@ -421,19 +460,40 @@ enum PersistenceStore {
         return data
     }
 
-    /// Encode array dengan pangkas terang (halving dari ekor) agar muat cap baca.
+    /// Encode array dengan pangkas terang agar muat cap baca.
+    /// RONDE55_CAPPED_ARRAY_BINARY: binary search prefix terbesar yang
+    /// muat (halving lama membuang 50% padahal cukup buang sedikit);
+    /// satu item tunggal > cap = gagal terang nil, BUKAN [] sukses
+    /// yang menghapus seluruh koleksi dari disk diam-diam.
     nonisolated static func encodeCappedArray<T: Encodable>(_ items: [T], label: String, maxBytes: Int = CappedFile.stateJSONMaxBytes) -> Data? {
-        // ronde31-save-array-trim-to-read-cap
-        var kept = items
-        while true {
-            guard let data = try? encoder.encode(kept) else { return nil }
-            if data.count <= maxBytes { return data }
-            if kept.isEmpty { return nil }
-            let newCount = kept.count / 2
-            NSLog("PersistenceStore: ronde31-save-array-trim-to-read-cap %@ %d->%d item (%d byte)",
-                  label, kept.count, newCount, data.count)
-            kept = Array(kept.prefix(newCount))
+        guard let full = try? encoder.encode(items) else { return nil }
+        if full.count <= maxBytes { return full }
+        guard items.count > 1 else {
+            NSLog("PersistenceStore: RONDE55_CAPPED_ARRAY_BINARY %@ 1 item %d byte > cap %d, gagal terang",
+                  label, full.count, maxBytes)
+            return nil
         }
+        var lo = 1
+        var hi = items.count - 1
+        var best: Data? = nil
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            guard let data = try? encoder.encode(Array(items.prefix(mid))) else { return nil }
+            if data.count <= maxBytes {
+                best = data
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard let best else {
+            NSLog("PersistenceStore: RONDE55_CAPPED_ARRAY_BINARY %@ item pertama saja > cap %d, gagal terang",
+                  label, maxBytes)
+            return nil
+        }
+        NSLog("PersistenceStore: RONDE55_CAPPED_ARRAY_BINARY %@ %d item -> prefix muat cap %d",
+              label, items.count, maxBytes)
+        return best
     }
 
     /// RONDE37_ATTACHMENT_VERIFY: nil bila file tidak terbukti ada
@@ -523,6 +583,35 @@ enum PersistenceStore {
             return recovered
         }
         return AppSettings()
+    }
+
+    /// RONDE54_RESTORE_SETTINGS_DURABLE: pemilik fence restore boleh
+    /// menulis settings TERSANITASI sebelum commit; token asing/stale
+    /// ditolak. Tanpa ini sanitasi hanya di memori sampai fence lepas
+    /// dan crash di antaranya membangkitkan settings mentah restore.
+    @discardableResult
+    nonisolated static func saveSettingsAsRestoreOwner54(
+        _ settings: AppSettings, token: RestoreFenceToken?) -> Bool {
+        guard let token else { return false }
+        guard let data = try? encoder.encode(settings),
+              data.count <= CappedFile.stateJSONMaxBytes else {
+            NSLog("PersistenceStore: RONDE54 settings tersanitasi gagal encode/melebihi cap")
+            return false
+        }
+        let url = rootURLWithoutCreating.appendingPathComponent("settings.json")
+        writeGate.lock(); defer { writeGate.unlock() }
+        fenceLock.lock()
+        let owns = _fenceOwners.contains(token)
+        fenceLock.unlock()
+        guard owns else { return false }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            NSLog("PersistenceStore: RONDE54 tulis settings tersanitasi gagal %@",
+                  String(describing: error))
+            return false
+        }
     }
 
     @discardableResult
@@ -790,7 +879,21 @@ enum PersistenceStore {
         func stripQuery(_ raw: String) -> String {
             guard var c = URLComponents(string: raw) else { return raw }
             c.query = nil; c.fragment = nil; c.user = nil; c.password = nil
+            // RONDE55_WEBHOOK_REDACT: token webhook Discord/Slack hidup
+            // di path (.../webhooks/<id>/<token>, .../services/.../<token>),
+            // bukan query; segmen terakhir diganti sentinel.
+            let path55 = c.path
+            if path55.contains("/webhooks/") || path55.contains("/services/") {
+                var segments55 = path55.split(separator: "/").map(String.init)
+                if segments55.count >= 2 {
+                    segments55[segments55.count - 1] = "{{SECRET:•••}}"
+                    c.path = "/" + segments55.joined(separator: "/")
+                }
+            }
             return c.string ?? raw
+        }
+        for i in s.connectors.indices {
+            s.connectors[i].baseURL = stripQuery(s.connectors[i].baseURL)
         }
         for i in s.profiles.indices { s.profiles[i].baseURL = stripQuery(s.profiles[i].baseURL) }
         for i in s.freeModels.indices { s.freeModels[i].baseURL = stripQuery(s.freeModels[i].baseURL) }

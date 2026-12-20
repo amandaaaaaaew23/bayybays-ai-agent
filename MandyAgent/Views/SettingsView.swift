@@ -1135,9 +1135,22 @@ extension DataSettingsView {
         let newChats = pendingImportChats
         pendingImportSettings = nil
         pendingImportChats = []
-        for chat in newChats { _ = PersistenceStore.saveChat(chat) } // diverifikasi loadChats di bawah
-        let persistedIDs = Set(PersistenceStore.loadChats().map(\.id))
-        guard newChats.allSatisfy({ persistedIDs.contains($0.id) }) else {
+        // RONDE55_IMPORT_VERIFY_CONTENT: cek return tiap saveChat +
+        // verifikasi ISI (jumlah pesan) dari disk, bukan keberadaan ID;
+        // file lama ber-ID sama tidak boleh membuat verifikasi lolos
+        // palsu saat saveChat impor gagal (cap/disk).
+        var saveFailed55 = false
+        for chat in newChats where !chat.messages.isEmpty {
+            if !PersistenceStore.saveChat(chat) { saveFailed55 = true }
+        }
+        let persistedByID55 = Dictionary(
+            PersistenceStore.loadChats().map { ($0.id, $0) },
+            uniquingKeysWith: { _, last in last })
+        let contentOK55 = newChats.allSatisfy { chat in
+            chat.messages.isEmpty
+                || persistedByID55[chat.id]?.messages.count == chat.messages.count
+        }
+        guard !saveFailed55 && contentOK55 else {
             status = "Impor dibatalkan: chat baru gagal terverifikasi tersimpan; data lama tidak dihapus."
             return
         }

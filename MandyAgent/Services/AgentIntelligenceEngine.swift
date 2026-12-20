@@ -256,9 +256,15 @@ enum AgentSystemPromptBuilder {
     static func formatSteeringInjection(messages: [QueuedUserMessage]) -> String {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
-        let lines = messages.map { item in
+        // RONDE54_STEERING_CAP: injeksi dicap 32KB apa pun sumbernya.
+        var lines = messages.map { item in
             "(\(df.string(from: item.createdAt))) \(item.text.trimmingCharacters(in: .whitespacesAndNewlines))"
         }.joined(separator: "\n")
+        if lines.utf8.count > 32_768 {
+            lines = String(decoding: Array(lines.utf8.prefix(32_768)),
+                           as: UTF8.self)
+                + "\n[...arahan steering dipotong pada 32KB RONDE54_STEERING_CAP...]"
+        }
 
         return """
         [ARAHAN BARU USER SAAT AGENT SEDANG BEKERJA]

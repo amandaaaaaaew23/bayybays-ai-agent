@@ -36,6 +36,44 @@ enum ModelEndpointPolicy {
         if h == "localhost" || h.hasSuffix(".localhost") { return .loopback }
         if h.hasSuffix(".ts.net") { return .tailscaleOrCGNAT }
         if h.hasSuffix(".local") || h.hasSuffix(".internal") { return .privateLAN }
+        // RONDE52_NONCANONICAL_HOST: bentuk numerik non-kanonik yang
+        // dibaca resolver beda dari Int desimal (oktal 0177.0.0.1 =
+        // 127.0.0.1, shorthand 127.1, hex 0x7f.1, integer tunggal)
+        // fail-closed .specialReserved (ditolak semua validator +
+        // bucket-match false). Kanonik dotted-quad lanjut di bawah.
+        let labels52 = h.split(separator: ".", omittingEmptySubsequences: false)
+        let numeric52 = !labels52.isEmpty && labels52.allSatisfy {
+            !$0.isEmpty && ($0.allSatisfy(\.isNumber) || $0.hasPrefix("0x"))
+        }
+        if numeric52 {
+            let canonical52 = labels52.count == 4 && labels52.allSatisfy {
+                $0.allSatisfy(\.isNumber)
+                    && ($0 == "0" || !$0.hasPrefix("0"))
+                    && (Int($0).map { (0...255).contains($0) } ?? false)
+            }
+            if !canonical52 { return .specialReserved }
+        }
+        // RONDE52_MAPPED_IPV6: ::ffff:a.b.c.d / ::a.b.c.d (termasuk
+        // bentuk hex ::ffff:7f00:1) dikelas dari IPv4 tertanamnya,
+        // bukan .privateLAN generik, agar cek loopback/self-MCP kena.
+        if h.contains(":"), let g52 = LocalTools.parseIPv6Groups(h),
+           g52[0] == 0, g52[1] == 0, g52[2] == 0, g52[3] == 0,
+           g52[4] == 0, g52[5] == 0xFFFF || g52[5] == 0,
+           !(g52[6] == 0 && g52[7] <= 1) {
+            let a52 = Int(g52[6] >> 8), b52 = Int(g52[6] & 0xFF)
+            let c52 = Int(g52[7] >> 8)
+            if a52 == 127 { return .loopback }
+            if a52 == 100 && (64...127).contains(b52) { return .tailscaleOrCGNAT }
+            if a52 == 10 || (a52 == 172 && (16...31).contains(b52))
+                || (a52 == 192 && b52 == 168) { return .privateLAN }
+            if a52 == 0 || (a52 == 169 && b52 == 254)
+                || (a52 == 192 && b52 == 0) || a52 >= 224
+                || (a52 == 198 && (b52 == 18 || b52 == 19 || (b52 == 51 && c52 == 100)))
+                || (a52 == 203 && b52 == 0 && c52 == 113) {
+                return .specialReserved
+            }
+            return .publicInternet
+        }
         // Blok reserved yang belum ditangkap isPrivateHost.
         let parts = h.split(separator: ".").compactMap { Int($0) }
         if parts.count == 4, h.split(separator: ".").count == 4,

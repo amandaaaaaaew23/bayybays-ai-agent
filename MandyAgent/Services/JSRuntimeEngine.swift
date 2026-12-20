@@ -16,15 +16,28 @@ final class JSRuntimeEngine {
     // dan REPL lanjut di antrean+konteks baru.
     private var replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
     private var replContext: JSContext?
+    // RONDE54_REPL_ACTIVE_ABANDONED: hitungan worker ditinggalkan yang
+    // MASIH jalan (turun saat zombie selesai), bukan kumulatif;
+    // replQueue/replContext/replGeneration54 hanya diakses di bawah
+    // stuckLock (dulu data race lintas thread).
     private var abandonedREPLWorkers = 0
+    private var replGeneration54 = 0
     private let stuckLock = NSLock()
     private var activeStuckWorkers = 0
 
     private init() {}
 
     func resetREPL() {
-        replQueue.async { [weak self] in
-            self?.replContext = nil
+        stuckLock.lock()
+        replGeneration54 += 1
+        replContext = nil
+        let queue = replQueue
+        stuckLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stuckLock.lock()
+            self.replContext = nil
+            self.stuckLock.unlock()
         }
     }
 
@@ -32,13 +45,21 @@ final class JSRuntimeEngine {
     /// evaluateScript selamanya; tinggalkan + konteks baru. Cap 2 worker
     /// macet agar infinite loop berulang tidak membocorkan thread.
     private func recoverREPLAfterTimeout() {
+        // RONDE54_REPL_ACTIVE_ABANDONED: selalu ganti antrean+konteks
+        // (antrean baru murah); cap ditegakkan di evaluateREPL dari
+        // hitungan aktif, dan hitungan turun saat zombie selesai.
         stuckLock.lock()
         abandonedREPLWorkers += 1
-        let abandoned = abandonedREPLWorkers
-        stuckLock.unlock()
-        guard abandoned <= 2 else { return }
+        replGeneration54 += 1
         replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
         replContext = nil
+        stuckLock.unlock()
+    }
+
+    private func replZombieFinished54() {
+        stuckLock.lock()
+        abandonedREPLWorkers = max(0, abandonedREPLWorkers - 1)
+        stuckLock.unlock()
     }
 
     /// Evaluasi kode JS sekali jalan (terisolasi) untuk js_eval atau CustomJSTool.
@@ -159,11 +180,17 @@ final class JSRuntimeEngine {
             let lock = NSLock()
             var finished = false
             var started = false // RONDE44_REPL_STARTED_FLAG
+            var workerDone54 = false
+            var countedAbandoned54 = false
         }
         let box = Box()
+        stuckLock.lock()
+        let queue54 = replQueue
+        let generation54 = replGeneration54
+        stuckLock.unlock()
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<JSEvalResult, Never>) in
-            replQueue.async { [weak self] in
+            queue54.async { [weak self] in
                 // RONDE44_REPL_STARTED_FLAG: timeout saat masih antre
                 // tidak mengeksekusi kode dan tidak menghitung worker
                 // macet; hanya yang benar-benar mulai yang di-recover.
@@ -183,7 +210,10 @@ final class JSRuntimeEngine {
                 }
                 let logCollector = LogCollector(limit: outputLimit, deadline: deadline)
                 let ctx: JSContext
-                if let existing = self.replContext {
+                self.stuckLock.lock()
+                let existing54 = self.replContext
+                self.stuckLock.unlock()
+                if let existing = existing54 {
                     ctx = existing
                 } else {
                     guard let created = JSContext() else {
@@ -200,7 +230,13 @@ final class JSRuntimeEngine {
                     }
                     Self.installBridge(into: created, collector: logCollector,
                                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: 512)
-                    self.replContext = created
+                    // RONDE54_REPL_ACTIVE_ABANDONED: simpan hanya bila
+                    // generasi belum diganti recover/reset.
+                    self.stuckLock.lock()
+                    if self.replGeneration54 == generation54 {
+                        self.replContext = created
+                    }
+                    self.stuckLock.unlock()
                     ctx = created
                 }
                 // Perbarui bridge collector dengan deadline baru
@@ -218,8 +254,11 @@ final class JSRuntimeEngine {
 
                 box.lock.lock()
                 let shouldResume = !box.finished
+                let wasCounted54 = box.countedAbandoned54
                 box.finished = true
+                box.workerDone54 = true
                 box.lock.unlock()
+                if wasCounted54 { self.replZombieFinished54() }
                 if shouldResume {
                     continuation.resume(returning: res)
                 }
@@ -235,7 +274,18 @@ final class JSRuntimeEngine {
                     // Ronde 26 + RONDE44: hanya worker yang sudah mulai
                     // yang ditinggalkan; antrean belum mulai tidak
                     // menaikkan abandonedREPLWorkers (anti brick REPL).
-                    if wasStarted44 { self?.recoverREPLAfterTimeout() }
+                    if wasStarted44 {
+                        self?.recoverREPLAfterTimeout()
+                        // RONDE54_REPL_ACTIVE_ABANDONED: zombie yang
+                        // sudah selesai di sela timeout langsung
+                        // dilepas; yang belum ditandai agar completion
+                        // worker yang melepas hitungannya.
+                        box.lock.lock()
+                        let alreadyDone54 = box.workerDone54
+                        if !alreadyDone54 { box.countedAbandoned54 = true }
+                        box.lock.unlock()
+                        if alreadyDone54 { self?.replZombieFinished54() }
+                    }
                     continuation.resume(returning: JSEvalResult(
                         output: "Error: Evaluasi JS REPL timeout (\(Int(effectiveTimeout)) detik). Konteks REPL direset.",
                         logs: [],

@@ -126,7 +126,7 @@ final class PCRemoteService {
     // MARK: - HTTP Helper
 
     func makeRequest(pc: PCProfile, path: String, method: String = "GET",
-                     body: [String: Any]? = nil, timeout: Double = 25) throws -> URLRequest {
+                     body: [String: Any]? = nil, timeout: Double = 25) async throws -> URLRequest {
         guard let url = URL(string: pc.baseHTTPURL + path) else {
             throw NSError(domain: "pc", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Alamat PC tidak valid: \(pc.baseHTTPURL)\(path)"])
@@ -141,11 +141,13 @@ final class PCRemoteService {
         // resolusi DNS wajib cocok dengan bucket host yang
         // dideklarasikan sebelum request HTTP dibuat (token
         // belum ditempel); .ts.net wajib resolve ke 100.64/10
-        // (ditangani helper klaster B). makeRequest sinkron dan
-        // pemanggilnya banyak, jadi memakai versi Sync.
+        // (ditangani helper klaster B). RONDE53_DNS_ASYNC:
+        // getaddrinfo di detached task, MainActor tidak diblokir.
         let bucketHost = pc.host.trimmingCharacters(
             in: CharacterSet(charactersIn: "[] ")).lowercased()
-        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
+        do {
+            try await LocalTools.assertResolvedBucketMatches(host: bucketHost)
+        } catch {
             throw NSError(domain: "pc", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; request ditolak sebelum token dikirim."])
         }
@@ -165,7 +167,7 @@ final class PCRemoteService {
 
     func sendJSON(pc: PCProfile, path: String, method: String = "GET",
                   body: [String: Any]? = nil, timeout: Double = 25) async throws -> [String: Any] {
-        let req = try makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
+        let req = try await makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
         let start = Date()
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -190,7 +192,7 @@ final class PCRemoteService {
     @discardableResult
     func refreshStatus(for pc: PCProfile) async -> PCSystemStatus? {
         do {
-            let req = try makeRequest(pc: pc, path: "/status", timeout: 10)
+            let req = try await makeRequest(pc: pc, path: "/status", timeout: 10)
             let start = Date()
             let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcStatusMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
             let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -244,7 +246,6 @@ final class PCRemoteService {
                 "command": command,
                 "cwd": cwd,
                 "timeoutSec": timeoutSec, "origin": origin, // ronde32-pc-origin-client
-                "origin": origin,
             ],
             timeout: Double(max(timeoutSec + 8, 15))
         )
@@ -375,7 +376,7 @@ final class PCRemoteService {
     // MARK: - Screenshot
 
     func captureScreenshot(pc: PCProfile, maxWidth: Int = 1280) async throws -> PCScreenshotResponse {
-        let req = try makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
+        let req = try await makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
@@ -479,6 +480,14 @@ final class PCRemoteService {
     func runEphemeralSandbox(pc: PCProfile, engine: String = "auto", template: String = "alpine",
                              command: String, cpus: Int = 1, ramMB: Int = 1024,
                              airgap: Bool = true, timeoutSec: Int = 45, origin: String = "user") async throws -> String {
+        // RONDE52_SANDBOX_ORIGIN: origin wajib di kabel seperti op
+        // file/exec; tanpa ini perintah agent lolos sebagai user
+        // atau ditolak daemon ORIGIN_REQUIRED.
+        let cleanOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanOrigin.isEmpty else {
+            throw NSError(domain: "pc", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "ORIGIN_REQUIRED: origin sandbox wajib eksplisit."])
+        }
         let obj = try await sendJSON(
             pc: pc,
             path: "/vm/sandbox",
@@ -491,6 +500,7 @@ final class PCRemoteService {
                 "ramMB": ramMB,
                 "airgap": airgap,
                 "timeoutSec": timeoutSec,
+                "origin": cleanOrigin,
             ],
             timeout: Double(max(timeoutSec + 45, 75))
         )
@@ -568,6 +578,7 @@ final class PCPTYSession {
     private var reconnectTask: Task<Void, Never>?
     private var pendingPTYBuffer: String = ""
     private var manualDisconnect = false
+    private var connectGeneration53: UInt64 = 0
     private var autoReconnectAttempts = 0
     private var currentPC: PCProfile?
     private var currentToken: String = ""
@@ -617,21 +628,37 @@ final class PCPTYSession {
             statusMessage = blockReason
             return
         }
-        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH: bucket resolusi
-        // DNS wajib cocok sebelum webSocketTask dibuat dan
-        // sebelum token/snapshot profil disimpan (.ts.net wajib
-        // resolve 100.64/10, ditangani helper klaster B). Jalur
-        // connect sinkron, jadi memakai versi Sync.
+        // RONDE33_C15_PC_RESOLVED_BUCKET_MATCH + RONDE53_DNS_ASYNC:
+        // bucket DNS wajib cocok sebelum socket/token disimpan,
+        // tetapi getaddrinfo tidak memblokir MainActor; generasi
+        // connect membatalkan hasil DNS basi sesudah disconnect.
         let bucketHost = pc.host.trimmingCharacters(
             in: CharacterSet(charactersIn: "[] ")).lowercased()
-        guard LocalTools.resolvedBucketMatchesSync(host: bucketHost) else {
-            currentPC = nil
-            currentToken = ""
-            currentTarget = ""
-            isConnected = false
-            statusMessage = "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; koneksi PTY ditolak sebelum token dikirim."
-            return
+        connectGeneration53 &+= 1
+        let gen53 = connectGeneration53
+        statusMessage = "Memeriksa DNS \(pc.name)…"
+        Task { @MainActor [weak self] in
+            do {
+                try await LocalTools.assertResolvedBucketMatches(host: bucketHost)
+            } catch {
+                guard let self, gen53 == self.connectGeneration53,
+                      !self.manualDisconnect else { return }
+                self.currentPC = nil
+                self.currentToken = ""
+                self.currentTarget = ""
+                self.isConnected = false
+                self.statusMessage = "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; koneksi PTY ditolak sebelum token dikirim."
+                return
+            }
+            guard let self, gen53 == self.connectGeneration53,
+                  !self.manualDisconnect else { return }
+            self.openPTY53(pc: pc, token: token, target: target,
+                           cols: cols, rows: rows, isAutoRetry: isAutoRetry)
         }
+    }
+
+    private func openPTY53(pc: PCProfile, token: String, target: String,
+                           cols: Int, rows: Int, isAutoRetry: Bool) {
         self.currentPC = pc
         self.currentToken = token
         self.currentTarget = target
@@ -696,6 +723,7 @@ final class PCPTYSession {
     }
 
     private func stopActiveTasksAndSocket() {
+        connectGeneration53 &+= 1 // RONDE53_DNS_ASYNC: DNS basi batal
         reconnectTask?.cancel()
         reconnectTask = nil
         pingTask?.cancel()

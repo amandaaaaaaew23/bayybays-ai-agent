@@ -314,6 +314,18 @@ enum ConnectorSecurityPolicy {
             if isExternalRestore {
                 p.enabled = false
                 p.exposeMCPToolsToAgent = false
+                // RONDE53_RESTORE_SENTINEL_STRIP: placeholder secret
+                // dari restore eksternal dikosongkan, bukan diwarisi.
+                let sentinel53 = ["{{secret:", "{{surrogate:"]
+                if sentinel53.contains(where: { p.headersJSON.lowercased().contains($0) }) {
+                    p.headersJSON = "{}"
+                }
+                if sentinel53.contains(where: { p.baseURL.lowercased().contains($0) }) {
+                    p.baseURL = ""
+                }
+                if sentinel53.contains(where: { p.defaultTarget.lowercased().contains($0) }) {
+                    p.defaultTarget = ""
+                }
                 // Host-swap: UUID lokal sama tetapi endpoint/auth berubah
                 // tidak boleh mewarisi token Keychain connector-<uuid>.
                 if let prev = previousByID[p.id],

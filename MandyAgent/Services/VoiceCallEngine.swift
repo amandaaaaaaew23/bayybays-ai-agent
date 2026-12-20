@@ -298,6 +298,10 @@ final class VoiceCallEngine: NSObject {
         sessionPrivacyLevel = privacyLevel
         sessionEpoch += 1
         if turns.isEmpty { savedTurnPairCount = 0 }
+        // RONDE55_TRANSCRIPT_CLEAR: pertahanan count basi melebihi isi.
+        if savedTurnPairCount * 2 > turns.count {
+            savedTurnPairCount = turns.count / 2
+        }
         let generation = callGeneration
 
         // Ronde 27 gerbang Secret STT (fail-closed, sebelum mic/izin):
@@ -438,6 +442,16 @@ final class VoiceCallEngine: NSObject {
         }
     }
 
+    /// RONDE55_TRANSCRIPT_CLEAR: tombol Bersih manual wajib reset
+    /// savedTurnPairCount bersama turns; count basi membuat pasangan
+    /// turn panggilan berikutnya tidak ter-flush ke chat.
+    func clearTranscript55() {
+        turns.removeAll()
+        savedTurnPairCount = 0
+        liveTranscript = ""
+        assistantLiveText = ""
+    }
+
     /// Barge-in: memutus bicara AI / proses saat ini dan langsung mendengarkan user.
     func bargeIn(settings: AppSettings? = nil) {
         if let settings {
@@ -479,10 +493,45 @@ final class VoiceCallEngine: NSObject {
     /// tanpa transkrip tidak boleh jadi listening zombie sampai rotasi
     /// 50 dtk. Bangun ulang segmen sesudah jeda 1 dtk (anti loop
     /// rapat), hanya bila generasi ASR masih sama.
+    // RONDE53_ASR_RECOVERY_CAP: recognizer rusak persisten tidak
+    // boleh churn engine/mic 1x/dtk selamanya; maks 5 recovery
+    // beruntun dengan backoff 1/2/4/8/16 dtk, reset saat teks masuk
+    // atau turn baru non-preserve (start/barge-in user).
+    private var asrRecoveryStreak53 = 0
+    private var asrRecoveryPending53 = false
+    private var lastASRRecoveryAt53: Date?
+    // RONDE53_TRANSCRIPT_CAPS
+    private static let maxLiveTranscriptChars53 = 12_000
+    private static let maxAssistantChars53 = 20_000
+    private static let maxTurns53 = 100
+
     private func scheduleASRRecovery(generation: Int) {
+        guard !asrRecoveryPending53 else { return }
+        let now = Date()
+        if let last = lastASRRecoveryAt53, now.timeIntervalSince(last) > 60 {
+            asrRecoveryStreak53 = 0
+        }
+        asrRecoveryStreak53 += 1
+        lastASRRecoveryAt53 = now
+        guard asrRecoveryStreak53 <= 5 else {
+            if currentConfig.sttMode != "onDevice" {
+                speechTask?.cancel()
+                speechTask = nil
+                statusText = "Pengenalan on-device gagal berulang — lanjut Cloud STT, ketuk avatar untuk kirim."
+            } else {
+                stopAudioCapture()
+                expression = .idle
+                statusText = "Pengenalan suara gagal berulang. Ketuk avatar untuk coba lagi."
+            }
+            return
+        }
+        asrRecoveryPending53 = true
+        let delay53 = Double(1 << min(asrRecoveryStreak53 - 1, 4))
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard let self, self.isCallActive,
+            try? await Task.sleep(nanoseconds: UInt64(delay53 * 1_000_000_000))
+            guard let self else { return }
+            self.asrRecoveryPending53 = false
+            guard self.isCallActive,
                   self.expression == .listening,
                   generation == self.asrGeneration,
                   !self.isCommittingUtterance,
@@ -498,6 +547,8 @@ final class VoiceCallEngine: NSObject {
         isCommittingUtterance = false
         isRotatingASRSegment = false
         if !preserveExistingTranscript {
+            asrRecoveryStreak53 = 0
+            lastASRRecoveryAt53 = nil
             liveTranscript = ""
             segmentTranscriptPrefix = ""
             currentSegmentTranscript = ""
@@ -602,9 +653,11 @@ final class VoiceCallEngine: NSObject {
                       self.expression == .listening, !self.isCommittingUtterance else { return }
                 self.isRotatingASRSegment = true
                 if !self.currentSegmentTranscript.isEmpty {
-                    self.segmentTranscriptPrefix = self.segmentTranscriptPrefix.isEmpty
+                    // RONDE53_TRANSCRIPT_CAPS: prefix rotasi ter-cap.
+                    self.segmentTranscriptPrefix = String((self.segmentTranscriptPrefix.isEmpty
                         ? self.currentSegmentTranscript
-                        : (self.segmentTranscriptPrefix + " " + self.currentSegmentTranscript)
+                        : (self.segmentTranscriptPrefix + " " + self.currentSegmentTranscript))
+                        .prefix(Self.maxLiveTranscriptChars53))
                     self.currentSegmentTranscript = ""
                 }
                 await self.beginListeningTurn(preserveExistingTranscript: true)
@@ -633,6 +686,17 @@ final class VoiceCallEngine: NSObject {
                                 combined = self.segmentTranscriptPrefix + " " + segText
                             }
                             if !combined.isEmpty {
+                                self.asrRecoveryStreak53 = 0
+                                self.lastASRRecoveryAt53 = nil
+                                // RONDE53_TRANSCRIPT_CAPS: cap = commit,
+                                // bukan truncate diam-diam.
+                                if combined.count >= Self.maxLiveTranscriptChars53
+                                    && !self.isCommittingUtterance {
+                                    self.liveTranscript = String(
+                                        combined.prefix(Self.maxLiveTranscriptChars53))
+                                    await self.finishListeningAndRespond()
+                                    return
+                                }
                                 self.liveTranscript = combined
                                 self.scheduleAutoEndpointSilence()
                             }
@@ -794,6 +858,7 @@ final class VoiceCallEngine: NSObject {
             }
 
             if Task.isCancelled || !self.isCallActive { return }
+            finalUserText = String(finalUserText.prefix(Self.maxLiveTranscriptChars53))
             guard !finalUserText.isEmpty else {
                 await self.beginListeningTurn()
                 return
@@ -848,7 +913,7 @@ final class VoiceCallEngine: NSObject {
                     if !partial.isEmpty {
                         self.thinkingWatchdogTask?.cancel()
                     }
-                    self.assistantLiveText = partial
+                    self.assistantLiveText = String(partial.prefix(Self.maxAssistantChars53))
                 }
             } else if originChatID == nil {
                 reply = "VOICE_ORIGIN_CHAT_UNKNOWN: chat asal panggilan tidak diketahui; balasan tidak diminta agar tidak masuk chat yang salah."
@@ -859,7 +924,8 @@ final class VoiceCallEngine: NSObject {
             self.thinkingWatchdogTask?.cancel()
             if Task.isCancelled || !self.isCallActive
                 || self.sessionEpoch != epoch { return }
-            let cleanReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanReply = String(reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(Self.maxAssistantChars53))
             self.assistantLiveText = cleanReply
             self.turns.append(VoiceTurn(role: .assistant, text: cleanReply, modeUsed: self.currentConfig.ttsMode))
 
@@ -868,9 +934,24 @@ final class VoiceCallEngine: NSObject {
                                               originChatID, originPrivacy)
                 self.savedTurnPairCount += 1
             }
+            self.trimTurns53()
 
             await self.speakReplyAndResumeListening(cleanReply)
         }
+    }
+
+    /// RONDE53_TRANSCRIPT_CAPS: trim turns menghormati indeks flush
+    /// savedTurnPairCount (array append-only berpasangan).
+    private func trimTurns53() {
+        guard turns.count > Self.maxTurns53 else { return }
+        var drop = turns.count - Self.maxTurns53
+        if drop % 2 == 1 { drop += 1 }
+        let droppable = currentConfig.saveTranscriptToChat
+            ? savedTurnPairCount : drop / 2
+        let dropPairs = min(drop / 2, droppable)
+        guard dropPairs > 0 else { return }
+        turns.removeFirst(dropPairs * 2)
+        savedTurnPairCount = max(0, savedTurnPairCount - dropPairs)
     }
 
     // MARK: - Pembacaan Balasan (Cloud TTS atau AVSpeechSynthesizer) + Barge-In Mic Watch
@@ -1224,7 +1305,7 @@ final class VoiceCallEngine: NSObject {
     /// menolak http non-loopback walau opt-in LAN profil aktif.
     private static func validatedVoiceURL(endpoint: VoiceEndpoint, path: String,
                                           privacyLevel: PrivacyLevel,
-                                          plaintextCode: String) throws -> URL {
+                                          plaintextCode: String) async throws -> URL {
         if let code = ModelEndpointPolicy.validateBaseURL(
             endpoint.baseURL, apiKey: endpoint.apiKey,
             allowInsecureLocalHTTP: endpoint.allowInsecureLocalHTTP,
@@ -1242,7 +1323,10 @@ final class VoiceCallEngine: NSObject {
         }
         // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET: resolusi endpoint wajib
         // sekelas bucket namanya sebelum key/audio/teks keluar.
-        guard LocalTools.resolvedBucketMatchesSync(host: endpoint.host) else {
+        // RONDE53_DNS_ASYNC
+        do {
+            try await LocalTools.assertResolvedBucketMatches(host: endpoint.host)
+        } catch {
             throw NSError(domain: "bays.voice", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "DNS_BUCKET_MISMATCH: endpoint voice ditolak (RONDE33_C14)."])
         }
@@ -1260,7 +1344,7 @@ final class VoiceCallEngine: NSObject {
                                                   language: String) async throws -> String {
         // Relatif baseURL profil: api.groq.com/openai/v1 -> .../audio/transcriptions;
         // proxy LiteLLM/internal dengan path /v1 juga benar.
-        let url = try validatedVoiceURL(endpoint: endpoint, path: "/audio/transcriptions",
+        let url = try await validatedVoiceURL(endpoint: endpoint, path: "/audio/transcriptions",
                                         privacyLevel: privacyLevel,
                                         plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED")
         let apiKey = endpoint.apiKey
@@ -1293,7 +1377,7 @@ final class VoiceCallEngine: NSObject {
     private static func transcribeWithGemini(wavData: Data, endpoint: VoiceEndpoint,
                                              privacyLevel: PrivacyLevel,
                                              language: String) async throws -> String {
-        let url = try validatedVoiceURL(
+        let url = try await validatedVoiceURL(
             endpoint: endpoint,
             path: "/models/gemini-2.5-flash:generateContent",
             privacyLevel: privacyLevel,
@@ -1330,7 +1414,7 @@ final class VoiceCallEngine: NSObject {
                                                 privacyLevel: PrivacyLevel,
                                                 voiceName: String) async throws -> Data? {
         let model = "gemini-2.5-flash-preview-tts"
-        let url = try validatedVoiceURL(
+        let url = try await validatedVoiceURL(
             endpoint: endpoint,
             path: "/models/\(model):generateContent",
             privacyLevel: privacyLevel,
@@ -1382,7 +1466,7 @@ final class VoiceCallEngine: NSObject {
         // Secret menolak http non-loopback (SECRET_TTS_PLAINTEXT_BLOCKED).
         let url: URL
         do {
-            url = try validatedVoiceURL(endpoint: endpoint, path: "/audio/speech",
+            url = try await validatedVoiceURL(endpoint: endpoint, path: "/audio/speech",
                                         privacyLevel: privacyLevel,
                                         plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED")
         } catch let error as NSError {

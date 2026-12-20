@@ -167,7 +167,16 @@ final class BackgroundKeepAliveService {
                 silentPlayer?.volume = 0
                 silentPlayer?.prepareToPlay()
             }
-            silentPlayer?.play()
+            // RONDE54_AUDIO_INVALIDATE: hasil play() dicek; gagal =
+            // invalidasi + claim ulang + satu retry, bukan status
+            // "Aktif" palsu sementara audio senyap mati.
+            if silentPlayer?.play() != true {
+                AudioSessionArbiter.shared.invalidateApplied54()
+                AudioSessionArbiter.shared.claim(.keepAlive)
+                if AudioSessionArbiter.shared.topOwner == .keepAlive {
+                    _ = silentPlayer?.play()
+                }
+            }
             isSilentAudioPlaying = silentPlayer?.isPlaying ?? false
             observeInterruptions()
         } catch {

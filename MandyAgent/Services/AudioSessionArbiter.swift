@@ -29,11 +29,40 @@ final class AudioSessionArbiter {
     static let shared = AudioSessionArbiter()
 
     private(set) var activeOwners: Set<AudioSessionOwner> = []
+    /// RONDE52_ARBITER_RETRY: pemilik yang kategorinya BENAR-BENAR
+    /// berhasil diterapkan; nil bila apply terakhir gagal/kosong.
+    private var appliedOwner52: AudioSessionOwner?
     var keepAliveRecoveryHandler: (() -> Void)?
     /// RONDE36_C3_VOICECALL_PREEMPT: dipanggil sebelum claim voiceCall
     /// bila dikte/TTS chat masih memegang sesi, agar keduanya berhenti
     /// (bukan bicara/merekam menimpa panggilan + echo ke STT).
     var voiceCallPreemptHandler: (@MainActor () -> Void)?
+    private var interruptionObserver54: NSObjectProtocol?
+    private var mediaResetObserver54: NSObjectProtocol?
+
+    init() {
+        // RONDE54_AUDIO_INVALIDATE: interupsi/media-reset menonaktifkan
+        // sesi di sistem; appliedOwner52 wajib gugur agar claim ulang
+        // pemilik yang sama benar-benar setCategory/setActive lagi.
+        interruptionObserver54 = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main) { [weak self] note in
+            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+                .flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+            guard type == .began else { return }
+            Task { @MainActor in self?.invalidateApplied54() }
+        }
+        mediaResetObserver54 = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.invalidateApplied54() }
+        }
+    }
+
+    /// RONDE54_AUDIO_INVALIDATE: tandai kategori belum diterapkan.
+    func invalidateApplied54() {
+        appliedOwner52 = nil
+    }
 
     var topOwner: AudioSessionOwner? {
         activeOwners.max(by: { $0.rawValue < $1.rawValue })
@@ -58,8 +87,16 @@ final class AudioSessionArbiter {
         }
         let wasTop = topOwner
         activeOwners.insert(owner)
-        if topOwner != wasTop || wasTop == nil {
-            applyTopCategory()
+        // RONDE52_ARBITER_RETRY: claim ulang pemilik teratas yang
+        // apply-nya dulu gagal (interupsi) wajib mencoba lagi;
+        // dulu top tidak berubah = tidak pernah diterapkan ulang.
+        if topOwner != wasTop || wasTop == nil
+            || (topOwner == owner && appliedOwner52 != owner) {
+            // RONDE54_AUDIO_INVALIDATE: hasil apply jujur; pemilik
+            // teratas yang gagal apply menerima false, bukan sukses
+            // palsu. Pemilik bukan teratas tetap true (antre sah).
+            let applied54 = applyTopCategory()
+            if topOwner == owner { return applied54 }
         }
         return true
     }
@@ -70,6 +107,7 @@ final class AudioSessionArbiter {
         let wasTop = topOwner
         activeOwners.remove(owner)
         guard let top = topOwner else {
+            appliedOwner52 = nil // RONDE52_ARBITER_RETRY
             try? AVAudioSession.sharedInstance()
                 .setActive(false, options: .notifyOthersOnDeactivation)
             return
@@ -82,8 +120,9 @@ final class AudioSessionArbiter {
         }
     }
 
-    private func applyTopCategory() {
-        guard let top = topOwner else { return }
+    @discardableResult
+    private func applyTopCategory() -> Bool {
+        guard let top = topOwner else { return false }
         let session = AVAudioSession.sharedInstance()
         do {
             switch top {
@@ -103,11 +142,15 @@ final class AudioSessionArbiter {
                     .playback, mode: .default, options: [.mixWithOthers])
             }
             try session.setActive(true)
+            appliedOwner52 = top // RONDE52_ARBITER_RETRY
+            return true
         } catch {
             // Kategori gagal diterapkan (mis. interupsi sistem): pemilik
-            // tetap tercatat; penerapan ulang terjadi saat claim/release
-            // berikutnya atau pemulihan interupsi. Jangan deaktivasi
-            // sesi pemilik lain karena kegagalan ini.
+            // tetap tercatat; RONDE52_ARBITER_RETRY appliedOwner52=nil
+            // agar claim ulang pemilik yang sama mencoba lagi. Jangan
+            // deaktivasi sesi pemilik lain karena kegagalan ini.
+            appliedOwner52 = nil
+            return false
         }
     }
 }

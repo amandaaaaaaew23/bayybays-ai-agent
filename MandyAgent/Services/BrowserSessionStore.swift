@@ -3578,24 +3578,30 @@ final class BrowserSessionStore {
     /// browser_navigate, browser_read_dom, browser_find, browser_click, browser_type,
     /// browser_select, browser_fill_form, browser_scroll, browser_screenshot, browser_tabs
     private var idleGuardToken: Int = 0
+    private var idleGuardHeld53 = false
 
     /// Tugas browser panjang (>30 detik: wait/type/navigate) mematikan idle timer
     /// sementara agar layar tidak tidur di tengah streaming; dipulihkan otomatis.
     func beginLongBrowserTaskIdleGuard(seconds: Double = 150) {
         idleGuardToken += 1
         let token = idleGuardToken
-        UIApplication.shared.isIdleTimerDisabled = true
+        // RONDE53_IDLE_ONLY: lewat koordinator, tidak menimpa MCP/agent.
+        if !idleGuardHeld53 {
+            KeepAwakeCoordinator.shared.acquireIdleOnly(reason: "tugas browser panjang")
+            idleGuardHeld53 = true
+        }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, self.idleGuardToken == token else { return }
-            // Sanity-check: timeout selalu memulihkan idle timer, tanpa syarat mode.
-            UIApplication.shared.isIdleTimerDisabled = false
+            self.endLongBrowserTaskIdleGuard()
         }
     }
 
     func endLongBrowserTaskIdleGuard() {
         idleGuardToken += 1
-        UIApplication.shared.isIdleTimerDisabled = false
+        guard idleGuardHeld53 else { return }
+        idleGuardHeld53 = false
+        KeepAwakeCoordinator.shared.releaseIdleOnly(reason: "tugas browser panjang")
     }
 
     /// Ronde8 B4: antre serial FIFO tool browser agent (satu per satu,
@@ -3674,7 +3680,11 @@ final class BrowserSessionStore {
             return await executeRefBrowserAction(name: name, args: args)
 
         case "browser_screenshot":
-            let tab = resolveTargetTab(args["tab_id"] as? String)
+            let (resolvedTab54, tabErr54) = resolveTargetTab(args["tab_id"] as? String)
+            guard let tab = resolvedTab54 else {
+                recordAgentLog(tool: name, summary: "tab_id ditolak RONDE54_TAB_ID_STRICT", succeeded: false)
+                return (tabErr54 ?? "TAB_ID_INVALID_RONDE54", true)
+            }
             _ = tab.webView
             currentAgentActionLabel = "Mengambil tangkapan layar tab…"
             guard let img = await tab.captureSnapshot(width: 780),
@@ -3763,14 +3773,17 @@ final class BrowserSessionStore {
         return (found, nil)
     }
 
-    func resolveTargetTab(_ tabIDPrefix: String?) -> BrowserTabController {
-        if let prefix = tabIDPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !prefix.isEmpty,
-           let matched = tabs.first(where: { $0.id.uuidString.lowercased().hasPrefix(prefix.lowercased()) }) {
-            selectTab(matched.id)
-            return matched
-        }
-        return activeTab
+    /// RONDE54_TAB_ID_STRICT: tab_id kosong = tab aktif; tab_id
+    /// terisi wajib lolos resolveTabIDPrefix (min 4 + anti-ambigu +
+    /// harus ada). Typo/basi tidak lagi jatuh ke tab aktif/pertama.
+    func resolveTargetTab(_ tabIDPrefix: String?)
+        -> (BrowserTabController?, String?) {
+        let prefix = tabIDPrefix?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if prefix.isEmpty { return (activeTab, nil) }
+        let (tab, err) = resolveTabIDPrefix(prefix)
+        if let tab { selectTab(tab.id) }
+        return (tab, err)
     }
 
     private func readInteractiveDOMSummary(on tab: BrowserTabController, mode: String, selector: String, maxChars: Int) async -> String {

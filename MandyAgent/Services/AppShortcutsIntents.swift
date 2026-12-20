@@ -103,6 +103,22 @@ struct RunWorkspaceShellIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        // RONDE51_INTENT_RECOVERY_GATE: fail-closed SEBELUM audit
+        // pertama (audit sendiri menulis activity + menciptakan
+        // root). Artefak recovery pending = root kosong ciptaan
+        // intent bisa menghapus staging/mengalahkan rollback;
+        // jendela merge riwayat = audit RMW bisa tertimpa flush.
+        // Tanpa audit pada penolakan ini; recovery hanya launch UI,
+        // menjalankan recovery di intent ditolak (mutasi root di
+        // bawah store yang mungkin sudah termuat).
+        if PersistenceStore.launchRecoveryPending51 {
+            return .result(value: "SHELL_INTENT_RECOVERY_PENDING",
+                           dialog: "Buka bays.Ai dulu untuk menyelesaikan pemulihan data, lalu jalankan lagi.")
+        }
+        if PersistenceStore.historyLoadInProgress51 {
+            return .result(value: "SHELL_INTENT_HISTORY_LOADING",
+                           dialog: "bays.Ai sedang memuat riwayat, coba lagi sebentar.")
+        }
         let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
         // Fail-closed, tidak pernah dipotong: memotong perintah shell
         // di tengah path/argumen bisa mengeksekusi hal tak dimaksud.
@@ -153,6 +169,14 @@ struct RunWorkspaceShellIntent: AppIntent {
             audit(status: "denied", summary: "Konfirmasi shell Shortcut ditolak",
                   detail: preview)
             return .result(value: "", dialog: "Dibatalkan.")
+        }
+        // RONDE51_INTENT_RECOVERY_GATE: konfirmasi bisa lama;
+        // restore/recovery yang mulai selama menunggu menutup
+        // gerbang lagi sebelum eksekusi (tanpa audit, sama alasan).
+        if PersistenceStore.launchRecoveryPending51
+            || PersistenceStore.historyLoadInProgress51 {
+            return .result(value: "SHELL_INTENT_RECOVERY_PENDING",
+                           dialog: "Buka bays.Ai dulu untuk menyelesaikan pemulihan data, lalu jalankan lagi.")
         }
         let engine = MiniShellEngine(headlessIntentMode: true)
         let (output, isError) = await engine.executeForTool(clean)

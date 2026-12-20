@@ -272,20 +272,20 @@ final class MiniShellEngine {
             // Ronde 29 (C7): REPL JS tidak pernah jalan headless.
             if headlessIntentMode {
                 isJSMode = false
-                entries.append(TerminalEntry(prompt: "js>", command: trimmed,
+                appendEntry54(TerminalEntry(prompt: "js>", command: trimmed,
                                              output: "JS_BLOCKED_IN_HEADLESS_INTENT",
                                              isError: true, mode: "js"))
                 return
             }
             if trimmed == ".exit" || trimmed == "exit" || trimmed == "shell" {
                 isJSMode = false
-                entries.append(TerminalEntry(prompt: "js>", command: trimmed,
+                appendEntry54(TerminalEntry(prompt: "js>", command: trimmed,
                                              output: "Kembali ke mode mini-shell.", isError: false, mode: "js"))
                 return
             }
             if trimmed == ".reset" {
                 JSRuntimeEngine.shared.resetREPL()
-                entries.append(TerminalEntry(prompt: "js>", command: trimmed,
+                appendEntry54(TerminalEntry(prompt: "js>", command: trimmed,
                                              output: "JS REPL direset.", isError: false, mode: "js"))
                 return
             }
@@ -299,20 +299,20 @@ final class MiniShellEngine {
             isRunning = false
             let entry = TerminalEntry(prompt: "js>", command: trimmed,
                                       output: res.output, isError: res.isError, mode: "js")
-            entries.append(entry)
+            appendEntry54(entry)
             onCommandLogged?(entry)
             return
         }
 
         if trimmed == "js" {
             if headlessIntentMode {
-                entries.append(TerminalEntry(prompt: promptLabel, command: trimmed,
+                appendEntry54(TerminalEntry(prompt: promptLabel, command: trimmed,
                                              output: "JS_BLOCKED_IN_HEADLESS_INTENT",
                                              isError: true, mode: "shell"))
                 return
             }
             isJSMode = true
-            entries.append(TerminalEntry(
+            appendEntry54(TerminalEntry(
                 prompt: promptLabel,
                 command: trimmed,
                 output: "\u{001B}[33mMasuk ke JavaScriptCore REPL.\u{001B}[0m Tersedia: fs.*, http.*, crypto.*, console.log.\nKetik \u{001B}[36m.exit\u{001B}[0m untuk kembali ke shell, \u{001B}[36m.reset\u{001B}[0m untuk reset state.",
@@ -331,7 +331,7 @@ final class MiniShellEngine {
         } else {
             let entry = TerminalEntry(prompt: currentPrompt, command: trimmed,
                                       output: out, isError: isErr, mode: "shell")
-            entries.append(entry)
+            appendEntry54(entry)
             onCommandLogged?(entry)
         }
     }
@@ -426,9 +426,18 @@ final class MiniShellEngine {
         let onlyIfPrevSucceeded: Bool
     }
 
+    /// RONDE54_TERMINAL_ENTRIES_CAP: entri terminal maks 200 terakhir.
+    private func appendEntry54(_ entry: TerminalEntry) {
+        entries.append(entry)
+        if entries.count > 200 {
+            entries.removeFirst(entries.count - 200)
+        }
+    }
+
     private func executeLine(_ line: String) async -> (String, Bool, Bool) {
         let segments = Self.splitChains(line)
         var outputs: [String] = []
+        var outputsBytes54 = 0
         var lastFailed = false
         var didClear = false
 
@@ -441,11 +450,31 @@ final class MiniShellEngine {
             if trimmed == "clear" {
                 didClear = true
                 outputs.removeAll()
+                outputsBytes54 = 0
                 lastFailed = false
                 continue
             }
             let (segOut, segErr) = await executePipelineAndRedirect(trimmed)
-            if !segOut.isEmpty { outputs.append(segOut) }
+            if !segOut.isEmpty {
+                // RONDE54_SHELL_TOTAL_CAP: akumulasi segmen berantai
+                // dicap maxOutputBytes total, bukan per segmen.
+                let remaining54 = Self.maxOutputBytes - outputsBytes54
+                if remaining54 <= 0 {
+                    outputs.append("[...output dipotong pada \(Self.maxOutputBytes / 1024)KB total RONDE54_SHELL_TOTAL_CAP...]")
+                    lastFailed = segErr
+                    break
+                }
+                if segOut.utf8.count > remaining54 {
+                    outputs.append(String(
+                        decoding: Array(segOut.utf8.prefix(remaining54)),
+                        as: UTF8.self)
+                        + "\n[...output dipotong pada \(Self.maxOutputBytes / 1024)KB total RONDE54_SHELL_TOTAL_CAP...]")
+                    lastFailed = segErr
+                    break
+                }
+                outputs.append(segOut)
+                outputsBytes54 += segOut.utf8.count + 1
+            }
             lastFailed = segErr
         }
 
@@ -517,7 +546,10 @@ final class MiniShellEngine {
             }
         }
 
-        return (currentStdin, isErr)
+        // RONDE54_SHELL_TOTAL_CAP: output akhir tanpa redirect dicap
+        // (head/diff/base64/jq yang bypass cappedOutput ikut tertutup);
+        // jalur redirect tetap cap 8MB-nya sendiri di atas.
+        return (Self.cappedOutput(currentStdin), isErr)
     }
 
     private func expandEnvVars(_ input: String) -> String {

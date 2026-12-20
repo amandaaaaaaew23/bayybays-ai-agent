@@ -43,6 +43,10 @@ final class AutomationService {
     static let ruleDeadlineSeconds: UInt64 = 660
     private var tickerTask: Task<Void, Never>?
     private var didRunOnLaunchThisSession = false
+    /// RONDE55_AUTOMATION_SINGLE_LOOP: loop onLaunch tidak boleh
+    /// tumpang tindih (ticker 30 dtk + observer foreground).
+    private var isCheckingLaunchRules55 = false
+    private var launchRecheckPending55 = false
     /// Ronde 28 (C4): rule onLaunch yang sudah sukses sesi ini; retry
     /// sesudah gagal tidak menjalankan ulang yang sudah sukses.
     private var completedLaunchRuleIDs: Set<UUID> = []
@@ -121,6 +125,22 @@ final class AutomationService {
     }
 
     private func checkAndRunLaunchRules() async {
+        // RONDE55_AUTOMATION_SINGLE_LOOP: panggilan saat loop aktif
+        // cukup menandai perlu-cek-ulang, bukan spawn loop paralel
+        // yang menjalankan rule berikutnya bersamaan.
+        if isCheckingLaunchRules55 { launchRecheckPending55 = true; return }
+        isCheckingLaunchRules55 = true
+        defer {
+            isCheckingLaunchRules55 = false
+            if launchRecheckPending55 && !didRunOnLaunchThisSession {
+                launchRecheckPending55 = false
+                Task { @MainActor [weak self] in
+                    await self?.checkAndRunLaunchRules()
+                }
+            } else {
+                launchRecheckPending55 = false
+            }
+        }
         guard !didRunOnLaunchThisSession,
               UIApplication.shared.applicationState == .active,
               UIApplication.shared.isProtectedDataAvailable else { return }
