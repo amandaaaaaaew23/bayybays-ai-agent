@@ -565,7 +565,7 @@ final class PCPTYSession {
     /// .ts.net). ws:// host publik/LAN biasa ditolak
     /// PC_PLAINTEXT_BLOCKED — token tidak pernah jalan plaintext.
     static func ptyTransportBlockReason(pc: PCProfile) -> String? {
-        guard isValidPCHost(pc.host),
+        guard PCRemoteService.isValidPCHost(pc.host),
               let comps = URLComponents(string: pc.baseWSURL),
               comps.user == nil, comps.password == nil,
               let scheme = comps.scheme?.lowercased(),
@@ -578,7 +578,7 @@ final class PCPTYSession {
         }
         switch ModelEndpointPolicy.classifyHost(host) {
         case .loopback, .tailscaleOrCGNAT:
-            return isSecurePCTransport(pc) ? nil
+            return PCRemoteService.isSecurePCTransport(pc) ? nil
                 : "PC_PLAINTEXT_BLOCKED: transport PTY ke \(host) bukan TLS/Tailscale/loopback; token tidak dikirim plaintext."
         case .privateLAN, .publicInternet, .specialReserved:
             return "PC_PLAINTEXT_BLOCKED: ws:// ke host publik/LAN biasa (\(host)) ditolak; token tidak dikirim plaintext. Aktifkan TLS (wss://) atau pakai alamat Tailscale/loopback."
