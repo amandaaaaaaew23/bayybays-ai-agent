@@ -2081,6 +2081,31 @@ enum BrowserDOMEngine {
         }
         return dict
     }
+
+    /// RONDE109_KLIK_NAVIGASI_VERDICT: hasil aksi yang memicu loading
+    /// dinilai dari envelope + keadaan sesudah wait, bukan dari
+    /// isLoading semata. "failed" = envelope terstruktur membuktikan
+    /// aksi tidak terjadi (STALE_REF/ELEMENT_DISABLED/OBSCURED_BY
+    /// dll) walau tab loading karena sebab lain. "ok" hanya bila
+    /// envelope ok DAN navigasi benar-benar selesai bersih.
+    /// Sisanya "unknown" (termasuk JS_ERROR: konteks JS bisa hancur
+    /// karena navigasi sah, jadi bukan gagal mutlak dan bukan
+    /// sukses) — pemanggil wajib melarang pengulangan aksi.
+    /// urlChanged selalu dihitung dari URL sebelum/sesudah.
+    static func navigationVerdict109(envOK: Bool, errorCode: String,
+                                     beforeURL: String, afterURL: String,
+                                     stillLoading: Bool, navError: Bool,
+                                     snapshotError: Bool)
+        -> (outcome: String, urlChanged: Bool) {
+        let urlChanged = afterURL != beforeURL
+        if !envOK, !errorCode.isEmpty, errorCode != "JS_ERROR" {
+            return ("failed", urlChanged)
+        }
+        let settled = !stillLoading && !navError && !snapshotError
+            && !afterURL.isEmpty && afterURL != "about:blank"
+        if envOK, settled { return ("ok", urlChanged) }
+        return ("unknown", urlChanged)
+    }
 }
 
 // MARK: - Ekstensi BrowserSessionStore: Eksekutor Tool Browser v2 Berbasis Ref
@@ -2431,6 +2456,9 @@ extension BrowserSessionStore {
             \(BrowserDOMEngine.bootstrapLibraryJS)
             return JSON.stringify(await window.__baysDOM.actClick(spec));
             """
+            // RONDE109_KLIK_NAVIGASI_VERDICT: URL sebelum klik wajib
+            // ditangkap agar url_changed dihitung, bukan dikarang.
+            let beforeURL109 = tab.urlString
             let raw = await tab.callAgentDOMAsyncJS(body: js, arguments: ["spec": specDict], timeoutSeconds: 25)
             // Ronde8 B2: timeout bisa terjadi SETELAH klik terkirim; retry
             // fallback el.click() dilarang (klik Send/Hapus/Beli dobel).
@@ -2438,13 +2466,34 @@ extension BrowserSessionStore {
                 recordAgentLog(tool: name, summary: "Klik timeout: hasil tidak diketahui, tanpa klik ulang", succeeded: false)
                 return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: false\n  submitted: unknown_timeout\n  error_code: SUBMIT_OUTCOME_AMBIGUOUS\n  submit_guard: idempotent_no_reclick\n  hint: \"Verifikasi via browser_snapshot/browser_read_dom. JANGAN klik ulang target yang sama sebelum terbukti belum terjadi.\"", true)
             }
-            // Bila klik memicu navigasi halaman penuh WebKit, tunggu halaman baru siap lalu ambil snapshot segar
-            if tab.isLoading {
+            // RONDE109_KLIK_NAVIGASI_VERDICT: envelope dibaca DULU.
+            // Gagal terstruktur = klik terbukti tidak terjadi; loading
+            // tab (navigasi lama/auto-refresh) tidak boleh mengubahnya
+            // jadi sukses. Jalur itu jatuh ke envelope apa adanya di
+            // bawah. Hanya ok/JS_ERROR yang masuk cabang navigasi.
+            let env109 = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            let envOK109 = (env109["ok"] as? Bool) ?? false
+            let err109 = (env109["error_code"] as? String) ?? ""
+            let structuredFailed109 = !envOK109 && !err109.isEmpty && err109 != "JS_ERROR"
+            if tab.isLoading, !structuredFailed109 {
                 await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
                 _ = await tab.captureSnapshot(width: 320)
-                let (freshSnap, _) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
-                recordAgentLog(tool: name, summary: "Klik \(labelDesc) -> pindah ke \(tab.urlString)", succeeded: true)
-                return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: true\n  verify:\n    url_changed: true\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+                let (freshSnap, snapErr109) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
+                let verdict109 = BrowserDOMEngine.navigationVerdict109(
+                    envOK: envOK109, errorCode: err109,
+                    beforeURL: beforeURL109, afterURL: tab.urlString,
+                    stillLoading: tab.isLoading,
+                    navError: tab.errorMessage != nil,
+                    snapshotError: snapErr109)
+                if verdict109.outcome == "ok" {
+                    recordAgentLog(tool: name, summary: "Klik \(labelDesc) -> \(tab.urlString)", succeeded: true)
+                    return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: true\n  verify:\n    url_changed: \(verdict109.urlChanged)\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+                }
+                // Navigasi belum terverifikasi (macet/error/blank/
+                // snapshot gagal/JS_ERROR): jujur unknown, tanpa
+                // klik ulang (klik bisa sudah terkirim).
+                recordAgentLog(tool: name, summary: "Klik \(labelDesc): navigasi belum terverifikasi", succeeded: false)
+                return ("ACTION_RESULT:\n  tool: browser_click\n  target: \(labelDesc)\n  ok: false\n  submitted: unknown\n  error_code: ACTION_NAVIGATION_UNVERIFIED\n  submit_guard: idempotent_no_reclick\n  verify:\n    url_changed: \(verdict109.urlChanged)\n    new_url: \(tab.urlString)\n  hint: \"Verifikasi via browser_snapshot/browser_read_dom. JANGAN klik ulang target yang sama sebelum terbukti belum terjadi.\"\n\n\(freshSnap)", true)
             }
             _ = await tab.captureSnapshot(width: 320)
             let env = BrowserDOMEngine.parseEnvelopeJSON(raw)
@@ -2460,6 +2509,8 @@ extension BrowserSessionStore {
             let textToType = args["text"] as? String ?? ""
             let shouldSubmit = (args["submit"] as? Bool) ?? false
             let shouldClear = (args["clear"] as? Bool) ?? true
+            // RONDE109_KLIK_NAVIGASI_VERDICT: URL sebelum ketik+submit.
+            let beforeURL109 = tab.urlString
             currentAgentActionLabel = "Mengetik ke \(ref.isEmpty ? "input" : ref)…"
 
             var specDict: [String: Any] = [
@@ -2607,12 +2658,30 @@ extension BrowserSessionStore {
                     return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: unknown_timeout\n    submit_guard: idempotent_no_resend\n  hint: \"Verifikasi via browser_wait/browser_read_dom. JANGAN kirim ulang.\"", false)
                 }
             }
-            if shouldSubmit && tab.isLoading {
+            // RONDE109_KLIK_NAVIGASI_VERDICT: submit+loading dinilai
+            // verdict yang sama; gagal terstruktur jatuh ke envelope
+            // apa adanya, belum terverifikasi = unknown tanpa kirim
+            // ulang, bukan submitted:true karangan.
+            let env109 = BrowserDOMEngine.parseEnvelopeJSON(raw)
+            let envOK109 = (env109["ok"] as? Bool) ?? false
+            let err109 = (env109["error_code"] as? String) ?? ""
+            let structuredFailed109 = !envOK109 && !err109.isEmpty && err109 != "JS_ERROR"
+            if shouldSubmit, tab.isLoading, !structuredFailed109 {
                 await tab.waitForPageReadyAndSettled(navigationTimeoutMs: 7500, settleQuietMs: 420)
                 _ = await tab.captureSnapshot(width: 320)
-                let (freshSnap, _) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
-                recordAgentLog(tool: name, summary: "Ketik + submit -> \(tab.urlString)", succeeded: true)
-                return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: true\n    url_changed: true\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+                let (freshSnap, snapErr109) = await captureStructuredDOMSnapshot(on: tab, mode: "interactive", maxChars: 7000)
+                let verdict109 = BrowserDOMEngine.navigationVerdict109(
+                    envOK: envOK109, errorCode: err109,
+                    beforeURL: beforeURL109, afterURL: tab.urlString,
+                    stillLoading: tab.isLoading,
+                    navError: tab.errorMessage != nil,
+                    snapshotError: snapErr109)
+                if verdict109.outcome == "ok" {
+                    recordAgentLog(tool: name, summary: "Ketik + submit -> \(tab.urlString)", succeeded: true)
+                    return ("ACTION_RESULT:\n  tool: browser_type\n  ok: true\n  verify:\n    submitted: true\n    url_changed: \(verdict109.urlChanged)\n    new_url: \(tab.urlString)\n\n\(freshSnap)", false)
+                }
+                recordAgentLog(tool: name, summary: "Ketik + submit: navigasi belum terverifikasi", succeeded: false)
+                return ("ACTION_RESULT:\n  tool: browser_type\n  ok: false\n  verify:\n    submitted: unknown\n    url_changed: \(verdict109.urlChanged)\n    new_url: \(tab.urlString)\n  error_code: ACTION_NAVIGATION_UNVERIFIED\n  submit_guard: idempotent_no_resend\n  hint: \"Verifikasi via browser_snapshot/browser_read_dom. JANGAN kirim ulang pesan yang sama sebelum terbukti belum terkirim.\"\n\n\(freshSnap)", true)
             }
             _ = await tab.captureSnapshot(width: 320)
             let env = BrowserDOMEngine.parseEnvelopeJSON(raw)

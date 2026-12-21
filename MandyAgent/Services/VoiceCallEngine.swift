@@ -102,6 +102,13 @@ final class VoiceCallEngine: NSObject {
     private var callGeneration = 0
     private var asrGeneration = 0
     private var isStartingCall = false
+    /// RONDE110_VOICE_START_EPOCH_OWNER: epoch pemilik start yang
+    /// sedang berjalan. Cleanup start (defer/validasi/post-begin)
+    /// hanya boleh menyentuh state bila epoch-nya masih pemilik/
+    /// terkini; start basi yang bangun sesudah Akhiri + Mulai lagi
+    /// (await izin tidak bisa di-cancel) wajib no-op total, bukan
+    /// mematikan panggilan baru.
+    private var startingEpoch110: Int?
     private var interruptedPhase: AvatarExpression?
     private var currentUtterance: AVSpeechUtterance?
     private var playbackGate: SingleShotPlaybackGate?
@@ -256,10 +263,16 @@ final class VoiceCallEngine: NSObject {
     }
 
     /// Start tertunda masih sah: epoch cocok, sheet masih tampil,
-    /// task belum dibatalkan. Tidak sah = engine mati, micActive false.
+    /// task belum dibatalkan.
+    /// RONDE110_VOICE_START_EPOCH_OWNER: epoch basi (Akhiri/Mulai
+    /// baru sudah lewat) = no-op total; cleanup tanpa syarat di
+    /// sini dulu mematikan capture/playback/isCallActive panggilan
+    /// BARU dan meninggalkan claim .voiceCall zombie (dikte/TTS/
+    /// keepAlive terblokir). Cleanup hanya bila epoch ini masih
+    /// terkini (sheet tutup/cancel tanpa start pengganti).
     private func pendingStartStillValid(epoch: Int) -> Bool {
-        let valid = epoch == voiceSessionEpoch && voiceSheetPresented
-            && !Task.isCancelled
+        guard epoch == voiceSessionEpoch else { return false }
+        let valid = voiceSheetPresented && !Task.isCancelled
         if !valid {
             stopAudioCapture()
             stopAllPlayback()
@@ -271,6 +284,9 @@ final class VoiceCallEngine: NSObject {
 
     func startCall(settings: AppSettings, chatID: UUID? = nil,
                    privacyLevel: PrivacyLevel) async {
+        // RONDE110_VOICE_START_EPOCH_OWNER: start yang pasti ditolak
+        // guard tidak boleh menaikkan epoch (membatalkan start sah).
+        guard !isCallActive, !isStartingCall, pendingStartTask == nil else { return }
         voiceSessionEpoch += 1
         await startCall(settings: settings, chatID: chatID,
                         privacyLevel: privacyLevel, epoch: voiceSessionEpoch)
@@ -279,9 +295,20 @@ final class VoiceCallEngine: NSObject {
     private func startCall(settings: AppSettings, chatID: UUID?,
                            privacyLevel: PrivacyLevel, epoch: Int) async {
         // Ronde 9: tap ganda / start saat dialog izin tampil = 1 sesi saja.
-        guard !isCallActive, !isStartingCall else { return }
+        guard !isCallActive, !isStartingCall, startingEpoch110 == nil else { return }
         isStartingCall = true
-        defer { if epoch == voiceSessionEpoch { isStartingCall = false } }
+        startingEpoch110 = epoch
+        // RONDE110_VOICE_START_EPOCH_OWNER: hanya pemilik token yang
+        // membersihkan flag. Syarat epoch==terkini dulu membuat
+        // isStartingCall zombie bila epoch naik di tengah start
+        // tanpa Akhiri; tanpa syarat sama sekali akan membersihkan
+        // flag start BARU. Token membedakan keduanya.
+        defer {
+            if startingEpoch110 == epoch {
+                startingEpoch110 = nil
+                isStartingCall = false
+            }
+        }
         guard pendingStartStillValid(epoch: epoch) else { return }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
@@ -365,22 +392,19 @@ final class VoiceCallEngine: NSObject {
         isCallActive = true
         startLipSyncTicker()
         await beginListeningTurn()
-        // Epoch berubah selama beginListeningTurn: matikan lagi.
-        if epoch != voiceSessionEpoch || !voiceSheetPresented {
+        // RONDE110_VOICE_START_EPOCH_OWNER: sheet tutup selama
+        // beginListeningTurn DAN epoch masih terkini = cleanup +
+        // release claim di sini (ronde30-audio-release). Epoch basi
+        // berarti endCall/start baru sudah mengurus state-nya
+        // sendiri; menyentuh capture/isCallActive/claim di sini
+        // membunuh panggilan baru / melepas claim-nya.
+        if epoch == voiceSessionEpoch && !voiceSheetPresented {
             stopAudioCapture()
             micActive = false
             isCallActive = false
-            // Ronde 30 (B6) ronde30-audio-release: sheet ditutup selama
-            // beginListeningTurn -> claim .voiceCall + lip-sync wajib
-            // dilepas di sini juga (endCall bisa sudah lewat sebelum
-            // claim terjadi). Release arbiter idempoten; hanya saat
-            // sheet benar-benar tertutup agar sesi baru yang sudah
-            // claim ulang tidak ikut dilepas.
-            if !voiceSheetPresented {
-                lipSyncTimerTask?.cancel()
-                lipSyncTimerTask = nil
-                AudioSessionArbiter.shared.release(.voiceCall)
-            }
+            lipSyncTimerTask?.cancel()
+            lipSyncTimerTask = nil
+            AudioSessionArbiter.shared.release(.voiceCall)
         }
     }
 
@@ -404,6 +428,10 @@ final class VoiceCallEngine: NSObject {
         asrRecoveryTask64 = nil
         asrRecoveryPending53 = false
         isStartingCall = false
+        // RONDE110_VOICE_START_EPOCH_OWNER: token pemilik gugur agar
+        // start berikutnya bisa jalan; start lama yang bangun nanti
+        // bukan pemilik lagi (defer-nya no-op).
+        startingEpoch110 = nil
         interruptedPhase = nil
         let wasActive = isCallActive
         isCallActive = false
@@ -422,8 +450,13 @@ final class VoiceCallEngine: NSObject {
         audioLevel = 0
         if wasActive { statusText = "Panggilan selesai" }
         clearSessionRemnants()
-        // Engine/player sudah berhenti di atas: aman release (anti-isBusy).
-        if wasActive { AudioSessionArbiter.shared.release(.voiceCall) }
+        // RONDE110_VOICE_START_EPOCH_OWNER: release TANPA syarat
+        // wasActive. Claim bisa terpegang saat isCallActive sudah
+        // false (start basi dulu mematikan flag tanpa release =
+        // claim zombie memblokir dikte/TTS/keepAlive selamanya).
+        // Release arbiter idempoten dan owner .voiceCall hanya
+        // milik engine ini; engine/player sudah berhenti di atas.
+        AudioSessionArbiter.shared.release(.voiceCall)
     }
 
     /// Ronde 27: flush pasangan turn yang belum tersimpan ke chat (sesuai

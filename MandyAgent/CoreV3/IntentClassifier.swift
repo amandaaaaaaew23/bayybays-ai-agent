@@ -279,3 +279,98 @@ enum IntentClassifier {
         return cleaned.isEmpty ? "Selesai." : cleaned
     }
 }
+
+// RONDE110_BROWSER_DETERMINISTIC: bukti device ronde107 —
+// prompt "Buka browser ke news.ycombinator.com, baca 5 topik
+// teratas, ringkas" >110 dtk tidak selesai dan browserOpenLog
+// hanya webview_create/load_blank/did_finish_blank TANPA
+// navigation_queued/scripts_install: model subagent tidak
+// pernah memanggil browser_navigate (snapshot tab blank lalu
+// berputar fallback model), lalu graf mencoba node kedua
+// (2x deadline 90 dtk). Fix ronde106 (sintesis laporan) tidak
+// kena akar karena tidak ada bukti tool konten sama sekali.
+// Jalur ini deterministik: prompt berisi URL/domain eksplisit
+// + kata kerja baca/buka/ringkas -> Swift menavigasi URL itu
+// dulu, membaca DOM, menyintesis; model tidak ditunggu untuk
+// memutuskan navigasi. Murni fungsi teks, dites emulator.
+enum BrowserReadIntent110 {
+    static let readVerbs: Set<String> = [
+        "buka", "bukakan", "baca", "bacakan", "ringkas",
+        "rangkum", "lihat", "cek", "ambil", "kunjungi",
+        "open", "read", "summarize", "visit", "fetch",
+    ]
+    /// Ekstensi file yang bukan domain web.
+    static let fileExtensions: Set<String> = [
+        "swift", "py", "json", "md", "txt", "png", "jpg",
+        "jpeg", "gif", "pdf", "ipa", "zip", "mp4", "mp3",
+        "html", "htm", "css", "js", "ts", "log", "csv",
+    ]
+
+    /// URL https ternormalisasi dari prompt, atau nil bila
+    /// tidak ada domain eksplisit / tidak ada kata kerja baca /
+    /// perintah dinegasikan. Email dan nama file ditolak.
+    static func extractURL(_ prompt: String) -> String? {
+        let toks = IntentClassifier.tokens(prompt)
+        guard toks.contains(where: { readVerbs.contains($0) })
+        else { return nil }
+        // "jangan buka browser ke x.com" bukan eksekusi.
+        for clause in IntentClassifier.clauses(prompt) {
+            if IntentClassifier.isNegated(
+                clause: clause,
+                anchors: Array(readVerbs) + ["browser"]) {
+                return nil
+            }
+        }
+        for rawToken in prompt.split(
+            whereSeparator: { $0.isWhitespace }) {
+            var token = String(rawToken).trimmingCharacters(
+                in: CharacterSet(charactersIn: "\"'()[]{}<>"))
+            // Buang tanda baca ekor kalimat, pertahankan path.
+            while let last = token.last, ",;:!?".contains(last) {
+                token.removeLast()
+            }
+            if token.hasSuffix(".") { token.removeLast() }
+            let lower = token.lowercased()
+            if lower.contains("@") { continue } // email
+            var candidate = lower
+            if candidate.hasPrefix("https://") {
+                candidate = String(candidate.dropFirst(8))
+            } else if candidate.hasPrefix("http://") {
+                candidate = String(candidate.dropFirst(7))
+            } else if candidate.contains("://") {
+                continue // skema lain bukan jalur ini
+            }
+            let hostPart = candidate.split(
+                separator: "/", maxSplits: 1).first.map(String.init)
+                ?? candidate
+            let labels = hostPart.split(separator: ".")
+            guard labels.count >= 2,
+                  let tld = labels.last,
+                  tld.count >= 2,
+                  tld.allSatisfy({ $0.isLetter }),
+                  !fileExtensions.contains(String(tld)),
+                  labels.allSatisfy({ label in
+                      !label.isEmpty && label.allSatisfy {
+                          $0.isLetter || $0.isNumber || $0 == "-"
+                      }
+                  })
+            else { continue }
+            return "https://" + candidate
+        }
+        return nil
+    }
+
+    /// Jumlah item yang diminta ("5 topik teratas"), cap 1...10.
+    static func requestedCount(_ prompt: String) -> Int {
+        let toks = IntentClassifier.tokens(prompt)
+        for (i, tok) in toks.enumerated() {
+            if let n = Int(tok), (1...10).contains(n),
+               i + 1 < toks.count,
+               ["topik", "berita", "judul", "item", "artikel",
+                "postingan", "teratas"].contains(toks[i + 1]) {
+                return n
+            }
+        }
+        return 5
+    }
+}

@@ -1999,6 +1999,20 @@ final class AppStore {
         let v3Prompt = promptOverride
             ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
         let v3Intent = IntentClassifier.classify(v3Prompt)
+        // RONDE110_BROWSER_DETERMINISTIC: prompt URL/domain
+        // eksplisit + baca/ringkas tidak lagi diserahkan ke
+        // model subagent untuk memutuskan navigasi (bukti
+        // device ronde107: browser_navigate tidak pernah
+        // dipanggil, >110 dtk, log hanya blank). Swift
+        // menavigasi + membaca + menyintesis langsung.
+        // Chat Secret tetap jalur lama (privacy gate utuh).
+        if initialChat.privacyLevel != .secret,
+           let directURL110 = BrowserReadIntent110.extractURL(v3Prompt) {
+            let (answer, failed) = await runDeterministicBrowserRead110(
+                url: directURL110, prompt: v3Prompt)
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
+            return
+        }
         if useV3Engine && v3Intent != .chat {
             let prompt = v3Prompt
             agentTerminal.status("Intent: \(String(describing: v3Intent))", actor: "bays")
@@ -3988,6 +4002,67 @@ final class AppStore {
     }
 
 
+    /// RONDE110_BROWSER_DETERMINISTIC: navigasi URL eksplisit
+    /// dulu (browser_navigate antre safe-open + wait + snapshot
+    /// di dalam tool), lalu browser_read_dom, sintesis
+    /// deterministik dari baris bermakna. Tanpa menunggu model
+    /// memilih tool; gagal = error jujur berisi sebab tool.
+    func runDeterministicBrowserRead110(url: String, prompt: String)
+        async -> (String, Bool) {
+        agentTerminal.status(
+            "Browser deterministik: navigasi \(url)", actor: "browser")
+        let navArgs = "{\"url\":\"\(url)\",\"wait_ms\":15000}"
+        let (navOut, navErr) = await executeSingleToolDirect(
+            name: "browser_navigate", argumentsJSON: navArgs)
+        if Task.isCancelled {
+            return ("Dibatalkan sebelum halaman selesai dibaca.", true)
+        }
+        var outputs110: [(name: String, output: String, isError: Bool)] =
+            [(name: "browser_navigate",
+              output: String(LocalSentinel.censor(navOut).prefix(6000)),
+              isError: navErr)]
+        if !navErr {
+            let (readOut, readErr) = await executeSingleToolDirect(
+                name: "browser_read_dom",
+                argumentsJSON: "{\"mode\":\"interactive\",\"max_chars\":12000}")
+            outputs110.append(
+                (name: "browser_read_dom",
+                 output: String(LocalSentinel.censor(readOut).prefix(6000)),
+                 isError: readErr))
+        }
+        let wanted = BrowserReadIntent110.requestedCount(prompt)
+        // Baris bermakna dari output konten sukses terakhir.
+        var lines110: [String] = []
+        for out in outputs110.reversed() where !out.isError {
+            lines110 = SubagentReport106.meaningfulLines(
+                out.output, maxLines: wanted + 2)
+            if !lines110.isEmpty { break }
+        }
+        // Buang baris konteks Judul/URL dari daftar isi, tapi
+        // pertahankan sebagai kepala bila ada.
+        let header110 = lines110.filter {
+            $0.hasPrefix("Judul halaman:") || $0.hasPrefix("URL:")
+        }
+        let body110 = lines110.filter {
+            !$0.hasPrefix("Judul halaman:") && !$0.hasPrefix("URL:")
+        }
+        if body110.isEmpty {
+            let sebab = navErr
+                ? String(LocalSentinel.censor(navOut).prefix(400))
+                : "halaman termuat tetapi tidak ada teks terbaca dari DOM"
+            return ("Gagal membaca \(url): \(sebab)", true)
+        }
+        var answer = "Isi teratas dari \(url):"
+        if !header110.isEmpty {
+            answer += "\n" + header110.joined(separator: "\n")
+        }
+        answer += "\n" + body110.prefix(wanted)
+            .enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
+        return (answer, false)
+    }
+
     /// CoreV3: DynamicGraphOrchestrator + ScopedSubagentRunner (satu pintu AppStore).
     func runTaskGraphV3(args: [String: Any]) async -> (String, Bool) {
         // RONDE40_GRAPH_EPOCH: tangkap generation restore sinkron saat
@@ -4065,7 +4140,10 @@ final class AppStore {
                 } else if ok {
                     orchestrator.record(nodeID: node.id, succeeded: true,
                                         deltaE: 1, summary: result.summary)
-                } else if node.attempts >= 2 {
+                } else if node.attempts >= 2 || node.browser {
+                    // RONDE110_BROWSER_DETERMINISTIC: node
+                    // browser gagal = terminal, bukan percobaan
+                    // kedua 90 dtk (total >110 dtk di device).
                     orchestrator.recordFailed(nodeID: node.id,
                                               summary: result.summary)
                 } else {

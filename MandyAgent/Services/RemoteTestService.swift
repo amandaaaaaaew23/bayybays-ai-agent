@@ -656,8 +656,14 @@ final class RemoteTestService {
         if commandLog.count > 30 { commandLog.removeLast(commandLog.count - 30) }
     }
 
-    private func publishResult(_ obj: [String: Any]) {
-        if obj["answer"] != nil || (obj["durationMs"] != nil && obj["ok"] != nil) {
+    // RONDE110_BROWSER_DETERMINISTIC: recordLast eksplisit.
+    // Sebelumnya balasan query last_result ikut tersimpan
+    // ulang dengan requestId = id query, sehingga hasil
+    // prompt asli tertimpa dan tidak pernah cocok requestId.
+    private func publishResult(_ obj: [String: Any],
+                               recordLast: Bool = true) {
+        if recordLast,
+           obj["answer"] != nil || (obj["durationMs"] != nil && obj["ok"] != nil) {
             lastResultObject = obj
             if let data = try? SafeJSON103.data(withJSONObject: obj) {
                 UserDefaults.standard.set(data, forKey: "remote_test_last_result")
@@ -720,11 +726,17 @@ final class RemoteTestService {
             publishResult(["id": id, "ok": true, "type": "stopped"])
         case "last_result":
             if var last = lastResultObject {
+                // RONDE110: requestId = id prompt yang
+                // menghasilkan hasil ini, BUKAN id query;
+                // balasan query tidak disimpan ulang.
+                let originalID = (last["requestId"] as? String)
+                    ?? (last["id"] as? String) ?? ""
                 last["type"] = "last_result"
-                last["requestId"] = id
-                publishResult(last)
+                last["requestId"] = originalID
+                last["id"] = id
+                publishResult(last, recordLast: false)
             } else {
-                publishResult(["id": id, "ok": false, "type": "last_result", "error": "belum ada hasil prompt remote"])
+                publishResult(["id": id, "ok": false, "type": "last_result", "error": "belum ada hasil prompt remote"], recordLast: false)
             }
         case "smoke":
             promptTask?.cancel()
@@ -744,10 +756,10 @@ final class RemoteTestService {
             let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let newChat = obj["newChat"] as? Bool ?? false
             guard !text.isEmpty else {
-                publishResult(["id": id, "ok": false, "error": "text kosong"]); return
+                publishResult(["id": id, "requestId": id, "ok": false, "answer": "", "toolCount": 0, "durationMs": 0, "error": "text kosong"]); return
             }
             guard text.count <= 20_000 else {
-                publishResult(["id": id, "ok": false, "error": "text melebihi 20000 karakter"]); return
+                publishResult(["id": id, "requestId": id, "ok": false, "answer": "", "toolCount": 0, "durationMs": 0, "error": "text melebihi 20000 karakter"]); return
             }
             promptTask?.cancel()
             promptTask = Task { [weak self] in await self?.runPrompt(id: id, text: text, newChat: newChat) }
@@ -778,7 +790,7 @@ final class RemoteTestService {
 
     private func runPrompt(id: String, text: String, newChat: Bool) async {
         guard let store else {
-            publishResult(["id": id, "ok": false, "error": "store belum siap"]); return
+            publishResult(["id": id, "requestId": id, "ok": false, "answer": "", "toolCount": 0, "durationMs": 0, "error": "store belum siap"]); return
         }
         if runningPromptID != nil {
             let stale = !store.isGenerating &&
@@ -787,7 +799,7 @@ final class RemoteTestService {
                 log("Lock prompt basi dibersihkan")
                 runningPromptID = nil; runningPromptStartedAt = nil
             } else {
-                publishResult(["id": id, "ok": false, "error": "prompt remote lain masih jalan"]); return
+                publishResult(["id": id, "requestId": id, "ok": false, "answer": "", "toolCount": 0, "durationMs": 0, "error": "prompt remote lain masih jalan"]); return
             }
         }
         runningPromptID = id
@@ -796,6 +808,17 @@ final class RemoteTestService {
             if runningPromptID == id { runningPromptID = nil; runningPromptStartedAt = nil }
         }
         let start = Date()
+        // RONDE110: helper hasil terminal satu pintu; semua
+        // jalur keluar runPrompt (selesai/gagal/timeout/batal)
+        // menulis last_result dengan requestId = id prompt.
+        func publishTerminal110(ok: Bool, answer: String,
+                                toolCount: Int, error: String) {
+            publishResult(["id": id, "requestId": id, "ok": ok,
+                           "answer": String(answer.prefix(6000)),
+                           "toolCount": toolCount,
+                           "durationMs": Int(Date().timeIntervalSince(start) * 1000),
+                           "error": error])
+        }
         if newChat { store.newChat() }
         store.selectedTab = .chat
         let baselineChatID = store.selectedChatID
@@ -804,10 +827,15 @@ final class RemoteTestService {
         // Tunggu mulai (chat baru terbuat / generating) maks 8 dtk
         var waited = 0.0
         while !store.isGenerating && waited < 8 {
+            if Task.isCancelled {
+                publishTerminal110(ok: false, answer: "", toolCount: 0,
+                                   error: "prompt remote dibatalkan sebelum generasi mulai")
+                return
+            }
             if let err = store.errorBanner, store.selectedChatID == baselineChatID,
                store.activeChat.messages.count == baselineCount {
-                publishResult(["id": id, "ok": false, "error": err,
-                               "durationMs": Int(Date().timeIntervalSince(start) * 1000)])
+                publishTerminal110(ok: false, answer: "", toolCount: 0,
+                                   error: err)
                 return
             }
             try? await Task.sleep(nanoseconds: 200_000_000); waited += 0.2
@@ -815,6 +843,14 @@ final class RemoteTestService {
         // Tunggu selesai maks 600 dtk
         waited = 0
         while store.isGenerating && waited < 600 {
+            // RONDE110: cancel task remote (prompt baru/smoke/
+            // stop) tidak lagi ditelan try? sleep sampai hasil
+            // hilang; tulis hasil batal lalu keluar.
+            if Task.isCancelled {
+                publishTerminal110(ok: false, answer: "", toolCount: 0,
+                                   error: "prompt remote dibatalkan saat generasi berjalan")
+                return
+            }
             try? await Task.sleep(nanoseconds: 500_000_000); waited += 0.5
         }
         let chatID = store.generatingChatID ?? store.selectedChatID
@@ -852,15 +888,13 @@ final class RemoteTestService {
         let ok = !timedOut && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let modelError = store.lastModelErrorDescription ?? store.errorBanner ?? ""
         log("Prompt selesai ok=\(ok) tool=\(toolCount)")
-        publishResult(["id": id, "ok": ok,
-                       "answer": String(answer.prefix(6000)),
-                       "toolCount": toolCount,
-                       "durationMs": Int(Date().timeIntervalSince(start) * 1000),
-                       "error": ok ? "" : (timedOut
-                           ? "timeout 600 dtk, generasi dihentikan"
-                           : (modelError.isEmpty
-                               ? "jawaban kosong tanpa error model tercatat (tool=\(toolCount))"
-                               : modelError))])
+        publishTerminal110(
+            ok: ok, answer: answer, toolCount: toolCount,
+            error: ok ? "" : (timedOut
+                ? "timeout 600 dtk, generasi dihentikan"
+                : (modelError.isEmpty
+                    ? "jawaban kosong tanpa error model tercatat (tool=\(toolCount))"
+                    : modelError)))
     }
 }
 
