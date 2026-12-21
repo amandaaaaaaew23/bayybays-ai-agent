@@ -129,6 +129,10 @@ final class AppStore {
     // Status generasi
     var isGenerating = false
     var generatingChatID: UUID?
+    /// RONDE115B_RUN_TOKEN: token run aktif; watchdog terminal
+    /// paksa mengosongkannya agar penyelesaian run lama yang
+    /// mengabaikan cancellation tidak menimpa run baru.
+    private var activeRunToken115b: UUID?
     var queuedSteeringMessages: [QueuedUserMessage] = []
     /// Benchmark run aktif: pending ditandai sinkron saat run dimulai agar
     /// prompt stop yang datang sebelum task sempat jalan tidak lolos antre;
@@ -1878,6 +1882,14 @@ final class AppStore {
     }
 
     private func runAgentLoop(targetChatID: UUID, promptOverride: String? = nil) {
+        // RONDE115_TAINT_PER_TURN: giliran user eksplisit baru =
+        // principal tepercaya; taint dari sesi/giliran sebelumnya
+        // dibersihkan di sini. Konten web di dalam run ini
+        // men-taint lagi, dan mutasi/egress secret sesudahnya
+        // tetap wajib approval (taintRequiresApproval32).
+        PhysicalAndSecurityGovernor.shared.clearTaint()
+        let runToken115b = UUID()
+        activeRunToken115b = runToken115b
         isGenerating = true
         generatingChatID = targetChatID
         // Ronde 29 (A4): otorisasi diskusi hanya giliran user aktif.
@@ -1919,13 +1931,69 @@ final class AppStore {
             modelLabel: String(modelLabel.prefix(64)),
             enabled: background.liveActivityEnabled)
         let terminalRunID = agentTerminal.agentStarted(title: taskTitle, detail: modelLabel)
+        // RONDE115B_WATCHDOG_FORCE_TERMINAL: cancel saja tidak
+        // cukup — agentLoop bisa mengabaikan cancellation
+        // (await non-kooperatif), sehingga blok terminal di
+        // bawah tidak pernah jalan dan isGenerating nyangkut.
+        // Watchdog 180 dtk kini memaksa terminal sendiri:
+        // token run dicabut dulu (penyelesaian run lama nanti
+        // diabaikan), approval dibatalkan, error jujur tercatat
+        // di chat, semua state generating dibersihkan.
+        let watchdog115 = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000_000)
+            guard !Task.isCancelled, let self, self.isGenerating,
+                  self.activeRunToken115b == runToken115b,
+                  self.generatingChatID == targetChatID else { return }
+            self.activeRunToken115b = nil
+            let watchdogError115b = "Tugas dihentikan watchdog 180 detik agar tidak menggantung. Coba kirim ulang."
+            self.logActivity("RONDE115B watchdog: generating >180 dtk, terminal dipaksa")
+            self.errorBanner = watchdogError115b
+            self.cancelAllToolApprovals()
+            self.generationTask?.cancel()
+            self.generationTask = nil
+            if !self.queuedSteeringMessages.isEmpty {
+                self.logActivity("Watchdog: \(self.queuedSteeringMessages.count) arahan antrean dibuang")
+                self.queuedSteeringMessages.removeAll()
+            }
+            self.suppressSteeringFollowUp = false
+            self.mutateChat(id: targetChatID) {
+                $0.messages.append(Message(role: .assistant,
+                                           content: watchdogError115b,
+                                           isError: true, isCancelled: true))
+            }
+            self.agentTerminal.agentFinished(
+                operationID: terminalRunID, success: false,
+                detail: watchdogError115b)
+            self.isGenerating = false
+            self.generatingChatID = nil
+            self.pendingBenchmarkTool = nil
+            self.streamingMessageID = nil
+            self.toolStatus = nil
+            self.browser.finishAgentTurnIfIdle()
+            self.endBackgroundTask()
+            self.liveActivity.end(finishedStatus: "Gagal", isError: true)
+            self.background.notifyTaskFinished(
+                title: String(taskTitle.prefix(60)),
+                success: false, detail: watchdogError115b)
+            if acquiredViaV3_44 {
+                KeepAwakeCoordinator.shared.release(reason: "tugas agent")
+            } else {
+                self.background.release(reason: "tugas agent")
+            }
+            self.persistChat(id: targetChatID)
+        }
         generationTask = Task { [weak self] in
             await self?.agentLoop(targetChatID: targetChatID,
                                   promptOverride: promptOverride)
+            // RONDE115B_RUN_TOKEN: watchdog sudah memaksa terminal
+            // (atau run baru sudah mulai) -> penyelesaian run lama
+            // ini tidak boleh menyentuh state run baru.
+            guard let self, self.activeRunToken115b == runToken115b else { return }
+            self.activeRunToken115b = nil
             // Laporan jujur: run yang dibatalkan user tidak pernah
             // dilaporkan sukses di terminal/live activity/notifikasi.
             let wasCancelled = Task.isCancelled
-            if let self {
+            do {
                 self.agentTerminal.agentFinished(
                     operationID: terminalRunID,
                     success: !wasCancelled && self.errorBanner == nil,
@@ -1934,14 +2002,15 @@ final class AppStore {
                         : (self.errorBanner
                            ?? "Jawaban siap di chat; detail eksekusi ada di terminal ini."))
             }
-            self?.isGenerating = false
-            self?.generatingChatID = nil
-            self?.pendingBenchmarkTool = nil
-            self?.streamingMessageID = nil
-            self?.toolStatus = nil
-            self?.browser.finishAgentTurnIfIdle()
-            self?.endBackgroundTask()
-            if let self {
+            watchdog115.cancel()
+            self.isGenerating = false
+            self.generatingChatID = nil
+            self.pendingBenchmarkTool = nil
+            self.streamingMessageID = nil
+            self.toolStatus = nil
+            self.browser.finishAgentTurnIfIdle()
+            self.endBackgroundTask()
+            do {
                 let failed = self.errorBanner != nil
                 self.liveActivity.end(
                     finishedStatus: wasCancelled ? "Dibatalkan"
@@ -1959,12 +2028,12 @@ final class AppStore {
                     self.background.release(reason: "tugas agent")
                 }
             }
-            self?.persistChat(id: targetChatID)
+            self.persistChat(id: targetChatID)
             // Steering yang masuk saat agent jalan (termasuk sisa instruksi
             // sesudah batal benchmark) dijalankan tepat sekali sebagai turn
             // susulan; pesan user-nya sudah ada di chat, tidak diduplikat.
             // Stop/batal murni menekan susulan ini.
-            if let self {
+            do {
                 if self.suppressSteeringFollowUp {
                     self.suppressSteeringFollowUp = false
                     if !self.queuedSteeringMessages.isEmpty {
@@ -2028,9 +2097,26 @@ final class AppStore {
         // di dalam verifier bila model gagal total.
         if initialChat.privacyLevel != .secret,
            BrowserReadIntent110.extractURL(v3Prompt) == nil,
-           NewsIntent113.topic(v3Prompt) != nil {
+           let newsTopic115 = NewsIntent113.topic(v3Prompt) {
             let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": v3Prompt]]])
-            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed, isCancelled: Task.isCancelled)) }
+            let cleaned115 = IntentClassifier.cleanFinalAnswer(answer)
+            // RONDE115_NEWS_EMPTY_FALLBACK: model kosong tanpa
+            // tool/error (bukti device ronde114b: 49 dtk,
+            // toolCount 0, jawaban kosong) tidak boleh jadi
+            // terminal. Jatuh ke pencarian deterministik yang
+            // sama; hasil nyata atau error jujur berisi sebab.
+            if !Task.isCancelled,
+               cleaned115.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty
+                   || SubagentReport106.isJunkFinal114(cleaned115) {
+                logActivity("RONDE115: graf berita kosong/junk, fallback web_search deterministik")
+                let (fbAnswer, fbFailed, fbRecords) =
+                    await runDeterministicNews113(
+                        topic: newsTopic115, prompt: v3Prompt)
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: fbAnswer, toolCalls: fbRecords, isError: fbFailed, isCancelled: Task.isCancelled)) }
+                return
+            }
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: cleaned115, isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
         if useV3Engine && v3Intent != .chat {
@@ -3178,9 +3264,30 @@ final class AppStore {
             name: name, argumentsJSON: argumentsJSON, settings: settings) {
             return true
         }
+        // RONDE115_TAINT_READ_FREE: navigasi/baca URL eksplisit
+        // user dan pencarian baca-saja adalah izin user itu
+        // sendiri, bukan egress yang harus di-approve ulang
+        // hanya karena sesi tainted (bukti device ronde114b:
+        // HN yang lulus ronde113 gagal TAINTED_APPROVAL_DENIED).
+        // Taint tetap memblokir mutasi (di atas) dan egress
+        // membawa secret/sensitif (di bawah).
+        let readOnlyEgress115: Set<String> = [
+            "browser_navigate", "browser_open", "browser_read_dom",
+            "browser_snapshot", "browser_find", "browser_wait",
+            "web_search", "web_fetch",
+        ]
+        if readOnlyEgress115.contains(name) {
+            let lower115 = argumentsJSON.lowercased()
+            let secretMarkers115 = ["\u{7B}\u{7B}secret", "password", "passwd",
+                "api_key", "apikey", "access_token", "private_key",
+                "seed phrase", "mnemonic"]
+            let methodMutating115 = lower115.contains("\"method\"")
+                && !lower115.contains("\"get\"")
+            return methodMutating115
+                || secretMarkers115.contains { lower115.contains($0) }
+        }
         let egressNames: Set<String> = [
-            "web_fetch", "web_search", "browser_navigate",
-            "browser_open", "browser_chat_turn", "gmail_pc",
+            "browser_chat_turn", "gmail_pc",
             "open_url", "http_request",
         ]
         return egressNames.contains(name)
@@ -4337,7 +4444,18 @@ final class AppStore {
                 ["FAILED", "FROZEN", "BLOCKED_AUTH"].contains($0.status)
             }
         let report = reportOrder.compactMap { reportByNode[$0] }
-        return (IntentClassifier.cleanFinalAnswer(report.joined(separator: "\n\n")), failed)
+        let joined115 = IntentClassifier.cleanFinalAnswer(
+            report.joined(separator: "\n\n"))
+        // RONDE115_GRAPH_NEVER_EMPTY: laporan graf kosong
+        // (model kosong tanpa tool) diganti error jujur agar
+        // pemanggil bisa fallback, bukan jawaban kosong.
+        if joined115.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            return ("Model tidak mengembalikan laporan berbukti "
+                + "untuk tugas ini (tanpa teks dan tanpa hasil "
+                + "tool yang bisa diringkas).", true)
+        }
+        return (joined115, failed)
     }
 
     /// Apex12 LOOPBACK: 12 cek deterministik lokal ApexBenchmarkSuite.
