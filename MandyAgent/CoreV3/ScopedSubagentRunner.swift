@@ -788,6 +788,177 @@ enum SubagentReport106 {
         return segments.isEmpty ? [line] : segments
     }
 
+
+    // RONDE114B_NEWS_EXTRACT: hasil web_search adalah teks
+    // halaman Google; baris awalnya UI ("Terjadi error.
+    // Histori Anda tidak dihapus.", "Ketuk dua kali...",
+    // "Ringkasan AI tidak tersedia..."), bukan berita.
+    // Ekstraktor terstruktur: blok sumber + URL + judul +
+    // cuplikan -> "Judul — Sumber (url)". UI/boilerplate
+    // tidak pernah jadi isi; tanpa blok hasil nyata -> []
+    // agar caller mencoba query/sumber cadangan.
+    static func isSearchBoilerplate114(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        let l = t.lowercased()
+        if t.isEmpty { return true }
+        let exact: Set<String> = [
+            "mode ai", "semua", "berita", "video", "video singkat",
+            "gambar", "shopping", "hasil telusur", "hasil web",
+            "coba lagi", "akun google", "navigasi halaman",
+            "hasil penelusuran lainnya", "orang lain juga bertanya",
+            "orang lain juga menelusuri", "terjemahkan halaman ini",
+            "search", "news", "images", "videos", "all",
+        ]
+        if exact.contains(l) { return true }
+        let contains = [
+            "terjadi error", "histori anda tidak dihapus",
+            "ketuk dua kali", "ringkasan ai tidak tersedia",
+            "tidak dapat membuat ringkasan",
+            "terjemahkan halaman ini", "tidak ada:",
+            "telusuri dengan:", "google.com/search",
+            "orang lain juga", "hasil penelusuran lainnya",
+        ]
+        if contains.contains(where: { l.contains($0) }) { return true }
+        if l.hasPrefix("http ") || l.hasPrefix("http/") { return true }
+        return false
+    }
+
+    static func searchResultLines114(_ output: String,
+                                     maxLines: Int = 5) -> [String] {
+        let lines = output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        func isURL(_ t: String) -> Bool {
+            t.hasPrefix("https://") || t.hasPrefix("http://")
+        }
+        var out: [String] = []
+        var seen: Set<String> = []
+        var i = 0
+        while i < lines.count, out.count < maxLines {
+            guard isURL(lines[i]),
+                  !lines[i].contains("google.com/search") else {
+                i += 1; continue
+            }
+            let url = lines[i]
+            // Sumber: baris bermakna terdekat sebelumnya.
+            var source = ""
+            var j = i - 1
+            while j >= 0, i - j <= 3 {
+                if !isSearchBoilerplate114(lines[j]),
+                   !isURL(lines[j]) { source = lines[j]; break }
+                j -= 1
+            }
+            // Judul + cuplikan: baris sesudah URL sampai blok
+            // berikutnya (sumber+URL lain) atau boilerplate
+            // penutup seksi.
+            var body: [String] = []
+            var k = i + 1
+            while k < lines.count, body.count < 3 {
+                let t = lines[k]
+                if isURL(t) { break }
+                if k + 1 < lines.count, isURL(lines[k + 1]),
+                   !lines[k + 1].contains("google.com/search") {
+                    break
+                }
+                if !isSearchBoilerplate114(t), t.count >= 8 {
+                    body.append(t)
+                } else if !body.isEmpty,
+                          t.lowercased().hasPrefix("orang lain") {
+                    break
+                }
+                k += 1
+            }
+            i = max(k, i + 1)
+            guard let title = body.first, title.count >= 12,
+                  title.lowercased() != source.lowercased()
+            else { continue }
+            var item = title
+            if !source.isEmpty { item += " — \(source)" }
+            // Cuplikan hanya bila menambah fakta (tanggal/
+            // angka/isi), bukan pengulangan judul.
+            if body.count > 1 {
+                let snip = body[1]
+                    .replacingOccurrences(of: "· Terjemahkan halaman ini",
+                                          with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if snip.count >= 24,
+                   !title.lowercased().contains(
+                       String(snip.prefix(24)).lowercased()) {
+                    item += ": \(String(snip.prefix(160)))"
+                }
+            }
+            item += " (\(url))"
+            if seen.insert(title.lowercased()).inserted {
+                out.append(String(item.prefix(300)))
+            }
+        }
+        return out
+    }
+
+
+    // RONDE114C_CORE_SYNTHESIS: verifier final inti.
+    // Generik, dump, metadata snapshot, atau mayoritas
+    // baris UI pencarian = junk, ditolak di semua jalur.
+    static func isJunkFinal114(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || isGenericReport(t) { return true }
+        if ["untrusted_page_content", "FIND_RESULTS",
+            "ACTION_RESULT"].contains(where: { t.contains($0) }) {
+            return true
+        }
+        let lines = t.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return true }
+        let junk = lines.filter {
+            isSearchBoilerplate114($0) || isSnapshotMetadata112($0)
+        }.count
+        return junk > 0 && junk * 2 >= lines.count
+    }
+
+    /// Evidence bersih terstruktur untuk sintesis model:
+    /// hasil pencarian -> judul/sumber/cuplikan; snapshot
+    /// -> baris konten; tool lain -> baris bermakna.
+    /// Model menyintesis dari ini, bukan dump mentah.
+    static func cleanEvidenceBlock114(
+        outputs: [(name: String, output: String, isError: Bool)]
+    ) -> String {
+        var blocks: [String] = []
+        for o in outputs where !o.isError {
+            let lines: [String]
+            if o.name == "web_search" {
+                lines = searchResultLines114(o.output, maxLines: 6)
+            } else if o.name.hasPrefix("browser_") {
+                lines = contentLines112(o.output, maxLines: 6)
+            } else {
+                lines = evidenceLines113(o.output, maxLines: 4)
+            }
+            if !lines.isEmpty {
+                blocks.append("[\(o.name)]\n" + lines
+                    .map { "- \($0)" }.joined(separator: "\n"))
+            }
+        }
+        return blocks.joined(separator: "\n")
+    }
+
+    /// Prompt sintesis khusus: model wajib menulis final
+    /// cerdas dari evidence bersih, tanpa tool, tanpa junk.
+    static func synthesisPrompt114(task: String,
+                                   evidence: String,
+                                   attempt: Int) -> String {
+        """
+        [SINTESIS FINAL WAJIB \(attempt)/2] Tugas user: \(task)
+        Jawaban sebelumnya ditolak verifier karena generik/
+        berisi UI sampah. Tulis jawaban akhir SEKARANG hanya
+        dari evidence bersih di bawah: simpulkan isi nyatanya
+        (judul, angka, tanggal, sumber), Bahasa Indonesia
+        ringkas dan cerdas seperti analis. DILARANG: tool baru,
+        kata "Selesai.", dump mentah, UI Google, metadata
+        halaman, mengarang di luar evidence.
+        EVIDENCE BERSIH:
+        \(evidence)
+        """
+    }
+
     /// Baris isi nyata dari evidence node: pisah "|" dan
     /// newline, buang awalan nama tool "web_search:" dan
     /// catatan kurung siku internal, saring generik/metadata.
@@ -815,7 +986,8 @@ enum SubagentReport106 {
                 }
             }
             for line in contentLines112(text, maxLines: maxLines) {
-                if isGenericReport(line) { continue }
+                if isGenericReport(line)
+                    || isSearchBoilerplate114(line) { continue }
                 if seen.insert(line.lowercased()).inserted {
                     out.append(line)
                     if out.count >= maxLines { return out }
@@ -825,6 +997,7 @@ enum SubagentReport106 {
             // konten tetap isi nyata, bukan dibuang.
             if out.isEmpty, text.count >= 24,
                !isGenericReport(text), !isSnapshotMetadata112(text),
+               !isSearchBoilerplate114(text),
                seen.insert(text.lowercased()).inserted {
                 out.append(String(text.prefix(220)))
             }

@@ -308,12 +308,37 @@ enum BrowserReadIntent110 {
         "html", "htm", "css", "js", "ts", "log", "csv",
     ]
 
+    /// RONDE114_NO_HIJACK: kata aksi browser di luar baca.
+    /// Jalur deterministik hanya menavigasi + membaca; prompt
+    /// "buka x.com lalu klik login/posting" yang dibajak jalur
+    /// ini kehilangan tugas aksinya. Kata aksi sesudah
+    /// soal/tentang/mengenai adalah topik bacaan, bukan perintah.
+    static let actionVerbs114: Set<String> = [
+        "klik", "login", "masuk", "posting", "post", "kirim",
+        "isi", "daftar", "beli", "bayar", "unduh", "download",
+        "hapus", "submit", "upload", "unggah", "simpan",
+        "tulis", "ketik", "pilih", "centang",
+    ]
+    static func hasAction114(_ toks: [String]) -> Bool {
+        for (i, tok) in toks.enumerated()
+        where actionVerbs114.contains(tok) {
+            let prev = toks[max(0, i - 2)..<i]
+            if prev.contains(where: {
+                ["soal", "tentang", "mengenai", "artikel"].contains($0)
+            }) { continue }
+            return true
+        }
+        return false
+    }
+
     /// URL https ternormalisasi dari prompt, atau nil bila
     /// tidak ada domain eksplisit / tidak ada kata kerja baca /
-    /// perintah dinegasikan. Email dan nama file ditolak.
+    /// perintah dinegasikan / ada aksi di luar baca
+    /// (RONDE114_NO_HIJACK). Email dan nama file ditolak.
     static func extractURL(_ prompt: String) -> String? {
         let toks = IntentClassifier.tokens(prompt)
-        guard toks.contains(where: { readVerbs.contains($0) })
+        guard toks.contains(where: { readVerbs.contains($0) }),
+              !hasAction114(toks)
         else { return nil }
         // "jangan buka browser ke x.com" bukan eksekusi.
         for clause in IntentClassifier.clauses(prompt) {
@@ -394,6 +419,7 @@ enum NewsIntent113 {
     ]
     static let filler: Set<String> = [
         "ada", "apa", "apakah", "berita", "news", "kabar",
+        "headline", "headlines",
         "hari", "ini", "soal", "tentang", "mengenai", "terbaru",
         "terkini", "teranyar", "latest", "tolong", "cari",
         "carikan", "cek", "lihat", "ringkas", "rangkum",
@@ -401,7 +427,38 @@ enum NewsIntent113 {
         "perkembangan", "yang", "di", "ke", "dari", "untuk",
         "dong", "ya", "please", "the", "a", "an", "of", "on",
         "today", "jangan", "tidak", "usah", "perlu",
+        // RONDE114_NO_HIJACK: sisa frasa tanya Inggris + jumlah
+        // ("what is the latest news about bitcoin", "5 berita
+        // web3 teratas") tidak mengotori topik/query.
+        "about", "regarding", "what", "is", "are", "show",
+        "me", "give", "get", "teratas", "top", "sebanyak", "buat",
     ]
+    /// RONDE114_NO_HIJACK: kata yang membuat prompt BUKAN
+    /// sekadar minta daftar berita hari ini: kreatif/transformasi
+    /// (buatkan/terjemahkan), analitis (kenapa/dampak/hoaks),
+    /// atau aksi lanjutan (simpan/kirim/posting). Jalur
+    /// deterministik yang membajaknya membuang tugas aslinya;
+    /// prompt seperti ini ke graf riset. Kata sesudah
+    /// soal/tentang/mengenai adalah topik ("berita simpan
+    /// pinjam terbaru"), bukan perintah.
+    static let hijackTokens114: Set<String> = [
+        "buatkan", "tuliskan", "tulis", "terjemahkan",
+        "translate", "write", "simpan", "kirimkan", "kirim",
+        "posting", "analisis", "analisa", "bandingkan",
+        "kenapa", "mengapa", "bagaimana", "dampak", "pengaruh",
+        "hoaks", "hoax", "benarkah", "fakta",
+    ]
+    static func hijacked114(_ toks: [String]) -> Bool {
+        for (i, tok) in toks.enumerated()
+        where hijackTokens114.contains(tok) {
+            let prev = toks[max(0, i - 2)..<i]
+            if prev.contains(where: {
+                ["soal", "tentang", "mengenai"].contains($0)
+            }) { continue }
+            return true
+        }
+        return false
+    }
     /// Topik berita dari prompt, nil bila bukan intent berita/
     /// terkini, dinegasikan, atau pertanyaan definisi.
     static func topic(_ prompt: String) -> String? {
@@ -418,14 +475,27 @@ enum NewsIntent113 {
                 return nil
             }
         }
+        // RONDE114_NO_HIJACK: kreatif/analitis/aksi lanjutan
+        // bukan daftar berita; waktu lampau/depan bukan "hari
+        // ini" (query deterministik akan salah tanggal); harga
+        // tanpa kata berita adalah intent harga, bukan berita.
+        if hijacked114(toks) { return nil }
+        if toks.contains(where: {
+            ["kemarin", "besok", "lusa"].contains($0)
+        }) || lower.contains("minggu lalu")
+            || lower.contains("bulan lalu")
+            || lower.contains("tahun lalu") { return nil }
         let hasNews = toks.contains { newsTokens.contains($0) }
+        if toks.contains("harga") && !hasNews { return nil }
         let hasFresh = toks.contains { freshTokens.contains($0) }
             || lower.contains("hari ini")
         guard hasNews || (hasFresh && toks.contains {
             ["soal", "tentang", "mengenai", "update",
              "perkembangan"].contains($0)
         }) else { return nil }
-        let topicToks = toks.filter { !filler.contains($0) }
+        let topicToks = toks.filter {
+            !filler.contains($0) && Int($0) == nil
+        }
         guard !topicToks.isEmpty else { return nil }
         return topicToks.prefix(6).joined(separator: " ")
     }

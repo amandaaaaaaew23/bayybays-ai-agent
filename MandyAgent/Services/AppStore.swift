@@ -2020,13 +2020,17 @@ final class AppStore {
         // deterministik web_search + ringkas isi nyata, tidak
         // menunggu model subagen memutuskan mencari. Chat
         // Secret tetap jalur lama (privacy gate utuh).
+        // RONDE114C_CORE_SYNTHESIS: berita BUKAN jalur
+        // deterministik utama. Model planner-executor
+        // (graf riset, tool sempit researcher) mencari,
+        // lalu wajib menyintesis final dari evidence
+        // bersih; deterministik hanya fallback terakhir
+        // di dalam verifier bila model gagal total.
         if initialChat.privacyLevel != .secret,
            BrowserReadIntent110.extractURL(v3Prompt) == nil,
-           let newsTopic113 = NewsIntent113.topic(v3Prompt) {
-            let (answer, failed, toolRecords113) =
-                await runDeterministicNews113(
-                    topic: newsTopic113, prompt: v3Prompt)
-            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: toolRecords113, isError: failed, isCancelled: Task.isCancelled)) }
+           NewsIntent113.topic(v3Prompt) != nil {
+            let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": v3Prompt]]])
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
         if useV3Engine && v3Intent != .chat {
@@ -2150,6 +2154,7 @@ final class AppStore {
         // tidak membakar iterasi tool. Mode gratis: fallback kandidat sudah
         // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
         var emptyResponseRetryCount = 0
+        var synthesisRetry114 = 0
         var checkpointTrace: [String] = []
         // Ronde 27: tool sukses yang sudah commit di run ini + bendera
         // keluar karena Stop. Checkpoint hanya dipertahankan bila Stop
@@ -2623,9 +2628,33 @@ final class AppStore {
                 // RONDE106: final generik ("Selesai.") sesudah
                 // tool jalan ditolak verifier; dipaksa ringkas
                 // dari bukti tool terakhir chat ini.
-                if SubagentReport106.isGenericReport(assistant.content) {
+                if SubagentReport106.isJunkFinal114(assistant.content) {
                     let toolMsgs106 = (chat(for: targetChatID)?.messages ?? [])
                         .filter { $0.role == .tool }
+                    // RONDE114C: model wajib menulis final dari
+                    // evidence bersih; retry sintesis maks 2x
+                    // sebelum fallback deterministik di bawah.
+                    let outputs114: [(name: String, output: String, isError: Bool)] =
+                        toolMsgs106.suffix(8).map {
+                            (name: $0.toolName ?? "tool",
+                             output: $0.content, isError: $0.isError)
+                        }
+                    let evidence114 = SubagentReport106
+                        .cleanEvidenceBlock114(outputs: outputs114)
+                    if synthesisRetry114 < 2, !evidence114.isEmpty {
+                        synthesisRetry114 += 1
+                        correctionDirective = SubagentReport106
+                            .synthesisPrompt114(
+                                task: lastUserText,
+                                evidence: evidence114,
+                                attempt: synthesisRetry114)
+                        logActivity("Verifier RONDE114C: final generik/junk ditolak, retry sintesis model \(synthesisRetry114)/2")
+                        mutateChat(id: targetChatID) { chat in
+                            chat.messages.removeAll { $0.id == assistant.id }
+                        }
+                        activeAgentRun = runState
+                        continue
+                    }
                     let outputs106: [(name: String, output: String, isError: Bool)] =
                         toolMsgs106.suffix(8).map {
                             (name: $0.toolName ?? "tool",
@@ -3942,21 +3971,38 @@ final class AppStore {
         let dumpMarkers = ["untrusted_page_content", "FIND_RESULTS", "ACTION_RESULT"]
         // RONDE106: "Selesai."/generik diperlakukan sama seperti
         // kosong: wajib laporan berbukti atau sintesis tool.
-        let generic106 = SubagentReport106.isGenericReport(clean)
-        if (awaitingReport || clean.isEmpty || generic106
-            || dumpMarkers.contains(where: { clean.contains($0) }))
-            && Date() < deadline106 {
-            // Satu putaran sintesis laporan, tool mati di level request.
+        // RONDE114C_CORE_SYNTHESIS: final generik/junk ->
+        // retry sintesis khusus maks 2x, tool mati, konteks
+        // HANYA evidence bersih terstruktur (bukan dump
+        // Google/snapshot mentah yang membuat model gratis
+        // menyalin UI). Deterministik sesudah ini fallback.
+        if awaitingReport
+            || SubagentReport106.isJunkFinal114(clean) {
             var reportSettings = workerSettings
             reportSettings.toolsEnabled = false
             reportSettings.disabledTools = allNames
-            let reportMsgs = msgs + [Message(role: .user, content: "[LAPORAN WAJIB] Tulis laporan akhir sekarang berdasarkan hasil tool di atas: apa yang terbukti, angka/bukti persisnya, dan apa yang gagal. Tanpa tool baru, tanpa dump mentah, Bahasa Indonesia ringkas.")]
-            if let (reportText, _) = try? await streamOnce(reportSettings, reportMsgs) {
-                let reportClean = LocalSentinel.censor(
-                    reportText.trimmingCharacters(in: .whitespacesAndNewlines))
-                if !SubagentReport106.isGenericReport(reportClean)
-                    && !dumpMarkers.contains(where: { reportClean.contains($0) }) {
-                    clean = reportClean
+            let evidence114 = SubagentReport106
+                .cleanEvidenceBlock114(outputs: toolOutputs106)
+            if !evidence114.isEmpty {
+                for attempt114 in 1...2 {
+                    if Date() >= deadline106 { break }
+                    let reportMsgs = [
+                        Message(role: .user, content:
+                            SubagentReport106.synthesisPrompt114(
+                                task: task, evidence: evidence114,
+                                attempt: attempt114)),
+                    ]
+                    guard let (reportText, _) = try? await streamOnce(
+                        reportSettings, reportMsgs) else { break }
+                    let reportClean = LocalSentinel.censor(
+                        reportText.trimmingCharacters(
+                            in: .whitespacesAndNewlines))
+                    if !SubagentReport106.isJunkFinal114(reportClean) {
+                        clean = reportClean
+                        logActivity("Sintesis model RONDE114C lulus verifier percobaan \(attempt114)")
+                        break
+                    }
+                    logActivity("Sintesis model RONDE114C percobaan \(attempt114) ditolak verifier (generik/junk)")
                 }
             }
         }
@@ -3964,8 +4010,7 @@ final class AppStore {
         // padahal tool jalan -> sintesis deterministik Swift
         // dari hasil tool terakhir (snapshot/read_dom/dll).
         // Laporan tidak pernah kosong/generik bila bukti ada.
-        if clean.isEmpty || SubagentReport106.isGenericReport(clean)
-            || dumpMarkers.contains(where: { clean.contains($0) }) {
+        if SubagentReport106.isJunkFinal114(clean) {
             if let synthesized = SubagentReport106.deterministicSummary(
                 profileName: profile.name, outputs: toolOutputs106) {
                 clean = synthesized
@@ -4134,8 +4179,12 @@ final class AppStore {
         }
         let wanted = BrowserReadIntent110.requestedCount(prompt)
         var lastCause = "hasil pencarian kosong"
+        // RONDE114B_NEWS_EXTRACT: tiga query berurutan;
+        // ekstraksi terstruktur kosong -> query berikutnya,
+        // bukan menjawab UI Google.
         for query in [NewsIntent113.query(topic),
-                      "\(topic) news today"] {
+                      "\(topic) news today",
+                      "\(topic) berita terbaru"] {
             if Task.isCancelled {
                 return ("Dibatalkan sebelum berita selesai dicari.",
                         true, records113)
@@ -4152,9 +4201,8 @@ final class AppStore {
                     LocalSentinel.censor(out).prefix(300))
                 continue
             }
-            let lines = SubagentReport106.evidenceLines113(
+            let lines = SubagentReport106.searchResultLines114(
                 LocalSentinel.censor(out), maxLines: wanted)
-                .filter { !$0.lowercased().hasPrefix("http") }
             if !lines.isEmpty {
                 let answer = "Berita \(topic) hari ini:\n"
                     + lines.prefix(wanted).enumerated()
