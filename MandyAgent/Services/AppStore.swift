@@ -144,8 +144,21 @@ final class AppStore {
     /// yang masih streaming/tool/approval.
     private var lastRunActivity117 = Date()
     private var runStarted117 = Date()
+    /// RONDE120_HEARTBEAT_RUN_SCOPE: heartbeat hanya disentuh
+    /// konteks run yang tokennya masih aktif. Sebelumnya cukup
+    /// isGenerating, jadi logActivity/mutateChat dari run basi
+    /// non-kooperatif (token sudah dicabut watchdog) atau dari
+    /// konteks UI/job di luar run ikut menghidupkan heartbeat
+    /// run berikutnya dan watchdog gagal memutus run baru yang
+    /// benar-benar macet (hanya tertolong cap total 900 dtk).
+    /// Aktivitas sah run aktif tetap terhitung: streaming/tool/
+    /// sub-agen mewarisi TaskLocal ronde116; menunggu approval
+    /// dan await in-flight ditangani watchdog/ronde118-119.
     func touchRunActivity117() {
-        if isGenerating { lastRunActivity117 = Date() }
+        guard isGenerating,
+              let tok120 = Self.runToken116,
+              tok120 == activeRunToken115b else { return }
+        lastRunActivity117 = Date()
     }
     /// RONDE118_AWAIT_HEARTBEAT: await jaringan/tool yang sunyi
     /// (web_fetch lambat, stream model tanpa token) dulu tidak
@@ -156,22 +169,38 @@ final class AppStore {
     /// belum melewati deadline itu. Lewat deadline = macet,
     /// heartbeat berhenti, terminal paksa tetap jalan.
     /// Total run >900 dtk tetap diputus tanpa kecuali.
-    private var activeAwaits118: [UUID: Date] = [:]
+    /// RONDE119_AWAIT_RUN_SCOPE: await terikat token run
+    /// ronde116. Tanpa ini await basi run lama (non-kooperatif,
+    /// deadline s.d. 600 dtk) atau await headless/job di luar
+    /// run ikut menghidupkan heartbeat run berikutnya, sehingga
+    /// watchdog gagal memutus run baru yang benar-benar macet.
+    /// Konteks tanpa token run aktif tidak terdaftar sama sekali.
+    private var activeAwaits118: [UUID: (deadline: Date, runToken: UUID)] = [:]
     func beginRunAwait118(deadlineSeconds: Double) -> UUID {
         let id = UUID()
-        activeAwaits118[id] = Date().addingTimeInterval(
-            min(max(deadlineSeconds, 30), 600))
+        guard let tok119 = Self.runToken116,
+              tok119 == activeRunToken115b else { return id }
+        activeAwaits118[id] = (
+            deadline: Date().addingTimeInterval(
+                min(max(deadlineSeconds, 30), 600)),
+            runToken: tok119)
         touchRunActivity117()
         return id
     }
     func endRunAwait118(_ id: UUID) {
-        activeAwaits118[id] = nil
-        touchRunActivity117()
+        // Selesainya await run lama tidak menyentuh heartbeat
+        // run yang sedang berjalan sekarang.
+        if let entry119 = activeAwaits118.removeValue(forKey: id),
+           entry119.runToken == activeRunToken115b {
+            touchRunActivity117()
+        }
     }
-    var hasLiveAwait118: Bool {
+    func hasLiveAwait118(for runToken: UUID) -> Bool {
         let now = Date()
-        activeAwaits118 = activeAwaits118.filter { $0.value > now }
-        return !activeAwaits118.isEmpty
+        activeAwaits118 = activeAwaits118.filter {
+            $0.value.deadline > now }
+        return activeAwaits118.values.contains {
+            $0.runToken == runToken }
     }
     /// Bungkus await panjang agar terdaftar di heartbeat.
     func withRunAwait118<T>(deadlineSeconds: Double,
@@ -1355,6 +1384,14 @@ final class AppStore {
     // MARK: Logging & debug
 
     func logActivity(_ entry: String) {
+        // RONDE120: log run basi dibuang utuh, sejajar guard
+        // mutasi ronde116 — tidak menyentuh heartbeat, terminal,
+        // maupun activityLogs run yang sedang berjalan. Konteks
+        // UI/watchdog/job (token nil) tetap tercatat, hanya tidak
+        // lagi menghidupkan heartbeat (touchRunActivity117).
+        if let tok120 = Self.runToken116, tok120 != activeRunToken115b {
+            return
+        }
         touchRunActivity117()
         // Status model/retry/fallback juga tampil realtime di Terminal Agent.
         // Tool/sub-agen punya event terstruktur sendiri, jangan diduplikasi.
@@ -1963,6 +2000,8 @@ final class AppStore {
         PhysicalAndSecurityGovernor.shared.clearTaint()
         let runToken115b = UUID()
         activeRunToken115b = runToken115b
+        // RONDE119: sisa await run lama tidak boleh bocor ke run ini.
+        activeAwaits118.removeAll()
         runStarted117 = Date()
         lastRunActivity117 = Date()
         isGenerating = true
@@ -2031,7 +2070,7 @@ final class AppStore {
                 // RONDE118: await jaringan/tool in-flight yang
                 // belum melewati deadline-nya = aktivitas sah,
                 // bukan diam. Total >900 tetap memutus di bawah.
-                if self.hasLiveAwait118 {
+                if self.hasLiveAwait118(for: runToken115b) {
                     self.lastRunActivity117 = Date()
                 }
                 let idle117 = Date().timeIntervalSince(self.lastRunActivity117)
@@ -2041,6 +2080,7 @@ final class AppStore {
             }
             guard let self else { return }
             self.activeRunToken115b = nil
+            self.activeAwaits118.removeAll()
             let watchdogError115b = "Tugas dihentikan watchdog karena tidak ada aktivitas >180 detik (atau total >900 detik). Coba kirim ulang."
             self.logActivity("RONDE115B watchdog: generating >180 dtk, terminal dipaksa")
             self.errorBanner = watchdogError115b
@@ -2103,6 +2143,7 @@ final class AppStore {
             // ini tidak boleh menyentuh state run baru.
             guard let self, self.activeRunToken115b == runToken115b else { return }
             self.activeRunToken115b = nil
+            self.activeAwaits118.removeAll()
             // Laporan jujur: run yang dibatalkan user tidak pernah
             // dilaporkan sukses di terminal/live activity/notifikasi.
             let wasCancelled = Task.isCancelled
