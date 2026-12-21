@@ -9,6 +9,63 @@ extension Notification.Name {
 
 // MARK: - Konektor, MCP, web search
 
+/// RONDE107_MCP_CLIENT_INTEROP: aturan murni client MCP eksternal.
+/// Sebelumnya client menawarkan 2025-03-26 dan mengabaikan versi
+/// hasil negosiasi server (header selalu versi lama), tools/list
+/// berhenti di halaman pertama (nextCursor diabaikan), kegagalan
+/// handshake transien (5xx/jaringan) menandai sesi stateless
+/// permanen, initialize tak terparse dianggap sukses, dan event
+/// SSE dengan data: multi-baris gagal diparse.
+enum MCPClient107 {
+    /// Versi yang ditawarkan saat initialize (selaras server inbound).
+    static let offered = "2025-11-25"
+    static let supported: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25",
+    ]
+    static let maxListPages = 10
+    static let maxListItems = 500
+
+    /// (versi, takDidukung): result tanpa protocolVersion diterima
+    /// sebagai versi tawaran (server lama); versi hadir tapi di
+    /// luar allowlist = tak didukung, fail-closed. Nilai server
+    /// tidak pernah masuk header tanpa lolos allowlist ini.
+    static func negotiated(_ obj: [String: Any]?)
+        -> (version: String?, unsupported: Bool) {
+        guard let result = obj?["result"] as? [String: Any] else {
+            return (nil, false)
+        }
+        guard let raw = result["protocolVersion"] as? String,
+              !raw.isEmpty else { return (offered, false) }
+        return supported.contains(raw) ? (raw, false) : (nil, true)
+    }
+
+    /// Penolakan handshake yang definitif (server memang tanpa
+    /// sesi/handshake) vs transien (5xx/401/403/429/jaringan):
+    /// hanya yang definitif boleh ditandai stateless.
+    static func isDefinitiveHandshakeRejection(
+        status: Int, obj: [String: Any]?) -> Bool {
+        if [400, 404, 405, 406, 415, 501].contains(status) { return true }
+        if let code = (obj?["error"] as? [String: Any])?["code"] as? Int,
+           code == -32601 || code == -32600 { return true }
+        return false
+    }
+
+    static func listKey(_ method: String) -> String? {
+        switch method {
+        case "tools/list": return "tools"
+        case "resources/list": return "resources"
+        case "prompts/list": return "prompts"
+        default: return nil
+        }
+    }
+
+    static func nextCursor(_ result: [String: Any]) -> String? {
+        guard let cursor = result["nextCursor"] as? String,
+              !cursor.isEmpty else { return nil }
+        return cursor
+    }
+}
+
 extension LocalTools {
     static func connectorRequest(args: [String: Any], context: ToolContext,
                                  extraHeaders: [String: String] = [:]) async throws -> String {
@@ -181,7 +238,104 @@ extension LocalTools {
     }
 
     static func mcpCall(args: [String: Any], context: ToolContext) async throws -> String {
-        try await mcpCallInternal(args: args, context: context, allowReinit: true)
+        // RONDE107_MCP_CLIENT_INTEROP: metode list mengikuti
+        // nextCursor (maks 10 halaman/500 item) kecuali pemanggil
+        // memberi cursor sendiri (satu halaman persis diminta).
+        let method = args["method"] as? String ?? "tools/list"
+        guard let listKey = MCPClient107.listKey(method) else {
+            return try await mcpCallInternal(args: args, context: context,
+                                             allowReinit: true)
+        }
+        var paramsDict: [String: Any]
+        if let dict = args["params"] as? [String: Any] {
+            paramsDict = dict
+        } else if let raw = args["params"] as? String,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = try? CappedJSON.parseObject(
+                    with: Data(raw.utf8)) as? [String: Any] else {
+                return try await mcpCallInternal(args: args, context: context,
+                                                 allowReinit: true)
+            }
+            paramsDict = parsed
+        } else if args["params"] == nil {
+            paramsDict = [:]
+        } else {
+            return try await mcpCallInternal(args: args, context: context,
+                                             allowReinit: true)
+        }
+        guard paramsDict["cursor"] == nil else {
+            return try await mcpCallInternal(args: args, context: context,
+                                             allowReinit: true)
+        }
+        var pageArgs = args
+        var merged: [Any] = []
+        var pages = 0
+        var truncated = false
+        var pageError: String? = nil
+        var seenCursors: Set<String> = []
+        var firstText = ""
+        var firstObj: [String: Any]? = nil
+        while pages < MCPClient107.maxListPages {
+            let text = try await mcpCallInternal(args: pageArgs,
+                                                 context: context,
+                                                 allowReinit: true)
+            pages += 1
+            if pages == 1 { firstText = text }
+            let jsonPart = text.range(of: "\n\n").map {
+                String(text[$0.upperBound...])
+            } ?? text
+            let obj = (try? CappedJSON.parseObject(
+                with: Data(jsonPart.utf8))) as? [String: Any]
+            guard let obj, (obj["ok"] as? Bool) != false,
+                  let result = obj["result"] as? [String: Any],
+                  let items = result[listKey] as? [Any] else {
+                if pages == 1 { return text }
+                // Halaman lanjutan gagal: item yang sudah terkumpul
+                // tetap dilaporkan, ditandai terpotong + errornya.
+                truncated = true
+                pageError = String(text.prefix(300))
+                break
+            }
+            if firstObj == nil { firstObj = obj }
+            for item in items {
+                if merged.count >= MCPClient107.maxListItems {
+                    truncated = true
+                    break
+                }
+                merged.append(item)
+            }
+            if truncated { break }
+            guard let cursor = MCPClient107.nextCursor(result) else { break }
+            if seenCursors.contains(cursor) {
+                truncated = true
+                break
+            }
+            seenCursors.insert(cursor)
+            if pages >= MCPClient107.maxListPages {
+                truncated = true
+                break
+            }
+            paramsDict["cursor"] = cursor
+            pageArgs["params"] = paramsDict
+            try Task.checkCancellation()
+        }
+        guard pages > 1 || truncated, var outObj = firstObj,
+              var outResult = outObj["result"] as? [String: Any] else {
+            return firstText
+        }
+        outResult[listKey] = merged
+        outResult.removeValue(forKey: "nextCursor")
+        var pagination: [String: Any] = [
+            "pages": pages, "totalItems": merged.count,
+            "truncated": truncated,
+        ]
+        if let pageError { pagination["pageError"] = pageError }
+        outResult["pagination107"] = pagination
+        outObj["result"] = outResult
+        let data = (try? SafeJSON103.data(withJSONObject: outObj))
+            ?? Data(firstText.utf8)
+        let head = firstText.components(separatedBy: "\n").first ?? ""
+        return "\(head)\n\n\(String(decoding: data, as: UTF8.self))"
     }
 
     /// Ronde 28 B6: hasil mcpCall terstruktur ok:false (error HTTP/
@@ -225,33 +379,61 @@ extension LocalTools {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Ekstrak object JSON-RPC ber-id cocok dari body JSON polos atau SSE data:.
+    /// Ekstrak object JSON-RPC ber-id cocok dari body JSON polos atau SSE.
+    /// RONDE107: event SSE digabung per blok kosong; beberapa
+    /// baris data: dalam satu event digabung "\n" sesuai spec,
+    /// baris event:/id:/komentar diabaikan. Fallback per-baris
+    /// untuk server yang mengirim data: tanpa pemisah kosong.
     static func extractJSONRPCObject(body: String, requestId: String) -> [String: Any]? {
         func matches(_ obj: [String: Any]) -> Bool {
             guard let id = obj["id"] else { return false }
             return "\(id)" == requestId
         }
-        if let d = body.data(using: .utf8),
-           let obj = try? CappedJSON.parseObject(with: d) as? [String: Any],
-           matches(obj) {
+        func parse(_ payload: String) -> [String: Any]? {
+            guard let d = payload.data(using: .utf8),
+                  let obj = try? CappedJSON.parseObject(with: d) as? [String: Any],
+                  matches(obj) else { return nil }
             return obj
         }
-        for line in body.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("data:") else { continue }
-            let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if let d = payload.data(using: .utf8),
-               let obj = try? CappedJSON.parseObject(with: d) as? [String: Any],
-               matches(obj) {
+        if let obj = parse(body) { return obj }
+        var eventData: [String] = []
+        func flush() -> [String: Any]? {
+            guard !eventData.isEmpty else { return nil }
+            if let obj = parse(eventData.joined(separator: "\n")) {
                 return obj
             }
+            for line in eventData {
+                if let obj = parse(line) { return obj }
+            }
+            return nil
         }
-        return nil
+        for rawLine in body.components(separatedBy: "\n") {
+            var line = rawLine
+            if line.hasSuffix("\r") { line.removeLast() }
+            if line.isEmpty {
+                if let obj = flush() { return obj }
+                eventData = []
+                continue
+            }
+            guard line.hasPrefix("data:") else { continue }
+            var payload = String(line.dropFirst(5))
+            if payload.hasPrefix(" ") { payload.removeFirst() }
+            eventData.append(payload)
+        }
+        return flush()
     }
 
     private static func mcpRawSend(args: [String: Any], context: ToolContext,
                                    rpcObject: [String: Any],
-                                   sessionId: String?) async throws -> (String, Int, [String: String]) {
+                                   sessionId: String?,
+                                   protocolVersion: String = MCPClient107.offered)
+        async throws -> (String, Int, [String: String]) {
+        // RONDE107: versi dari server wajib lolos allowlist
+        // sebelum masuk header (anti injeksi header).
+        guard MCPClient107.supported.contains(protocolVersion) else {
+            throw NSError(domain: "mcp", code: 7,
+                          userInfo: [NSLocalizedDescriptionKey: "MCP_PROTOCOL_UNSUPPORTED: versi protokol MCP tidak didukung, request tidak dikirim."])
+        }
         let bodyData = try SafeJSON103.data(withJSONObject: rpcObject)
         var forwarded = args
         forwarded["method"] = "POST"
@@ -259,7 +441,7 @@ extension LocalTools {
         forwarded["body"] = String(decoding: bodyData, as: UTF8.self)
         var headers = [
             "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2025-03-26",
+            "MCP-Protocol-Version": protocolVersion,
         ]
         if let sessionId, !sessionId.isEmpty {
             // RONDE32_C5_MCP_SESSION_ID_VALIDATED (sisi kirim)
@@ -330,23 +512,50 @@ extension LocalTools {
             let initId = mcpSessions.nextId()
             let initObj: [String: Any] = [
                 "jsonrpc": "2.0", "id": initId, "method": "initialize",
-                "params": ["protocolVersion": "2025-03-26",
+                "params": ["protocolVersion": MCPClient107.offered,
                            "capabilities": [String: Any](),
                            "clientInfo": ["name": "bays.Ai-iOS", "version": "3.0.0"]],
             ]
-            if let (initBody, initStatus, initHeaders) = try? await mcpRawSend(
-                args: args, context: context, rpcObject: initObj, sessionId: nil),
-               initStatus < 400,
-               extractJSONRPCObject(body: initBody, requestId: initId)?["error"] == nil {
-                let sid = initHeaders["mcp-session-id"] ?? ""
-                mcpSessions.store(sid, for: sessionKey, fingerprint: sessionFingerprint)
-                _ = try? await mcpRawSend(
-                    args: args, context: context,
-                    rpcObject: ["jsonrpc": "2.0", "method": "notifications/initialized"],
-                    sessionId: sid.isEmpty ? nil : sid)
-            } else {
-                // Server stateless/tanpa handshake: tandai agar tidak dicoba tiap panggilan.
-                mcpSessions.store("", for: sessionKey, fingerprint: sessionFingerprint)
+            do {
+                let (initBody, initStatus, initHeaders) = try await mcpRawSend(
+                    args: args, context: context, rpcObject: initObj, sessionId: nil)
+                let initResp = extractJSONRPCObject(body: initBody,
+                                                    requestId: initId)
+                let negotiated = MCPClient107.negotiated(initResp)
+                if initStatus < 400, initResp?["error"] == nil,
+                   let version = negotiated.version {
+                    let sid = initHeaders["mcp-session-id"] ?? ""
+                    mcpSessions.store(sid, for: sessionKey,
+                                      fingerprint: sessionFingerprint,
+                                      protocolVersion: version)
+                    _ = try? await mcpRawSend(
+                        args: args, context: context,
+                        rpcObject: ["jsonrpc": "2.0",
+                                    "method": "notifications/initialized"],
+                        sessionId: sid.isEmpty ? nil : sid,
+                        protocolVersion: version)
+                } else if initStatus < 400, negotiated.unsupported {
+                    // Server menjawab versi di luar dukungan:
+                    // jangan kirim method utama (apalagi tools/call).
+                    return mcpErrorJSON(
+                        method: method, code: "MCP_PROTOCOL_UNSUPPORTED",
+                        detail: "Server MCP menegosiasikan versi protokol yang tidak didukung bays.Ai; request utama tidak dikirim.",
+                        status: initStatus)
+                } else if MCPClient107.isDefinitiveHandshakeRejection(
+                            status: initStatus, obj: initResp) {
+                    // Server stateless/tanpa handshake: tandai agar
+                    // tidak dicoba tiap panggilan.
+                    mcpSessions.store("", for: sessionKey,
+                                      fingerprint: sessionFingerprint,
+                                      protocolVersion: MCPClient107.offered)
+                }
+                // Selain itu (5xx/401/429/tak terparse): transien,
+                // jangan racuni sesi jadi stateless permanen;
+                // handshake dicoba lagi panggilan berikutnya.
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Jaringan transien: sama, tanpa penanda stateless.
             }
             // RONDE56_MCP_OUTBOUND_CANCEL_GATE: try? handshake menelan
             // CancellationError; cancel user tidak boleh lanjut ke
@@ -358,13 +567,18 @@ extension LocalTools {
         var rpcObject: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": paramsObj]
         if !isNotification { rpcObject["id"] = requestId }
         let sessionId = mcpSessions.session(for: sessionKey, fingerprint: sessionFingerprint)
+        // RONDE107: header versi = hasil negosiasi sesi ini.
+        let sessionProtocol107 = mcpSessions.protocolVersion(
+            for: sessionKey, fingerprint: sessionFingerprint)
+            ?? MCPClient107.offered
 
         let body: String
         let status: Int
         let respHeaders: [String: String]
         do {
             (body, status, respHeaders) = try await mcpRawSend(
-                args: args, context: context, rpcObject: rpcObject, sessionId: sessionId)
+                args: args, context: context, rpcObject: rpcObject,
+                sessionId: sessionId, protocolVersion: sessionProtocol107)
         } catch let urlError as URLError {
             // Terkirim tapi hasil tidak diketahui: tools/call tidak boleh di-retry buta.
             if method == "tools/call" {
@@ -374,7 +588,27 @@ extension LocalTools {
         }
 
         if method == "initialize", status < 400 {
-            mcpSessions.store(respHeaders["mcp-session-id"] ?? "", for: sessionKey, fingerprint: sessionFingerprint)
+            // RONDE107: simpan sesi hanya bila result valid dan
+            // versi negosiasi didukung; error JSON-RPC diteruskan
+            // ke penanganan di bawah tanpa menyimpan sesi.
+            let initResp = extractJSONRPCObject(body: body,
+                                                requestId: requestId)
+            if initResp?["error"] == nil {
+                let negotiated = MCPClient107.negotiated(initResp)
+                if negotiated.unsupported {
+                    mcpSessions.clear(sessionKey)
+                    return mcpErrorJSON(
+                        method: method, code: "MCP_PROTOCOL_UNSUPPORTED",
+                        detail: "Server MCP menegosiasikan versi protokol yang tidak didukung bays.Ai.",
+                        status: status)
+                }
+                if let version = negotiated.version {
+                    mcpSessions.store(respHeaders["mcp-session-id"] ?? "",
+                                      for: sessionKey,
+                                      fingerprint: sessionFingerprint,
+                                      protocolVersion: version)
+                }
+            }
         }
         if status == 404, sessionId != nil, allowReinit {
             mcpSessions.clear(sessionKey)

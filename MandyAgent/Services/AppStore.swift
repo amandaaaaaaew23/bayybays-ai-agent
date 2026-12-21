@@ -241,6 +241,9 @@ final class AppStore {
 
     private var generationTask: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    // RONDE105_BG_TASK_GENERATION: penanda generasi begin agar
+    // handler expiration basi tidak meng-end task run baru.
+    private var backgroundTaskGeneration105 = 0
 
     init() {
         var loadedSettings = PersistenceStore.loadSettings()
@@ -2587,6 +2590,30 @@ final class AppStore {
             }
 
             if toolCalls.isEmpty || !settings.toolsEnabled {
+                // RONDE106: final generik ("Selesai.") sesudah
+                // tool jalan ditolak verifier; dipaksa ringkas
+                // dari bukti tool terakhir chat ini.
+                if SubagentReport106.isGenericReport(assistant.content) {
+                    let toolMsgs106 = (chat(for: targetChatID)?.messages ?? [])
+                        .filter { $0.role == .tool }
+                    let outputs106: [(name: String, output: String, isError: Bool)] =
+                        toolMsgs106.suffix(8).map {
+                            (name: $0.toolName ?? "tool",
+                             output: $0.content, isError: $0.isError)
+                        }
+                    if let synthesized = SubagentReport106.deterministicSummary(
+                        profileName: "agent", outputs: outputs106) {
+                        assistant.content = synthesized
+                        logActivity("Verifier RONDE106: final generik ditolak, diganti sintesis bukti tool")
+                    } else if !toolMsgs106.isEmpty {
+                        assistant.content = "Tool sudah dijalankan "
+                            + "(\(toolMsgs106.count) hasil), tetapi model "
+                            + "tidak menulis ringkasan berbukti. Rincian "
+                            + "hasil tool ada di halaman Aktivitas."
+                        assistant.isError = true
+                        logActivity("Verifier RONDE106: final generik tanpa bukti tool yang bisa diringkas")
+                    }
+                }
                 assistant.content = IntentClassifier.cleanFinalAnswer(
                     AgentVerifierGate.redactElementRefs(assistant.content))
                 updateStreamingMessage(assistant, in: targetChatID)
@@ -3500,8 +3527,12 @@ final class AppStore {
         }
         func jsonOutcome(status: String, summary: String, evidence: String,
                          trace: [String], failedTrace: [String], isError: Bool) -> SpecialistOutcome {
+            // RONDE106: toolCount = semua tool subagent yang
+            // benar-benar dieksekusi (sukses + gagal).
             let obj: [String: Any] = ["profile": profile.id, "status": status,
-                                      "toolsUsed": trace, "evidence": evidence,
+                                      "toolsUsed": trace,
+                                      "toolCount": trace.count + failedTrace.count,
+                                      "evidence": evidence,
                                       "summary": summary]
             let data = (try? SafeJSON103.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
             return SpecialistOutcome(text: String(data: data, encoding: .utf8) ?? summary,
@@ -3603,11 +3634,45 @@ final class AppStore {
         var trace: [String] = []
         var failedTrace: [String] = []
         var evidenceParts: [String] = []
+        // RONDE106_SUBAGENT_REPORT_SYNTHESIS: output tool utuh
+        // (cap per tool) untuk sintesis deterministik laporan;
+        // deadline total run agar browser agent tidak menggantung.
+        var toolOutputs106: [(name: String, output: String, isError: Bool)] = []
+        let deadline106 = Date().addingTimeInterval(
+            SubagentReport106.deadlineSeconds(profileID: profile.id))
         var finalText = ""
         var awaitingReport = false
         logActivity("Subagent \(profile.name) mulai: \(String(task.prefix(80)))")
 
+        // RONDE106: stream dibatasi sisa deadline run; satu
+        // langkah model yang menggantung tidak lagi bisa
+        // melewati batas total (137 dtk di device ronde103).
         func streamOnce(_ streamSettings: AppSettings, _ messages: [Message]) async throws -> (String, [ToolCallRecord]) {
+            let remaining = deadline106.timeIntervalSinceNow
+            guard remaining > 1 else {
+                throw NSError(domain: "bays.subagent", code: 106,
+                              userInfo: [NSLocalizedDescriptionKey: "SUBAGENT_DEADLINE_106: batas waktu subagent tercapai"])
+            }
+            return try await withThrowingTaskGroup(
+                of: (String, [ToolCallRecord]).self) { group in
+                group.addTask {
+                    try await streamOnceInner106(streamSettings, messages)
+                }
+                group.addTask {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(remaining * 1_000_000_000))
+                    throw NSError(domain: "bays.subagent", code: 106,
+                                  userInfo: [NSLocalizedDescriptionKey: "SUBAGENT_DEADLINE_106: batas waktu subagent tercapai"])
+                }
+                guard let first = try await group.next() else {
+                    throw NSError(domain: "bays.subagent", code: 106,
+                                  userInfo: [NSLocalizedDescriptionKey: "SUBAGENT_DEADLINE_106: batas waktu subagent tercapai"])
+                }
+                group.cancelAll()
+                return first
+            }
+        }
+        func streamOnceInner106(_ streamSettings: AppSettings, _ messages: [Message]) async throws -> (String, [ToolCallRecord]) {
             var lastError: Error?
             for attempt in 0...2 {
                 if Task.isCancelled { break }
@@ -3653,11 +3718,28 @@ final class AppStore {
         let maxSteps = toolsDisabled ? 1 : max(profile.maxSteps, 1)
         for step in 1...maxSteps {
             if Task.isCancelled { break }
+            // RONDE106: lewat deadline -> berhenti memanggil
+            // model, laporan disintesis dari bukti tool yang ada.
+            if Date() >= deadline106 {
+                awaitingReport = true
+                logActivity("Subagent \(profile.name) deadline \(Int(SubagentReport106.deadlineSeconds(profileID: profile.id))) dtk tercapai di langkah \(step); sintesis dari bukti tool")
+                break
+            }
             let stepText: String
             let stepCalls: [ToolCallRecord]
             do {
                 (stepText, stepCalls) = try await streamOnce(workerSettings, msgs)
             } catch {
+                // RONDE106: deadline/error sesudah tool jalan
+                // tetap dilaporkan dari bukti tool, bukan generik.
+                if let synthesized = SubagentReport106.deterministicSummary(
+                    profileName: profile.name, outputs: toolOutputs106) {
+                    return jsonOutcome(status: "FAILED",
+                                       summary: String((synthesized
+                                           + " [berhenti: \(error.localizedDescription)]").prefix(600)),
+                                       evidence: evidenceParts.joined(separator: " | "),
+                                       trace: trace, failedTrace: failedTrace, isError: true)
+                }
                 return jsonOutcome(status: "FAILED",
                                    summary: "Subagent \(profile.name) gagal langkah \(step): \(error.localizedDescription)",
                                    evidence: evidenceParts.joined(separator: " | "),
@@ -3792,6 +3874,10 @@ final class AppStore {
                 }
                 if !isErr { noteBrowserChatTurnAllowed(tc) }
                 if isErr { failedTrace.append(tc.name) } else { trace.append(tc.name) }
+                toolOutputs106.append((name: tc.name,
+                                       output: String(LocalSentinel.censor(out).prefix(6000)),
+                                       isError: isErr))
+                if toolOutputs106.count > 8 { toolOutputs106.removeFirst() }
                 evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(220)))")
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
                                     toolCallID: tc.id, toolName: tc.name, isError: isErr))
@@ -3807,7 +3893,12 @@ final class AppStore {
         }
         var clean = LocalSentinel.censor(finalText.trimmingCharacters(in: .whitespacesAndNewlines))
         let dumpMarkers = ["untrusted_page_content", "FIND_RESULTS", "ACTION_RESULT"]
-        if awaitingReport || clean.isEmpty || dumpMarkers.contains(where: { clean.contains($0) }) {
+        // RONDE106: "Selesai."/generik diperlakukan sama seperti
+        // kosong: wajib laporan berbukti atau sintesis tool.
+        let generic106 = SubagentReport106.isGenericReport(clean)
+        if (awaitingReport || clean.isEmpty || generic106
+            || dumpMarkers.contains(where: { clean.contains($0) }))
+            && Date() < deadline106 {
             // Satu putaran sintesis laporan, tool mati di level request.
             var reportSettings = workerSettings
             reportSettings.toolsEnabled = false
@@ -3816,9 +3907,22 @@ final class AppStore {
             if let (reportText, _) = try? await streamOnce(reportSettings, reportMsgs) {
                 let reportClean = LocalSentinel.censor(
                     reportText.trimmingCharacters(in: .whitespacesAndNewlines))
-                if !reportClean.isEmpty && !dumpMarkers.contains(where: { reportClean.contains($0) }) {
+                if !SubagentReport106.isGenericReport(reportClean)
+                    && !dumpMarkers.contains(where: { reportClean.contains($0) }) {
                     clean = reportClean
                 }
+            }
+        }
+        // RONDE106: model tetap tidak menulis laporan berbukti
+        // padahal tool jalan -> sintesis deterministik Swift
+        // dari hasil tool terakhir (snapshot/read_dom/dll).
+        // Laporan tidak pernah kosong/generik bila bukti ada.
+        if clean.isEmpty || SubagentReport106.isGenericReport(clean)
+            || dumpMarkers.contains(where: { clean.contains($0) }) {
+            if let synthesized = SubagentReport106.deterministicSummary(
+                profileName: profile.name, outputs: toolOutputs106) {
+                clean = synthesized
+                logActivity("Subagent \(profile.name) laporan disintesis deterministik dari bukti tool (model kosong/generik)")
             }
         }
         logActivity("Subagent \(profile.name) selesai, trace: \(trace.joined(separator: " → "))")
@@ -5088,8 +5192,23 @@ final class AppStore {
     // MARK: Background keep-alive
 
     private func beginBackgroundTask() {
+        // RONDE105_BG_TASK_GENERATION: begin ulang tidak boleh
+        // menimpa ID lama tanpa end (ID bocor tidak pernah
+        // di-end -> watchdog iOS membunuh proses). ID lama
+        // diakhiri dulu; handler-nya menjadi basi dan dijaga
+        // generasi di bawah.
+        endBackgroundTask()
+        backgroundTaskGeneration105 += 1
+        let generation105 = backgroundTaskGeneration105
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "llm-stream") { [weak self] in
-            self?.endBackgroundTask()
+            // Handler basi (generasi lama, ID-nya sudah di-end
+            // saat begin ulang/selesai) tidak boleh meng-end
+            // task milik run yang sedang jalan.
+            guard let self,
+                  self.backgroundTaskGeneration105 == generation105
+            else { return }
+            // Kontrak UIKit: end sinkron sebelum handler kembali.
+            self.endBackgroundTask()
         }
     }
     private func endBackgroundTask() {
@@ -5097,6 +5216,17 @@ final class AppStore {
             UIApplication.shared.endBackgroundTask(backgroundTaskID)
             backgroundTaskID = .invalid
         }
+    }
+    /// RONDE105_BG_TASK_GENERATION: sesudah expiration di
+    /// latar, run yang masih generating kehilangan jembatan
+    /// background dan tidak pernah memasangnya lagi (begin
+    /// hanya di awal run). Pasang lagi pada transisi scene
+    /// berikut (aktif/latar); re-begin di dalam expiration
+    /// handler sendiri tidak andal dan tidak dilakukan,
+    /// sama seperti KeepAwakeCoordinator.
+    func rearmBackgroundTaskIfGenerating105() {
+        guard isGenerating, backgroundTaskID == .invalid else { return }
+        beginBackgroundTask()
     }
 
     // MARK: - V3 Features: Memory 5 Lapis, Multi-Agent "Tim Agent", Voice Call, Outbox, Backup, Evaluasi, DeepLink

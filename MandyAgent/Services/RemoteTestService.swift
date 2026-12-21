@@ -820,7 +820,22 @@ final class RemoteTestService {
         let chatID = store.generatingChatID ?? store.selectedChatID
         let messages = chatID.flatMap { store.chat(for: $0)?.messages } ?? store.activeChat.messages
         var answer = messages.last(where: { $0.role == .assistant })?.content ?? ""
-        let toolCount = messages.suffix(12).reduce(0) { $0 + $1.toolCalls.count }
+        // RONDE106: toolCount menghitung tool agent utama +
+        // tool subagent (toolCount/toolsUsed di JSON hasil
+        // subagent_run). Sebelumnya tool subagent tidak
+        // tercatat di pesan chat sehingga terbaca 0 padahal
+        // browser_snapshot benar-benar jalan di device.
+        var toolCount = messages.suffix(12).reduce(0) { $0 + $1.toolCalls.count }
+        for msg in messages.suffix(12) where msg.role == .tool {
+            guard let data = msg.content.data(using: .utf8),
+                  let obj = (try? CappedJSON.parseObject(with: data)) as? [String: Any]
+            else { continue }
+            if let sub = obj["toolCount"] as? Int {
+                toolCount += sub
+            } else if let used = obj["toolsUsed"] as? [String] {
+                toolCount += used.count
+            }
+        }
         let timedOut = store.isGenerating && waited >= 600
         if timedOut { store.stopGeneration() }
         // Jawaban kosong dilarang dilaporkan tanpa sebab: sintesis dari hasil

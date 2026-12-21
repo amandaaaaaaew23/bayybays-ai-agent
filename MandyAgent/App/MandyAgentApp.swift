@@ -85,6 +85,8 @@ struct MandyAgentApp: App {
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    // RONDE105_BG_TASK_GENERATION
+                    store.rearmBackgroundTaskIfGenerating105()
                     store.automation.handleSceneBecameActive()
                     store.mcpServer.handleSceneBecameActive()
                     consumePendingShortcutPrompt()
@@ -92,6 +94,8 @@ struct MandyAgentApp: App {
                 } else if newPhase == .inactive {
                     store.flushStateToDisk()
                 } else if newPhase == .background {
+                    // RONDE105_BG_TASK_GENERATION
+                    store.rearmBackgroundTaskIfGenerating105()
                     store.mcpServer.handleSceneDidEnterBackground()
                     if !store.isGenerating { store.browser.pauseBackgroundMedia(includeActiveTab: true) }
                     store.background.handleSceneDidEnterBackground()

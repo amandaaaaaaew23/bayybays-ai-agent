@@ -45,7 +45,10 @@ enum LocalTools {
     final class MCPSessionBox: @unchecked Sendable {
         private let lock = NSLock()
         private var seq = 0
-        private var sessions: [String: (sessionId: String, at: Date, fingerprint: String)] = [:]
+        // RONDE107_MCP_CLIENT_INTEROP: versi protokol hasil
+        // negosiasi initialize ikut disimpan per sesi; header
+        // MCP-Protocol-Version request berikutnya wajib versi itu.
+        private var sessions: [String: (sessionId: String, at: Date, fingerprint: String, protocolVersion: String)] = [:]
         func nextId() -> String {
             lock.lock(); defer { lock.unlock() }
             seq += 1
@@ -60,7 +63,8 @@ enum LocalTools {
             }
             return entry.sessionId
         }
-        func store(_ sessionId: String, for key: String, fingerprint: String) {
+        func store(_ sessionId: String, for key: String, fingerprint: String,
+                   protocolVersion: String = "") {
             // RONDE32_C5_MCP_SESSION_ID_VALIDATED: id sesi dari server
             // tak tepercaya; bentuk tak valid disimpan sebagai ""
             // (stateless), tidak pernah dikirim balik sebagai header.
@@ -70,7 +74,15 @@ enum LocalTools {
                let oldest = sessions.min(by: { $0.value.at < $1.value.at })?.key {
                 sessions.removeValue(forKey: oldest)
             }
-            sessions[key] = (sessionId, Date(), fingerprint)
+            sessions[key] = (sessionId, Date(), fingerprint, protocolVersion)
+        }
+        /// Versi protokol negosiasi sesi (nil bila tak ada/kedaluwarsa).
+        func protocolVersion(for key: String, fingerprint: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = sessions[key], entry.fingerprint == fingerprint,
+                  Date().timeIntervalSince(entry.at) < 900,
+                  !entry.protocolVersion.isEmpty else { return nil }
+            return entry.protocolVersion
         }
         func clear(_ key: String) {
             lock.lock(); sessions.removeValue(forKey: key); lock.unlock()

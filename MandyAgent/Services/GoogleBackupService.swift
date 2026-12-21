@@ -449,10 +449,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var req = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
-        let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
+        // RONDE108_SCAN_PARSIAL_FAIL_CLOSED: profil rusak/non-200
+        // dulu ditelan jadi profil kosong lalu login diklaim sukses
+        // dan profil tersimpan tertimpa kosong. Gagal = throw,
+        // profil lama utuh.
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any],
+              let email108 = json["email"] as? String, !email108.isEmpty else {
+            throw NSError(domain: "bays.google", code: 40, userInfo: [
+                NSLocalizedDescriptionKey: "PROFILE_INVALID: profil Google tidak terbaca (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)); login dibatalkan, profil tersimpan tidak diubah"])
+        }
         profileName = json["name"] as? String ?? ""
-        profileEmail = json["email"] as? String ?? ""
+        profileEmail = email108
         profilePictureURL = json["picture"] as? String ?? ""
         UserDefaults.standard.set(profileName, forKey: "bays_google_name")
         UserDefaults.standard.set(profileEmail, forKey: "bays_google_email")
@@ -551,7 +560,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             throw NSError(domain: "bays.google", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Drive error \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
         }
-        return (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
+        // RONDE108_SCAN_PARSIAL_FAIL_CLOSED: 200 non-JSON (captive
+        // portal/proxy/truncation) dulu jadi [:] -> listing kosong
+        // palsu -> folder root/duplikat file dibuat. Throw terang.
+        guard let obj108 = (try? CappedJSON.parseObject(with: data)) as? [String: Any] else {
+            throw Self.driveError(41, "DRIVE_JSON_INVALID: respons Drive bukan objek JSON; operasi dibatalkan, tidak ada folder/file yang dibuat")
+        }
+        return obj108
     }
 
     private func listChildren(folderID: String, access: String) async throws -> [DriveItem] {
@@ -573,7 +588,14 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             if let pageToken { query.append(.init(name: "pageToken", value: pageToken)) }
             let url = try Self.driveURL(path: "/drive/v3/files", query: query)
             let list = try await driveJSON(url, access: access)
-            for f in (list["files"] as? [[String: Any]] ?? []) {
+            // RONDE108: files hilang/tipe salah != folder kosong.
+            guard let files108 = list["files"] as? [[String: Any]]
+                ?? ((list["files"] == nil
+                     && (list["kind"] as? String) == "drive#fileList")
+                    ? [[String: Any]]() : nil) else {
+                throw Self.driveError(41, "DRIVE_JSON_INVALID: daftar file Drive tidak terbaca; operasi dibatalkan, tidak ada yang dibuat/diunggah")
+            }
+            for f in files108 {
                 guard let rawID = f["id"] as? String, let name = f["name"] as? String else {
                     throw Self.driveError(20, "INVALID_REMOTE_IDENTIFIER: item Drive tanpa id/nama, operasi dibatalkan")
                 }
@@ -692,7 +714,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             if let pageToken { query.append(.init(name: "pageToken", value: pageToken)) }
             let url = try Self.driveURL(path: "/drive/v3/files", query: query)
             let list = try await driveJSON(url, access: access)
-            for f in (list["files"] as? [[String: Any]] ?? []) {
+            // RONDE108: files hilang/tipe salah != belum ada root;
+            // jangan buat folder root duplikat dari daftar rusak.
+            guard let files108 = list["files"] as? [[String: Any]]
+                ?? ((list["files"] == nil
+                     && (list["kind"] as? String) == "drive#fileList")
+                    ? [[String: Any]]() : nil) else {
+                rootScanHadError = true
+                throw Self.driveError(41, "DRIVE_JSON_INVALID: daftar folder root Drive tidak terbaca; operasi dibatalkan, folder root tidak dibuat")
+            }
+            for f in files108 {
                 // Verifikasi sisi klien: nama eksak, folder, tidak
                 // trashed, dan punya parent (query 'root' in parents
                 // yang menjamin parent-nya root; parents berisi ID
@@ -1425,6 +1456,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         while let url = en.nextObject() as? URL {
             let overLimit: Bool = autoreleasepool {
                 let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                // RONDE108_SCAN_PARSIAL_FAIL_CLOSED: entri yang
+                // gagal di-stat tidak terklasifikasi; dulu di-skip
+                // senyap sehingga scan parsial terlihat bersih.
+                if vals == nil { hadError = true; return false }
                 guard vals?.isRegularFile == true, vals?.isSymbolicLink != true else { return false }
                 let rel = String(url.path.dropFirst(root.path.count + 1))
                 out.append(LocalFileEntry(relative: rel, url: url))
@@ -2101,6 +2136,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 setStatus("Backup dibatalkan [BACKUP_FILE_LIMIT_EXCEEDED]: file lokal melebihi \(CappedEnumeration.backupMaxFiles); periksa folder bays (cache/temp bocor?) lalu coba lagi. Tidak ada yang diunggah/dihapus di Drive.")
                 return
             }
+            // RONDE108_SCAN_PARSIAL_FAIL_CLOSED: kontrak ronde15 —
+            // daftar parsial tidak pernah dipakai. Dulu scan error
+            // hanya mematikan orphan-delete; manifest generasi +
+            // lastBackupAt tetap naik bila tak ada orphan .ok,
+            // mengklaim utuh padahal file tak ter-scan hilang dari
+            // manifest. Abort sebelum menyentuh Drive.
+            if scanHadError {
+                setStatus("Backup dibatalkan [BACKUP_SCAN_PARSIAL]: sebagian file lokal gagal di-scan sehingga daftar tidak bisa dipastikan lengkap; tidak ada yang diunggah/dihapus di Drive dan waktu backup terakhir tidak diperbarui. Coba lagi; bila berulang periksa folder bays.")
+                return
+            }
             let access = try await validAccessToken()
             let rootID = try await ensureRootFolder(access: access)
             let remote = try await remoteTree(rootID: rootID, access: access)
@@ -2217,8 +2262,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 return ScanWithSnapshot50(scan: s,
                                           snapshot: Self.okSnapshot45(s.files))
             }.value
+            // RONDE108: re-scan error juga menggugurkan klaim
+            // generasi (snapshot file yang hilang dari scan bisa
+            // kebetulan sama).
             let localChanged45 = rescanSnap50.scan.limitExceeded
+                || rescanSnap50.scan.hadError
                 || rescanSnap50.snapshot != scanSnapshot45
+            if rescanSnap50.scan.hadError && !rescanSnap50.scan.limitExceeded {
+                consistencyFailures.append(
+                    "re-scan lokal parsial selama backup (RONDE108_SCAN_PARSIAL); orphan tidak dihapus")
+            }
             if localChanged45 {
                 consistencyFailures.append(
                     "data lokal berubah selama backup (re-scan RONDE45_BACKUP_RESCAN); orphan tidak dihapus")
@@ -2534,6 +2587,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         }
         if limitExceeded {
             lines.append("• File lokal melebihi batas scan; isi lokal tidak bisa dipastikan kosong")
+        }
+        // RONDE108: scan parsial = isi lokal tak terbukti kosong;
+        // wajib masuk laporan agar konfirmasi restore tidak
+        // dilewati atas dasar daftar yang bolong.
+        if reportScan50.hadError && !limitExceeded {
+            lines.append("• Sebagian file lokal gagal di-scan; isi lokal tidak bisa dipastikan lengkap/kosong")
         }
         let hasLocal = !lines.isEmpty
         let message = hasLocal
@@ -3193,6 +3252,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     throw NSError(domain: "bays.google", code: 16,
                                   userInfo: [NSLocalizedDescriptionKey:
                                       "Restore dibatalkan [BACKUP_FILE_LIMIT_EXCEEDED]: file lokal melebihi \(CappedEnumeration.backupMaxFiles)."])
+                }
+                // RONDE108_SCAN_PARSIAL_FAIL_CLOSED: scan preserved
+                // parsial = file hidden/secret di subfolder error
+                // tidak ter-preserve dan swap akan menghapusnya
+                // permanen. Abort sebelum staging/swap, data utuh.
+                if preservedScan50.hadError {
+                    throw Self.driveError(42, "RESTORE_SCAN_PARSIAL: sebagian file lokal gagal di-scan sehingga file yang wajib dipertahankan tidak bisa dipastikan lengkap; restore dibatalkan sebelum swap, data lokal utuh. Coba lagi; bila berulang periksa folder bays.")
                 }
                 // Ronde 29 (C1): manifest hidden lokal tidak pernah
                 // disalin ke staging (bukan data, bisa mengklaim

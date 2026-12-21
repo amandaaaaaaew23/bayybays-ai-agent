@@ -550,10 +550,12 @@ enum BrowserOpenBreadcrumb103 {
     }
 
     static func tail(maxChars: Int = 4_000) -> String {
-        guard let data = try? CappedFile.data(at: logURL, maxBytes: 131_072),
-              let text = String(data: data.suffix(16_384),
-                                encoding: .utf8)
+        guard let data = try? CappedFile.data(at: logURL, maxBytes: 131_072)
         else { return "" }
+        // RONDE104: suffix byte bisa mulai di tengah sekuens
+        // UTF-8; decode lossy, bukan tail kosong palsu.
+        let text = String(decoding: data.suffix(16_384),
+                          as: UTF8.self)
         return String(text.suffix(maxChars))
     }
 }
@@ -640,6 +642,16 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// injeksi terpasang; dieksekusi didFinish blank.
     var pendingNavigation103: String? = nil
     private var stagedInstallTask103: Task<Void, Never>?
+    /// RONDE104_SAFE_OPEN_RECOVERY: blank gagal/terminate/
+    /// stall tidak boleh meninggalkan pendingNavigation103
+    /// macet selamanya. inFlight membedakan blank yang
+    /// sedang dimuat dari keadaan macet (webView ada, blank
+    /// belum selesai, tidak ada muatan berjalan); retry
+    /// blank dibatasi 2; watchdog 15 dtk memulihkan atau
+    /// menyerah terang dengan error, bukan loading abadi.
+    private var safeBlankLoadInFlight104: Bool = false
+    private var safeBlankRetryCount104: Int = 0
+    private var safeOpenWatchdogTask104: Task<Void, Never>?
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -707,6 +719,8 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         self.webViewInstance = wv
         scriptsInstalled103 = false
         safeBlankFinished103 = false
+        safeBlankLoadInFlight104 = true
+        safeBlankRetryCount104 = 0
         savedInteractionState = nil
         if suppressAutoLoad100 {
             preserveRestoredURL100 = true
@@ -748,6 +762,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 into: wv.configuration.userContentController,
                 for: self)
             self.scriptsInstalled103 = true
+            self.safeOpenWatchdogTask104?.cancel()
+            self.safeOpenWatchdogTask104 = nil
+            self.safeBlankRetryCount104 = 0
             BrowserOpenBreadcrumb103.log("scripts_install_done")
             if let pending = self.pendingNavigation103 {
                 self.pendingNavigation103 = nil
@@ -755,6 +772,72 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                     "pending_navigation_load")
                 self.loadNow103(pending)
             }
+        }
+    }
+
+    /// RONDE104_SAFE_OPEN_RECOVERY: muat ulang about:blank
+    /// pada webView yang sudah ada agar gerbang safe-open
+    /// (blank didFinish -> install bertahap -> pending)
+    /// bisa jalan lagi sesudah blank gagal/terminate/stall.
+    @discardableResult
+    private func reloadSafeBlank104(reason: String) -> Bool {
+        guard let wv = webViewInstance,
+              let blank104 = URL(string: "about:blank")
+        else { return false }
+        safeBlankFinished103 = false
+        safeBlankLoadInFlight104 = true
+        BrowserOpenBreadcrumb103.log(
+            "safe_blank_reload reason=\(reason) retry=\(safeBlankRetryCount104)")
+        wv.load(URLRequest(url: blank104))
+        return true
+    }
+
+    /// RONDE104: menyerah terang: antre dibersihkan, loading
+    /// berhenti, error tampil, continuation dilepas. Bukan
+    /// pending macet + spinner abadi tanpa penjelasan.
+    private func giveUpSafeOpen104(message: String) {
+        pendingNavigation103 = nil
+        safeOpenWatchdogTask104?.cancel()
+        safeOpenWatchdogTask104 = nil
+        safeBlankRetryCount104 = 0
+        safeBlankLoadInFlight104 = false
+        isLoading = false
+        errorMessage = message
+        BrowserOpenBreadcrumb103.log("safe_open_give_up")
+        flushLoadContinuations()
+    }
+
+    /// RONDE104: watchdog antre safe-open. 15 dtk pending
+    /// belum jalan: blank sudah selesai = picu install;
+    /// blank belum selesai = muat ulang blank (retry <=2);
+    /// lewat itu menyerah terang. Normalnya install selesai
+    /// <1 dtk sesudah blank, jadi watchdog tidak mengganggu
+    /// jalur sehat; ia hanya menangkap stall nyata.
+    private func armSafeOpenWatchdog104() {
+        safeOpenWatchdogTask104?.cancel()
+        safeOpenWatchdogTask104 = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.pendingNavigation103 != nil,
+                  !self.scriptsInstalled103 else { return }
+            self.safeOpenWatchdogTask104 = nil
+            BrowserOpenBreadcrumb103.log(
+                "safe_open_watchdog_fire")
+            if self.safeBlankRetryCount104 < 2 {
+                self.safeBlankRetryCount104 += 1
+                if self.safeBlankFinished103 {
+                    self.installScriptsStaged103()
+                    self.armSafeOpenWatchdog104()
+                    return
+                }
+                if self.reloadSafeBlank104(
+                    reason: "watchdog") {
+                    self.armSafeOpenWatchdog104()
+                    return
+                }
+            }
+            self.giveUpSafeOpen104(
+                message: "Browser aman gagal menyiapkan halaman (blank tidak selesai). Ketuk muat ulang untuk mencoba lagi.")
         }
     }
 
@@ -774,6 +857,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         savedInteractionState = nil
         stagedInstallTask103?.cancel()
         stagedInstallTask103 = nil
+        safeOpenWatchdogTask104?.cancel()
+        safeOpenWatchdogTask104 = nil
+        safeBlankLoadInFlight104 = false
+        safeBlankRetryCount104 = 0
         scriptsInstalled103 = false
         safeBlankFinished103 = false
         pendingNavigation103 = nil
@@ -860,6 +947,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
            !scriptsInstalled103 {
             pendingNavigation103 = trimmed
             isLoading = true
+            // RONDE104: error blank lama tidak menempel
+            // selama antre safe-open berjalan.
+            errorMessage = nil
             suppressAutoLoad100 = false
             preserveRestoredURL100 = false
             lastAccessedAt = Date()
@@ -868,8 +958,36 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             _ = self.webView
             if safeBlankFinished103 {
                 installScriptsStaged103()
+            } else if !safeBlankLoadInFlight104 {
+                // RONDE104_SAFE_OPEN_RECOVERY: webView sudah
+                // ada, blank belum selesai, dan tidak ada
+                // muatan blank berjalan = keadaan macet
+                // ronde103 (blank gagal/terminate tanpa
+                // pemicu). Muat ulang blank terbatas.
+                if safeBlankRetryCount104 < 2 {
+                    safeBlankRetryCount104 += 1
+                    reloadSafeBlank104(
+                        reason: "queued_no_blank_in_flight")
+                } else {
+                    giveUpSafeOpen104(
+                        message: "Browser aman gagal menyiapkan halaman (blank tidak selesai). Ketuk muat ulang untuk mencoba lagi.")
+                    return
+                }
             }
+            armSafeOpenWatchdog104()
             return
+        }
+        if trimmed.lowercased() == "about:blank" {
+            // RONDE104: blank eksplisit membatalkan antre;
+            // navigasi lama tidak boleh jalan tiba-tiba
+            // sesudah install berikutnya.
+            pendingNavigation103 = nil
+            safeOpenWatchdogTask104?.cancel()
+            safeOpenWatchdogTask104 = nil
+            safeBlankRetryCount104 = 0
+            if !scriptsInstalled103 {
+                safeBlankLoadInFlight104 = true
+            }
         }
         loadNow103(trimmed)
     }
@@ -1584,6 +1702,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         // RONDE100_BROWSER_FC_GATE: didFinish (termasuk blank
         // aman) membuktikan percobaan buka tidak mati.
         BrowserSessionStore.clearBrowserOpenAttempt100()
+        safeBlankLoadInFlight104 = false
         let isBlank100 = webView.url?.absoluteString == "about:blank"
         BrowserOpenBreadcrumb103.log(
             isBlank100 ? "did_finish_blank" : "did_finish_page")
@@ -1591,6 +1710,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             safeBlankFinished103 = true
             if pendingNavigation103 != nil {
                 installScriptsStaged103()
+            } else {
+                safeBlankRetryCount104 = 0
+                safeOpenWatchdogTask104?.cancel()
+                safeOpenWatchdogTask104 = nil
             }
         }
         syncNavState(loading: false)
@@ -1640,6 +1763,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         BrowserOpenBreadcrumb103.log("webcontent_terminated")
         scriptsInstalled103 = false
         safeBlankFinished103 = false
+        safeBlankLoadInFlight104 = false
+        stagedInstallTask103?.cancel()
+        stagedInstallTask103 = nil
         let recoveryRaw94 = webView.url?.absoluteString
             ?? (lastKnownThreadURL.isEmpty ? urlString : lastKnownThreadURL)
         // RONDE94_USERINFO_GATE: URL recovery lama tanpa kredensial.
@@ -1647,7 +1773,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             (BrowserSessionStore.strippedUserinfo94($0) ?? $0).absoluteString
         } ?? recoveryRaw94
         syncNavState(loading: false)
-        flushLoadContinuations()
+        // RONDE104: continuation tidak dilepas di awal
+        // recovery; didFinish halaman pulih / give-up yang
+        // melepasnya, agar agent tidak membaca blank palsu.
         // RONDE98_BROWSER_OPEN_CRASH_GATE: marker persisten
         // lintas restart; tanpa ini halaman penyebab jetsam
         // auto-load lagi tiap browser dibuka sesudah FC.
@@ -1666,11 +1794,32 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             if let u = URL(string: recoveryURL), u.scheme?.hasPrefix("http") == true {
                 urlString = recoveryURL
                 lastKnownThreadURL = recoveryURL
-                webView.load(URLRequest(url: u))
-            } else if !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // RONDE104_SAFE_OPEN_RECOVERY: recovery lewat
+                // antre safe-open (blank -> install -> load),
+                // bukan load langsung tanpa script/handler/
+                // rule dan pending lama menggantung.
+                pendingNavigation103 = recoveryURL
+                isLoading = true
+                if reloadSafeBlank104(
+                    reason: "webcontent_terminated") {
+                    armSafeOpenWatchdog104()
+                } else {
+                    load(recoveryURL)
+                }
+            } else if !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      urlString.lowercased() != "about:blank" {
                 load(urlString)
+            } else {
+                pendingNavigation103 = nil
+                reloadSafeBlank104(
+                    reason: "webcontent_terminated_blank")
+                flushLoadContinuations()
             }
         } else {
+            pendingNavigation103 = nil
+            safeOpenWatchdogTask104?.cancel()
+            safeOpenWatchdogTask104 = nil
+            flushLoadContinuations()
             errorMessage = "Halaman dihentikan iOS berulang karena beban memori. Thread terakhir: \(recoveryURL). Ketuk muat ulang untuk membuka kembali tanpa mengirim ulang."
             owner?.requestTakeoverForBlocker(reason: "Browser crash berulang: perlu Ambil Alih")
         }
@@ -1681,12 +1830,41 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         // marker gugur agar buka berikutnya tidak blank palsu.
         // WebContent terminate TIDAK lewat sini: marker tetap.
         BrowserSessionStore.clearBrowserOpenAttempt100()
+        safeBlankLoadInFlight104 = false
+        let nsErr = error as NSError
+        let cancelled104 =
+            (nsErr.domain == NSURLErrorDomain
+                && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain"
+                && nsErr.code == 102)
+        // RONDE104_SAFE_OPEN_RECOVERY: blank gagal selagi
+        // navigasi antre menunggu = muat ulang blank
+        // terbatas, bukan pending macet. Cancelled berarti
+        // navigasi pengganti sedang berkuasa: jangan bakar
+        // retry, watchdog menangkap stall nyata.
+        if pendingNavigation103 != nil,
+           !scriptsInstalled103, !safeBlankFinished103 {
+            if cancelled104 {
+                isLoading = true
+                return
+            }
+            if safeBlankRetryCount104 < 2 {
+                safeBlankRetryCount104 += 1
+                if reloadSafeBlank104(
+                    reason: "blank_failed") {
+                    isLoading = true
+                    armSafeOpenWatchdog104()
+                    return
+                }
+            }
+            giveUpSafeOpen104(
+                message: "Browser aman gagal menyiapkan halaman: \(BrowserSessionStore.scrubbedError95(error))")
+            return
+        }
         syncNavState(loading: false)
         flushLoadContinuations()
-        let nsErr = error as NSError
         // Abaikan pembatalan navigasi atau handoff ke WKDownload (Frame load interrupted = 102)
-        if (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) ||
-           (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102) {
+        if cancelled104 {
             return
         }
         // RONDE95_LEGACY_USERINFO_PURGE: pesan error tidak

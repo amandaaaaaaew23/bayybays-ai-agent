@@ -459,3 +459,145 @@ enum ScopedSubagentRunner {
         return result
     }
 }
+
+// RONDE106_SUBAGENT_REPORT_SYNTHESIS: laporan subagent tidak
+// boleh kosong/generik bila tool sudah jalan. Model gratis
+// sering berhenti sesudah tool (laporan kosong) atau menulis
+// "Selesai." tanpa isi; keduanya disintesis deterministik
+// dari hasil tool terakhir oleh Swift, bukan dipercaya apa
+// adanya. Murni fungsi teks agar bisa dites emulator.
+enum SubagentReport106 {
+    /// Batas total satu run subagent (detik), termasuk sintesis.
+    /// Browser/researcher 90 dtk: cukup untuk navigate+snapshot
+    /// +laporan, jauh di bawah 137 dtk yang teramati di device.
+    static func deadlineSeconds(profileID: String) -> Double {
+        switch profileID {
+        case "browser", "researcher": return 90
+        case "writer": return 60
+        default: return 75
+        }
+    }
+
+    /// true bila teks laporan kosong/generik tanpa bukti:
+    /// "Selesai.", "Done", "OK", frasa tanpa-laporan, atau
+    /// sangat pendek tanpa angka/bukti. Jawaban pendek berisi
+    /// angka (mis. "416") BUKAN generik.
+    static func isGenericReport(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower.contains("selesai tanpa laporan")
+            || lower.contains("tanpa laporan teks") { return true }
+        let stripped = lower.trimmingCharacters(
+            in: CharacterSet(charactersIn: ".!… \t\n"))
+        let generic: Set<String> = [
+            "selesai", "done", "ok", "oke", "berhasil", "success",
+            "sudah selesai", "tugas selesai", "selesai dikerjakan",
+            "completed", "finish", "finished", "siap",
+        ]
+        if generic.contains(stripped) { return true }
+        // Pendek tanpa digit dan tanpa kata bukti = generik.
+        let hasDigit = trimmed.contains { $0.isNumber }
+        if trimmed.count < 24 && !hasDigit { return true }
+        return false
+    }
+
+    /// Baris bermakna dari output tool: buang pagar untrusted,
+    /// penanda dump, baris ref/JSON murni, duplikat. Judul/URL
+    /// dari atribut pagar dipertahankan sebagai konteks.
+    static func meaningfulLines(_ output: String, maxLines: Int = 8) -> [String] {
+        var lines: [String] = []
+        var seen: Set<String> = []
+        func push(_ s: String) {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.count >= 8, seen.insert(t.lowercased()).inserted else { return }
+            lines.append(String(t.prefix(160)))
+        }
+        // Judul + URL dari pagar <untrusted_page_content ...>.
+        if let titleRange = output.range(of: "title=\""),
+           let end = output[titleRange.upperBound...].firstIndex(of: "\"") {
+            let title = String(output[titleRange.upperBound..<end])
+            if title.count >= 3 { push("Judul halaman: \(title)") }
+        }
+        if let urlRange = output.range(of: "url=\""),
+           let end = output[urlRange.upperBound...].firstIndex(of: "\"") {
+            let url = String(output[urlRange.upperBound..<end])
+            if url.hasPrefix("http") { push("URL: \(url)") }
+        }
+        // Output JSON subagent: ambil summary/evidence-nya,
+        // bukan baris JSON mentah.
+        if let data = output.data(using: .utf8),
+           let obj = (try? CappedJSON.parseObject(with: data)) as? [String: Any] {
+            if let summary = obj["summary"] as? String,
+               !isGenericReport(summary) {
+                for line in summary.split(separator: "\n") {
+                    if lines.count >= maxLines { break }
+                    push(String(line).trimmingCharacters(
+                        in: CharacterSet(charactersIn: "- ")))
+                }
+            }
+            if lines.isEmpty, let evidence = obj["evidence"] as? String {
+                for line in evidence.split(separator: "|") {
+                    if lines.count >= maxLines { break }
+                    push(String(line))
+                }
+            }
+            if !lines.isEmpty { return lines }
+        }
+        let markers = ["untrusted_page_content", "FIND_RESULTS",
+                       "ACTION_RESULT", "submitted_verified",
+                       "error_code", "KEPUTUSAN_DAN_BUKTI"]
+        for rawLine in output.split(separator: "\n") {
+            if lines.count >= maxLines { break }
+            var line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            // Buang awalan ref snapshot seperti "[ref=e12]" / "e12:".
+            if line.hasPrefix("[ref="),
+               let close = line.firstIndex(of: "]") {
+                line = String(line[line.index(after: close)...])
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            if markers.contains(where: { line.contains($0) }) { continue }
+            if line.hasPrefix("{") || line.hasPrefix("}")
+                || line.hasPrefix("<") { continue }
+            // Baris yang isinya hanya ref/id pendek dibuang.
+            let words = line.split(separator: " ")
+            if words.count < 2 && line.count < 24 { continue }
+            push(line)
+        }
+        return lines
+    }
+
+    /// Sintesis deterministik dari hasil tool terakhir yang
+    /// berhasil dan berisi konten. nil bila tidak ada bukti
+    /// tool sama sekali (laporan memang tidak bisa dibuat).
+    static func deterministicSummary(
+        profileName: String,
+        outputs: [(name: String, output: String, isError: Bool)]
+    ) -> String? {
+        let contentTools: Set<String> = [
+            "browser_snapshot", "browser_read_dom", "browser_find",
+            "browser_chat_turn", "web_fetch", "web_search",
+            "browser_navigate", "browser_wait",
+        ]
+        // Prioritas: tool konten terakhir yang sukses, lalu
+        // tool sukses apa pun terakhir.
+        let ordered = outputs.reversed()
+        let pick = ordered.first {
+            !$0.isError && contentTools.contains($0.name)
+                && !meaningfulLines($0.output).isEmpty
+        } ?? ordered.first {
+            !$0.isError && !meaningfulLines($0.output).isEmpty
+        }
+        guard let pick else { return nil }
+        let lines = meaningfulLines(pick.output)
+        guard !lines.isEmpty else { return nil }
+        var summary = "Hasil \(profileName) dari \(pick.name) "
+            + "(disintesis deterministik dari bukti tool karena "
+            + "model tidak menulis laporan):\n"
+            + lines.map { "- \($0)" }.joined(separator: "\n")
+        if summary.count > 590 {
+            summary = String(summary.prefix(587)) + "…"
+        }
+        return summary
+    }
+}
