@@ -260,11 +260,13 @@ enum IntentClassifier {
                     return cleanFinalAnswer(value)
                 }
             }
-            return "Selesai. Detail terstruktur ada di Terminal Agent."
+            // RONDE113_FINAL_EVIDENCE: JSON tanpa summary bukan
+            // sukses generik; kosong agar gate final menolak jujur.
+            return ""
         }
         let internalMarkers = ["SUCCEEDED", "[Subagent", "toolsUsed", "tool trace", "ΔE"]
         guard internalMarkers.contains(where: { raw.contains($0) }) else {
-            return trimmed.isEmpty ? "Selesai." : trimmed
+            return trimmed
         }
         var lines: [String] = []
         for line in raw.components(separatedBy: .newlines) {
@@ -276,7 +278,7 @@ enum IntentClassifier {
             lines.append(line)
         }
         let cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Selesai." : cleaned
+        return cleaned
     }
 }
 
@@ -372,5 +374,62 @@ enum BrowserReadIntent110 {
             }
         }
         return 5
+    }
+}
+
+
+// RONDE113_FINAL_EVIDENCE: prompt "ada berita apa hari ini
+// soal web3" (screenshot device ronde110b) dijawab "Selesai."
+// padahal subagen Riset sudah web_search/web_fetch dan node
+// SUCCEEDED dengan evidence berita nyata; lapisan sintesis
+// final membuang evidence. Intent berita/terkini tanpa URL
+// kini deterministik: Swift web_search langsung + ringkas
+// isi nyata; gagal = error jujur + sebab.
+enum NewsIntent113 {
+    static let newsTokens: Set<String> = [
+        "berita", "news", "kabar", "headline", "headlines",
+    ]
+    static let freshTokens: Set<String> = [
+        "terbaru", "terkini", "teranyar", "latest",
+    ]
+    static let filler: Set<String> = [
+        "ada", "apa", "apakah", "berita", "news", "kabar",
+        "hari", "ini", "soal", "tentang", "mengenai", "terbaru",
+        "terkini", "teranyar", "latest", "tolong", "cari",
+        "carikan", "cek", "lihat", "ringkas", "rangkum",
+        "kasih", "berikan", "info", "informasi", "update",
+        "perkembangan", "yang", "di", "ke", "dari", "untuk",
+        "dong", "ya", "please", "the", "a", "an", "of", "on",
+        "today", "jangan", "tidak", "usah", "perlu",
+    ]
+    /// Topik berita dari prompt, nil bila bukan intent berita/
+    /// terkini, dinegasikan, atau pertanyaan definisi.
+    static func topic(_ prompt: String) -> String? {
+        let toks = IntentClassifier.tokens(prompt)
+        let lower = prompt.lowercased()
+        if lower.contains("apa itu") || lower.hasPrefix("jelaskan")
+            || lower.hasPrefix("arti ") || lower.hasPrefix("maksud ") {
+            return nil
+        }
+        for clause in IntentClassifier.clauses(prompt) {
+            if IntentClassifier.isNegated(
+                clause: clause,
+                anchors: Array(newsTokens) + ["cari", "cek"]) {
+                return nil
+            }
+        }
+        let hasNews = toks.contains { newsTokens.contains($0) }
+        let hasFresh = toks.contains { freshTokens.contains($0) }
+            || lower.contains("hari ini")
+        guard hasNews || (hasFresh && toks.contains {
+            ["soal", "tentang", "mengenai", "update",
+             "perkembangan"].contains($0)
+        }) else { return nil }
+        let topicToks = toks.filter { !filler.contains($0) }
+        guard !topicToks.isEmpty else { return nil }
+        return topicToks.prefix(6).joined(separator: " ")
+    }
+    static func query(_ topic: String) -> String {
+        "berita \(topic) hari ini terbaru"
     }
 }

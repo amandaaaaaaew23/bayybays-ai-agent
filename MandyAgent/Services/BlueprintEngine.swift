@@ -115,7 +115,22 @@ enum BenchmarkStore {
         var capped = s
         capped.source = PersistenceStore.capUTF8(capped.source, maxBytes: 64)
         capped.ms = min(max(capped.ms, 0), 3_600_000)
-        var all = load().filter { $0.caseID != capped.caseID && validIDs.contains($0.caseID) }
+        // RONDE111_APEX_SUMMARY_SOURCE: kombinasi case/source sah
+        // saja (core6 hanya core6; Apex hanya agent|loopback).
+        // Source bebas tidak boleh menciptakan kategori skor baru.
+        let coreIDs111 = Set(BenchmarkCase.core6.map(\.id))
+        let apexIDs111 = Set(ApexCase.all.map(\.id))
+        let comboOK111 = (coreIDs111.contains(capped.caseID)
+                && capped.source == "core6")
+            || (apexIDs111.contains(capped.caseID)
+                && (capped.source == "agent" || capped.source == "loopback"))
+        guard comboOK111 else { return false }
+        // RONDE111: ganti hanya entri (caseID, source) yang sama;
+        // run loopback tidak menghapus bukti agent dan sebaliknya.
+        var all = load().filter {
+            validIDs.contains($0.caseID)
+                && !($0.caseID == capped.caseID && $0.source == capped.source)
+        }
         all.append(capped)
         guard let d = PersistenceStore.encodeCappedArray(
             all, label: "benchmark_core6",
@@ -123,18 +138,35 @@ enum BenchmarkStore {
         return PersistenceStore.saveDataReporting(
             d, to: url, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
     }
+    /// RONDE111_APEX_SUMMARY_SOURCE: entri terakhir per kasus untuk
+    /// satu source persis. Duplikat file lama/tamper tidak
+    /// menggelembungkan hitungan melewati denominator.
+    static func latestByCase111(_ entries: [BenchmarkScore],
+                                source: String) -> [String: BenchmarkScore] {
+        var latest: [String: BenchmarkScore] = [:]
+        for entry in entries.filter({ $0.source == source })
+            .sorted(by: { $0.at < $1.at }) {
+            latest[entry.caseID] = entry
+        }
+        return latest
+    }
     static var summary: String {
-        // Hanya kasus core6: entri Apex12 (A01-A12) di store yang sama
-        // tidak boleh menggelembungkan skor core6.
+        // Hanya kasus core6 source core6: entri Apex12 (A01-A12) di
+        // store yang sama tidak boleh menggelembungkan skor core6.
         let coreIDs = Set(BenchmarkCase.core6.map(\.id))
-        let s = load().filter { coreIDs.contains($0.caseID) }
-        return "core6 \(s.filter(\.passed).count)/6 lulus"
+        let latest = latestByCase111(load(), source: "core6")
+            .filter { coreIDs.contains($0.key) }
+        if latest.isEmpty { return "core6 belum" }
+        return "core6 \(latest.values.filter(\.passed).count)/6 lulus"
     }
 }
 struct BenchmarkScoreboardView: View {
     var body: some View {
         List(BenchmarkCase.core6) { c in
-            let score = BenchmarkStore.load().first { $0.caseID == c.id }
+            // RONDE111: hasil core6 terakhir per kasus, bukan entri
+            // pertama di file (duplikat lama bisa basi).
+            let score = BenchmarkStore.latestByCase111(
+                BenchmarkStore.load(), source: "core6")[c.id]
             HStack {
                 VStack(alignment: .leading) { Text(c.name).bold(); Text(c.prompt).font(.caption).foregroundStyle(.secondary) }
                 Spacer()

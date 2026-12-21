@@ -154,6 +154,9 @@ enum ApexBenchmarkSuite {
     static func record(_ result: ApexResult, source: String = "agent",
                        generation: Int = PersistenceStore.currentRestoreGeneration) {
         guard ApexCase.byID(result.caseID) != nil else { return } // ronde31 tolak ID palsu
+        // RONDE111_APEX_SUMMARY_SOURCE: source Apex hanya
+        // agent|loopback; label bebas tidak masuk store/SQLite.
+        guard source == "agent" || source == "loopback" else { return }
         // RONDE40_FIRE_FORGET_EPOCH: generation ditangkap sinkron
         // (parameter/default di pintu masuk), bukan di dalam Task.
         Task {
@@ -168,6 +171,9 @@ enum ApexBenchmarkSuite {
     private static let historyLock = NSLock() // RONDE39_RMW_LOCK
     @discardableResult
     static func recordRun(_ results: [ApexResult], source: String) -> Bool {
+        // RONDE111_APEX_SUMMARY_SOURCE: run berlabel asing ditolak
+        // utuh sebelum history/store tercemar kategori karangan.
+        guard source == "agent" || source == "loopback" else { return false }
         // RONDE40_FIRE_FORGET_EPOCH: satu generasi untuk seluruh run.
         let generation = PersistenceStore.currentRestoreGeneration
         let deduped = dedupe(results)
@@ -204,13 +210,32 @@ enum ApexBenchmarkSuite {
     }
 
     static var summary: String {
+        // RONDE111_APEX_SUMMARY_SOURCE: agent dan loopback tidak
+        // pernah dicampur. Dulu hasil terakhir per kasus lintas
+        // source dilabeli source entri terbaru, sehingga loopback
+        // 12/12 + 1 pass agent terbaca "12/12 lulus (agent)".
         let stored = BenchmarkStore.load().filter { ApexCase.byID($0.caseID) != nil }
-        // ronde31: hasil terakhir per kasus menentukan, gagal baru tak tertutup lulus lama.
-        var latest: [String: Bool] = [:]
-        for entry in stored.sorted(by: { $0.at < $1.at }) { latest[entry.caseID] = entry.passed }
-        let passed = latest.values.filter { $0 }.count
-        let source = stored.max(by: { $0.at < $1.at })?.source ?? "-"
-        return "Apex12 \(passed)/12 lulus (\(source))"
+        func segment111(_ source: String) -> String {
+            let latest = BenchmarkStore.latestByCase111(stored, source: source)
+            if latest.isEmpty { return "\(source) belum" }
+            return "\(source) \(latest.values.filter(\.passed).count)/12"
+        }
+        var parts111 = [segment111("agent"), segment111("loopback")]
+        // Entri lama tanpa source sah (decode default core6) atau
+        // source asing: tampil terpisah, tidak dipromosikan jadi
+        // bukti agent/loopback.
+        let other111 = stored.filter {
+            $0.source != "agent" && $0.source != "loopback"
+        }
+        if !other111.isEmpty {
+            var latestOther111: [String: BenchmarkScore] = [:]
+            for entry in other111.sorted(by: { $0.at < $1.at }) {
+                latestOther111[entry.caseID] = entry
+            }
+            parts111.append(
+                "sumber-lama \(latestOther111.values.filter(\.passed).count)/12")
+        }
+        return parts111.joined(separator: " · ")
     }
 
     static func report(_ results: [ApexResult], source: String = "agent",

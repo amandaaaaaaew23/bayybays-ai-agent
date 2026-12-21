@@ -2008,9 +2008,25 @@ final class AppStore {
         // Chat Secret tetap jalur lama (privacy gate utuh).
         if initialChat.privacyLevel != .secret,
            let directURL110 = BrowserReadIntent110.extractURL(v3Prompt) {
-            let (answer, failed) = await runDeterministicBrowserRead110(
-                url: directURL110, prompt: v3Prompt)
-            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
+            let (answer, failed, toolRecords112) =
+                await runDeterministicBrowserRead110(
+                    url: directURL110, prompt: v3Prompt)
+            // RONDE112: tool deterministik tercatat di pesan
+            // agar toolCount Remote = navigate+read = 2, bukan 0.
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: toolRecords112, isError: failed, isCancelled: Task.isCancelled)) }
+            return
+        }
+        // RONDE113_FINAL_EVIDENCE: berita/terkini tanpa URL
+        // deterministik web_search + ringkas isi nyata, tidak
+        // menunggu model subagen memutuskan mencari. Chat
+        // Secret tetap jalur lama (privacy gate utuh).
+        if initialChat.privacyLevel != .secret,
+           BrowserReadIntent110.extractURL(v3Prompt) == nil,
+           let newsTopic113 = NewsIntent113.topic(v3Prompt) {
+            let (answer, failed, toolRecords113) =
+                await runDeterministicNews113(
+                    topic: newsTopic113, prompt: v3Prompt)
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: toolRecords113, isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
         if useV3Engine && v3Intent != .chat {
@@ -2619,7 +2635,15 @@ final class AppStore {
                         profileName: "agent", outputs: outputs106) {
                         assistant.content = synthesized
                         logActivity("Verifier RONDE106: final generik ditolak, diganti sintesis bukti tool")
-                    } else if !toolMsgs106.isEmpty {
+                    } else if toolMsgs106.isEmpty {
+                        // RONDE113_FINAL_EVIDENCE: generik tanpa
+                        // bukti tool sama sekali = error jujur.
+                        assistant.content = "Model tidak mengembalikan "
+                            + "jawaban berbukti untuk permintaan ini. "
+                            + "Coba kirim ulang atau ganti model."
+                        assistant.isError = true
+                        logActivity("Verifier RONDE113: final generik tanpa bukti ditolak")
+                    } else {
                         assistant.content = "Tool sudah dijalankan "
                             + "(\(toolMsgs106.count) hasil), tetapi model "
                             + "tidak menulis ringkasan berbukti. Rincian "
@@ -3504,7 +3528,16 @@ final class AppStore {
         if let data = outcome.text.data(using: .utf8),
            let object = try? CappedJSON.parseObject(with: data) as? [String: Any],
            let summary = object["summary"] as? String, !summary.isEmpty {
-            return (IntentClassifier.cleanFinalAnswer(summary), outcome.isError)
+            // RONDE113_FINAL_EVIDENCE: summary generik diganti
+            // sintesis evidence, evidence tidak dibuang.
+            let evidence113 = object["evidence"] as? String ?? ""
+            if let final113 = SubagentReport106.finalFromEvidence113(
+                summary: summary, evidence: evidence113) {
+                return (IntentClassifier.cleanFinalAnswer(final113),
+                        outcome.isError)
+            }
+            return ("Subagent selesai tanpa laporan berbukti. "
+                + "Coba kirim ulang atau ganti model.", true)
         }
         return (IntentClassifier.cleanFinalAnswer(outcome.text), outcome.isError)
     }
@@ -4005,52 +4038,70 @@ final class AppStore {
     /// RONDE110_BROWSER_DETERMINISTIC: navigasi URL eksplisit
     /// dulu (browser_navigate antre safe-open + wait + snapshot
     /// di dalam tool), lalu browser_read_dom, sintesis
-    /// deterministik dari baris bermakna. Tanpa menunggu model
+    /// deterministik dari konten nyata terekstrak ronde112
+    /// (metadata snapshot dibuang). Tanpa menunggu model
     /// memilih tool; gagal = error jujur berisi sebab tool.
     func runDeterministicBrowserRead110(url: String, prompt: String)
-        async -> (String, Bool) {
+        async -> (String, Bool, [ToolCallRecord]) {
         agentTerminal.status(
             "Browser deterministik: navigasi \(url)", actor: "browser")
+        // RONDE112_BROWSER_CONTENT_EXTRACT: catatan tool nyata
+        // yang dijalankan (navigate, lalu read bila navigasi
+        // sukses) dikembalikan untuk toolCalls pesan.
+        var records112: [ToolCallRecord] = []
+        func record112(_ name: String, _ args: String,
+                       _ out: String, _ err: Bool) {
+            records112.append(ToolCallRecord(
+                id: UUID().uuidString, name: name,
+                argumentsJSON: args,
+                result: String(LocalSentinel.censor(out).prefix(400)),
+                isError: err, status: "done"))
+        }
         let navArgs = "{\"url\":\"\(url)\",\"wait_ms\":15000}"
         let (navOut, navErr) = await executeSingleToolDirect(
             name: "browser_navigate", argumentsJSON: navArgs)
+        record112("browser_navigate", navArgs, navOut, navErr)
         if Task.isCancelled {
-            return ("Dibatalkan sebelum halaman selesai dibaca.", true)
+            return ("Dibatalkan sebelum halaman selesai dibaca.",
+                    true, records112)
         }
+        // Cap 16000 (bukan 6000): CONTENT_SUMMARY/judul nyata
+        // tidak boleh terpotong sebelum ekstraksi.
         var outputs110: [(name: String, output: String, isError: Bool)] =
             [(name: "browser_navigate",
-              output: String(LocalSentinel.censor(navOut).prefix(6000)),
+              output: String(LocalSentinel.censor(navOut).prefix(16000)),
               isError: navErr)]
         if !navErr {
+            let readArgs = "{\"mode\":\"interactive\",\"max_chars\":12000}"
             let (readOut, readErr) = await executeSingleToolDirect(
-                name: "browser_read_dom",
-                argumentsJSON: "{\"mode\":\"interactive\",\"max_chars\":12000}")
+                name: "browser_read_dom", argumentsJSON: readArgs)
+            record112("browser_read_dom", readArgs, readOut, readErr)
             outputs110.append(
                 (name: "browser_read_dom",
-                 output: String(LocalSentinel.censor(readOut).prefix(6000)),
+                 output: String(LocalSentinel.censor(readOut).prefix(16000)),
                  isError: readErr))
         }
         let wanted = BrowserReadIntent110.requestedCount(prompt)
-        // Baris bermakna dari output konten sukses terakhir.
-        var lines110: [String] = []
+        // Isi = konten nyata terekstrak (judul HN/teks utama),
+        // metadata snapshot dibuang ekstraktor ronde112.
+        var body110: [String] = []
+        var header110: [String] = []
         for out in outputs110.reversed() where !out.isError {
-            lines110 = SubagentReport106.meaningfulLines(
-                out.output, maxLines: wanted + 2)
-            if !lines110.isEmpty { break }
-        }
-        // Buang baris konteks Judul/URL dari daftar isi, tapi
-        // pertahankan sebagai kepala bila ada.
-        let header110 = lines110.filter {
-            $0.hasPrefix("Judul halaman:") || $0.hasPrefix("URL:")
-        }
-        let body110 = lines110.filter {
-            !$0.hasPrefix("Judul halaman:") && !$0.hasPrefix("URL:")
+            body110 = SubagentReport106.contentLines112(
+                out.output, maxLines: wanted)
+            if !body110.isEmpty {
+                header110 = SubagentReport106.meaningfulLines(
+                    out.output, maxLines: 2).filter {
+                    $0.hasPrefix("Judul halaman:") || $0.hasPrefix("URL:")
+                }
+                break
+            }
         }
         if body110.isEmpty {
             let sebab = navErr
                 ? String(LocalSentinel.censor(navOut).prefix(400))
                 : "halaman termuat tetapi tidak ada teks terbaca dari DOM"
-            return ("Gagal membaca \(url): \(sebab)", true)
+            return ("Gagal membaca \(url): \(sebab)", true, records112)
         }
         var answer = "Isi teratas dari \(url):"
         if !header110.isEmpty {
@@ -4060,7 +4111,62 @@ final class AppStore {
             .enumerated()
             .map { "\($0.offset + 1). \($0.element)" }
             .joined(separator: "\n")
-        return (answer, false)
+        return (answer, false, records112)
+    }
+
+    /// RONDE113_FINAL_EVIDENCE: berita deterministik —
+    /// web_search langsung, ringkas baris isi nyata hasil
+    /// pencarian; hasil kosong/gagal dicoba sekali query
+    /// lebih luas, lalu error jujur + sebab. Tidak pernah
+    /// menjawab generik.
+    func runDeterministicNews113(topic: String, prompt: String)
+        async -> (String, Bool, [ToolCallRecord]) {
+        agentTerminal.status(
+            "Berita deterministik: cari \(topic)", actor: "browser")
+        var records113: [ToolCallRecord] = []
+        func record113(_ name: String, _ args: String,
+                       _ out: String, _ err: Bool) {
+            records113.append(ToolCallRecord(
+                id: UUID().uuidString, name: name,
+                argumentsJSON: args,
+                result: String(LocalSentinel.censor(out).prefix(400)),
+                isError: err, status: "done"))
+        }
+        let wanted = BrowserReadIntent110.requestedCount(prompt)
+        var lastCause = "hasil pencarian kosong"
+        for query in [NewsIntent113.query(topic),
+                      "\(topic) news today"] {
+            if Task.isCancelled {
+                return ("Dibatalkan sebelum berita selesai dicari.",
+                        true, records113)
+            }
+            let argsObj: [String: Any] = ["query": query]
+            let argsData = (try? SafeJSON103.data(
+                withJSONObject: argsObj)) ?? Data("{}".utf8)
+            let args = String(decoding: argsData, as: UTF8.self)
+            let (out, err) = await executeSingleToolDirect(
+                name: "web_search", argumentsJSON: args)
+            record113("web_search", args, out, err)
+            if err {
+                lastCause = String(
+                    LocalSentinel.censor(out).prefix(300))
+                continue
+            }
+            let lines = SubagentReport106.evidenceLines113(
+                LocalSentinel.censor(out), maxLines: wanted)
+                .filter { !$0.lowercased().hasPrefix("http") }
+            if !lines.isEmpty {
+                let answer = "Berita \(topic) hari ini:\n"
+                    + lines.prefix(wanted).enumerated()
+                        .map { "\($0.offset + 1). \($0.element)" }
+                        .joined(separator: "\n")
+                return (answer, false, records113)
+            }
+            lastCause = "pencarian jalan tetapi tidak ada "
+                + "judul/isi berita terbaca dari hasilnya"
+        }
+        return ("Gagal mengambil berita \(topic) hari ini: "
+            + lastCause, true, records113)
     }
 
     /// CoreV3: DynamicGraphOrchestrator + ScopedSubagentRunner (satu pintu AppStore).
@@ -4129,7 +4235,12 @@ final class AppStore {
                 }
                 let ok = result.status == "SUCCEEDED"
                 agentTerminal.status("Node \(node.id) \(result.status): \(result.summary)", actor: "graph", isError: !ok)
-                artifacts[node.id] = result.summary
+                // RONDE113_FINAL_EVIDENCE: artefak node = final
+                // berbukti (summary generik -> sintesis evidence).
+                artifacts[node.id] = SubagentReport106
+                    .finalFromEvidence113(summary: result.summary,
+                                          evidence: result.evidence)
+                    ?? result.summary
                 // Ronde 26: attempts maks 2 per node; gagal kedua = FAILED
                 // terminal, bukan PENDING lagi sampai 64 gelombang.
                 if result.status == "BLOCKED_AUTH" {
@@ -4152,10 +4263,14 @@ final class AppStore {
                                         summary: result.summary)
                 }
                 // Laporan sub-agen wajib; final hanya ringkasan manusia.
-                let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                // RONDE113_FINAL_EVIDENCE: laporan final node
+                // tidak pernah generik bila evidence berisi isi.
+                let summary = SubagentReport106.finalFromEvidence113(
+                    summary: result.summary, evidence: result.evidence)
+                    ?? ""
                 if reportByNode[node.id] == nil { reportOrder.append(node.id) }
                 reportByNode[node.id] = summary.isEmpty
-                    ? "Tugas belum menghasilkan laporan."
+                    ? "Tugas belum menghasilkan laporan berbukti."
                     : String(summary.prefix(1200))
             }
         }
@@ -5576,6 +5691,11 @@ final class AppStore {
         }
 
         assistant.content = IntentClassifier.cleanFinalAnswer(assistant.content)
+        // RONDE113_FINAL_EVIDENCE: koordinator generik/kosong
+        // diganti gabungan laporan sub-agent, bukan "Selesai.".
+        if SubagentReport106.isGenericReport(assistant.content) {
+            assistant.content = breakdownLog
+        }
         updateStreamingMessage(assistant, in: targetChatID)
         persistChat(id: targetChatID)
         let totalMs = Int(Date().timeIntervalSince(turnStart) * 1000)

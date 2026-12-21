@@ -324,8 +324,19 @@ enum ScopedSubagentRunner {
                                "success", "done", "tool trace",
                                "tanpa bukti eksplisit"].contains(evidenceNorm)
             || evidenceNorm.count < 4
+        // RONDE113_FINAL_EVIDENCE: summary generik ("Selesai.")
+        // dengan evidence nyata BUKAN sukses generik dan BUKAN
+        // gagal: summary diganti sintesis evidence node itu
+        // sendiri (bukti terminal device: Riset SUCCEEDED,
+        // evidence BTC/Bittime/Starknet, final chat "Selesai.").
+        if SubagentReport106.isGenericReport(summary),
+           !genericEvidence,
+           let synthesized = SubagentReport106.finalFromEvidence113(
+               summary: summary, evidence: evidence) {
+            summary = synthesized
+        }
         if status == "SUCCEEDED" && (genericEvidence
-            || summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            || SubagentReport106.isGenericReport(summary)) {
             status = "FAILED"
             evidence = "SUCCEEDED tanpa laporan/bukti eksplisit ditolak skema"
         }
@@ -345,6 +356,10 @@ enum ScopedSubagentRunner {
         }
         if result.summary.trimmingCharacters(in: .whitespaces).isEmpty {
             issues.append("summary kosong")
+        }
+        // RONDE113_FINAL_EVIDENCE: summary generik = pelanggaran.
+        if SubagentReport106.isGenericReport(result.summary) {
+            issues.append("summary generik tanpa isi")
         }
         if result.status == "SUCCEEDED" && result.evidence.trimmingCharacters(in: .whitespaces).isEmpty {
             issues.append("SUCCEEDED tanpa evidence")
@@ -502,6 +517,155 @@ enum SubagentReport106 {
         return false
     }
 
+
+    // RONDE112_BROWSER_CONTENT_EXTRACT: snapshot interaktif
+    // diawali blok metadata PAGE (rev/title/scroll/blockers/
+    // cookie_banner) dan CONTENT_SUMMARY berisi judul nyata
+    // ada di ekor. Sintesis lama mengambil baris pertama =
+    // metadata (bukti device ronde110b prompt HN). Ekstraktor
+    // ini memprioritaskan seksi konten nyata dan membuang
+    // metadata snapshot di semua jalur sintesis.
+    static func isSnapshotMetadata112(_ raw: String) -> Bool {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        let lower = line.lowercased()
+        let prefixes = ["page:", "rev:", "epoch:", "url:", "title:",
+                        "scroll:", "blockers:", "blocker:",
+                        "cookie_banner:", "viewport:", "doc:",
+                        "at_bottom:", "interactive (", "content_summary:",
+                        "main_content:", "read_content:", "chat_messages",
+                        "truncated_below:", "diff:", "hint:",
+                        "error_code:", "submitted_verified",
+                        "untrusted_page_content", "</untrusted"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        if lower.contains("epoch: s") || lower.contains("viewport=")
+            || lower.contains("at_bottom:") || lower.contains("(y=") {
+            return true
+        }
+        return false
+    }
+
+    /// Bersihkan satu baris konten; nil = bukan konten nyata
+    /// (metadata, navigasi situs, meta HN, ref murni).
+    static func cleanContentLine112(_ raw: String) -> String? {
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty || isSnapshotMetadata112(line) { return nil }
+        // Awalan ref snapshot "[ref=e12]" dibuang.
+        if line.hasPrefix("[ref="), let close = line.firstIndex(of: "]") {
+            line = String(line[line.index(after: close)...])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        // Baris interaktif: s0:e12 link "Judul" -> href [landmark]
+        // diambil nama link-nya saja (judul nyata).
+        if let q1 = line.firstIndex(of: "\""),
+           (line[..<q1].contains(" link ") || line[..<q1].contains(" heading ")) {
+            let rest = line[line.index(after: q1)...]
+            if let q2 = rest.firstIndex(of: "\"") {
+                line = String(rest[..<q2])
+            }
+        }
+        for prefix in ["- ", "# ", "! ALERT: ", "* "] where line.hasPrefix(prefix) {
+            line = String(line.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        // Penomoran daftar "1. Judul" -> "Judul" (penomoran
+        // akhir dibuat ulang oleh penyintesis).
+        if let dot = line.firstIndex(of: "."),
+           line[..<dot].allSatisfy({ $0.isNumber }),
+           !line[..<dot].isEmpty, line.count > 4 {
+            line = String(line[line.index(after: dot)...])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        // Tag ref ekor " [s0:e12]" / " [e12]" dibuang.
+        if line.hasSuffix("]"), let open = line.lastIndex(of: "[") {
+            let tag = line[line.index(after: open)..<line.index(before: line.endIndex)]
+            if tag.contains(":e") || (tag.hasPrefix("e") && tag.dropFirst().allSatisfy({ $0.isNumber })) {
+                line = String(line[..<open]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let lower = line.lowercased()
+        // Navigasi/label UI situs bukan isi.
+        let junk: Set<String> = ["hacker news", "new", "past", "comments",
+            "ask", "show", "jobs", "submit", "login", "logout", "more",
+            "hide", "reply", "parent", "context", "favorite", "flag",
+            "search", "menu", "home", "back", "next", "previous",
+            "(kosong)", "(tidak ada teks utama)",
+            "(tidak ada elemen interaktif terlihat)"]
+        if junk.contains(lower) { return nil }
+        // Meta HN: "123 points by user 2 hours ago | hide | 45 comments"
+        if lower.contains(" points by ") || lower.hasSuffix("comments")
+            && lower.contains("|") { return nil }
+        if line.allSatisfy({ $0.isNumber || $0 == "." }) { return nil }
+        // Konten nyata: cukup panjang dan bukan satu kata pendek.
+        let words = line.split(separator: " ")
+        guard line.count >= 8, words.count >= 2 || line.count >= 16 else {
+            return nil
+        }
+        return String(line.prefix(220))
+    }
+
+    /// Baris konten nyata dari output snapshot/read_dom,
+    /// prioritas seksi: CONTENT_SUMMARY (judul HN/kartu) >
+    /// READ_CONTENT > MAIN_CONTENT > nama link interaktif >
+    /// baris generik non-metadata.
+    static func contentLines112(_ output: String,
+                                maxLines: Int = 8) -> [String] {
+        // RONDE113_FINAL_EVIDENCE: MAIN_CONTENT HN di terminal
+        // device berisi 5 judul nyata menyatu satu baris
+        // bernomor; pecah dulu sebelum ekstraksi per baris.
+        let rawLines = output.split(separator: "\n")
+            .flatMap { splitNumbered113(String($0)) }
+        func section(_ header: String, stops: [String]) -> [String] {
+            guard let start = rawLines.firstIndex(where: {
+                $0.trimmingCharacters(in: .whitespaces) == header
+            }) else { return [] }
+            var out: [String] = []
+            var seen: Set<String> = []
+            for raw in rawLines[(start + 1)...] {
+                let t = raw.trimmingCharacters(in: .whitespaces)
+                if stops.contains(where: { t.hasPrefix($0) }) { break }
+                if let clean = cleanContentLine112(raw),
+                   seen.insert(clean.lowercased()).inserted {
+                    out.append(clean)
+                    if out.count >= maxLines { break }
+                }
+            }
+            return out
+        }
+        let summary = section("CONTENT_SUMMARY:",
+                              stops: ["INTERACTIVE (", "MAIN_CONTENT:"])
+        if !summary.isEmpty { return summary }
+        let read = section("READ_CONTENT:",
+                           stops: ["INTERACTIVE (", "CONTENT_SUMMARY:"])
+        if !read.isEmpty { return read }
+        let main = section("MAIN_CONTENT:",
+                           stops: ["INTERACTIVE (", "CONTENT_SUMMARY:"])
+        if !main.isEmpty { return main }
+        // Fallback: nama link/heading interaktif (judul story
+        // HN tetap ketemu walau summary terpotong).
+        var links: [String] = []
+        var seenLinks: Set<String> = []
+        for raw in rawLines {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            guard t.contains(" link \"") || t.contains(" heading \""),
+                  let clean = cleanContentLine112(raw),
+                  seenLinks.insert(clean.lowercased()).inserted
+            else { continue }
+            links.append(clean)
+            if links.count >= maxLines { break }
+        }
+        if !links.isEmpty { return links }
+        var generic: [String] = []
+        var seenGeneric: Set<String> = []
+        for raw in rawLines {
+            if let clean = cleanContentLine112(raw),
+               seenGeneric.insert(clean.lowercased()).inserted {
+                generic.append(clean)
+                if generic.count >= maxLines { break }
+            }
+        }
+        return generic
+    }
+
     /// Baris bermakna dari output tool: buang pagar untrusted,
     /// penanda dump, baris ref/JSON murni, duplikat. Judul/URL
     /// dari atribut pagar dipertahankan sebagai konteks.
@@ -544,6 +708,14 @@ enum SubagentReport106 {
             }
             if !lines.isEmpty { return lines }
         }
+        // RONDE112: seksi konten nyata menang atas baris awal
+        // snapshot (metadata PAGE tidak pernah jadi isi).
+        let headerCount112 = lines.count
+        for clean in contentLines112(output, maxLines: maxLines) {
+            if lines.count >= maxLines { break }
+            push(clean)
+        }
+        if lines.count > headerCount112 { return lines }
         let markers = ["untrusted_page_content", "FIND_RESULTS",
                        "ACTION_RESULT", "submitted_verified",
                        "error_code", "KEPUTUSAN_DAN_BUKTI"]
@@ -557,6 +729,7 @@ enum SubagentReport106 {
                     .trimmingCharacters(in: .whitespaces)
             }
             if markers.contains(where: { line.contains($0) }) { continue }
+            if isSnapshotMetadata112(line) { continue }
             if line.hasPrefix("{") || line.hasPrefix("}")
                 || line.hasPrefix("<") { continue }
             // Baris yang isinya hanya ref/id pendek dibuang.
@@ -565,6 +738,115 @@ enum SubagentReport106 {
             push(line)
         }
         return lines
+    }
+
+    // RONDE113_FINAL_EVIDENCE: pecah baris bernomor menyatu
+    // "1. Judul A ... 2. Judul B ... 5. Judul E" jadi segmen
+    // per judul. Hanya bila >=2 penanda nomor berurutan naik
+    // ditemukan, agar teks biasa berisi angka tidak terpotong.
+    static func splitNumbered113(_ line: String) -> [String] {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        var marks: [(num: Int, range: Range<String.Index>)] = []
+        var search = trimmed.startIndex
+        while search < trimmed.endIndex,
+              let dot = trimmed[search...].firstIndex(of: ".") {
+            // Angka tepat sebelum titik, didahului awal/spasi.
+            var start = dot
+            while start > trimmed.startIndex {
+                let prev = trimmed.index(before: start)
+                if trimmed[prev].isNumber { start = prev } else { break }
+            }
+            if start < dot,
+               start == trimmed.startIndex
+                || trimmed[trimmed.index(before: start)] == " " {
+                let numText = String(trimmed[start..<dot])
+                if let n = Int(numText), (1...20).contains(n) {
+                    marks.append((n, start..<trimmed.index(after: dot)))
+                }
+            }
+            search = trimmed.index(after: dot)
+        }
+        // Rangkaian berurutan terpanjang mulai dari angka terkecil.
+        guard marks.count >= 2 else { return [line] }
+        var chain: [(num: Int, range: Range<String.Index>)] = []
+        for mark in marks {
+            if chain.isEmpty || mark.num == chain.last!.num + 1 {
+                chain.append(mark)
+            } else if mark.num == 1 {
+                chain = [mark]
+            }
+        }
+        guard chain.count >= 2 else { return [line] }
+        var segments: [String] = []
+        for (i, mark) in chain.enumerated() {
+            let end = i + 1 < chain.count
+                ? chain[i + 1].range.lowerBound : trimmed.endIndex
+            let seg = String(trimmed[mark.range.lowerBound..<end])
+                .trimmingCharacters(in: .whitespaces)
+            if !seg.isEmpty { segments.append(seg) }
+        }
+        return segments.isEmpty ? [line] : segments
+    }
+
+    /// Baris isi nyata dari evidence node: pisah "|" dan
+    /// newline, buang awalan nama tool "web_search:" dan
+    /// catatan kurung siku internal, saring generik/metadata.
+    static func evidenceLines113(_ evidence: String,
+                                 maxLines: Int = 6) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        let parts = evidence
+            .components(separatedBy: " | ")
+            .flatMap { $0.split(separator: "\n").map(String.init) }
+        for part in parts {
+            var text = part.trimmingCharacters(in: .whitespaces)
+            // Buang catatan internal "[klaim tool ...]" dsb.
+            if let bracket = text.range(of: " [") {
+                text = String(text[..<bracket.lowerBound])
+            }
+            // Awalan "nama_tool:" / "nama_tool(gagal):" dibuang.
+            if let colon = text.firstIndex(of: ":") {
+                let head = String(text[..<colon])
+                if head.count <= 32,
+                   head.allSatisfy({ $0.isLetter || $0.isNumber
+                       || $0 == "_" || $0 == "(" || $0 == ")" }) {
+                    text = String(text[text.index(after: colon)...])
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+            for line in contentLines112(text, maxLines: maxLines) {
+                if isGenericReport(line) { continue }
+                if seen.insert(line.lowercased()).inserted {
+                    out.append(line)
+                    if out.count >= maxLines { return out }
+                }
+            }
+            // Evidence prosa satu kalimat panjang tanpa seksi
+            // konten tetap isi nyata, bukan dibuang.
+            if out.isEmpty, text.count >= 24,
+               !isGenericReport(text), !isSnapshotMetadata112(text),
+               seen.insert(text.lowercased()).inserted {
+                out.append(String(text.prefix(220)))
+            }
+        }
+        return out
+    }
+
+    /// Final dari summary+evidence: summary berbobot dipakai
+    /// apa adanya; summary generik/kosong diganti sintesis
+    /// evidence; nil bila evidence juga tanpa isi (caller
+    /// wajib error jujur, bukan "Selesai.").
+    static func finalFromEvidence113(summary: String,
+                                     evidence: String) -> String? {
+        let clean = summary.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !isGenericReport(clean) { return clean }
+        let lines = evidenceLines113(evidence)
+        guard !lines.isEmpty else { return nil }
+        if lines.count == 1 { return lines[0] }
+        return lines.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
     }
 
     /// Sintesis deterministik dari hasil tool terakhir yang

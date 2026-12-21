@@ -948,6 +948,11 @@ enum BrowserDOMEngine {
           const summaryBlock = extractStructuredContentSummary(root);
           const mainContentBlock = extractMainContentText(root);
 
+          // RONDE112_BROWSER_CONTENT_EXTRACT: CONTENT_SUMMARY
+          // (judul nyata) tepat sesudah metadata PAGE, sebelum
+          // MAIN_CONTENT/INTERACTIVE yang panjang — dulu di ekor
+          // sehingga terpotong cap wrap/prefix dan sintesis
+          // hanya melihat metadata (device ronde110b).
           const out = [
             'PAGE:',
             '  rev: r' + state.rev + ' epoch: s' + state.epoch,
@@ -957,14 +962,14 @@ enum BrowserDOMEngine {
             '  blockers: ' + blocker,
             '  cookie_banner: ' + cookieInfo.summary,
             '',
+            'CONTENT_SUMMARY:',
+            summaryBlock || '  (kosong)',
+            '',
             mainContentBlock,
             '',
             'INTERACTIVE (showing ' + selected.length + ' of ' + totalInteractive + ', viewport first):',
             interactiveLines.length ? interactiveLines.join('\n') : '  (tidak ada elemen interaktif terlihat)',
-            truncatedCount > 0 ? ('  ... truncated_below: ' + truncatedCount + ' elemen offscreen (pakai browser_scroll atau browser_find)') : '',
-            '',
-            'CONTENT_SUMMARY:',
-            summaryBlock || '  (kosong)'
+            truncatedCount > 0 ? ('  ... truncated_below: ' + truncatedCount + ' elemen offscreen (pakai browser_scroll atau browser_find)') : ''
           ].filter(s => s !== '').join('\n');
 
           return {
