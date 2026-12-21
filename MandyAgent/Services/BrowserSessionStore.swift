@@ -560,6 +560,20 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// dsb diblokir senyap terhitung (tanpa alert/log: halaman
     /// bisa memicu ribuan iframe, log audit tidak boleh terusir).
     private var subframeSchemeBlocked95: Int = 0
+    /// RONDE100_BROWSER_FC_GATE: tab restore tidak auto-load
+    /// pada buka pertama sesudah launch/update, apalagi bila
+    /// percobaan buka sebelumnya mati (marker persisten).
+    /// Getter webView memuat about:blank; URL/judul restore
+    /// dipertahankan utuh sampai user menekan tombol manual
+    /// atau load() eksplisit (agent/ketikan/initialURL).
+    var suppressAutoLoad100: Bool = false
+    var preserveRestoredURL100: Bool = false
+    /// Rebuild script ditunda selama tab loading; diterapkan
+    /// sesudah didFinish, bukan di tengah navigasi/buka sheet.
+    var pendingScriptRebuild100: Bool = false
+    /// Snapshot otomatis dilewati pada didFinish pertama
+    /// sesudah launch (beban memori tepat sesudah buka).
+    var hasFinishedOnce100: Bool = false
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -581,11 +595,18 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     /// Pastikan WKWebView hidup (otomatis membangunkan tab yang disuspend).
+    /// RONDE100_BROWSER_FC_GATE: getter tidak lagi menulis state
+    /// observable (lastAccessedAt/isSuspended/urlString) saat
+    /// dipanggil dari body/makeUIView; sentuhan LRU dipindah ke
+    /// selectTab/prepareBrowserOpen100/load(). Pembuatan
+    /// WKWebView sendiri tetap di sini (makeUIView), tetapi
+    /// marker percobaan-buka persisten ditulis+disinkronkan
+    /// owner SEBELUM WKWebView dibuat/dimuat.
     var webView: WKWebView {
-        lastAccessedAt = Date()
         if let existing = webViewInstance {
             return existing
         }
+        owner?.beginBrowserOpenAttempt100(tabID: id)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = isPrivate ? .nonPersistent() : WKWebsiteDataStore.default() // semua tab utama berbagi sesi login persisten yang sama
         config.allowsInlineMediaPlayback = true
@@ -606,7 +627,6 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         applyEffectiveUserAgent(to: wv)
 
         self.webViewInstance = wv
-        self.isSuspended = false
 
         if let savedState = savedInteractionState {
             wv.interactionState = savedState
@@ -620,11 +640,19 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             // bisa jetsam berulang tiap browser dibuka.
             let scheme98 = URL(string: urlString)?.scheme?
                 .lowercased() ?? ""
-            if (scheme98 == "http" || scheme98 == "https")
+            if suppressAutoLoad100 {
+                // RONDE100: blank-first. urlString/title restore
+                // TIDAK ditimpa; preserveRestoredURL100 menjaga
+                // syncNavState/poll/didFinish blank tidak
+                // menimpa snapshot/history dengan about:blank.
+                preserveRestoredURL100 = true
+                if let blank100 = URL(string: "about:blank") {
+                    wv.load(URLRequest(url: blank100))
+                }
+            } else if (scheme98 == "http" || scheme98 == "https")
                 && urlString.utf8.count <= 8_192 {
                 load(urlString)
             } else if let blank98 = URL(string: "about:blank") {
-                urlString = "about:blank"
                 wv.load(URLRequest(url: blank98))
             }
         }
@@ -694,24 +722,33 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 
     func rebuildInjectedScripts() {
         guard let wv = webViewInstance, let owner else { return }
-        let ucc = wv.configuration.userContentController
-        // Ronde 28 B1: world script lama (nonaktif/terhapus/berubah)
-        // dilepas per world sebelum injeksi ulang.
-        for worldName in installedUserscriptWorldNames {
-            ucc.removeAllScriptMessageHandlers(from: WKContentWorld.world(name: worldName))
+        // RONDE100_BROWSER_FC_GATE: jangan bongkar/pasang ulang
+        // script+rule tab yang sedang loading (termasuk saat
+        // sheet dibuka / recompile selesai). Tunda; didFinish
+        // menerapkan sekali. installScriptsAndRules sendiri
+        // kini idempoten (membersihkan di dalamnya), jadi
+        // pemanggil tidak perlu removeAll lebih dulu.
+        if isLoading || wv.isLoading {
+            pendingScriptRebuild100 = true
+            return
         }
-        installedUserscriptWorldNames = []
-        ucc.removeAllScriptMessageHandlers()
-        ucc.removeAllUserScripts()
-        ucc.removeAllContentRuleLists()
-        owner.installScriptsAndRules(into: ucc, for: self)
+        pendingScriptRebuild100 = false
+        owner.installScriptsAndRules(
+            into: wv.configuration.userContentController, for: self)
     }
 
     func load(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         errorMessage = nil
+        // RONDE100: load eksplisit = persetujuan memuat;
+        // blank-first gugur, marker ditulis sebelum muat.
+        suppressAutoLoad100 = false
+        preserveRestoredURL100 = false
+        lastAccessedAt = Date()
+        owner?.beginBrowserOpenAttempt100(tabID: id)
         let wv = self.webView
+        isSuspended = false
 
         if var directURL = BrowserSessionStore.resolveInputURL(trimmed) {
             // RONDE94_USERINFO_GATE: ketikan/agent https://user:pass@host
@@ -1055,24 +1092,42 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         progressPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 if let wv = self.webViewInstance {
-                    self.estimatedProgress = wv.estimatedProgress
-                    self.canGoBack = wv.canGoBack
-                    self.canGoForward = wv.canGoForward
-                    if let u = wv.url, !u.absoluteString.isEmpty {
+                    // RONDE100_BROWSER_FC_GATE: poll ~500 ms dan
+                    // tulis observable HANYA bila berubah; poll
+                    // 140 ms yang menulis semua field memicu
+                    // re-render body terus-menerus saat loading.
+                    let progress100 = wv.estimatedProgress
+                    if abs(progress100 - self.estimatedProgress) > 0.01 {
+                        self.estimatedProgress = progress100
+                    }
+                    if self.canGoBack != wv.canGoBack {
+                        self.canGoBack = wv.canGoBack
+                    }
+                    if self.canGoForward != wv.canGoForward {
+                        self.canGoForward = wv.canGoForward
+                    }
+                    if let u = wv.url, !u.absoluteString.isEmpty,
+                       !(self.preserveRestoredURL100
+                         && u.absoluteString == "about:blank") {
                         // RONDE95_LEGACY_USERINFO_PURGE: poll tidak
                         // menimpa bilah alamat bersih syncNavState.
-                        self.urlString =
+                        let clean100 =
                             (BrowserSessionStore.strippedUserinfo94(u)
                                 ?? u).absoluteString
+                        if self.urlString != clean100 {
+                            self.urlString = clean100
+                        }
                     }
-                    if let t = wv.title, !t.isEmpty {
+                    if let t = wv.title, !t.isEmpty,
+                       !self.preserveRestoredURL100,
+                       self.title != t {
                         self.title = t
                     }
                     if !wv.isLoading { break }
                 } else {
                     break
                 }
-                try? await Task.sleep(nanoseconds: 140_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
@@ -1097,12 +1152,15 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         estimatedProgress = loading ? max(wv.estimatedProgress, 0.08) : 1.0
         canGoBack = wv.canGoBack
         canGoForward = wv.canGoForward
-        if let u = wv.url, !u.absoluteString.isEmpty {
+        if let u = wv.url, !u.absoluteString.isEmpty,
+           !(preserveRestoredURL100
+             && u.absoluteString == "about:blank") {
             // RONDE94_USERINFO_GATE: bilah alamat/history/snapshot
             // tidak pernah menampilkan userinfo walau lolos jalur lain.
+            // RONDE100: blank-first tidak menimpa URL restore.
             urlString = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString
         }
-        if let t = wv.title, !t.isEmpty {
+        if let t = wv.title, !t.isEmpty, !preserveRestoredURL100 {
             title = t
         }
     }
@@ -1370,17 +1428,33 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         // selesai dimuat = marker crash-loop URL ini gugur.
         BrowserSessionStore.clearCrashLoopMarker98(
             url: webView.url?.absoluteString ?? urlString)
+        // RONDE100_BROWSER_FC_GATE: didFinish (termasuk blank
+        // aman) membuktikan percobaan buka tidak mati.
+        BrowserSessionStore.clearBrowserOpenAttempt100()
+        let isBlank100 = webView.url?.absoluteString == "about:blank"
         syncNavState(loading: false)
         if let u = webView.url, u.scheme?.hasPrefix("http") == true { lastKnownThreadURL = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString }
         flushLoadContinuations()
-        if !isPrivate {
+        if !isPrivate, !(isBlank100 && preserveRestoredURL100) {
             owner?.recordHistoryVisit(title: title, urlString: urlString)
             owner?.persistTabsSnapshot()
         }
-        if readerModeEnabled {
+        if readerModeEnabled, !isBlank100 {
             Task { await refreshReaderArticle() }
         }
-        Task { _ = await captureSnapshot(width: 240) }
+        // RONDE100: rebuild script yang ditunda selama loading
+        // diterapkan sekarang, sesudah navigasi selesai.
+        if pendingScriptRebuild100 {
+            pendingScriptRebuild100 = false
+            rebuildInjectedScripts()
+        }
+        // RONDE100: tanpa snapshot otomatis pada didFinish
+        // pertama sesudah launch; snapshot mulai navigasi
+        // berikutnya / permintaan eksplisit agent.
+        if hasFinishedOnce100, !isBlank100 {
+            Task { _ = await captureSnapshot(width: 240) }
+        }
+        hasFinishedOnce100 = true
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1432,6 +1506,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     private func handleNavError(_ error: Error) {
+        // RONDE100: error navigasi biasa bukan kematian proses;
+        // marker gugur agar buka berikutnya tidak blank palsu.
+        // WebContent terminate TIDAK lewat sini: marker tetap.
+        BrowserSessionStore.clearBrowserOpenAttempt100()
         syncNavState(loading: false)
         flushLoadContinuations()
         let nsErr = error as NSError
@@ -1567,6 +1645,16 @@ final class BrowserSessionStore {
 
     var tabs: [BrowserTabController] = []
     var activeTabID: UUID?
+    /// RONDE100_BROWSER_FC_GATE: pesan blank-first untuk UI +
+    /// tab restore yang menunggu dibuka manual. Daftar tab
+    /// restore tetap utuh; hanya auto-load yang ditahan.
+    var browserOpenNotice100: String? = nil
+    private(set) var pendingRestoreTabID100: UUID? = nil
+    private var browserOpenedThisLaunch100 = false
+    /// Tab darurat agar getter activeTab murni tanpa mutasi;
+    /// diisi init dari tab pertama (tabs tidak pernah kosong
+    /// pada semua jalur mutasi: close/closeAll membuat fresh).
+    private var fallbackTab100: BrowserTabController!
 
     var history: [BrowserHistoryItem] = []
     var bookmarks: [BrowserBookmarkItem] = []
@@ -1889,10 +1977,120 @@ final class BrowserSessionStore {
                 active98.title = "Tab Baru"
                 active98.errorMessage = "Tab sebelumnya dihentikan iOS berulang (beban memori), jadi dibuka sebagai tab segar agar browser tidak FC lagi. Buka URL-nya manual bila perlu."
             }
+            // RONDE100_BROWSER_FC_GATE: buka pertama sesudah
+            // launch/update tidak auto-load halaman restore
+            // berat. Bila marker percobaan sebelumnya masih
+            // ada, percobaan itu mati di tengah (FC/jetsam):
+            // blank-first + pesan jelas + tombol manual.
+            // Keputusan diambil di init, SEBELUM view/body
+            // sempat membuat WKWebView.
+            if let active100 = restored.last {
+                let scheme100 = URL(string: active100.urlString)?
+                    .scheme?.lowercased() ?? ""
+                if scheme100 == "http" || scheme100 == "https" {
+                    active100.suppressAutoLoad100 = true
+                    active100.preserveRestoredURL100 = true
+                    pendingRestoreTabID100 = active100.id
+                    browserOpenNotice100 =
+                        Self.hasBrowserOpenAttempt100()
+                        ? "Browser sebelumnya tertutup saat dibuka, jadi tab lama tidak dimuat otomatis agar tidak FC lagi. Tekan tombol di bawah untuk membuka tab sebelumnya."
+                        : "Tab sebelumnya tidak dimuat otomatis pada buka pertama agar browser ringan. Tekan tombol di bawah untuk membukanya."
+                }
+            }
         }
+        fallbackTab100 = tabs.first
 
         Task { await recompileAdblockRules() }
         Task { await compilePrivateHostRules() }
+    }
+
+    // MARK: RONDE100_BROWSER_FC_GATE marker + blank-first
+
+    /// Marker persisten percobaan membuka browser. Ditulis +
+    /// synchronize() SEBELUM WKWebView dibuat/dimuat; digugur
+    /// didFinish/didFail. Masih ada saat launch berikutnya =
+    /// percobaan sebelumnya mati (FC/jetsam/kill saat loading).
+    static func hasBrowserOpenAttempt100() -> Bool {
+        UserDefaults.standard.object(
+            forKey: "bays.browserOpenAttempt100.at") != nil
+    }
+
+    func beginBrowserOpenAttempt100(tabID: UUID) {
+        let d = UserDefaults.standard
+        d.set(Date().timeIntervalSince1970,
+              forKey: "bays.browserOpenAttempt100.at")
+        d.set(tabID.uuidString,
+              forKey: "bays.browserOpenAttempt100.tab")
+        d.synchronize()
+    }
+
+    static func clearBrowserOpenAttempt100() {
+        let d = UserDefaults.standard
+        d.removeObject(forKey: "bays.browserOpenAttempt100.at")
+        d.removeObject(forKey: "bays.browserOpenAttempt100.tab")
+        d.synchronize()
+    }
+
+    /// Dipanggil BrowserView.onAppear SEBELUM sync/webView.
+    /// initialURL eksplisit = user/agent memang minta halaman
+    /// itu: blank-first gugur untuk pembukaan ini.
+    func prepareBrowserOpen100(hasInitialURL: Bool) {
+        repairActiveTab100()
+        let tab = activeTab
+        tab.lastAccessedAt = Date()
+        if tab.webViewInstance != nil { tab.isSuspended = false }
+        if hasInitialURL {
+            tab.suppressAutoLoad100 = false
+            tab.preserveRestoredURL100 = false
+            if pendingRestoreTabID100 == tab.id {
+                pendingRestoreTabID100 = nil
+                browserOpenNotice100 = nil
+            }
+        }
+        browserOpenedThisLaunch100 = true
+        beginBrowserOpenAttempt100(tabID: tab.id)
+    }
+
+    /// Tombol manual "Buka tab sebelumnya".
+    func restorePendingTab100() {
+        guard let id = pendingRestoreTabID100,
+              let tab = tabs.first(where: { $0.id == id })
+        else {
+            pendingRestoreTabID100 = nil
+            browserOpenNotice100 = nil
+            return
+        }
+        pendingRestoreTabID100 = nil
+        browserOpenNotice100 = nil
+        activeTabID = id
+        tab.lastAccessedAt = Date()
+        // load() eksplisit membersihkan suppress/preserve dan
+        // menulis marker sebelum memuat URL restore utuh.
+        tab.load(tab.urlString)
+        enforceLRUMemoryCap()
+    }
+
+    func dismissBrowserOpenNotice100() {
+        browserOpenNotice100 = nil
+        pendingRestoreTabID100 = nil
+    }
+
+    /// Perbaikan activeTabID di luar getter (init/select/
+    /// onAppear/close), bukan saat body membaca activeTab.
+    func repairActiveTab100() {
+        if let id = activeTabID,
+           tabs.contains(where: { $0.id == id }) {
+            return
+        }
+        if let first = tabs.first {
+            activeTabID = first.id
+            return
+        }
+        let created = BrowserTabController(
+            urlString: homepage, title: "Tab Baru", owner: self)
+        tabs = [created]
+        activeTabID = created.id
+        fallbackTab100 = created
     }
 
     func syncConfiguration(from settings: AppSettings) {
@@ -1949,18 +2147,16 @@ final class BrowserSessionStore {
 
     // MARK: - Manajemen Multi-Tab & Auto-Suspend LRU
 
+    /// RONDE100_BROWSER_FC_GATE: getter MURNI. Dulu getter ini
+    /// menulis activeTabID/tabs saat dibaca dari body SwiftUI
+    /// (mutasi observable di tengah render). Perbaikan ada di
+    /// repairActiveTab100() (init/select/onAppear/close).
     var activeTab: BrowserTabController {
-        if let id = activeTabID, let found = tabs.first(where: { $0.id == id }) {
+        if let id = activeTabID,
+           let found = tabs.first(where: { $0.id == id }) {
             return found
         }
-        if let first = tabs.first {
-            activeTabID = first.id
-            return first
-        }
-        let created = BrowserTabController(urlString: homepage, title: "Tab Baru", owner: self)
-        tabs = [created]
-        activeTabID = created.id
-        return created
+        return tabs.first ?? fallbackTab100
     }
 
     @discardableResult
@@ -2005,12 +2201,24 @@ final class BrowserSessionStore {
     }
 
     func selectTab(_ id: UUID) {
-        guard tabs.contains(where: { $0.id == id }) else { return }
+        guard let tab = tabs.first(where: { $0.id == id })
+        else { return }
         activeTabID = id
         pauseBackgroundMedia(includeActiveTab: false)
-        if let tab = tabs.first(where: { $0.id == id }) {
-            _ = tab.webView // Bangunkan bila sebelumnya disuspend
+        tab.lastAccessedAt = Date()
+        // RONDE100: memilih tab secara eksplisit = membuka
+        // manual; blank-first tab itu gugur sebelum webView
+        // dibuat agar URL restore benar-benar dimuat.
+        if tab.suppressAutoLoad100 {
+            tab.suppressAutoLoad100 = false
+            tab.preserveRestoredURL100 = false
+            if pendingRestoreTabID100 == id {
+                pendingRestoreTabID100 = nil
+                browserOpenNotice100 = nil
+            }
         }
+        _ = tab.webView // Bangunkan bila sebelumnya disuspend
+        tab.isSuspended = false
         enforceLRUMemoryCap()
     }
 
@@ -2374,6 +2582,20 @@ final class BrowserSessionStore {
     // MARK: - Injeksi Adblock, Userscript Engine GM_*, & Web3 Wallet EIP-1193/6963
 
     func installScriptsAndRules(into ucc: WKUserContentController, for tab: BrowserTabController) {
+        // RONDE100_BROWSER_FC_GATE: idempoten penuh di dalam
+        // install. Pemanggil lama yang lupa removeAll (atau
+        // install kedua pada UCC sama) tidak lagi menumpuk
+        // user script/rule list/handler duplikat (NSException
+        // handler nama+world sama = FC). Handler per-world
+        // userscript dilepas eksplisit sebelum removeAll.
+        for worldName in tab.installedUserscriptWorldNames {
+            ucc.removeAllScriptMessageHandlers(
+                from: WKContentWorld.world(name: worldName))
+        }
+        tab.installedUserscriptWorldNames = []
+        ucc.removeAllScriptMessageHandlers()
+        ucc.removeAllUserScripts()
+        ucc.removeAllContentRuleLists()
         if adblockEnabled, let ruleList = compiledAdblockList {
             ucc.add(ruleList)
         }

@@ -282,6 +282,11 @@ enum ToolCallFallbackParser {
         from rawContent: String,
         validToolNames: Set<String>
     ) -> (cleanedContent: String, calls: [ToolCallRecord]) {
+        // RONDE99_INLINE_TOOL_GATE: format <function=> dan fence
+        // JSON dulu tanpa cap ukuran/jumlah sama sekali; teks
+        // model raksasa = regex kuadratik + jutaan ToolCallRecord
+        // di MainActor. Fail-closed di atas 256 KB.
+        guard rawContent.utf8.count <= 262_144 else { return (rawContent, []) }
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !validToolNames.isEmpty else { return (rawContent, []) }
 
@@ -301,6 +306,7 @@ enum ToolCallFallbackParser {
         ) {
             let nsRange = NSRange(rawContent.startIndex..<rawContent.endIndex, in: rawContent)
             let matches = fnRegex.matches(in: rawContent, options: [], range: nsRange)
+            guard matches.count <= LLMClient.maxToolCalls61 else { return (rawContent, []) } // RONDE99
             var extracted: [ToolCallRecord] = []
             for (idx, m) in matches.enumerated() where m.numberOfRanges >= 3 {
                 guard let nameRange = Range(m.range(at: 1), in: rawContent),
@@ -330,6 +336,7 @@ enum ToolCallFallbackParser {
         ) {
             let nsRange = NSRange(rawContent.startIndex..<rawContent.endIndex, in: rawContent)
             let matches = fenceRegex.matches(in: rawContent, options: [], range: nsRange)
+            guard matches.count <= LLMClient.maxToolCalls61 else { return (rawContent, []) } // RONDE99
             var extracted: [ToolCallRecord] = []
             var matchedRanges: [NSRange] = []
             for (idx, m) in matches.enumerated() where m.numberOfRanges >= 2 {

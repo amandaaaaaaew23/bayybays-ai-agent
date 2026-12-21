@@ -59,6 +59,31 @@ struct BrowserView: View {
                     findInPageBar
                 }
 
+                if let notice100 = browser.browserOpenNotice100 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .foregroundStyle(.blue)
+                        Text(notice100)
+                            .font(.caption)
+                            .lineLimit(3)
+                        Spacer()
+                        Button("Buka tab sebelumnya") {
+                            browser.restorePendingTab100()
+                            addressInput = activeTab.urlString
+                        }
+                        .font(.caption.bold())
+                        Button {
+                            browser.dismissBrowserOpenNotice100()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .frame(width: 32, height: 32)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.14))
+                }
+
                 if let err = activeTab.errorMessage {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -103,6 +128,13 @@ struct BrowserView: View {
             }
             .navigationBarHidden(true)
             .onAppear {
+                // RONDE100_BROWSER_FC_GATE: marker + keputusan
+                // blank-first SEBELUM sync/membuat WKWebView.
+                browser.prepareBrowserOpen100(
+                    hasInitialURL: !(initialURL?
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty ?? true))
                 browser.syncConfiguration(from: store.settings)
                 _ = activeTab.webView
                 addressInput = activeTab.urlString

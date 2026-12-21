@@ -2274,7 +2274,7 @@ final class AppStore {
                                 hasUnflushedText = false
                             }
                         case .reasoning(let chunk):
-                            assistant.reasoning = (assistant.reasoning ?? "") + chunk
+                            if assistant.reasoning == nil { assistant.reasoning = "" }; assistant.reasoning?.append(chunk) // RONDE99 append in-place anti O(n^2)
                             if showActivitySheet && Date().timeIntervalSince(lastReasoningLog) >= 0.25 {
                                 recordReasoningActivity(
                                     for: assistant,
@@ -2381,7 +2381,7 @@ final class AppStore {
                                     hasUnflushedText = false
                                 }
                             case .reasoning(let chunk):
-                                assistant.reasoning = (assistant.reasoning ?? "") + chunk
+                                if assistant.reasoning == nil { assistant.reasoning = "" }; assistant.reasoning?.append(chunk) // RONDE99 append in-place anti O(n^2)
                                 if showActivitySheet && Date().timeIntervalSince(lastReasoningLog) >= 0.25 {
                                     recordReasoningActivity(
                                         for: assistant,
@@ -6729,7 +6729,7 @@ final class AppStore {
                         hasUnflushed = false
                     }
                 case .reasoning(let rChunk):
-                    finalAssistant.reasoning = (finalAssistant.reasoning ?? "") + rChunk
+                    if finalAssistant.reasoning == nil { finalAssistant.reasoning = "" }; finalAssistant.reasoning?.append(rChunk) // RONDE99
                 case .resetAttempt:
                     // Ronde 27: attempt belum-commit dikosongkan.
                     finalAssistant.content = ""

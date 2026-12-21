@@ -922,6 +922,7 @@ enum LLMClient {
                     if settings.streamEnabled {
                         try await streamRequest(req: req, profile: profile,
                                                 isFreeGateway: isFreeGateway,
+                                                idleTimeout99: settings.timeoutSeconds,
                                                 continuation: continuation, onRawLine: rawLogger)
                     } else {
                         try await singleRequest(req: req, profile: profile,
@@ -992,13 +993,43 @@ enum LLMClient {
     /// mengamplify persist/konteks dengan ratusan ribu call.
     static let maxToolCalls61 = 32
 
+    /// RONDE99_STREAM_TOOL_GATE: cap dicek SEBELUM slot baru
+    /// ditambah, bukan di awal baris SSE / validasi akhir. Satu
+    /// baris/respons berisi puluhan ribu tool_calls ber-id beda
+    /// dulu terakumulasi O(n^2) (firstIndex per elemen) sebelum
+    /// cek cap mana pun sempat jalan; Stop pun tidak menghentikan
+    /// loop non-streaming.
+    private static func guardToolSlotCap99(_ slots: [ToolSlot]) throws {
+        guard slots.count < maxToolCalls61 else {
+            throw LLMError(message: "SSE_TOO_MANY_TOOL_CALLS: tool call melewati cap \(maxToolCalls61); tidak dieksekusi.")
+        }
+    }
+
+    /// RONDE99: cap dini akumulasi nama/argumen per slot; hasil
+    /// akhirnya sama dengan validasi akhir (throw), hanya jauh
+    /// lebih awal agar slot tunggal tidak menahan puluhan MB.
+    private static func guardToolSlotSize99(_ slot: ToolSlot) throws {
+        guard slot.record.name.utf8.count <= 128,
+              slot.record.argumentsJSON.utf8.count <= 262_144 else {
+            throw LLMError(message: "SSE_TOOL_CALL_TOO_LARGE: nama/argumen tool call melewati cap; tidak dieksekusi.")
+        }
+    }
+
     private static func validatedToolCalls(_ slots: [ToolSlot]) throws -> [ToolCallRecord] {
         guard slots.count <= maxToolCalls61 else {
             throw LLMError(message: "SSE_TOO_MANY_TOOL_CALLS: \(slots.count) tool call melewati cap \(maxToolCalls61); tidak dieksekusi.")
         }
         var out: [ToolCallRecord] = []
         var totalArgsBytes61 = 0
+        // RONDE99: keunikan ID final untuk SEMUA slot, termasuk
+        // tabrakan ID sintetis kita (call_0/toolu_0) dengan ID
+        // eksplisit provider berikutnya. ID duplikat mengorupsi
+        // pairing tool_call/result permanen di chat itu.
+        var seenIDs99 = Set<String>()
         for slot in slots {
+            guard seenIDs99.insert(slot.record.id).inserted else {
+                throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(slot.record.id) dipakai berulang; tidak dieksekusi.")
+            }
             guard slot.record.name.utf8.count <= 128,
                   slot.record.id.utf8.count <= 256,
                   slot.record.argumentsJSON.utf8.count <= 262_144 else {
@@ -1023,6 +1054,7 @@ enum LLMClient {
 
     private static func streamRequest(req: URLRequest, profile: ProviderProfile,
                                       isFreeGateway: Bool = false,
+                                      idleTimeout99: Double = 120,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
@@ -1089,11 +1121,26 @@ enum LLMClient {
         // Ronde 13: cap per baris 2MB + total 32MB ditegakkan SEBELUM
         // baris utuh terbentuk (jalur .lines lama membuffer baris
         // raksasa tanpa newline ke RAM tanpa batas).
+        // RONDE99_STREAM_IDLE_GATE: timeoutInterval URLSession
+        // adalah timer idle transport; komentar keepalive SSE
+        // berkala membuatnya tidak pernah tercapai dan run macet
+        // tak terbatas (isGenerating + keep-alive baterai).
+        // Deadline idle-data (hanya baris data: yang me-reset,
+        // ping Anthropic sah ikut me-reset) + cap total 30 menit
+        // menutup drip komentar maupun drip data.
+        let streamStart99 = Date()
+        var lastDataAt99 = streamStart99
+        let idleLimit99 = min(max(idleTimeout99, 30), 600)
         for try await line in CappedNetwork.cappedLines(
             bytes: bytes,
             maxLineBytes: CappedNetwork.llmStreamLineMaxBytes,
             maxTotalBytes: CappedNetwork.llmStreamMaxBytes) {
             try Task.checkCancellation()
+            if line.hasPrefix("data:") { lastDataAt99 = Date() }
+            if Date().timeIntervalSince(lastDataAt99) > idleLimit99
+                || Date().timeIntervalSince(streamStart99) > 1_800 {
+                throw LLMError(message: "SSE_IDLE_TIMEOUT: stream tidak menghasilkan data bermakna; dihentikan.", statusCode: 408)
+            }
             // RONDE61_TOOL_CALL_CAPS: berhenti dini, akumulasi slot
             // + cek duplikat O(n^2) tidak tumbuh tanpa batas.
             if toolSlots.count > Self.maxToolCalls61 {
@@ -1218,6 +1265,7 @@ enum LLMClient {
                             } else {
                                 // Index sama, id berbeda dari slot aktif:
                                 // buka slot baru, jangan gabung nama/argumen.
+                                try Self.guardToolSlotCap99(toolSlots) // RONDE99
                                 toolSlots.append(ToolSlot(
                                     index: idx,
                                     record: ToolCallRecord(id: incomingID, name: "", argumentsJSON: ""),
@@ -1227,6 +1275,7 @@ enum LLMClient {
                         } else if let active = toolSlots.lastIndex(where: { $0.index == idx }) {
                             slotPos = active
                         } else {
+                            try Self.guardToolSlotCap99(toolSlots) // RONDE99
                             toolSlots.append(ToolSlot(
                                 index: idx,
                                 record: ToolCallRecord(id: "call_\(idx)", name: "", argumentsJSON: ""),
@@ -1243,6 +1292,7 @@ enum LLMClient {
                                       let aData = try? JSONSerialization.data(withJSONObject: aDict) {
                                 toolSlots[slotPos].record.argumentsJSON += String(decoding: aData, as: UTF8.self)
                             }
+                            try Self.guardToolSlotSize99(toolSlots[slotPos]) // RONDE99
                         }
                     }
                 }
@@ -1293,6 +1343,7 @@ enum LLMClient {
                                 // lama dipertahankan untuk di-flush.
                                 let syntheticID = toolSlots.contains(where: { $0.record.id == "toolu_\(idx)" })
                                     ? "toolu_\(idx)_\(toolSlots.count)" : "toolu_\(idx)"
+                                try Self.guardToolSlotCap99(toolSlots) // RONDE99
                                 toolSlots.append(ToolSlot(
                                     index: idx,
                                     record: ToolCallRecord(
@@ -1330,16 +1381,23 @@ enum LLMClient {
                     case "thinking_delta":
                         let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                         if let t = delta["thinking"] as? String, !t.isEmpty {
-                            var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
-                            tb.thinking = (tb.thinking ?? "") + t
+                            // RONDE99: append in-place; pola
+                            // (lama ?? "") + chunk menyalin ulang
+                            // seluruh reasoning tiap token (O(n^2)).
+                            var tb = anthropicThinking.removeValue(forKey: idx)
+                                ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
+                            if tb.thinking == nil { tb.thinking = "" }
+                            tb.thinking?.append(t)
                             anthropicThinking[idx] = tb
                             continuation.yield(.reasoning(t))
                         }
                     case "signature_delta":
                         let idx = (obj["index"] as? NSNumber)?.intValue ?? 0
                         if let sig = delta["signature"] as? String, !sig.isEmpty {
-                            var tb = anthropicThinking[idx] ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
-                            tb.signature = (tb.signature ?? "") + sig
+                            var tb = anthropicThinking.removeValue(forKey: idx) // RONDE99
+                                ?? ThinkingBlock(type: "thinking", thinking: "", signature: "")
+                            if tb.signature == nil { tb.signature = "" }
+                            tb.signature?.append(sig)
                             anthropicThinking[idx] = tb
                         }
                     case "input_json_delta":
@@ -1352,10 +1410,12 @@ enum LLMClient {
                                 throw LLMError(message: "SSE_UNKNOWN_TOOL_BLOCK_INDEX: input_json_delta index \(idx) tanpa content_block tool_use yang cocok; tool call tidak dieksekusi.")
                             }
                             toolSlots[pos].record.argumentsJSON += partial
+                            try Self.guardToolSlotSize99(toolSlots[pos]) // RONDE99
                         } else if let pos = toolSlots.lastIndex(where: { !$0.closed }) {
                             // Index hilang dari gateway: slot tool aktif
                             // terakhir adalah satu-satunya yang cocok.
                             toolSlots[pos].record.argumentsJSON += partial
+                            try Self.guardToolSlotSize99(toolSlots[pos]) // RONDE99
                         } else {
                             throw LLMError(message: "SSE_UNKNOWN_TOOL_BLOCK_INDEX: input_json_delta tanpa index dan tanpa slot tool aktif; tool call tidak dieksekusi.")
                         }
@@ -1436,6 +1496,7 @@ enum LLMClient {
                         let callID = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
                         let effectiveSig = partSig ?? pendingGeminiSig
                         pendingGeminiSig = nil
+                        try Self.guardToolSlotCap99(toolSlots) // RONDE99
                         toolSlots.append(ToolSlot(
                             index: toolSlots.count,
                             record: ToolCallRecord(
@@ -1590,6 +1651,7 @@ enum LLMClient {
                    toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
                     throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
                 }
+                try Self.guardToolSlotCap99(toolSlots) // RONDE99
                 toolSlots.append(ToolSlot(
                     index: idx,
                     record: ToolCallRecord(
@@ -1641,6 +1703,7 @@ enum LLMClient {
                        toolSlots.contains(where: { $0.explicitID && $0.record.id == providerID }) {
                         throw LLMError(message: "SSE_DUPLICATE_TOOL_CALL_ID: id tool call \(providerID) dipakai berulang; tool call tidak dieksekusi.")
                     }
+                    try Self.guardToolSlotCap99(toolSlots) // RONDE99
                     toolSlots.append(ToolSlot(
                         index: toolSlots.count,
                         record: ToolCallRecord(
@@ -1709,6 +1772,7 @@ enum LLMClient {
                     }
                     let effectiveSig = partSig ?? pendingGeminiSig
                     pendingGeminiSig = nil
+                    try Self.guardToolSlotCap99(toolSlots) // RONDE99
                     toolSlots.append(ToolSlot(
                         index: toolSlots.count,
                         record: ToolCallRecord(
@@ -1745,6 +1809,11 @@ enum LLMClient {
 
     /// Adaptor normalizer fallback untuk model yang mengeluarkan `<tool_call>{"name":...,"arguments":...}</tool_call>` di teks.
     static func extractInlineXMLToolCalls(from content: String) -> (cleanedContent: String, calls: [ToolCallRecord]) {
+        // RONDE99_INLINE_TOOL_GATE: cap ukuran SEBELUM regex;
+        // pola lazy tanpa tag penutup backtracking kuadratik di
+        // MainActor (UI + tombol Stop membeku). Fail-closed:
+        // teks raksasa tampil apa adanya, tidak dieksekusi.
+        guard content.utf8.count <= 262_144 else { return (content, []) }
         guard content.range(of: "<tool_call>", options: .caseInsensitive) != nil else {
             return (content, [])
         }
