@@ -823,7 +823,13 @@ final class RemoteTestService {
         store.selectedTab = .chat
         let baselineChatID = store.selectedChatID
         let baselineCount = store.activeChat.messages.count
+        // RONDE117_ASTRA_CHAT_BINDING: ikat hasil ke chat run
+        // ini + ID pesan baseline; jawaban lama/chat lain
+        // tidak boleh terbaca sebagai hasil prompt ini.
+        let baselineIDs117 = Set(store.activeChat.messages.map(\.id))
         store.send(text: text, attachments: [], bypassSecretWarning: true)
+        let runChatID117 = store.generatingChatID ?? store.selectedChatID
+            ?? baselineChatID
         // Tunggu mulai (chat baru terbuat / generating) maks 8 dtk
         var waited = 0.0
         while !store.isGenerating && waited < 8 {
@@ -853,9 +859,12 @@ final class RemoteTestService {
             }
             try? await Task.sleep(nanoseconds: 500_000_000); waited += 0.5
         }
-        let chatID = store.generatingChatID ?? store.selectedChatID
-        let messages = chatID.flatMap { store.chat(for: $0)?.messages } ?? store.activeChat.messages
-        var answer = messages.last(where: { $0.role == .assistant })?.content ?? ""
+        let chatID = runChatID117
+        let allMessages117 = chatID.flatMap { store.chat(for: $0)?.messages } ?? []
+        let messages = allMessages117.filter {
+            !baselineIDs117.contains($0.id) }
+        let lastAssistant117 = messages.last(where: { $0.role == .assistant })
+        var answer = lastAssistant117?.content ?? ""
         // RONDE106: toolCount menghitung tool agent utama +
         // tool subagent (toolCount/toolsUsed di JSON hasil
         // subagent_run). Sebelumnya tool subagent tidak
@@ -885,16 +894,26 @@ final class RemoteTestService {
                 answer = "Hasil dari langkah tool yang sudah dijalankan:\n" + toolFacts.joined(separator: "\n")
             }
         }
-        let ok = !timedOut && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let modelError = store.lastModelErrorDescription ?? store.errorBanner ?? ""
+        // RONDE117_ASTRA_FAILURE_NOT_SUCCESS: isError/
+        // isCancelled/errorBanner = ok:false walau teks
+        // jawaban tidak kosong (bukti HN tainted ok:true).
+        let failed117 = lastAssistant117?.isError == true
+            || lastAssistant117?.isCancelled == true
+            || store.errorBanner != nil
+        let ok = !timedOut && !failed117
+            && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let modelError = store.lastModelErrorDescription ?? store.errorBanner
+            ?? (failed117 ? answer : "")
         log("Prompt selesai ok=\(ok) tool=\(toolCount)")
         publishTerminal110(
             ok: ok, answer: answer, toolCount: toolCount,
             error: ok ? "" : (timedOut
                 ? "timeout 600 dtk, generasi dihentikan"
-                : (modelError.isEmpty
+                : (failed117 && !modelError.isEmpty
+                    ? modelError
+                    : (modelError.isEmpty
                     ? "jawaban kosong tanpa error model tercatat (tool=\(toolCount))"
-                    : modelError)))
+                    : modelError))))
     }
 }
 

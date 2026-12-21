@@ -133,6 +133,53 @@ final class AppStore {
     /// paksa mengosongkannya agar penyelesaian run lama yang
     /// mengabaikan cancellation tidak menimpa run baru.
     private var activeRunToken115b: UUID?
+    /// RONDE116_STALE_MUTATE_GUARD: token run yang sedang
+    /// dieksekusi task ini (diwarisi child task agentLoop).
+    /// nil = konteks UI/watchdog/job, bukan run agent.
+    @TaskLocal static var runToken116: UUID? = nil
+    private var staleMutateLogged116: Set<UUID> = []
+    /// RONDE117_ASTRA_WATCHDOG_HEARTBEAT: aktivitas terakhir
+    /// run aktif. Watchdog hanya memutus run yang benar-benar
+    /// diam >180 dtk (atau total >900 dtk), bukan tugas aktif
+    /// yang masih streaming/tool/approval.
+    private var lastRunActivity117 = Date()
+    private var runStarted117 = Date()
+    func touchRunActivity117() {
+        if isGenerating { lastRunActivity117 = Date() }
+    }
+    /// RONDE118_AWAIT_HEARTBEAT: await jaringan/tool yang sunyi
+    /// (web_fetch lambat, stream model tanpa token) dulu tidak
+    /// menyentuh heartbeat, jadi watchdog memutus tugas yang
+    /// sebenarnya masih menunggu jaringan sah >180 dtk.
+    /// Registry await in-flight: tiap await punya deadline
+    /// sendiri; watchdog menganggapnya aktivitas HANYA selama
+    /// belum melewati deadline itu. Lewat deadline = macet,
+    /// heartbeat berhenti, terminal paksa tetap jalan.
+    /// Total run >900 dtk tetap diputus tanpa kecuali.
+    private var activeAwaits118: [UUID: Date] = [:]
+    func beginRunAwait118(deadlineSeconds: Double) -> UUID {
+        let id = UUID()
+        activeAwaits118[id] = Date().addingTimeInterval(
+            min(max(deadlineSeconds, 30), 600))
+        touchRunActivity117()
+        return id
+    }
+    func endRunAwait118(_ id: UUID) {
+        activeAwaits118[id] = nil
+        touchRunActivity117()
+    }
+    var hasLiveAwait118: Bool {
+        let now = Date()
+        activeAwaits118 = activeAwaits118.filter { $0.value > now }
+        return !activeAwaits118.isEmpty
+    }
+    /// Bungkus await panjang agar terdaftar di heartbeat.
+    func withRunAwait118<T>(deadlineSeconds: Double,
+                            _ body: () async throws -> T) async rethrows -> T {
+        let id = beginRunAwait118(deadlineSeconds: deadlineSeconds)
+        defer { endRunAwait118(id) }
+        return try await body()
+    }
     var queuedSteeringMessages: [QueuedUserMessage] = []
     /// Benchmark run aktif: pending ditandai sinkron saat run dimulai agar
     /// prompt stop yang datang sebelum task sempat jalan tidak lolos antre;
@@ -961,6 +1008,18 @@ final class AppStore {
     }
 
     private func mutateChat(id: UUID, _ transform: (inout Chat) -> Void) {
+        // RONDE116_STALE_MUTATE_GUARD: run yang tokennya sudah
+        // dicabut watchdog ronde115b (atau diganti run baru)
+        // tidak boleh lagi menulis chat: jawaban basi sesudah
+        // error watchdog / di tengah run baru dibuang di sini.
+        // Konteks UI/watchdog/job tokennya nil -> tetap jalan.
+        if let tok116 = Self.runToken116, tok116 != activeRunToken115b {
+            if staleMutateLogged116.insert(tok116).inserted {
+                logActivity("RONDE116 mutasi chat run basi dibuang (token tidak aktif)")
+            }
+            return
+        }
+        touchRunActivity117()
         if let idx = chats.firstIndex(where: { $0.id == id }) {
             var copy = chats[idx]
             transform(&copy)
@@ -1296,6 +1355,7 @@ final class AppStore {
     // MARK: Logging & debug
 
     func logActivity(_ entry: String) {
+        touchRunActivity117()
         // Status model/retry/fallback juga tampil realtime di Terminal Agent.
         // Tool/sub-agen punya event terstruktur sendiri, jangan diduplikasi.
         if !entry.hasPrefix("Tool ") && !entry.hasPrefix("Subagent ") {
@@ -1533,17 +1593,24 @@ final class AppStore {
             // membatalkan run yang jalan (cancel kooperatif antar-kasus),
             // tidak diantrekan dan tidak memulai run baru. Batal +
             // instruksi baru: sisa instruksi diantrekan tepat sekali.
-            let targetID = generatingChatID ?? selectedChatID ?? activeChat.id
+            // RONDE117_ASTRA_CHAT_BINDING: pesan masuk chat
+            // yang sedang dibuka user, BUKAN selalu chat yang
+            // sedang generating. Chat lain = antrean turn
+            // chat itu sendiri, bukan steering run berjalan.
+            let targetID = (selectedChatID.flatMap { chat(for: $0)?.id })
+                ?? generatingChatID ?? activeChat.id
+            let isSteeringCurrentRun117 = targetID == generatingChatID
             // A4: steering dicek sebelum append/antre.
             guard ensureSecretSendAllowed(
                 chatID: targetID, draftText: trimmed,
                 attachments: attachments,
                 bypassSecretWarning: bypassSecretWarning,
                 action: .steering(chatID: targetID)) else { return }
-            let decision: IntentClassifier.SteeringDecision = attachments.isEmpty
-                ? IntentClassifier.steeringDecision(
+            let decision: IntentClassifier.SteeringDecision =
+                (!isSteeringCurrentRun117 || !attachments.isEmpty)
+                ? .steer
+                : IntentClassifier.steeringDecision(
                     trimmed, benchmarkActive: isBenchmarkActive)
-                : .steer
             // RONDE54_STEERING_CAP: antrean maks 20 arahan / total
             // 32KB teks; penolakan sebelum pesan masuk chat agar
             // prompt + persist tidak meledak oleh spam steering.
@@ -1586,9 +1653,11 @@ final class AppStore {
                 suppressSteeringFollowUp = false
                 persistChat(id: targetID)
                 logActivity("Arahan baru masuk antrean steering (\(queuedSteeringMessages.count))")
-                showToast(isBenchmarkActive
+                showToast(!isSteeringCurrentRun117
+                    ? "Pesan antre di chat ini, dijalankan setelah tugas berjalan selesai"
+                    : (isBenchmarkActive
                     ? "Arahan antre, dijalankan setelah benchmark selesai"
-                    : "Arahan diterima, agent menyesuaikan",
+                    : "Arahan diterima, agent menyesuaikan"),
                     icon: "arrow.turn.down.right")
                 haptic()
             }
@@ -1772,11 +1841,15 @@ final class AppStore {
     func stopGeneration() {
         // Stop = hentikan run + buang antrean steering lama; tidak ada
         // turn susulan otomatis dari arahan sebelum stop ditekan.
-        if !queuedSteeringMessages.isEmpty {
-            logActivity("Stop: \(queuedSteeringMessages.count) arahan antrean dibuang")
-            queuedSteeringMessages.removeAll()
+        // RONDE117: stop hanya membuang antrean chat run ini;
+        // pesan antre chat lain tetap milik chat itu.
+        let stopDropped117 = queuedSteeringMessages.filter {
+            $0.chatID == generatingChatID }.count
+        queuedSteeringMessages.removeAll { $0.chatID == generatingChatID }
+        if stopDropped117 > 0 {
+            logActivity("Stop: \(stopDropped117) arahan antrean chat ini dibuang")
         }
-        suppressSteeringFollowUp = true
+        suppressSteeringFollowUp = queuedSteeringMessages.isEmpty
         generationTask?.cancel()
         cancelAllToolApprovals()
         browser.finishAgentTurnIfIdle()
@@ -1890,6 +1963,8 @@ final class AppStore {
         PhysicalAndSecurityGovernor.shared.clearTaint()
         let runToken115b = UUID()
         activeRunToken115b = runToken115b
+        runStarted117 = Date()
+        lastRunActivity117 = Date()
         isGenerating = true
         generatingChatID = targetChatID
         // Ronde 29 (A4): otorisasi diskusi hanya giliran user aktif.
@@ -1940,20 +2015,43 @@ final class AppStore {
         // diabaikan), approval dibatalkan, error jujur tercatat
         // di chat, semua state generating dibersihkan.
         let watchdog115 = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000_000)
-            guard !Task.isCancelled, let self, self.isGenerating,
-                  self.activeRunToken115b == runToken115b,
-                  self.generatingChatID == targetChatID else { return }
+            // RONDE117_ASTRA_WATCHDOG_HEARTBEAT: periksa tiap
+            // 30 dtk. Tugas aktif (streaming/tool/log/mutasi/
+            // menunggu approval user) tidak diputus; hanya
+            // diam total >180 dtk atau total >900 dtk.
+            while true {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let self, self.isGenerating,
+                      self.activeRunToken115b == runToken115b,
+                      self.generatingChatID == targetChatID else { return }
+                if self.pendingToolConfirmation != nil {
+                    self.lastRunActivity117 = Date()
+                    continue
+                }
+                // RONDE118: await jaringan/tool in-flight yang
+                // belum melewati deadline-nya = aktivitas sah,
+                // bukan diam. Total >900 tetap memutus di bawah.
+                if self.hasLiveAwait118 {
+                    self.lastRunActivity117 = Date()
+                }
+                let idle117 = Date().timeIntervalSince(self.lastRunActivity117)
+                let total117 = Date().timeIntervalSince(self.runStarted117)
+                if idle117 <= 180 && total117 <= 900 { continue }
+                break
+            }
+            guard let self else { return }
             self.activeRunToken115b = nil
-            let watchdogError115b = "Tugas dihentikan watchdog 180 detik agar tidak menggantung. Coba kirim ulang."
+            let watchdogError115b = "Tugas dihentikan watchdog karena tidak ada aktivitas >180 detik (atau total >900 detik). Coba kirim ulang."
             self.logActivity("RONDE115B watchdog: generating >180 dtk, terminal dipaksa")
             self.errorBanner = watchdogError115b
             self.cancelAllToolApprovals()
             self.generationTask?.cancel()
             self.generationTask = nil
-            if !self.queuedSteeringMessages.isEmpty {
-                self.logActivity("Watchdog: \(self.queuedSteeringMessages.count) arahan antrean dibuang")
-                self.queuedSteeringMessages.removeAll()
+            let wdDropped117 = self.queuedSteeringMessages.filter {
+                $0.chatID == targetChatID }.count
+            self.queuedSteeringMessages.removeAll { $0.chatID == targetChatID }
+            if wdDropped117 > 0 {
+                self.logActivity("Watchdog: \(wdDropped117) arahan antrean chat ini dibuang")
             }
             self.suppressSteeringFollowUp = false
             self.mutateChat(id: targetChatID) {
@@ -1981,10 +2079,25 @@ final class AppStore {
                 self.background.release(reason: "tugas agent")
             }
             self.persistChat(id: targetChatID)
+            // RONDE117: antrean chat lain tetap dijalankan.
+            if let next117 = self.queuedSteeringMessages.first {
+                let group117 = self.queuedSteeringMessages.filter {
+                    $0.chatID == next117.chatID }
+                self.queuedSteeringMessages.removeAll {
+                    $0.chatID == next117.chatID }
+                self.runAgentLoop(
+                    targetChatID: next117.chatID,
+                    promptOverride: group117.map(\.text).joined(separator: ", "))
+            }
         }
         generationTask = Task { [weak self] in
-            await self?.agentLoop(targetChatID: targetChatID,
-                                  promptOverride: promptOverride)
+            // RONDE116_STALE_MUTATE_GUARD: token run di-thread
+            // ke seluruh agentLoop via TaskLocal; blok
+            // penyelesaian di bawah sengaja di luar withValue.
+            await Self.$runToken116.withValue(runToken115b) {
+                await self?.agentLoop(targetChatID: targetChatID,
+                                      promptOverride: promptOverride)
+            }
             // RONDE115B_RUN_TOKEN: watchdog sudah memaksa terminal
             // (atau run baru sudah mulai) -> penyelesaian run lama
             // ini tidak boleh menyentuh state run baru.
@@ -1993,14 +2106,26 @@ final class AppStore {
             // Laporan jujur: run yang dibatalkan user tidak pernah
             // dilaporkan sukses di terminal/live activity/notifikasi.
             let wasCancelled = Task.isCancelled
+            // RONDE117_ASTRA_FAILURE_NOT_SUCCESS: pesan akhir
+            // isError/isCancelled = gagal, walau errorBanner
+            // kosong. Dulu kegagalan deterministik dilaporkan
+            // sukses di terminal/live activity/notifikasi.
+            let lastAssistant117 = self.chat(for: targetChatID)?
+                .messages.last(where: { $0.role == .assistant })
+            let runFailed117 = self.errorBanner != nil
+                || lastAssistant117?.isError == true
+                || lastAssistant117?.isCancelled == true
             do {
                 self.agentTerminal.agentFinished(
                     operationID: terminalRunID,
-                    success: !wasCancelled && self.errorBanner == nil,
+                    success: !wasCancelled && !runFailed117,
                     detail: wasCancelled
                         ? "Dibatalkan oleh user."
-                        : (self.errorBanner
-                           ?? "Jawaban siap di chat; detail eksekusi ada di terminal ini."))
+                        : (runFailed117
+                           ? (self.errorBanner
+                              ?? lastAssistant117?.content
+                              ?? "Tugas gagal.")
+                           : "Jawaban siap di chat; detail eksekusi ada di terminal ini."))
             }
             watchdog115.cancel()
             self.isGenerating = false
@@ -2011,7 +2136,7 @@ final class AppStore {
             self.browser.finishAgentTurnIfIdle()
             self.endBackgroundTask()
             do {
-                let failed = self.errorBanner != nil
+                let failed = runFailed117
                 self.liveActivity.end(
                     finishedStatus: wasCancelled ? "Dibatalkan"
                         : (failed ? "Gagal" : "Selesai"),
@@ -2020,7 +2145,8 @@ final class AppStore {
                     title: String(taskTitle.prefix(60)),
                     success: !failed && !wasCancelled,
                     detail: wasCancelled ? "Dibatalkan oleh user."
-                        : (failed ? (self.errorBanner ?? "")
+                        : (failed ? (self.errorBanner
+                                     ?? lastAssistant117?.content ?? "Tugas gagal.")
                            : "Jawaban sudah siap di chat."))
                 if acquiredViaV3_44 {
                     KeepAwakeCoordinator.shared.release(reason: "tugas agent")
@@ -2036,19 +2162,30 @@ final class AppStore {
             do {
                 if self.suppressSteeringFollowUp {
                     self.suppressSteeringFollowUp = false
-                    if !self.queuedSteeringMessages.isEmpty {
+                    let dropped117 = self.queuedSteeringMessages.filter {
+                        $0.chatID == targetChatID }.count
+                    self.queuedSteeringMessages.removeAll {
+                        $0.chatID == targetChatID }
+                    if dropped117 > 0 {
                         self.logActivity("Susulan steering ditekan stop: "
-                            + "\(self.queuedSteeringMessages.count) arahan dibuang")
-                        self.queuedSteeringMessages.removeAll()
+                            + "\(dropped117) arahan chat ini dibuang")
                     }
-                } else if !self.queuedSteeringMessages.isEmpty {
-                    let drained = self.queuedSteeringMessages
-                    self.queuedSteeringMessages.removeAll()
+                }
+                // RONDE117_ASTRA_CHAT_BINDING: susulan dijalankan
+                // di chat pemilik antrean pertama, hanya grup
+                // chat itu; antrean chat lain menunggu giliran
+                // berikutnya, tidak dicampur ke chat ini.
+                if !self.isGenerating,
+                   let next117 = self.queuedSteeringMessages.first {
+                    let drained = self.queuedSteeringMessages.filter {
+                        $0.chatID == next117.chatID }
+                    self.queuedSteeringMessages.removeAll {
+                        $0.chatID == next117.chatID }
                     let followUpPrompt = drained.map(\.text)
                         .joined(separator: ", ")
-                    self.logActivity("\(drained.count) arahan steering "
-                        + "dijalankan sebagai turn susulan")
-                    self.runAgentLoop(targetChatID: targetChatID,
+                    self.logActivity("\(drained.count) arahan antre "
+                        + "dijalankan sebagai turn susulan di chat pemiliknya")
+                    self.runAgentLoop(targetChatID: next117.chatID,
                                       promptOverride: followUpPrompt)
                 }
                 // Ronde32: drain outbox berantai sesudah run selesai.
@@ -2316,11 +2453,15 @@ final class AppStore {
                 browserRev: browser.domRevisionByTab[browser.activeTab.id] ?? 0,
                 browserBlocker: nil)
             if !liveBlock.isEmpty { sysPrompt += "\n\n" + liveBlock }
-            if !queuedSteeringMessages.isEmpty {
-                let drained = queuedSteeringMessages
-                queuedSteeringMessages.removeAll()
-                sysPrompt += "\n\n" + AgentSystemPromptBuilder.formatSteeringInjection(messages: drained)
-                logActivity("\(drained.count) arahan steering diterapkan")
+            // RONDE117: hanya steering chat run ini yang
+            // disuntikkan; antrean chat lain tidak bocor.
+            let ownSteering117 = queuedSteeringMessages.filter {
+                $0.chatID == targetChatID }
+            if !ownSteering117.isEmpty {
+                queuedSteeringMessages.removeAll {
+                    $0.chatID == targetChatID }
+                sysPrompt += "\n\n" + AgentSystemPromptBuilder.formatSteeringInjection(messages: ownSteering117)
+                logActivity("\(ownSteering117.count) arahan steering diterapkan")
             }
             if !correctionDirective.isEmpty {
                 sysPrompt += "\n\n" + correctionDirective
@@ -4806,8 +4947,13 @@ final class AppStore {
         )
         // Ronde32: handler memori membaca konteks efektif ini
         // (termasuk memoryDeleteApproved hasil sheet di atas).
-        let result = await Self.$toolExecutionContext.withValue(effectiveExecCtx32) {
-            await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)
+        // RONDE118: eksekusi tool (jaringan/browser/PC) terdaftar
+        // sebagai await in-flight ber-deadline tool timeout + margin.
+        let result = await withRunAwait118(
+            deadlineSeconds: settings.toolTimeoutSeconds + 120) {
+            await Self.$toolExecutionContext.withValue(effectiveExecCtx32) {
+                await LocalTools.execute(name: name, argumentsJSON: argumentsJSON, context: context)
+            }
         }
         if result.1 { failedCallBlocker.recordFailure(name, argumentsJSON) }
         return result
