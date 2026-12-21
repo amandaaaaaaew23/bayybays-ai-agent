@@ -648,7 +648,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.httpMethod = "POST"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        req.httpBody = try SafeJSON103.data(withJSONObject: [
             "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
             "appProperties": ["managedBy": "bays.Ai"],
         ])
@@ -734,7 +734,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             req.httpMethod = "PATCH"
             req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: [
+            req.httpBody = try SafeJSON103.data(withJSONObject: [
                 "appProperties": ["managedBy": "bays.Ai"],
             ])
             let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
@@ -1028,10 +1028,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         guard jsonDepth(obj) <= JSONDepthGuard.persistenceMaxDepth else {
             return redactedSentinel
         }
-        guard let original = try? JSONSerialization.data(
+        guard let original = try? SafeJSON103.data(
                   withJSONObject: obj,
                   options: [.sortedKeys, .withoutEscapingSlashes]),
-              let cleaned = try? JSONSerialization.data(
+              let cleaned = try? SafeJSON103.data(
                   withJSONObject: redactJSONValue(obj, sensitive: false,
                                                   depth: depth + 1),
                   options: [.sortedKeys, .withoutEscapingSlashes])
@@ -1314,7 +1314,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         maxDepth: JSONDepthGuard.persistenceMaxDepth),
                       Self.jsonDepth(obj)
                         <= JSONDepthGuard.persistenceMaxDepth, // RONDE40_JSON_DEPTH
-                      let cleaned = try? JSONSerialization.data(
+                      let cleaned = try? SafeJSON103.data(
                         withJSONObject: Self.redactJSONValue(obj, sensitive: false),
                         options: [.sortedKeys, .withoutEscapingSlashes]) else {
                     return .excluded(reason: "malformed_jsonl_excluded",
@@ -1334,7 +1334,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                       maxDepth: JSONDepthGuard.persistenceMaxDepth),
                   Self.jsonDepth(obj)
                     <= JSONDepthGuard.persistenceMaxDepth, // RONDE40_JSON_DEPTH
-                  let cleaned = try? JSONSerialization.data(
+                  let cleaned = try? SafeJSON103.data(
                     withJSONObject: Self.redactJSONValue(obj, sensitive: false),
                     options: [.sortedKeys, .withoutEscapingSlashes])
             else { return .excluded(reason: "malformed_json_excluded", retainRemote: true) }
@@ -1549,7 +1549,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                                    "appProperties": ["managedBy": "bays.Ai"]]
         if existingID == nil { meta["parents"] = [parentID] }
         body.append("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".data(using: .utf8)!)
-        body.append(try JSONSerialization.data(withJSONObject: meta))
+        body.append(try SafeJSON103.data(withJSONObject: meta))
         body.append("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
         body.append(data)
         body.append("\r\n--\(boundary)--".data(using: .utf8)!)
@@ -2302,7 +2302,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         "generation": UUID().uuidString,
                         "createdAt": Int(Date().timeIntervalSince1970),
                         "files": manifestFiles]
-                    let manifestData = try JSONSerialization.data(
+                    let manifestData = try SafeJSON103.data(
                         withJSONObject: manifestObj, options: [.sortedKeys])
                     try await uploadFile(
                         data: manifestData, name: Self.remoteManifestName,
@@ -2809,7 +2809,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                           maxDepth: JSONDepthGuard.persistenceMaxDepth),
                       jsonDepth(obj)
                         <= JSONDepthGuard.persistenceMaxDepth, // RONDE40_JSON_DEPTH
-                      let cleaned = try? JSONSerialization.data(
+                      let cleaned = try? SafeJSON103.data(
                           withJSONObject: redactJSONValue(obj, sensitive: false),
                           options: [.sortedKeys, .withoutEscapingSlashes])
                 else { throw abort("jsonl rusak") }
@@ -2842,7 +2842,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             }
             let (merged, cleared) = mergeRedactedJSON(
                 remote: remoteObj, local: localObj)
-            let finalData = try JSONSerialization.data(
+            let finalData = try SafeJSON103.data(
                 withJSONObject: merged,
                 options: [.sortedKeys, .withoutEscapingSlashes])
             return (finalData, cleared)
@@ -3421,6 +3421,10 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             // commit; jalur rollback di bawah tidak menyentuhnya.
             var orphanTokenAccounts66: [String] = []
             var journalWriteWarning = ""
+            // RONDE102_COMMIT_JOURNAL_HOLD: rollback tertinggal +
+            // jurnal committed tidak terbukti tertulis = tahan
+            // recovery (fence) di ekor sukses, bukan lepas bebas.
+            var commitJournalHeld102 = false
             // RONDE41_04_JOURNAL_FILE_HASH: mismatch ganda root+
             // rollback = jurnal dipertahankan untuk recovery
             // manual, catch tidak boleh menghapusnya.
@@ -3548,9 +3552,13 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 store.reloadAllDomainsAfterRestore()
                 restoredSettings = reloaded
                 // Reload sukses terverifikasi: baru commit + hapus rollback.
-                if !writeJournal(phase: "committed", manifest: manifest,
-                                 fileHashes: manifestHashes,
-                                 rollbackHashes: rollbackHashes) {
+                // RONDE102_COMMIT_JOURNAL_HOLD: hasil tulis jurnal
+                // committed menentukan aman/tidaknya rollback yang
+                // tertinggal; dicatat, bukan hanya warning.
+                var committedJournalOK102 = writeJournal(phase: "committed", manifest: manifest,
+                    fileHashes: manifestHashes,
+                    rollbackHashes: rollbackHashes)
+                if !committedJournalOK102 {
                     // RONDE40_MANIFEST_PHASE2: kegagalan jurnal
                     // committed minimal ter-log + masuk status akhir.
                     NSLog("GoogleBackupService: jurnal committed gagal ditulis")
@@ -3568,10 +3576,24 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 // recovery launch berikut membersihkannya (root
                 // menang), bukan me-rollback data baru.
                 if fm.fileExists(atPath: rollback.path) {
-                    _ = writeJournal(phase: "committed", manifest: manifest,
-                                     fileHashes: manifestHashes,
-                                     rollbackHashes: rollbackHashes)
-                    journalWriteWarning += " Peringatan: rollback lama belum terhapus; jurnal committed dipertahankan agar dibersihkan saat aplikasi dibuka lagi."
+                    // RONDE102_COMMIT_JOURNAL_HOLD: retry dinilai.
+                    // Rollback tertinggal hanya aman berpasangan
+                    // jurnal committed terbukti; tanpa itu root
+                    // yang bermutasi sah membuat manifestMatches
+                    // false di launch berikut dan recovery
+                    // menghapus root baru demi rollback lama.
+                    if !committedJournalOK102 {
+                        committedJournalOK102 = writeJournal(
+                            phase: "committed", manifest: manifest,
+                            fileHashes: manifestHashes,
+                            rollbackHashes: rollbackHashes)
+                    }
+                    if committedJournalOK102 {
+                        journalWriteWarning += " Peringatan: rollback lama belum terhapus; jurnal committed dipertahankan agar dibersihkan saat aplikasi dibuka lagi."
+                    } else {
+                        commitJournalHeld102 = true
+                        journalWriteWarning += " Peringatan serius: rollback lama belum terhapus dan jurnal committed gagal ditulis; recovery ditahan, tutup dan buka ulang aplikasi sebelum mengubah data/backup."
+                    }
                 } else {
                     try? fm.removeItem(at: restoreJournalURL)
                 }
@@ -3608,6 +3630,25 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 }
                 throw error
             }
+            // RONDE102_COMMIT_JOURNAL_HOLD: held meneruskan fence
+            // ke recoveryHeld sebelum token restore dilepas;
+            // root beku menjaga manifestMatches tetap benar
+            // sampai recovery launch berikut memutuskan.
+            if commitJournalHeld102 {
+                // Transfer kepemilikan fence eksplisit seperti
+                // jalur preserveJournalForRecovery (ronde49):
+                // token restore jadi token recoveryHeld, release
+                // di bawah jadi no-op.
+                recoveryHeld = true
+                recoveryHeldDetail = "Recovery restore ditahan: restore sudah commit tetapi rollback lama belum terhapus dan jurnal committed gagal ditulis (RONDE102_COMMIT_JOURNAL_HOLD); root, rollback, dan jurnal dipertahankan, tutup dan buka ulang aplikasi sebelum mengubah data/backup"
+                recoveryHeldMessage = recoveryHeldDetail
+                if recoveryFenceToken == nil {
+                    recoveryFenceToken = restoreFenceToken
+                } else {
+                    PersistenceStore.releaseRestoreFence(restoreFenceToken)
+                }
+                restoreFenceToken = nil
+            }
             PersistenceStore.releaseRestoreFence(restoreFenceToken); restoreFenceToken = nil // RONDE49_FENCE_TOKEN
             if let restoredSettings {
                 store.browser.reloadUserscriptsAfterRestore()
@@ -3618,8 +3659,17 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                     !PersistenceStore.saveSettings(restoredSettings)
                 // RONDE66_ORPHAN_DEFER: restore Drive sudah commit;
                 // token yatim host-swap baru dihapus sekarang.
+                // RONDE102_COMMIT_JOURNAL_HOLD: gagal hapus tidak
+                // senyap di balik status sukses; token lama yang
+                // tertinggal dinyatakan apa adanya.
+                var orphanDeleteFailed102 = 0
                 for account in orphanTokenAccounts66 {
-                    _ = KeychainStore.delete(account: account)
+                    if !KeychainStore.delete(account: account) {
+                        orphanDeleteFailed102 += 1
+                    }
+                }
+                if orphanDeleteFailed102 > 0 {
+                    journalWriteWarning += " Peringatan: \(orphanDeleteFailed102) token yatim host-swap gagal dihapus dari Keychain; buka kunci perangkat lalu periksa konektor terkait."
                 }
                 LocalTools.mcpSessions.clearAll()
             }

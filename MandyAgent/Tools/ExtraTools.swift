@@ -208,7 +208,7 @@ extension LocalTools {
             "detail": String(PrivacyGate.redactForDiagnosticExport(detail).prefix(500)),
         ]
         if let status { obj["httpStatus"] = status }
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let data = (try? SafeJSON103.data(withJSONObject: obj)) ?? Data("{}".utf8)
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -221,7 +221,7 @@ extension LocalTools {
             "method": method,
             "detail": detail,
         ]
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let data = (try? SafeJSON103.data(withJSONObject: obj)) ?? Data("{}".utf8)
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -252,7 +252,7 @@ extension LocalTools {
     private static func mcpRawSend(args: [String: Any], context: ToolContext,
                                    rpcObject: [String: Any],
                                    sessionId: String?) async throws -> (String, Int, [String: String]) {
-        let bodyData = try JSONSerialization.data(withJSONObject: rpcObject)
+        let bodyData = try SafeJSON103.data(withJSONObject: rpcObject)
         var forwarded = args
         forwarded["method"] = "POST"
         forwarded["path"] = ""
@@ -427,10 +427,10 @@ extension LocalTools {
                 "ok": false, "mcpToolError": true, "retrySafe": false,
                 "result": resultDict,
             ]
-            let data = (try? JSONSerialization.data(withJSONObject: structured)) ?? Data("{}".utf8)
+            let data = (try? SafeJSON103.data(withJSONObject: structured)) ?? Data("{}".utf8)
             return String(decoding: data, as: UTF8.self)
         }
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data(body.utf8)
+        let data = (try? SafeJSON103.data(withJSONObject: obj)) ?? Data(body.utf8)
         return "[\(connectorName)] HTTP \(status)\n\n\(String(decoding: data, as: UTF8.self))"
     }
 

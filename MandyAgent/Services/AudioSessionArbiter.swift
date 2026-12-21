@@ -73,7 +73,10 @@ final class AudioSessionArbiter {
     }
 
     /// Minta sesi. Mengembalikan false bila ditolak (dikte/TTS saat
-    /// panggilan suara aktif) — pemanggil wajib batal, bukan antre.
+    /// panggilan suara aktif) atau pemilik teratas gagal menerapkan
+    /// kategori (RONDE54) — pemanggil wajib batal/tidak menyalakan
+    /// engine/player/synthesizer, bukan antre (RONDE101_CLAIM_GATE:
+    /// semua situs claim voiceCall/keepAlive menghormati false).
     @discardableResult
     func claim(_ owner: AudioSessionOwner) -> Bool {
         if (owner == .dictation || owner == .speechTTS),

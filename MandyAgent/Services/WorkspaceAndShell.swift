@@ -1435,7 +1435,7 @@ final class MiniShellEngine {
         if q == "keys" {
             if let dict = root as? [String: Any] {
                 let keys = dict.keys.sorted()
-                let d = (try? JSONSerialization.data(withJSONObject: keys, options: [.prettyPrinted])) ?? Data()
+                let d = (try? SafeJSON103.data(withJSONObject: keys, options: [.prettyPrinted])) ?? Data()
                 return (String(decoding: d, as: UTF8.self), false)
             }
             return ("jq: keys butuh JSON object", true)
@@ -1484,7 +1484,7 @@ final class MiniShellEngine {
             return ("\(num)", false)
         }
         if JSONSerialization.isValidJSONObject(current),
-           let outData = try? JSONSerialization.data(withJSONObject: current, options: [.prettyPrinted, .sortedKeys]) {
+           let outData = try? SafeJSON103.data(withJSONObject: current, options: [.prettyPrinted, .sortedKeys]) {
             return (String(decoding: outData, as: UTF8.self), false)
         }
         return ("\(current)", false)

@@ -2032,7 +2032,7 @@ struct ToolConfirmationSheet: View {
         let trimmed = call.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmed.data(using: .utf8),
               let obj = try? CappedJSON.parseObject(with: data),
-              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let pretty = try? SafeJSON103.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: pretty, encoding: .utf8) else {
             return trimmed.isEmpty ? "{}" : trimmed
         }

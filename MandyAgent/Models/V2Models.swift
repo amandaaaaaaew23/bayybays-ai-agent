@@ -902,7 +902,7 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
             "properties": props,
         ]
         if !req.isEmpty { schema["required"] = req }
-        let data = (try? JSONSerialization.data(withJSONObject: schema)) ?? Data(#"{"type":"object","properties":{}}"#.utf8)
+        let data = (try? SafeJSON103.data(withJSONObject: schema)) ?? Data(#"{"type":"object","properties":{}}"#.utf8)
         return String(decoding: data, as: UTF8.self)
     }
 

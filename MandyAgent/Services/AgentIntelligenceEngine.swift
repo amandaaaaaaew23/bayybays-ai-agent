@@ -392,7 +392,7 @@ enum ToolCallFallbackParser {
 
         let argsJSON: String
         if let dict = rawArgs as? [String: Any],
-           let d = try? JSONSerialization.data(withJSONObject: dict) {
+           let d = try? SafeJSON103.data(withJSONObject: dict) {
             argsJSON = String(decoding: d, as: UTF8.self)
         } else if let str = rawArgs as? String {
             let clean = str.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -404,7 +404,7 @@ enum ToolCallFallbackParser {
             copy.removeValue(forKey: "tool")
             copy.removeValue(forKey: "tool_name")
             copy.removeValue(forKey: "type")
-            if !copy.isEmpty, let d = try? JSONSerialization.data(withJSONObject: copy) {
+            if !copy.isEmpty, let d = try? SafeJSON103.data(withJSONObject: copy) {
                 argsJSON = String(decoding: d, as: UTF8.self)
             } else {
                 argsJSON = "{}"

@@ -232,7 +232,7 @@ final class RemoteTestService {
 
     private func encryptedResultEnvelope(_ obj: [String: Any]) -> Data? {
         guard pairingCode.count >= 16,
-              let plain = try? JSONSerialization.data(withJSONObject: obj),
+              let plain = try? SafeJSON103.data(withJSONObject: obj),
               let sealed = try? AES.GCM.seal(
                   plain, using: remoteDerivedKey(label: "aes")),
               let combined = sealed.combined else { return nil }
@@ -241,7 +241,7 @@ final class RemoteTestService {
             "v": 2, "enc": "aesgcm",
             "ct": combined.base64EncodedString(),
         ]
-        return try? JSONSerialization.data(withJSONObject: envelope)
+        return try? SafeJSON103.data(withJSONObject: envelope)
     }
 
     // MARK: - Koneksi
@@ -659,7 +659,7 @@ final class RemoteTestService {
     private func publishResult(_ obj: [String: Any]) {
         if obj["answer"] != nil || (obj["durationMs"] != nil && obj["ok"] != nil) {
             lastResultObject = obj
-            if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            if let data = try? SafeJSON103.data(withJSONObject: obj) {
                 UserDefaults.standard.set(data, forKey: "remote_test_last_result")
             }
         }
@@ -765,7 +765,11 @@ final class RemoteTestService {
                 "tab": store.selectedTab.rawValue,
                 "chatCount": store.chats.count,
                 "queued": store.queuedSteeringMessages.count,
-                "errorBanner": store.errorBanner ?? ""]
+                "errorBanner": store.errorBanner ?? "",
+                // RONDE103_SAFE_OPEN: ekor log buka browser
+                // untuk bukti device via Remote tanpa Files.
+                "browserOpenLog": BrowserOpenBreadcrumb103.tail(),
+                "browserSheet": store.showBrowserSheet]
         // Pemisahan tegas: mode, model gratis terakhir dipakai router,
         // profil custom tersimpan (bukan aktif bila mode free).
         for (k, v) in store.modelIdentityObject() { obj[k] = v }

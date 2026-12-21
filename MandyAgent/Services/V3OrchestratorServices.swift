@@ -150,7 +150,7 @@ final class NetworkSyncService {
             "saltBase64": salt.base64EncodedString(),
             "ciphertextBase64": combined.base64EncodedString(),
         ]
-        return try JSONSerialization.data(withJSONObject: wrapper, options: [.prettyPrinted, .sortedKeys])
+        return try SafeJSON103.data(withJSONObject: wrapper, options: [.prettyPrinted, .sortedKeys])
     }
 
     static func decryptAESGCMIfNeeded(rawData: Data, passphrase: String) throws -> Data {
@@ -496,7 +496,7 @@ enum MCPClientHub {
             let schemaObj = (item["inputSchema"] as? [String: Any])
                 ?? (item["parameters"] as? [String: Any])
                 ?? ["type": "object", "properties": [String: Any]()]
-            let schemaData = (try? JSONSerialization.data(withJSONObject: schemaObj)) ?? Data(#"{"type":"object","properties":{}}"#.utf8)
+            let schemaData = (try? SafeJSON103.data(withJSONObject: schemaObj)) ?? Data(#"{"type":"object","properties":{}}"#.utf8)
             return MCPDiscoveredTool(
                 connectorID: connector.id,
                 connectorName: connector.name,
@@ -727,7 +727,7 @@ extension PCRemoteService {
             timeout: 25
         )
         if let mergedArr = obj["items"],
-           let mergedData = try? JSONSerialization.data(withJSONObject: mergedArr) {
+           let mergedData = try? SafeJSON103.data(withJSONObject: mergedArr) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let decoded = try? CappedJSON.decode([MemoryItem].self, from: mergedData, using: decoder) {
@@ -770,7 +770,7 @@ extension PCRemoteService {
         let obj = try await sendJSON(pc: pc, path: "/connectors/gmail", method: "POST", body: body, timeout: 30)
         if let msg = obj["result"] as? String { return msg }
         if let msg = obj["message"] as? String { return msg }
-        let d = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted])) ?? Data()
+        let d = (try? SafeJSON103.data(withJSONObject: obj, options: [.prettyPrinted])) ?? Data()
         return String(decoding: d, as: UTF8.self)
     }
 

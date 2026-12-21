@@ -275,7 +275,7 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
                     maxNodes: JSONDepthGuard.scriptMessageMaxNodes,
                     maxStringBytes: JSONDepthGuard.scriptMessageMaxBytes),
                   JSONSerialization.isValidJSONObject(message.body),
-                  let encoded = try? JSONSerialization.data(withJSONObject: message.body),
+                  let encoded = try? SafeJSON103.data(withJSONObject: message.body),
                   encoded.count <= JSONDepthGuard.scriptMessageMaxBytes {
             payloadData = encoded
         } else {
@@ -505,6 +505,59 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
     }
 }
 
+// MARK: - RONDE103_SAFE_OPEN breadcrumb
+
+/// Jejak langkah buka browser yang ditulis+di-flush per langkah
+/// ke Documents/bays/browser-open-log.txt. Bila proses mati di
+/// tengah buka, baris terakhir = langkah persis penyebab FC;
+/// terbaca via Files dan Remote state (browserOpenLog).
+/// Isi hanya langkah + skema + id tab pendek: tanpa URL/host/
+/// judul/secret. File di-cap: lewat 64 KB dipotong ke ekor.
+enum BrowserOpenBreadcrumb103 {
+    static var logURL: URL {
+        PersistenceStore.rootURLWithoutCreating
+            .appendingPathComponent("browser-open-log.txt")
+    }
+
+    static func log(_ step: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "\(stamp) \(step)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let url = logURL
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try data.write(to: url, options: .atomic)
+                return
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            let end = try handle.seekToEnd()
+            if end > 65_536 {
+                // Potong ke ekor 32 KB agar log tidak tumbuh liar.
+                let existing = (try? CappedFile.data(at: url, maxBytes: 131_072)) ?? Data()
+                try handle.truncate(atOffset: 0)
+                try handle.write(contentsOf: existing.suffix(32_768))
+                _ = try handle.seekToEnd()
+            }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            // Breadcrumb tidak boleh jadi penyebab crash baru.
+        }
+    }
+
+    static func tail(maxChars: Int = 4_000) -> String {
+        guard let data = try? CappedFile.data(at: logURL, maxBytes: 131_072),
+              let text = String(data: data.suffix(16_384),
+                                encoding: .utf8)
+        else { return "" }
+        return String(text.suffix(maxChars))
+    }
+}
+
 // MARK: - Controller Satu Tab Browser (Mendukung Suspend/Restore & Snapshot)
 
 @Observable
@@ -574,6 +627,19 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// Snapshot otomatis dilewati pada didFinish pertama
     /// sesudah launch (beban memori tepat sesudah buka).
     var hasFinishedOnce100: Bool = false
+    /// RONDE103_SAFE_OPEN: WKWebView lahir MINIMAL (tanpa user
+    /// script/handler/rule list/wallet/GM/tracker, tanpa
+    /// interactionState, tanpa find/gesture) dan hanya memuat
+    /// about:blank. Injeksi penuh baru dipasang bertahap
+    /// sesudah blank didFinish DAN ada navigasi http(s)
+    /// eksplisit. Blank-first ronde100 masih FC di device,
+    /// jadi semua beban WebKit dikeluarkan dari jalur buka.
+    var scriptsInstalled103: Bool = false
+    var safeBlankFinished103: Bool = false
+    /// Navigasi eksplisit yang menunggu blank selesai +
+    /// injeksi terpasang; dieksekusi didFinish blank.
+    var pendingNavigation103: String? = nil
+    private var stagedInstallTask103: Task<Void, Never>?
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -606,57 +672,90 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         if let existing = webViewInstance {
             return existing
         }
+        // RONDE103_SAFE_OPEN: lahir minimal. Tanpa
+        // installScriptsAndRules (script/handler/rule/wallet/
+        // GM/tracker), tanpa interactionState lama, tanpa
+        // find interaction/gesture/UA custom. Data store
+        // default dipertahankan untuk tab utama agar sesi
+        // login tidak hilang; privat tetap non-persistent.
+        // Satu-satunya muatan awal: about:blank. URL restore
+        // tidak pernah auto-load dari getter ini lagi.
+        BrowserOpenBreadcrumb103.log(
+            "webview_create_begin tab=\(id.uuidString.prefix(8))")
         owner?.beginBrowserOpenAttempt100(tabID: id)
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = isPrivate ? .nonPersistent() : WKWebsiteDataStore.default() // semua tab utama berbagi sesi login persisten yang sama
-        config.allowsInlineMediaPlayback = true
+        config.websiteDataStore = isPrivate
+            ? .nonPersistent() : WKWebsiteDataStore.default()
+        config.allowsInlineMediaPlayback = false
         config.mediaTypesRequiringUserActionForPlayback = .all
-        config.defaultWebpagePreferences.allowsContentJavaScript = owner?.javaScriptEnabled ?? true
-        config.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .mobile
-
-        if let owner {
-            owner.installScriptsAndRules(into: config.userContentController, for: self)
-        }
-
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        config.defaultWebpagePreferences
+            .allowsContentJavaScript = false
+        config.defaultWebpagePreferences
+            .preferredContentMode = .mobile
+        BrowserOpenBreadcrumb103.log("webview_config_minimal")
+        let wv = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            configuration: config)
+        BrowserOpenBreadcrumb103.log("webview_created")
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        wv.allowsBackForwardNavigationGestures = true
+        wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.keyboardDismissMode = .interactive
-        wv.isFindInteractionEnabled = true
-        applyEffectiveUserAgent(to: wv)
-
-        self.webViewInstance = wv
-
-        if let savedState = savedInteractionState {
-            wv.interactionState = savedState
-            savedInteractionState = nil
+        if #available(iOS 16.0, *) {
+            wv.isFindInteractionEnabled = false
         }
-        if wv.url == nil && !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // RONDE98_BROWSER_OPEN_CRASH_GATE: auto-load saat
-            // browser dibuka hanya http/https <=8.192 byte.
-            // Skema lain/URL raksasa dari state lama = tab segar,
-            // bukan pencarian string raksasa / load data: yang
-            // bisa jetsam berulang tiap browser dibuka.
-            let scheme98 = URL(string: urlString)?.scheme?
-                .lowercased() ?? ""
-            if suppressAutoLoad100 {
-                // RONDE100: blank-first. urlString/title restore
-                // TIDAK ditimpa; preserveRestoredURL100 menjaga
-                // syncNavState/poll/didFinish blank tidak
-                // menimpa snapshot/history dengan about:blank.
-                preserveRestoredURL100 = true
-                if let blank100 = URL(string: "about:blank") {
-                    wv.load(URLRequest(url: blank100))
-                }
-            } else if (scheme98 == "http" || scheme98 == "https")
-                && urlString.utf8.count <= 8_192 {
-                load(urlString)
-            } else if let blank98 = URL(string: "about:blank") {
-                wv.load(URLRequest(url: blank98))
-            }
+        self.webViewInstance = wv
+        scriptsInstalled103 = false
+        safeBlankFinished103 = false
+        savedInteractionState = nil
+        if suppressAutoLoad100 {
+            preserveRestoredURL100 = true
+        }
+        BrowserOpenBreadcrumb103.log("webview_load_blank")
+        if let blank103 = URL(string: "about:blank") {
+            wv.load(URLRequest(url: blank103))
         }
         return wv
+    }
+
+    /// RONDE103_SAFE_OPEN: pasang injeksi penuh bertahap,
+    /// hanya sesudah blank didFinish dan ada navigasi
+    /// http(s) eksplisit menunggu. Jeda 300 ms memisahkan
+    /// beban install dari presentasi sheet/blank finish.
+    func installScriptsStaged103() {
+        guard !scriptsInstalled103, safeBlankFinished103,
+              let wv = webViewInstance, let owner,
+              stagedInstallTask103 == nil else { return }
+        stagedInstallTask103 = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled,
+                  self.webViewInstance === wv else { return }
+            self.stagedInstallTask103 = nil
+            BrowserOpenBreadcrumb103.log(
+                "scripts_install_begin tab=\(self.id.uuidString.prefix(8))")
+            wv.configuration.defaultWebpagePreferences
+                .allowsContentJavaScript =
+                owner.javaScriptEnabled
+            wv.configuration.defaultWebpagePreferences
+                .preferredContentMode =
+                self.isDesktopMode ? .desktop : .mobile
+            wv.allowsBackForwardNavigationGestures = true
+            if #available(iOS 16.0, *) {
+                wv.isFindInteractionEnabled = true
+            }
+            self.applyEffectiveUserAgent(to: wv)
+            owner.installScriptsAndRules(
+                into: wv.configuration.userContentController,
+                for: self)
+            self.scriptsInstalled103 = true
+            BrowserOpenBreadcrumb103.log("scripts_install_done")
+            if let pending = self.pendingNavigation103 {
+                self.pendingNavigation103 = nil
+                BrowserOpenBreadcrumb103.log(
+                    "pending_navigation_load")
+                self.loadNow103(pending)
+            }
+        }
     }
 
     func suspendToSaveMemory() {
@@ -670,7 +769,14 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         if let t = wv.title, !t.isEmpty {
             title = t
         }
-        savedInteractionState = wv.interactionState
+        // RONDE103_SAFE_OPEN: interactionState tidak lagi
+        // disimpan/dipulihkan (kandidat FC restore WebKit).
+        savedInteractionState = nil
+        stagedInstallTask103?.cancel()
+        stagedInstallTask103 = nil
+        scriptsInstalled103 = false
+        safeBlankFinished103 = false
+        pendingNavigation103 = nil
         progressPollingTask?.cancel()
         wv.stopLoading()
         wv.pauseAllMediaPlayback(completionHandler: nil)
@@ -721,6 +827,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func rebuildInjectedScripts() {
+        // RONDE103_SAFE_OPEN: belum tahap injeksi = tunda,
+        // jangan pasang script/rule di jalur buka.
+        guard scriptsInstalled103 else {
+            pendingScriptRebuild100 = true
+            return
+        }
         guard let wv = webViewInstance, let owner else { return }
         // RONDE100_BROWSER_FC_GATE: jangan bongkar/pasang ulang
         // script+rule tab yang sedang loading (termasuk saat
@@ -740,6 +852,33 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func load(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // RONDE103_SAFE_OPEN: navigasi eksplisit sebelum
+        // blank selesai/injeksi terpasang diantre, bukan
+        // memaksa install+load bersamaan di jalur buka.
+        // about:blank eksplisit selalu langsung.
+        if trimmed.lowercased() != "about:blank",
+           !scriptsInstalled103 {
+            pendingNavigation103 = trimmed
+            isLoading = true
+            suppressAutoLoad100 = false
+            preserveRestoredURL100 = false
+            lastAccessedAt = Date()
+            BrowserOpenBreadcrumb103.log(
+                "navigation_queued scheme=\(URL(string: trimmed)?.scheme?.lowercased() ?? "search")")
+            _ = self.webView
+            if safeBlankFinished103 {
+                installScriptsStaged103()
+            }
+            return
+        }
+        loadNow103(trimmed)
+    }
+
+    private func loadNow103(_ rawInput: String) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        BrowserOpenBreadcrumb103.log(
+            "navigation_load scheme=\(URL(string: trimmed)?.scheme?.lowercased() ?? "search")")
         errorMessage = nil
         // RONDE100: load eksplisit = persetujuan memuat;
         // blank-first gugur, marker ditulis sebelum muat.
@@ -819,7 +958,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func waitForFinishLoading(timeoutMs: Int = 6000) async {
-        if !isLoading { return }
+        if !isLoading, pendingNavigation103 == nil { return }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             loadCompletionContinuations.append(cont)
             let clamped = max(min(timeoutMs, 15_000), 400)
@@ -869,7 +1008,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                             dict, maxDepth: JSONDepthGuard.jsBridgeMaxDepth,
                             maxNodes: JSONDepthGuard.jsBridgeMaxNodes,
                             maxStringBytes: JSONDepthGuard.jsBridgeMaxBytes),
-                          let data = try? JSONSerialization.data(withJSONObject: dict),
+                          let data = try? SafeJSON103.data(withJSONObject: dict),
                           let json = String(data: data, encoding: .utf8) {
                     box.resumeOnce(with: json)
                 } else {
@@ -883,7 +1022,13 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// tetap di snapshotImage untuk thumbnail UI, tetapi tidak
     /// pernah dikembalikan sebagai bukti tangkapan baru.
     func captureSnapshot(width: CGFloat = 280) async -> UIImage? {
-        guard let wv = webViewInstance else { return nil }
+        // RONDE103_SAFE_OPEN: snapshot hanya halaman http(s)
+        // sesudah tahap injeksi, bukan blank/buka pertama.
+        guard scriptsInstalled103,
+              let wv = webViewInstance,
+              let scheme103 = wv.url?.scheme?.lowercased(),
+              scheme103 == "http" || scheme103 == "https"
+        else { return nil }
         // Ronde 17 (Carbon): clamp lebar 64...1024pt, rect dibatasi
         // maks 2048x2048pt dari bounds (layout off-screen bisa setinggi
         // dokumen penuh; Jetsam terjadi di proses WebContent sebelum
@@ -1088,6 +1233,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     private func startProgressMonitor() {
+        // RONDE103_SAFE_OPEN: tanpa polling untuk blank;
+        // poll hanya navigasi http(s) nyata.
+        let scheme103 = webViewInstance?.url?.scheme?
+            .lowercased() ?? ""
+        guard scheme103 == "http" || scheme103 == "https"
+        else { return }
         progressPollingTask?.cancel()
         progressPollingTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
@@ -1387,6 +1538,8 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        BrowserOpenBreadcrumb103.log(
+            "did_start scheme=\(webView.url?.scheme?.lowercased() ?? "-")")
         errorMessage = nil
         gmMenuCommands = []
         owner?.clearGMMenuCommands(tabID: id)
@@ -1432,9 +1585,24 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         // aman) membuktikan percobaan buka tidak mati.
         BrowserSessionStore.clearBrowserOpenAttempt100()
         let isBlank100 = webView.url?.absoluteString == "about:blank"
+        BrowserOpenBreadcrumb103.log(
+            isBlank100 ? "did_finish_blank" : "did_finish_page")
+        if isBlank100 {
+            safeBlankFinished103 = true
+            if pendingNavigation103 != nil {
+                installScriptsStaged103()
+            }
+        }
         syncNavState(loading: false)
+        // RONDE103: blank selesai tetapi navigasi antre belum
+        // jalan = masih loading, continuation belum dilepas.
+        if isBlank100, pendingNavigation103 != nil {
+            isLoading = true
+        }
         if let u = webView.url, u.scheme?.hasPrefix("http") == true { lastKnownThreadURL = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString }
-        flushLoadContinuations()
+        if pendingNavigation103 == nil {
+            flushLoadContinuations()
+        }
         if !isPrivate, !(isBlank100 && preserveRestoredURL100) {
             owner?.recordHistoryVisit(title: title, urlString: urlString)
             owner?.persistTabsSnapshot()
@@ -1469,6 +1637,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// DILARANG mengirim ulang pesan/form — recovery hanya membaca ulang thread,
     /// agent memverifikasi bubble/balasan via browser_wait/browser_read_dom.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        BrowserOpenBreadcrumb103.log("webcontent_terminated")
+        scriptsInstalled103 = false
+        safeBlankFinished103 = false
         let recoveryRaw94 = webView.url?.absoluteString
             ?? (lastKnownThreadURL.isEmpty ? urlString : lastKnownThreadURL)
         // RONDE94_USERINFO_GATE: URL recovery lama tanpa kredensial.
@@ -1708,7 +1879,8 @@ final class BrowserSessionStore {
         let worldName = Self.userscriptWorldName(scriptID: scriptID)
         for tab in tabs {
             tab.gmMenuCommands.removeAll { $0.scriptID == scriptID }
-            if let wv = tab.webViewInstance {
+            if tab.scriptsInstalled103,
+               let wv = tab.webViewInstance {
                 wv.configuration.userContentController
                     .removeAllScriptMessageHandlers(from: WKContentWorld.world(name: worldName))
                 tab.installedUserscriptWorldNames.remove(worldName)
@@ -2197,6 +2369,12 @@ final class BrowserSessionStore {
         }
         enforceLRUMemoryCap()
         persistTabsSnapshot()
+        // RONDE103_SAFE_OPEN: getter webView tidak lagi
+        // auto-load URL tab; URL eksplisit dimuat lewat
+        // antre safe-open (blank -> injeksi -> navigasi).
+        if urlString != nil {
+            tab.load(resolved)
+        }
         return tab
     }
 
@@ -2217,8 +2395,10 @@ final class BrowserSessionStore {
                 browserOpenNotice100 = nil
             }
         }
-        _ = tab.webView // Bangunkan bila sebelumnya disuspend
-        tab.isSuspended = false
+        // RONDE103_SAFE_OPEN: selectTab tidak membuat
+        // WKWebView; container sesudah placeholder/task.
+        BrowserOpenBreadcrumb103.log(
+            "select_tab tab=\(id.uuidString.prefix(8))")
         enforceLRUMemoryCap()
     }
 
@@ -2460,7 +2640,7 @@ final class BrowserSessionStore {
             ],
         ])
 
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: rules),
+        guard let jsonData = try? SafeJSON103.data(withJSONObject: rules),
               let jsonString = String(data: jsonData, encoding: .utf8),
               let store = WKContentRuleListStore.default() else {
             return
@@ -2536,7 +2716,7 @@ final class BrowserSessionStore {
                 "action": ["type": "block"],
             ]
         }
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: rules),
+        guard let jsonData = try? SafeJSON103.data(withJSONObject: rules),
               let jsonString = String(data: jsonData, encoding: .utf8),
               let store = WKContentRuleListStore.default() else {
             return
@@ -2571,7 +2751,7 @@ final class BrowserSessionStore {
     func applyPrivateHostRuleListToLiveTabs() {
         guard let list = compiledPrivateHostList else { return }
         let shouldBlock = blockPrivateHosts && controlMode != .userTakeover
-        for tab in tabs {
+        for tab in tabs where tab.scriptsInstalled103 {
             guard let ucc = tab.webViewInstance?.configuration
                 .userContentController else { continue }
             ucc.remove(list)
@@ -3629,7 +3809,7 @@ final class BrowserSessionStore {
             }
             let nonceTag = UUID().uuidString.prefix(8)
             let decodedHint = Self.decodeWeb3SignPreview(method: method, params: params)
-            let previewData = (try? JSONSerialization.data(withJSONObject: params, options: [.prettyPrinted]))
+            let previewData = (try? SafeJSON103.data(withJSONObject: params, options: [.prettyPrinted]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
             let fullPreview = "Origin: \(origin)\nRequest Nonce: #\(nonceTag)\(decodedHint.isEmpty ? "" : "\n\n\(decodedHint)")\n\nPayload Mentah:\n\(String(previewData.prefix(1000)))"
             let ok = await requestUserWeb3Approval(
@@ -3670,7 +3850,7 @@ final class BrowserSessionStore {
                 return
             }
             let txDecoded = Self.decodeWeb3TxPreview(params: params, symbol: walletConfig.activeChain.symbol)
-            let previewData = (try? JSONSerialization.data(withJSONObject: params, options: [.prettyPrinted]))
+            let previewData = (try? SafeJSON103.data(withJSONObject: params, options: [.prettyPrinted]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "\(params)"
             _ = await requestUserWeb3Approval(
                 tab: tab, origin: origin,
@@ -3717,7 +3897,7 @@ final class BrowserSessionStore {
                 "method": method,
                 "params": params,
             ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: rpcBody)
+            req.httpBody = try? SafeJSON103.data(withJSONObject: rpcBody)
             do {
                 // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: gate bucketMatch
                 // tunggal di CappedNetwork di bawah.

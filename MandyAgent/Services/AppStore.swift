@@ -3503,7 +3503,7 @@ final class AppStore {
             let obj: [String: Any] = ["profile": profile.id, "status": status,
                                       "toolsUsed": trace, "evidence": evidence,
                                       "summary": summary]
-            let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
+            let data = (try? SafeJSON103.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
             return SpecialistOutcome(text: String(data: data, encoding: .utf8) ?? summary,
                                      isError: isError, trace: trace, failedTrace: failedTrace)
         }
@@ -4619,7 +4619,7 @@ final class AppStore {
         // pintu dengan konteks automation (disabled/confirm/taint/
         // deny orkestrasi+benchmark dicek ulang di executor).
         func automationJSON32(_ dict: [String: String]) -> String {
-            guard let data = try? JSONSerialization.data(withJSONObject: dict),
+            guard let data = try? SafeJSON103.data(withJSONObject: dict),
                   let text = String(data: data, encoding: .utf8) else {
                 return "{}"
             }

@@ -164,7 +164,13 @@ final class BackgroundKeepAliveService {
         // flag bisa tertinggal true sesudah sesi diambil voiceCall.
         isSilentAudioPlaying = silentPlayer?.isPlaying ?? false
         guard !isSilentAudioPlaying else { return }
-        AudioSessionArbiter.shared.claim(.keepAlive)
+        // RONDE101_CLAIM_GATE: false = keepAlive teratas tetapi
+        // kategori gagal diterapkan; jangan play senyap palsu.
+        // Owner tetap tercatat agar refresh berikutnya retry.
+        guard AudioSessionArbiter.shared.claim(.keepAlive) else {
+            isSilentAudioPlaying = false
+            return
+        }
         // Pemilik lebih tinggi (voiceCall/dikte/TTS) sedang memegang
         // kategori: jangan timpa, jangan main; pemulihan arbiter akan
         // memanggil refreshAudioState saat giliran keepAlive kembali.
@@ -189,8 +195,10 @@ final class BackgroundKeepAliveService {
             // ulang pada objek yang sama tidak pernah pulih.
             if silentPlayer?.play() != true {
                 AudioSessionArbiter.shared.invalidateApplied54()
-                AudioSessionArbiter.shared.claim(.keepAlive)
-                if AudioSessionArbiter.shared.topOwner == .keepAlive {
+                // RONDE101_CLAIM_GATE: retry hanya bila claim ulang
+                // sukses; gagal = player lama dibiarkan, status jujur.
+                if AudioSessionArbiter.shared.claim(.keepAlive),
+                   AudioSessionArbiter.shared.topOwner == .keepAlive {
                     silentPlayer?.stop()
                     silentPlayer = try Self.makeSilentPlayer97()
                     _ = silentPlayer?.play()

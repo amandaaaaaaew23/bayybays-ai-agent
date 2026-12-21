@@ -352,8 +352,17 @@ final class VoiceCallEngine: NSObject {
               pendingStartStillValid(epoch: epoch) else { return }
 
         callGeneration += 1
+        // RONDE101_CLAIM_GATE: claim jujur ronde54 wajib dihormati;
+        // gagal apply (interupsi/aplikasi lain) = batal sebelum
+        // aktif, owner dilepas (keepAlive pulih, dikte/TTS bebas),
+        // bukan panggilan zombie yang memblokir sesi.
+        guard AudioSessionArbiter.shared.claim(.voiceCall) else {
+            AudioSessionArbiter.shared.release(.voiceCall)
+            expression = .idle
+            statusText = "Sesi audio belum tersedia (interupsi/aplikasi lain). Ketuk Mulai lagi."
+            return
+        }
         isCallActive = true
-        AudioSessionArbiter.shared.claim(.voiceCall)
         startLipSyncTicker()
         await beginListeningTurn()
         // Epoch berubah selama beginListeningTurn: matikan lagi.
@@ -597,7 +606,15 @@ final class VoiceCallEngine: NSObject {
         let generation = asrGeneration
 
         do {
-            AudioSessionArbiter.shared.claim(.voiceCall)
+            // RONDE101_CLAIM_GATE: sesi gagal diterapkan = jangan
+            // nyalakan engine/mic di kategori salah; idle jujur,
+            // ketuk avatar mencoba claim ulang.
+            guard AudioSessionArbiter.shared.claim(.voiceCall) else {
+                micActive = false
+                expression = .idle
+                statusText = "Sesi audio belum tersedia. Ketuk avatar untuk mendengarkan lagi."
+                return
+            }
 
             let engine = AVAudioEngine()
             let input = engine.inputNode
@@ -1052,7 +1069,15 @@ final class VoiceCallEngine: NSObject {
 
         // Default / Fallback: On-Device AVSpeechSynthesizer Bahasa Indonesia
         // RONDE61_TTS_CHUNKS: antrean utterance <=1.000 char.
-        AudioSessionArbiter.shared.claim(.voiceCall)
+        // RONDE101_CLAIM_GATE: claim gagal = utterance pasti senyap
+        // dan gate menggantung sampai timeout; berhenti jujur.
+        guard AudioSessionArbiter.shared.claim(.voiceCall) else {
+            stopAudioCapture()
+            stopAllPlayback()
+            expression = .idle
+            statusText = "Sesi audio belum tersedia, balasan tidak diucapkan. Ketuk avatar untuk mendengarkan lagi."
+            return
+        }
         speechPulseTarget = 0.55
         var lastUtterance61: AVSpeechUtterance?
         for chunk61 in SpeechService.ttsChunks61(remaining61) {
@@ -1103,8 +1128,10 @@ final class VoiceCallEngine: NSObject {
     }
 
     private func playAudioData(_ data: Data) -> Bool {
+        // RONDE101_CLAIM_GATE: sesi gagal = playback senyap;
+        // kembalikan false agar fallback on-device yang menilai.
+        guard AudioSessionArbiter.shared.claim(.voiceCall) else { return false }
         do {
-            AudioSessionArbiter.shared.claim(.voiceCall)
             let player = try AVAudioPlayer(data: data)
             player.isMeteringEnabled = true
             player.delegate = self
@@ -1119,6 +1146,9 @@ final class VoiceCallEngine: NSObject {
 
     private func startBargeInMicMonitor(generation: Int) {
         guard audioEngine == nil else { return }
+        // RONDE101_CLAIM_GATE: monitor mic butuh sesi voiceCall
+        // yang benar-benar teraplikasi, bukan kategori pemilik lain.
+        guard AudioSessionArbiter.shared.claim(.voiceCall) else { return }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         try? input.setVoiceProcessingEnabled(true)
@@ -1460,7 +1490,7 @@ final class VoiceCallEngine: NSObject {
             ]],
             "generationConfig": ["temperature": 0.0],
         ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.httpBody = try SafeJSON103.data(withJSONObject: payload)
         let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceJSONMaxBytes) // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
@@ -1500,7 +1530,7 @@ final class VoiceCallEngine: NSObject {
                 ],
             ],
         ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.httpBody = try SafeJSON103.data(withJSONObject: payload)
         let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceAudioMaxBytes) // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
@@ -1544,7 +1574,7 @@ final class VoiceCallEngine: NSObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let openAIVoices: Set<String> = ["alloy", "echo", "fable", "onyx", "nova", "shimmer", "ash", "coral", "sage"]
         let chosenVoice = openAIVoices.contains(voiceName.lowercased()) ? voiceName.lowercased() : "nova"
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        req.httpBody = try SafeJSON103.data(withJSONObject: [
             "model": "tts-1",
             "input": text,
             "voice": chosenVoice,

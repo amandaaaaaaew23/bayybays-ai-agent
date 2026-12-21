@@ -413,7 +413,7 @@ final class JSRuntimeEngine {
               let obj = try? CappedJSON.parseObject(with: Data(trimmed.utf8)),
               let dict = obj as? [String: Any],
               JSONSerialization.isValidJSONObject(dict),
-              let data = try? JSONSerialization.data(
+              let data = try? SafeJSON103.data(
                   withJSONObject: dict, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else {
             return nil
@@ -1025,7 +1025,7 @@ final class JSRuntimeEngine {
     }
 
     private static func jsonEncode(_ dict: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict) else {
+        guard let data = try? SafeJSON103.data(withJSONObject: dict) else {
             return #"{"ok":false,"error":"JSON encode gagal"}"#
         }
         return String(decoding: data, as: UTF8.self)

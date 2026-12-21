@@ -12,6 +12,9 @@ struct BrowserView: View {
     let initialURL: String?
     let isEmbeddedInTab: Bool
 
+    /// RONDE103_SAFE_OPEN: tahap 0 placeholder native,
+    /// 1 WKWebView minimal dibuat di task, 2 browser penuh.
+    @State private var safeStage103: Int = 0
     @State private var addressInput: String = ""
     @FocusState private var addressFocused: Bool
 
@@ -41,6 +44,58 @@ struct BrowserView: View {
     private var activeTab: BrowserTabController { browser.activeTab }
 
     var body: some View {
+        // RONDE103_SAFE_OPEN: render pertama hanya
+        // placeholder native ringan. Tanpa NavigationStack/
+        // toolbar/material/sheet binding/WKWebView. Sesudah
+        // sheet settle (task 400 ms) WKWebView minimal
+        // dibuat, baru browser penuh ditampilkan.
+        if safeStage103 == 0 {
+            VStack(spacing: 14) {
+                Image(systemName: "globe")
+                    .font(.system(size: 34))
+                    .foregroundStyle(.secondary)
+                Text("Menyiapkan browser…")
+                    .font(.headline)
+                Text("Mode aman: halaman lama tidak dimuat otomatis.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Tutup") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                BrowserOpenBreadcrumb103.log("sheet_placeholder")
+                try? await Task.sleep(
+                    nanoseconds: 400_000_000)
+                guard !Task.isCancelled else { return }
+                BrowserOpenBreadcrumb103.log(
+                    "sheet_settled_prepare")
+                browser.prepareBrowserOpen100(
+                    hasInitialURL: !(initialURL?
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty ?? true))
+                browser.syncConfiguration(
+                    from: store.settings)
+                BrowserOpenBreadcrumb103.log(
+                    "sheet_sync_done")
+                _ = activeTab.webView
+                BrowserOpenBreadcrumb103.log(
+                    "sheet_webview_ready")
+                addressInput = activeTab.urlString
+                safeStage103 = 2
+                if let initTarget = initialURL?
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines),
+                   !initTarget.isEmpty,
+                   initTarget != activeTab.urlString {
+                    activeTab.load(initTarget)
+                    addressInput = initTarget
+                }
+            }
+        } else {
         NavigationStack {
             VStack(spacing: 0) {
                 topAddressBar
@@ -128,24 +183,12 @@ struct BrowserView: View {
             }
             .navigationBarHidden(true)
             .onAppear {
-                // RONDE100_BROWSER_FC_GATE: marker + keputusan
-                // blank-first SEBELUM sync/membuat WKWebView.
-                browser.prepareBrowserOpen100(
-                    hasInitialURL: !(initialURL?
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                        .isEmpty ?? true))
-                browser.syncConfiguration(from: store.settings)
-                _ = activeTab.webView
+                // RONDE103_SAFE_OPEN: prepare/sync/create
+                // sudah di task placeholder; onAppear penuh
+                // hanya menyelaraskan bilah alamat.
+                BrowserOpenBreadcrumb103.log(
+                    "browser_full_onappear")
                 addressInput = activeTab.urlString
-                if let initTarget = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !initTarget.isEmpty,
-                   initTarget != store.settings.advanced.browserHomepage || activeTab.urlString.isEmpty {
-                    if initTarget != activeTab.urlString {
-                        activeTab.load(initTarget)
-                        addressInput = initTarget
-                    }
-                }
             }
             .onChange(of: activeTab.urlString) { _, newURL in
                 if !addressFocused {
@@ -223,6 +266,7 @@ struct BrowserView: View {
                 Text(browser.jsAlertMessage ?? "")
             }
         }
+        }
     }
 
     // MARK: - 1. Top Smart Address Bar
@@ -287,9 +331,9 @@ struct BrowserView: View {
                 } else {
                     Button {
                         if activeTab.isLoading {
-                            activeTab.webView.stopLoading()
+                            activeTab.webViewInstance?.stopLoading()
                         } else {
-                            activeTab.webView.reload()
+                            activeTab.webViewInstance?.reload()
                         }
                     } label: {
                         Image(systemName: activeTab.isLoading ? "xmark" : "arrow.clockwise")
@@ -487,7 +531,7 @@ struct BrowserView: View {
 
         return HStack(spacing: 0) {
             Button {
-                activeTab.webView.goBack()
+                activeTab.webViewInstance?.goBack()
                 store.hapticSelection()
             } label: {
                 Image(systemName: "chevron.left")
@@ -499,7 +543,7 @@ struct BrowserView: View {
             .accessibilityLabel("Halaman sebelumnya")
 
             Button {
-                activeTab.webView.goForward()
+                activeTab.webViewInstance?.goForward()
                 store.hapticSelection()
             } label: {
                 Image(systemName: "chevron.right")

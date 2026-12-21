@@ -1211,7 +1211,7 @@ private struct ActivityEntryDetailSheet: View {
         guard let data = raw.data(using: .utf8),
               let obj = try? CappedJSON.parseObject(with: data),
               JSONSerialization.isValidJSONObject(obj),
-              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let pretty = try? SafeJSON103.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: pretty, encoding: .utf8) else {
             return raw
         }

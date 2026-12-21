@@ -177,7 +177,7 @@ enum ConnectorSecurityPolicy {
         return out
     }
     static func headersJSONString(_ headers: [String: String]) -> String {
-        guard let data = try? JSONSerialization.data(
+        guard let data = try? SafeJSON103.data(
             withJSONObject: headers, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8) else { return "{}" }
         return text

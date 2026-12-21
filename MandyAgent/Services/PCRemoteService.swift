@@ -160,7 +160,7 @@ final class PCRemoteService {
         }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.httpBody = try SafeJSON103.data(withJSONObject: body)
         }
         return req
     }
@@ -227,7 +227,7 @@ final class PCRemoteService {
             // RONDE33_C2_SWIFT_CWD_PROTECTED: cwd disertakan ke
             // JSON gate agar gate bisa menolak cwd sensitif/
             // ancestor, bukan hanya perintahnya.
-            let argsData = (try? JSONSerialization.data(
+            let argsData = (try? SafeJSON103.data(
                 withJSONObject: ["command": command, "cwd": cwd])) ?? Data()
             let assessment = PCCommandPolicyGate.evaluateAgentCall(
                 toolName: "pc_exec",

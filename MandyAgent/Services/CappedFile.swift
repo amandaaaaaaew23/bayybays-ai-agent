@@ -134,3 +134,98 @@ enum CappedEnumeration {
         return (items, truncated)
     }
 }
+
+/// RONDE103_JSJSON_FC_FIX: JSONSerialization.data(withJSONObject:)
+/// melempar NSException ObjC (SIGABRT, tidak tertangkap try?)
+/// untuk objek tidak valid: fragment top-level String/Number/
+/// Bool, NaN/Infinity, kunci bukan String, tipe non-JSON
+/// (Date/URL/Data/custom). Crash device 21 Des 2026 persis ini:
+/// jsJSON(script.id) String top-level di buildWrappedUserscript
+/// saat browser dibuka. Semua situs app WAJIB lewat sini:
+/// sanitasi rekursif ke tipe JSON murni, fragment dibungkus
+/// array lalu dibuka, validasi isValidJSONObject SEBELUM data.
+enum SafeJSON103 {
+    static func sanitize(_ value: Any, depth: Int = 0) -> Any {
+        if depth > 64 { return NSNull() }
+        // Bool vs NSNumber dibedakan via CFBoolean: cast
+        // NSNumber(1) ke Bool ikut sukses lewat bridging dan
+        // akan mengubah angka 1 jadi true.
+        if CFGetTypeID(value as CFTypeRef)
+            == CFBooleanGetTypeID(),
+           let b = value as? Bool {
+            return b
+        }
+        switch value {
+        case let s as String:
+            return s
+        case let n as NSNumber:
+            // NaN/Infinity tidak valid JSON -> null.
+            return n.doubleValue.isFinite ? n : NSNull()
+        case is NSNull:
+            return NSNull()
+        case let arr as [Any]:
+            return arr.prefix(100_000).map {
+                sanitize($0, depth: depth + 1)
+            }
+        case let dict as [String: Any]:
+            var out: [String: Any] = [:]
+            for (k, v) in dict.prefix(100_000) {
+                out[k] = sanitize(v, depth: depth + 1)
+            }
+            return out
+        case let dict as NSDictionary:
+            var out: [String: Any] = [:]
+            for (k, v) in dict.prefix(100_000) {
+                out[String(describing: k)] =
+                    sanitize(v, depth: depth + 1)
+            }
+            return out
+        case let arr as NSArray:
+            return arr.prefix(100_000).map {
+                sanitize($0, depth: depth + 1)
+            }
+        case let d as Date:
+            return ISO8601DateFormatter().string(from: d)
+        case let u as URL:
+            return u.absoluteString
+        case let data as Data:
+            return data.base64EncodedString()
+        default:
+            // Tipe tak dikenal: string terbatas, bukan exception.
+            return String(String(describing: value).prefix(4_096))
+        }
+    }
+
+    static func data(withJSONObject value: Any,
+                     options: JSONSerialization.WritingOptions = [])
+        throws -> Data {
+        let clean = sanitize(value)
+        // Fragment top-level dibungkus array (satu-satunya
+        // bentuk yang diterima dataWithJSONObject selain dict).
+        let wrapped: [Any] = [clean]
+        guard JSONSerialization.isValidJSONObject(wrapped) else {
+            throw NSError(domain: "bays.safejson103", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "SAFEJSON103_INVALID_OBJECT"])
+        }
+        let data = try JSONSerialization.data(
+            withJSONObject: wrapped, options: options)
+        // Buka bungkus hanya bila aslinya fragment; dict/array
+        // asli dikembalikan apa adanya dari serialisasi langsung
+        // yang sudah tervalidasi.
+        if clean is [String: Any] || clean is [Any] {
+            guard JSONSerialization.isValidJSONObject(clean)
+            else {
+                throw NSError(domain: "bays.safejson103", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "SAFEJSON103_INVALID_CONTAINER"])
+            }
+            return try JSONSerialization.data(
+                withJSONObject: clean, options: options)
+        }
+        // Fragment: kupas [ ] terluar dari hasil bungkus.
+        guard data.count >= 2 else { return Data("null".utf8) }
+        return data.subdata(in: 1..<(data.count - 1))
+    }
+}
+

@@ -1245,7 +1245,7 @@ final class MCPServerService {
         case "tools/call":
             let toolName = params["name"] as? String ?? ""
             let argsObj = params["arguments"] as? [String: Any] ?? [:]
-            let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
+            let argsData = (try? SafeJSON103.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
             let argsJSON = String(decoding: argsData, as: UTF8.self)
 
             let (output, isErr, _) = await dispatchExposableTool(
@@ -1661,7 +1661,7 @@ final class MCPServerService {
 
     private func jsonHTTP(_ code: Int, _ text: String, _ obj: [String: Any],
                           extraHeaders: [String: String] = [:]) -> HTTPResponsePayload {
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        let data = (try? SafeJSON103.data(withJSONObject: obj)) ?? Data("{}".utf8)
         return HTTPResponsePayload(statusCode: code, statusText: text,
                                    contentType: "application/json", extraHeaders: extraHeaders, body: data)
     }
@@ -1871,7 +1871,7 @@ final class MCPServerService {
                                 "headers": ["Content-Type": "application/json"],
                                 "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_RELAY_FRAME_INVALID: frame relay wajib object JSON.\"}}",
                             ]
-                            if let d = try? JSONSerialization.data(
+                            if let d = try? SafeJSON103.data(
                                 withJSONObject: errObj83) {
                                 try? await task.send(.string(
                                     String(decoding: d, as: UTF8.self)))
@@ -1931,7 +1931,7 @@ final class MCPServerService {
                             "headers": ["Content-Type": "application/json"],
                             "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_REQID_INVALID: reqId relay wajib string 1-128 byte tanpa CTL/DEL.\"}}",
                         ]
-                        if let d = try? JSONSerialization.data(withJSONObject: errObj82) {
+                        if let d = try? SafeJSON103.data(withJSONObject: errObj82) {
                             try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                         }
                     } else {
@@ -2088,14 +2088,14 @@ final class MCPServerService {
                             "jsonrpc": "2.0", "id": NSNull(),
                             "error": ["code": code, "message": message],
                         ]
-                        let bodyText = (try? JSONSerialization.data(withJSONObject: bodyObj))
+                        let bodyText = (try? SafeJSON103.data(withJSONObject: bodyObj))
                             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                         let envelope: [String: Any] = [
                             "reqId": reqId, "status": status,
                             "headers": ["Content-Type": "application/json"],
                             "body": bodyText,
                         ]
-                        if let d = try? JSONSerialization.data(withJSONObject: envelope) {
+                        if let d = try? SafeJSON103.data(withJSONObject: envelope) {
                             try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                         }
                     }
@@ -2148,7 +2148,7 @@ final class MCPServerService {
                             let busy: [String: Any] = ["reqId": reqId, "status": 409,
                                 "headers": ["Content-Type": "application/json"],
                                 "body": "{\"error\":\"reqId duplikat sedang diproses\"}"]
-                            if let d = try? JSONSerialization.data(withJSONObject: busy) {
+                            if let d = try? SafeJSON103.data(withJSONObject: busy) {
                                 try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                             }
                         }
@@ -2193,7 +2193,7 @@ final class MCPServerService {
                             "headers": ["Content-Type": resp.contentType],
                             "body": String(decoding: resp.body, as: UTF8.self),
                         ]
-                        if let replyData = try? JSONSerialization.data(withJSONObject: replyObj) {
+                        if let replyData = try? SafeJSON103.data(withJSONObject: replyObj) {
                             let replyText = String(decoding: replyData, as: UTF8.self)
                             if generation == self.relayGeneration {
                                 self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
@@ -2220,7 +2220,7 @@ final class MCPServerService {
                         "error": ["code": -32000,
                                   "message": "RELAY_RAW_MODE_DISABLED: gunakan envelope reqId dengan kredensial client."],
                     ]
-                    if let d = try? JSONSerialization.data(withJSONObject: errObj) {
+                    if let d = try? SafeJSON103.data(withJSONObject: errObj) {
                         try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                     }
                 } else {
@@ -2268,7 +2268,7 @@ final class MCPServerService {
                                 "headers": ["Content-Type": "application/json"],
                                 "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_RELAY_FRAME_UNKNOWN: frame relay wajib envelope reqId, jsonrpc 2.0, atau kontrol type sah.\"}}",
                             ]
-                            if let d = try? JSONSerialization.data(
+                            if let d = try? SafeJSON103.data(
                                 withJSONObject: errObj84) {
                                 try? await task.send(.string(
                                     String(decoding: d, as: UTF8.self)))
@@ -2391,7 +2391,7 @@ final class MCPServerService {
             "relay": config.relayWebSocketURL,
             "token": ensureToken(),
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        guard let data = try? SafeJSON103.data(withJSONObject: payload) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = data
         filter.correctionLevel = "M"

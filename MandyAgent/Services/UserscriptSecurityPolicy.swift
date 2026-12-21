@@ -389,9 +389,11 @@ enum UserscriptSecurityPolicy {
     }
 
     /// JSON aman untuk disisipkan ke JS (escape U+2028/U+2029).
+    /// RONDE103_JSJSON_FC_FIX: lewat SafeJSON103 (fragment aman).
     static func jsJSON(_ value: Any) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: value),
-              let s = String(data: data, encoding: .utf8) else { return "null" }
+        guard let data = try? SafeJSON103.data(withJSONObject: value),
+              let s = String(data: data, encoding: .utf8)
+        else { return "null" }
         return s.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }

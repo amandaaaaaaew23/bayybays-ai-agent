@@ -553,7 +553,7 @@ enum LocalTools {
     /// Signature deterministik `(toolName, canonicalSortedJSON)` untuk circuit breaker anti-loop di AgentLoop.
     static func canonicalCallSignature(name: String, argumentsJSON: String) -> String {
         if case .success(let dict) = parseArguments(argumentsJSON),
-           let canonicalData = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+           let canonicalData = try? SafeJSON103.data(withJSONObject: dict, options: [.sortedKeys]),
            let canonicalStr = String(data: canonicalData, encoding: .utf8) {
             return "\(name.lowercased())::\(canonicalStr)"
         }

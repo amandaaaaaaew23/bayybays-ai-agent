@@ -99,7 +99,7 @@ extension BrowserTabController {
                                 maxNodes: JSONDepthGuard.jsBridgeMaxNodes,
                                 maxStringBytes: JSONDepthGuard.jsBridgeMaxBytes),
                               JSONSerialization.isValidJSONObject(val),
-                              let d = try? JSONSerialization.data(withJSONObject: val),
+                              let d = try? SafeJSON103.data(withJSONObject: val),
                               d.count <= JSONDepthGuard.jsBridgeMaxBytes,
                               let json = String(data: d, encoding: .utf8) {
                         box.resumeOnce(json)

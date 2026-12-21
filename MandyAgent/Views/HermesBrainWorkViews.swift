@@ -373,7 +373,7 @@ struct HermesMemorySnapshotView: View {
             },
             "skills": store.settings.skills.map(\.name),
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+        guard let data = try? SafeJSON103.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
             status = "Gagal membuat snapshot."
             return
         }

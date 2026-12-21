@@ -396,7 +396,7 @@ enum PayloadBuilder {
         } else {
             try applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
         }
-        var bodyData = try JSONSerialization.data(withJSONObject: body)
+        var bodyData = try SafeJSON103.data(withJSONObject: body)
         // Sentinel ronde 11 + RONDE96_SENTINEL_EXAMPLE_GATE: body LLM
         // TIDAK PERNAH di-inject secret. Placeholder nama nyata/rusak
         // ditolak keras; placeholder contoh/redaksi (dari instruksi
@@ -414,7 +414,7 @@ enum PayloadBuilder {
 
         let debug: String
         if settings.debugShowRawPayload {
-            let debugData = (try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+            let debugData = (try? SafeJSON103.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys])) ?? Data()
             let rawDebug = "POST \(url.absoluteString)\nModel: \(profile.model)\n\n" + String(decoding: debugData, as: UTF8.self)
             debug = LocalSentinel.censor(PrivacyGate.redactForDiagnosticExport(rawDebug))
         } else {
@@ -1289,7 +1289,7 @@ enum LLMClient {
                             if let a = fn["arguments"] as? String {
                                 toolSlots[slotPos].record.argumentsJSON += a
                             } else if let aDict = fn["arguments"] as? [String: Any],
-                                      let aData = try? JSONSerialization.data(withJSONObject: aDict) {
+                                      let aData = try? SafeJSON103.data(withJSONObject: aDict) {
                                 toolSlots[slotPos].record.argumentsJSON += String(decoding: aData, as: UTF8.self)
                             }
                             try Self.guardToolSlotSize99(toolSlots[slotPos]) // RONDE99
@@ -1478,7 +1478,7 @@ enum LLMClient {
                         let argsJSON: String
                         if let rawArgs = fc["args"] {
                             if let args = rawArgs as? [String: Any],
-                               let argsData = try? JSONSerialization.data(withJSONObject: args) {
+                               let argsData = try? SafeJSON103.data(withJSONObject: args) {
                                 argsJSON = String(decoding: argsData, as: UTF8.self)
                             } else {
                                 argsInvalid = true
@@ -1689,7 +1689,7 @@ enum LLMClient {
                     let argsJSON: String
                     if let rawInput = block["input"] {
                         if let input = rawInput as? [String: Any],
-                           let d = try? JSONSerialization.data(withJSONObject: input) {
+                           let d = try? SafeJSON103.data(withJSONObject: input) {
                             argsJSON = String(decoding: d, as: UTF8.self)
                         } else {
                             argsInvalid = true
@@ -1755,7 +1755,7 @@ enum LLMClient {
                     let argsJSON: String
                     if let rawArgs = fc["args"] {
                         if let args = rawArgs as? [String: Any],
-                           let d = try? JSONSerialization.data(withJSONObject: args) {
+                           let d = try? SafeJSON103.data(withJSONObject: args) {
                             argsJSON = String(decoding: d, as: UTF8.self)
                         } else {
                             argsInvalid = true
@@ -1844,7 +1844,7 @@ enum LLMClient {
             if let str = rawArgsAny as? String {
                 argsJSON = str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : str
             } else if let dict = rawArgsAny as? [String: Any],
-                      let d = try? JSONSerialization.data(withJSONObject: dict) {
+                      let d = try? SafeJSON103.data(withJSONObject: dict) {
                 argsJSON = String(decoding: d, as: UTF8.self)
             } else {
                 argsJSON = "{}"
