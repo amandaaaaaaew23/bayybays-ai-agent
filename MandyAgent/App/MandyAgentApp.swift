@@ -62,6 +62,9 @@ struct MandyAgentApp: App {
                     }
                 }
             }
+            // RONDE96_EFFECTIVE_APPEARANCE: skema efektif di akar agar
+            // sheet yang dipresent dari sini ikut tema, bukan sistem.
+            .preferredColorScheme(store.colorScheme)
             .task {
                 let speechRef = speech
                 store.onReplyFinished = { text, lang, rate, msgID in
@@ -114,6 +117,7 @@ struct MandyAgentApp: App {
                 ModelSelectorSheet()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -124,6 +128,7 @@ struct MandyAgentApp: App {
                 BrowserView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
             }
             .sheet(isPresented: Binding(
                 get: { store.showVoiceCallSheet },
@@ -135,6 +140,7 @@ struct MandyAgentApp: App {
                 VoiceCallView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
                     // Swipe tidak boleh menutup sheet saat mic/TTS aktif;
                     // user wajib Akhiri/Tutup secara sengaja.
                     .interactiveDismissDisabled(store.voiceCall.isCallActive)
@@ -146,6 +152,7 @@ struct MandyAgentApp: App {
                 MemoryView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
             }
             .sheet(isPresented: Binding(
                 get: { store.showJobsSheet },
@@ -154,6 +161,7 @@ struct MandyAgentApp: App {
                 JobsView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
             }
             .sheet(isPresented: Binding(
                 get: { store.showMarketplaceSheet },
@@ -162,6 +170,7 @@ struct MandyAgentApp: App {
                 MarketplaceView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
             }
             .sheet(isPresented: Binding(
                 get: { store.showEvaluationSheet },
@@ -170,6 +179,7 @@ struct MandyAgentApp: App {
                 EvaluationView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
             }
             .sheet(isPresented: Binding(
                 get: { store.showChatModeSheet },
@@ -187,6 +197,7 @@ struct MandyAgentApp: App {
                 ActivityView()
                     .environment(store)
                     .environment(speech)
+                    .preferredColorScheme(store.colorScheme)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }

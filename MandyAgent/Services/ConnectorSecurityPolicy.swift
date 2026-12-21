@@ -247,10 +247,20 @@ enum ConnectorSecurityPolicy {
     }
 
     // MARK: - Sanitasi decode boot vs restore eksternal
-    static func sanitizeStoredConnectors(_ input: [ConnectorProfile],
-                                         isExternalRestore: Bool,
-                                         previousLocal: [ConnectorProfile] = [])
-        -> [ConnectorProfile] {
+    /// RONDE66_ORPHAN_DEFER: sanitasi TIDAK menyentuh Keychain.
+    /// Dulu token connector-<uuid> host-swap dihapus di sini, sebelum
+    /// preflight/jurnal/commit pemanggil: abort/rollback restore
+    /// menghilangkan token connector lama yang masih sah. Syarat
+    /// hapus lama pun hampir selalu terblokir bila nama sama, jadi
+    /// yatim tertinggal dan bisa diwarisi restore berikutnya yang
+    /// memakai UUID lama. Kini akun yatim (UUID terotasi yang tidak
+    /// dipertahankan output mana pun) dikembalikan; pemanggil
+    /// restore eksternal WAJIB menghapusnya hanya sesudah commit
+    /// terverifikasi, dan tidak menghapusnya di jalur abort/rollback.
+    static func sanitizeStoredConnectors66(
+        _ input: [ConnectorProfile], isExternalRestore: Bool,
+        previousLocal: [ConnectorProfile] = [])
+        -> (connectors: [ConnectorProfile], orphanTokenAccounts: [String]) {
         // Pertahankan preset resmi pertama tiap preset, lalu sisanya urut
         // asli, total maks 32; urutan akhir mengikuti urutan asli.
         var presetKept = Set<String>()
@@ -265,6 +275,7 @@ enum ConnectorSecurityPolicy {
             keepIndexes.insert(i)
         }
         var seenIDs = Set<UUID>()
+        var orphanCandidates66: [UUID] = []
         var seenPresets = Set<String>()
         var takenNames = Set<String>()
         var out: [ConnectorProfile] = []
@@ -334,19 +345,37 @@ enum ConnectorSecurityPolicy {
                     let oldID = p.id
                     p.id = UUID()
                     seenIDs.insert(p.id)
-                    if !input.contains(where: { $0.id == oldID && $0.name == prev.name }) {
-                        // Token yatim: UUID baru berarti tidak terwarisi
-                        // apa pun hasilnya; gagal hapus hanya menyisakan
-                        // yatim tak terpakai, tujuan keamanan tercapai.
-                        _ = KeychainStore.delete(account: "connector-\(oldID.uuidString)")
-                    }
+                    // RONDE66_ORPHAN_DEFER: jangan hapus di sini;
+                    // commit belum tentu terjadi (lihat di atas).
+                    orphanCandidates66.append(oldID)
                 }
             }
             p.discoveredTools = sanitizeDiscoveredTools(
                 p.discoveredTools, connectorID: p.id, connectorName: p.name)
             out.append(p)
         }
-        return out
+        // Yatim hanya bila tidak ada output yang mempertahankan UUID
+        // lama (output lain sah memakai tokennya).
+        let retainedIDs66 = Set(out.map(\.id))
+        var seenOrphan66 = Set<String>()
+        let orphanAccounts66 = orphanCandidates66.compactMap { id -> String? in
+            guard !retainedIDs66.contains(id) else { return nil }
+            let account = "connector-\(id.uuidString)"
+            return seenOrphan66.insert(account).inserted ? account : nil
+        }
+        return (out, orphanAccounts66)
+    }
+
+    /// Wrapper boot (isExternalRestore=false, tidak pernah ada
+    /// yatim). Restore eksternal wajib memakai varian 66 agar
+    /// penghapusan token tertunda sampai commit.
+    static func sanitizeStoredConnectors(_ input: [ConnectorProfile],
+                                         isExternalRestore: Bool,
+                                         previousLocal: [ConnectorProfile] = [])
+        -> [ConnectorProfile] {
+        sanitizeStoredConnectors66(input,
+                                   isExternalRestore: isExternalRestore,
+                                   previousLocal: previousLocal).connectors
     }
 
     // MARK: - Validasi draft editor (Simpan eksplisit)

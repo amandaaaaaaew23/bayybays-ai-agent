@@ -71,7 +71,8 @@ final class JSRuntimeEngine {
         blockPrivateHosts: Bool = true,
         maxFetchKB: Int = 512,
         requireOutput: Bool = false,
-        readOnlyBridge: Bool = false
+        readOnlyBridge: Bool = false,
+        permissions: MarketplacePermissionManifest? = nil
     ) async -> JSEvalResult {
         // RONDE44_JS_SLOT_RESERVATION: reservasi slot atomik sebelum
         // jalan; cap = konkuren+macet total 2, tidak bisa ditembus
@@ -109,7 +110,8 @@ final class JSRuntimeEngine {
                     blockPrivateHosts: blockPrivateHosts,
                     maxFetchKB: maxFetchKB,
                     requireOutput: requireOutput,
-                    readOnlyBridge: readOnlyBridge
+                    readOnlyBridge: readOnlyBridge,
+                    permissions: permissions
                 )
                 var shouldResume = false
                 var wasStuck = false
@@ -340,7 +342,8 @@ final class JSRuntimeEngine {
         blockPrivateHosts: Bool,
         maxFetchKB: Int,
         requireOutput: Bool = false,
-        readOnlyBridge: Bool = false
+        readOnlyBridge: Bool = false,
+        permissions: MarketplacePermissionManifest? = nil
     ) -> JSEvalResult {
         guard let ctx = JSContext() else {
             return JSEvalResult(output: "Error: Gagal membuat JSContext.", logs: [], isError: true)
@@ -348,7 +351,7 @@ final class JSRuntimeEngine {
         let collector = LogCollector(limit: outputLimit, deadline: deadline)
         installBridge(into: ctx, collector: collector,
                       blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
-                      readOnlyBridge: readOnlyBridge)
+                      readOnlyBridge: readOnlyBridge, permissions: permissions)
 
         var jsException: String?
         ctx.exceptionHandler = { _, exc in
@@ -681,10 +684,11 @@ final class JSRuntimeEngine {
 
     private static func installBridge(into ctx: JSContext, collector: LogCollector,
                                       blockPrivateHosts: Bool, maxFetchKB: Int,
-                                      readOnlyBridge: Bool = false) {
+                                      readOnlyBridge: Bool = false,
+                                      permissions: MarketplacePermissionManifest? = nil) {
         updateCollector(in: ctx, collector: collector,
                         blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
-                        readOnlyBridge: readOnlyBridge)
+                        readOnlyBridge: readOnlyBridge, permissions: permissions)
 
         // Serializer + cap console dipasang sebelum kode user apa pun.
         ctx.evaluateScript(boundedFormatJS)
@@ -761,7 +765,8 @@ final class JSRuntimeEngine {
 
     private static func updateCollector(in ctx: JSContext, collector: LogCollector,
                                         blockPrivateHosts: Bool, maxFetchKB: Int,
-                                        readOnlyBridge: Bool = false) {
+                                        readOnlyBridge: Bool = false,
+                                        permissions: MarketplacePermissionManifest? = nil) {
         // Ronde 27: reset cap console tiap evaluasi; limit mengikuti
         // collector (<=65536) agar REPL persisten tidak bocor antar run.
         ctx.evaluateScript(boundedFormatJS)
@@ -786,6 +791,13 @@ final class JSRuntimeEngine {
 
         let fsBlock: @convention(block) (String, String, String) -> String = { op, path, content in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            // RONDE62_GRANTED_PERMISSIONS: gate di native block, bukan
+            // bootstrap saja (kode obfuscated memanggil __native_fs
+            // langsung). nil = tool lama/js_eval/REPL, tetap penuh.
+            if let permissions, !permissions.filesystemWorkspace {
+                return jsonEncode(["ok": false, "error":
+                    "PERMISSION_DENIED: tool ini tidak diberi izin filesystem workspace"])
+            }
             // Ronde 32 (temuan 8): ronde32-wakegate-readonly-bridge.
             if readOnlyBridge
                 && ["write", "append", "mkdir", "remove"].contains(op) {
@@ -887,6 +899,11 @@ final class JSRuntimeEngine {
 
         let httpBlock: @convention(block) (String, String, String) -> String = { method, urlStr, payloadJSON in
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
+            // RONDE62_GRANTED_PERMISSIONS
+            if let permissions, !permissions.networkHTTP {
+                return jsonEncode(["ok": false, "error":
+                    "PERMISSION_DENIED: tool ini tidak diberi izin jaringan HTTP"])
+            }
             if readOnlyBridge
                 && !["GET", "HEAD"].contains(method.uppercased()) {
                 return jsonEncode(["ok": false, "error":
@@ -894,22 +911,44 @@ final class JSRuntimeEngine {
             }
             guard let url = URL(string: urlStr),
                   let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
+                  url.user == nil, url.password == nil, // RONDE63_JS_USERINFO_BLOCKED
                   let host = url.host else {
                 return jsonEncode(["ok": false, "error": "URL http/https tidak valid."])
             }
             if blockPrivateHosts && LocalTools.isPrivateHost(host) {
                 return jsonEncode(["ok": false, "error": "Host lokal/private (\(host)) diblokir di pengaturan."])
             }
-            // RONDE33_C5_JS_HTTP_DNS_GATE: preflight sync (blok JS sinkron).
-            if blockPrivateHosts && !LocalTools.hostResolvesPublicSync(host) {
-                return jsonEncode(["ok": false, "error": "DNS_SSRF_BLOCKED: host \(host) tidak ter-resolve murni publik."])
+            // RONDE62_GRANTED_PERMISSIONS: domain deklarasi mempersempit
+            // host awal (exact atau subdomain). RONDE63: redirect
+            // terkunci same-origin oleh CappedNetwork (lebih ketat
+            // dari grant; subdomain lain pun ditolak, 3xx diteruskan).
+            // Normalisasi kedua sisi: trailing dot dibuang, entri
+            // invalid (skema/port/wildcard) tidak pernah cocok.
+            if let permissions, !permissions.networkDomains.isEmpty {
+                let host62 = CappedNetwork.normalizedHost60(host) ?? host.lowercased()
+                let allowed62 = CappedNetwork.normalizedHost60(host) != nil
+                    && permissions.networkDomains.contains { raw62 in
+                    guard let dom62 = CappedNetwork.normalizedHost60(raw62) else { return false }
+                    return host62 == dom62 || host62.hasSuffix("." + dom62)
+                }
+                if !allowed62 {
+                    return jsonEncode(["ok": false, "error":
+                        "PERMISSION_DENIED: domain \(host62) di luar izin tool ini"])
+                }
             }
+            // RONDE57_JS_DNS_NO_SYNC_PREFLIGHT: preflight sinkron
+            // RONDE33_C5 dihapus — getaddrinfo tanpa batas di sini
+            // melewati deadline JS (remaining baru dihitung sesudah)
+            // dan redundan: CappedNetwork.truncatedData hostPolicy
+            // .publicOnly di bawah sudah preflight async timeout
+            // 5 dtk sebelum task resume, header belum terkirim.
             let remaining = collector.deadline.timeIntervalSinceNow
             guard remaining > 0.2 else {
                 return jsonEncode(["ok": false, "error": "Waktu eksekusi habis sebelum HTTP selesai."])
             }
 
             var req = URLRequest(url: url)
+            req.httpShouldHandleCookies = false // RONDE63_COOKIE_ISOLATION
             req.httpMethod = method.uppercased()
             req.timeoutInterval = min(remaining, 12)
 
@@ -940,7 +979,8 @@ final class JSRuntimeEngine {
                     let (data, resp) = try await CappedNetwork.truncatedData(for: reqCopy, maxBytes: maxBytes,
                         blockPrivateRedirects: blockPrivateHosts,
                         maxRedirectHops: 3,
-                        hostPolicy: blockPrivateHosts ? .publicOnly : .any) // RONDE33_C5_JS_HTTP_DNS_GATE
+                        hostPolicy: blockPrivateHosts ? .publicOnly : .any,
+                        isolateCookies: true) // RONDE33_C5_JS_HTTP_DNS_GATE RONDE63_COOKIE_ISOLATION
                     respData = data
                     statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 } catch {

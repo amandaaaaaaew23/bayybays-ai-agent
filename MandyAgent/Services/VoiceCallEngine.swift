@@ -391,6 +391,9 @@ final class VoiceCallEngine: NSObject {
         voiceSessionEpoch += 1
         pendingStartTask?.cancel()
         pendingStartTask = nil
+        asrRecoveryTask64?.cancel() // RONDE64_ASR_RECOVERY_TASK
+        asrRecoveryTask64 = nil
+        asrRecoveryPending53 = false
         isStartingCall = false
         interruptedPhase = nil
         let wasActive = isCallActive
@@ -499,6 +502,10 @@ final class VoiceCallEngine: NSObject {
     // atau turn baru non-preserve (start/barge-in user).
     private var asrRecoveryStreak53 = 0
     private var asrRecoveryPending53 = false
+    // RONDE64_ASR_RECOVERY_TASK: task recovery tersimpan agar bisa
+    // di-cancel saat panggilan berakhir/turn baru; dulu flag pending
+    // terbawa ke sesi berikutnya sampai task lama bangun (<=16 dtk).
+    private var asrRecoveryTask64: Task<Void, Never>?
     private var lastASRRecoveryAt53: Date?
     // RONDE53_TRANSCRIPT_CAPS
     private static let maxLiveTranscriptChars53 = 12_000
@@ -527,10 +534,13 @@ final class VoiceCallEngine: NSObject {
         }
         asrRecoveryPending53 = true
         let delay53 = Double(1 << min(asrRecoveryStreak53 - 1, 4))
-        Task { @MainActor [weak self] in
+        asrRecoveryTask64 = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay53 * 1_000_000_000))
-            guard let self else { return }
+            // RONDE64_ASR_RECOVERY_TASK: task ter-cancel tidak boleh
+            // menyentuh flag pending milik recovery sesi baru.
+            guard let self, !Task.isCancelled else { return }
             self.asrRecoveryPending53 = false
+            self.asrRecoveryTask64 = nil
             guard self.isCallActive,
                   self.expression == .listening,
                   generation == self.asrGeneration,
@@ -547,6 +557,9 @@ final class VoiceCallEngine: NSObject {
         isCommittingUtterance = false
         isRotatingASRSegment = false
         if !preserveExistingTranscript {
+            asrRecoveryTask64?.cancel() // RONDE64_ASR_RECOVERY_TASK
+            asrRecoveryTask64 = nil
+            asrRecoveryPending53 = false
             asrRecoveryStreak53 = 0
             lastASRRecoveryAt53 = nil
             liveTranscript = ""
@@ -962,7 +975,8 @@ final class VoiceCallEngine: NSObject {
         func stillCurrent() -> Bool {
             generation == callGeneration && isCallActive && !Task.isCancelled
         }
-        let spokenClean = text
+        // RONDE61_VOICE_SPEAK_CAP: cap sebelum regex, sama SpeechService.
+        let spokenClean = String(text.prefix(20_000))
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: " blok kode ", options: .regularExpression)
             .replacingOccurrences(of: "[#*_>`~]", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -972,7 +986,7 @@ final class VoiceCallEngine: NSObject {
         }
 
         expression = .speaking
-        statusText = "Berbicara… (ketuk avatar untuk memotong)"
+        statusText = "Berbicara\u{2026} (ketuk avatar untuk memotong)"
         bargeInStreak = 0
         let gate = SingleShotPlaybackGate()
         playbackGate = gate
@@ -982,68 +996,82 @@ final class VoiceCallEngine: NSObject {
             startBargeInMicMonitor(generation: generation)
         }
 
-        // Cloud TTS bila dipilih & key tersedia. Ronde 9 (V1): batal/
-        // Akhiri/barge-in/interupsi = berhenti total, BUKAN fallback
-        // on-device; fallback hanya kegagalan jaringan/API generasi ini.
-        var cloudData: Data?
-        var cloudAttempted = false
-        do {
-            // Ronde 27: pencari key menyaring canHandleSecretChat saat Secret;
-            // tanpa profil TTS lolos, cloudAttempted tetap false dan jalur
-            // di bawah memaksa AVSpeechSynthesizer lokal.
-            if currentConfig.ttsMode == "geminiTTS",
-               let geminiEndpoint = Self.findGeminiVoiceEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
-                cloudAttempted = true
-                cloudData = try await Self.synthesizeWithGeminiTTS(
-                    text: String(spokenClean.prefix(1500)),
-                    endpoint: geminiEndpoint,
-                    privacyLevel: sessionPrivacyLevel,
-                    voiceName: currentConfig.cloudTTSVoice)
-            } else if currentConfig.ttsMode == "openAITTS",
-                      let tts = Self.findOpenAICompatTTSEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
-                cloudAttempted = true
-                cloudData = try await Self.synthesizeWithOpenAITTS(
-                    text: String(spokenClean.prefix(1500)),
-                    endpoint: tts,
-                    privacyLevel: sessionPrivacyLevel,
-                    voiceName: currentConfig.cloudTTSVoice)
+        // RONDE61_CLOUD_TTS_CHUNKS: cloud TTS per chunk 1.500 char
+        // berurutan sampai habis (bukan hanya chunk pertama diam-diam).
+        // Gagal di tengah: sisa chunk diucapkan on-device di bawah.
+        // Batal/barge-in/interupsi = berhenti total, bukan fallback.
+        var remaining61 = spokenClean
+        let cloudChunks61 = SpeechService.ttsChunks61(spokenClean, maxChars: 1_500)
+        var cloudDone61 = 0
+        for chunk61 in cloudChunks61 {
+            guard stillCurrent() else { return }
+            var cloudData: Data?
+            do {
+                if currentConfig.ttsMode == "geminiTTS",
+                   let geminiEndpoint = Self.findGeminiVoiceEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
+                    cloudData = try await Self.synthesizeWithGeminiTTS(
+                        text: chunk61,
+                        endpoint: geminiEndpoint,
+                        privacyLevel: sessionPrivacyLevel,
+                        voiceName: currentConfig.cloudTTSVoice)
+                } else if currentConfig.ttsMode == "openAITTS",
+                          let tts = Self.findOpenAICompatTTSEndpoint(settings: latestSettings, privacyLevel: sessionPrivacyLevel) {
+                    cloudData = try await Self.synthesizeWithOpenAITTS(
+                        text: chunk61,
+                        endpoint: tts,
+                        privacyLevel: sessionPrivacyLevel,
+                        voiceName: currentConfig.cloudTTSVoice)
+                } else {
+                    break
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                cloudData = nil
+                let nsError = error as NSError
+                if nsError.domain == "bays.voice.tts", stillCurrent() {
+                    statusText = "TTS cloud diblokir (\(nsError.localizedDescription)) \u{2014} memakai suara on-device."
+                }
             }
-        } catch is CancellationError {
-            return
-        } catch {
-            // Gagal/diblokir policy: fallback on-device di bawah.
-            cloudData = nil
-            let nsError = error as NSError
-            if nsError.domain == "bays.voice.tts", stillCurrent() {
-                statusText = "TTS cloud diblokir (\(nsError.localizedDescription)) — memakai suara on-device."
-            }
-        }
-        guard stillCurrent() else { return }
-
-        if cloudAttempted, let cloudData, playAudioData(cloudData) {
-            await waitPlaybackGate(gate, spokenClean: spokenClean)
+            guard stillCurrent() else { return }
+            guard let cloudData, playAudioData(cloudData) else { break }
+            let chunkGate61 = SingleShotPlaybackGate()
+            playbackGate = chunkGate61
+            await waitPlaybackGate(chunkGate61, spokenClean: chunk61)
             guard stillCurrent(), expression == .speaking else { return }
-            await beginListeningTurn()
-            return
+            cloudDone61 += 1
+        }
+        if cloudDone61 > 0 {
+            if cloudDone61 >= cloudChunks61.count {
+                await beginListeningTurn()
+                return
+            }
+            remaining61 = cloudChunks61.dropFirst(cloudDone61).joined(separator: " ")
         }
         guard stillCurrent() else { return }
 
         // Default / Fallback: On-Device AVSpeechSynthesizer Bahasa Indonesia
-        let utterance = AVSpeechUtterance(string: spokenClean)
-        if !currentConfig.voiceIdentifier.isEmpty,
-           let customVoice = AVSpeechSynthesisVoice(identifier: currentConfig.voiceIdentifier) {
-            utterance.voice = customVoice
-        } else {
-            utterance.voice = AVSpeechSynthesisVoice(language: currentConfig.language.isEmpty ? "id-ID" : currentConfig.language)
-        }
-        utterance.rate = Float(min(max(currentConfig.rate, 0.25), 0.75))
-        utterance.pitchMultiplier = Float(min(max(currentConfig.pitch, 0.5), 1.8))
-
+        // RONDE61_TTS_CHUNKS: antrean utterance <=1.000 char.
         AudioSessionArbiter.shared.claim(.voiceCall)
         speechPulseTarget = 0.55
-        currentUtterance = utterance
-        synthesizer.speak(utterance)
-        await waitPlaybackGate(gate, spokenClean: spokenClean)
+        var lastUtterance61: AVSpeechUtterance?
+        for chunk61 in SpeechService.ttsChunks61(remaining61) {
+            let utterance = AVSpeechUtterance(string: chunk61)
+            if !currentConfig.voiceIdentifier.isEmpty,
+               let customVoice = AVSpeechSynthesisVoice(identifier: currentConfig.voiceIdentifier) {
+                utterance.voice = customVoice
+            } else {
+                utterance.voice = AVSpeechSynthesisVoice(language: currentConfig.language.isEmpty ? "id-ID" : currentConfig.language)
+            }
+            utterance.rate = Float(min(max(currentConfig.rate, 0.25), 0.75))
+            utterance.pitchMultiplier = Float(min(max(currentConfig.pitch, 0.5), 1.8))
+            synthesizer.speak(utterance)
+            lastUtterance61 = utterance
+        }
+        currentUtterance = lastUtterance61
+        let finalGate61 = SingleShotPlaybackGate()
+        playbackGate = finalGate61
+        await waitPlaybackGate(finalGate61, spokenClean: remaining61)
         guard stillCurrent(), expression == .speaking else { return }
         await beginListeningTurn()
     }
@@ -1052,9 +1080,17 @@ final class VoiceCallEngine: NSObject {
     /// decode/stop manual menyelesaikan gate; timeout pengaman mencegah
     /// await menggantung bila delegate tidak pernah datang.
     private func waitPlaybackGate(_ gate: SingleShotPlaybackGate, spokenClean: String) async {
-        let timeoutSeconds = min(max(Double(spokenClean.count) / 8.0 + 15.0, 20.0), 180.0)
-        let timeoutTask = Task { @MainActor in
+        // RONDE61_VOICE_GATE_RATE: timeout diskalakan rate tanpa cap
+        // 180 dtk yang memotong balasan sah; selama synthesizer/player
+        // masih bicara gate tidak di-resolve (cek ulang tiap 15 dtk).
+        let rate61 = min(max(currentConfig.rate, 0.25), 0.75)
+        let timeoutSeconds = max(Double(spokenClean.count) / (12.0 * rate61) + 20.0, 20.0)
+        let timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            while !Task.isCancelled, let self,
+                  self.synthesizer.isSpeaking || (self.audioPlayer?.isPlaying ?? false) {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
             gate.resolve()
         }
         await withTaskCancellationHandler {
@@ -1305,7 +1341,8 @@ final class VoiceCallEngine: NSObject {
     /// menolak http non-loopback walau opt-in LAN profil aktif.
     private static func validatedVoiceURL(endpoint: VoiceEndpoint, path: String,
                                           privacyLevel: PrivacyLevel,
-                                          plaintextCode: String) async throws -> URL {
+                                          plaintextCode: String,
+                                          skipDNS: Bool = false) async throws -> URL {
         if let code = ModelEndpointPolicy.validateBaseURL(
             endpoint.baseURL, apiKey: endpoint.apiKey,
             allowInsecureLocalHTTP: endpoint.allowInsecureLocalHTTP,
@@ -1323,12 +1360,17 @@ final class VoiceCallEngine: NSObject {
         }
         // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET: resolusi endpoint wajib
         // sekelas bucket namanya sebelum key/audio/teks keluar.
-        // RONDE53_DNS_ASYNC
-        do {
-            try await LocalTools.assertResolvedBucketMatches(host: endpoint.host)
-        } catch {
-            throw NSError(domain: "bays.voice", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "DNS_BUCKET_MISMATCH: endpoint voice ditolak (RONDE33_C14)."])
+        // RONDE59_VOICE_SKIP_DNS: pemanggil yang langsung memakai
+        // gate .bucketMatch CappedNetwork pass skipDNS (DNS tunggal,
+        // error di-remap voiceNetworkData59); default false menjaga
+        // kontrak validator untuk pemanggil lain/masa depan.
+        if !skipDNS {
+            do {
+                try await LocalTools.assertResolvedBucketMatches(host: endpoint.host)
+            } catch {
+                throw NSError(domain: "bays.voice", code: 4,
+                              userInfo: [NSLocalizedDescriptionKey: "DNS_BUCKET_MISMATCH: endpoint voice ditolak (RONDE33_C14)."])
+            }
         }
         let base = endpoint.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: base + path),
@@ -1339,6 +1381,23 @@ final class VoiceCallEngine: NSObject {
         return url
     }
 
+    /// RONDE59_VOICE_SKIP_DNS: satu-satunya jalur jaringan voice;
+    /// kegagalan gate DNS CappedNetwork di-remap ke kontrak lama
+    /// bays.voice code 4 (OpenAI TTS: bays.voice.tts agar pesan
+    /// statusText tetap tampil). Error lain diteruskan utuh.
+    private static func voiceNetworkData59(
+        req: URLRequest, maxBytes: Int,
+        errorDomain: String = "bays.voice") async throws -> (Data, URLResponse) {
+        do {
+            return try await CappedNetwork.data(
+                for: req, maxBytes: maxBytes, maxRedirectHops: 2,
+                hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
+        } catch let error as NSError where error.domain == "bays.dns" {
+            throw NSError(domain: errorDomain, code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "DNS_BUCKET_MISMATCH: endpoint voice ditolak (RONDE33_C14)."])
+        }
+    }
+
     private static func transcribeWithGroqWhisper(wavData: Data, endpoint: VoiceEndpoint,
                                                   privacyLevel: PrivacyLevel,
                                                   language: String) async throws -> String {
@@ -1346,7 +1405,8 @@ final class VoiceCallEngine: NSObject {
         // proxy LiteLLM/internal dengan path /v1 juga benar.
         let url = try await validatedVoiceURL(endpoint: endpoint, path: "/audio/transcriptions",
                                         privacyLevel: privacyLevel,
-                                        plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED")
+                                        plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED",
+                                        skipDNS: true) // RONDE59_VOICE_SKIP_DNS
         let apiKey = endpoint.apiKey
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: url)
@@ -1367,7 +1427,7 @@ final class VoiceCallEngine: NSObject {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
 
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
+        let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceJSONMaxBytes) // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let text = obj["text"] as? String else { return "" }
@@ -1381,7 +1441,8 @@ final class VoiceCallEngine: NSObject {
             endpoint: endpoint,
             path: "/models/gemini-2.5-flash:generateContent",
             privacyLevel: privacyLevel,
-            plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED")
+            plaintextCode: "SECRET_STT_PLAINTEXT_BLOCKED",
+            skipDNS: true) // RONDE59_VOICE_SKIP_DNS
         let apiKey = endpoint.apiKey
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1400,7 +1461,7 @@ final class VoiceCallEngine: NSObject {
             "generationConfig": ["temperature": 0.0],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceJSONMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
+        let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceJSONMaxBytes) // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -1418,7 +1479,8 @@ final class VoiceCallEngine: NSObject {
             endpoint: endpoint,
             path: "/models/\(model):generateContent",
             privacyLevel: privacyLevel,
-            plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED")
+            plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED",
+            skipDNS: true) // RONDE59_VOICE_SKIP_DNS
         let apiKey = endpoint.apiKey
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1439,7 +1501,7 @@ final class VoiceCallEngine: NSObject {
             ],
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
+        let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceAudioMaxBytes) // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
               let cands = obj["candidates"] as? [[String: Any]],
@@ -1468,7 +1530,8 @@ final class VoiceCallEngine: NSObject {
         do {
             url = try await validatedVoiceURL(endpoint: endpoint, path: "/audio/speech",
                                         privacyLevel: privacyLevel,
-                                        plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED")
+                                        plaintextCode: "SECRET_TTS_PLAINTEXT_BLOCKED",
+                                        skipDNS: true) // RONDE59_VOICE_SKIP_DNS
         } catch let error as NSError {
             throw NSError(domain: "bays.voice.tts", code: error.code,
                           userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
@@ -1487,7 +1550,7 @@ final class VoiceCallEngine: NSObject {
             "voice": chosenVoice,
             "response_format": "mp3",
         ])
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.voiceAudioMaxBytes, maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C14_VOICE_REDIRECT_AND_BUCKET
+        let (data, resp) = try await voiceNetworkData59(req: req, maxBytes: CappedNetwork.voiceAudioMaxBytes, errorDomain: "bays.voice.tts") // RONDE59_VOICE_SKIP_DNS
         guard (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0), !data.isEmpty else { return nil }
         return data
     }

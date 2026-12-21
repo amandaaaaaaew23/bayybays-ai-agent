@@ -78,7 +78,7 @@ enum BaysAppKnowledgeBase {
     - Subagent Spesialis: `subagent_run` (profile coder|researcher|browser|data|security|writer|benchmark + task mandiri) menjalankan subagent ringan ber-SOUL + subset tools sendiri; verifikasi laporannya.
     - Checkpoint Kanban: tiap langkah tool tersimpan; bila app suspend/dibunuh, tugas dilanjutkan otomatis dari checkpoint saat app dibuka lagi.
     - wakeGate Jobs: job_create menerima wake_gate_js (JS lokal); LLM/aksi hanya jalan bila gate return true.
-    - Local Sentinel: tulis {{SECRET:nama}} di prompt/header; nilai Keychain disuntik hanya saat request keluar dan disensor dari output. Secret tidak pernah ditampilkan.
+    - Local Sentinel: placeholder sentinel (ditulis ber-spasi {{ SECRET : nama }} di sini) hanya untuk header konektor/tool keluar, TANPA spasi saat dipakai di header itu; nilai Keychain disuntik hanya saat request konektor keluar dan disensor dari output. JANGAN pernah menulis placeholder sentinel tanpa spasi di prompt/body LLM. Secret tidak pernah ditampilkan.
     - Plugin JS: kode tool tanpa export/module (dibersihkan otomatis), wajib return nilai. Contoh pembalik: const teks=String(args.text||""); return teks.split("").reverse().join("");
     - Remote Test smoke: perintah smoke menjalankan harness lokal (plugin/wakeGate/sentinel/checkpoint/profil) tanpa model.
     - Job Lokal Aplikasi: `job_create`/`job_list`/`job_delete` mengelola automation lokal in-app (interval/harian/saat app dibuka/manual; jalan saat app aktif/dibuka). Untuk 24/7 saat layar mati pakai Cron PC Daemon di Jobs 24/7.

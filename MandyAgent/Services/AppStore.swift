@@ -80,11 +80,19 @@ final class AppStore {
 
     // Poles UX: Draft per chat, Fokus Composer, Error Manusiawi, Toast & Undo Hapus
     var chatDrafts: [String: String] = [:]
+    // RONDE70_DRAFT_LRU: timestamp sentuh terakhir per draft
+    // (sidecar chat_drafts_meta.json) untuk eviksi cap 200.
+    var chatDraftUpdatedAt70: [String: Double] = [:]
     var requestComposerFocusCounter: Int = 0
     var lastHumanError: HumanErrorInfo? = nil
     var toast: ToastNotice? = nil
     var recentlyDeletedChat: Chat? = nil
     private var toastDismissTask: Task<Void, Never>?
+    // RONDE69_DRAFT_DEBOUNCE: ketikan hanya mutasi memori; tulis
+    // disk ter-coalesce 800 ms (dulu tiap karakter encode+tulis
+    // atomik seluruh chat_drafts.json, maks 200x128 KB).
+    private var draftPersistTask69: Task<Void, Never>?
+    private var draftPersistProtectedKeys69: [String] = []
 
     // Sub-services v2 + v3 + Browser Mises
     // RONDE46_RECOVERY_BEFORE_LOAD: googleBackup pertama — init-nya
@@ -387,7 +395,9 @@ final class AppStore {
 
         self.settings = loadedSettings
         self.memoriesV3 = loadedMems
-        self.chatDrafts = PersistenceStore.loadChatDrafts()
+        let loadedDrafts70 = PersistenceStore.loadChatDraftsWithMeta70()
+        self.chatDrafts = loadedDrafts70.drafts
+        self.chatDraftUpdatedAt70 = loadedDrafts70.updatedAt
         self.draftChat = Chat(personaID: loadedSettings.activePersonaID,
                               privacyLevel: loadedSettings.defaultPrivacyLevel)
         self.chats = []
@@ -599,9 +609,26 @@ final class AppStore {
     func removeDrafts(forChatIDs ids: [UUID]) {
         var changed = false
         for id in ids where chatDrafts.removeValue(forKey: id.uuidString) != nil {
+            chatDraftUpdatedAt70.removeValue(forKey: id.uuidString)
             changed = true
         }
-        if changed { PersistenceStore.saveChatDrafts(chatDrafts) }
+        if changed {
+            // RONDE69_DRAFT_DEBOUNCE: hapus = tulis sinkron +
+            // batalkan pending agar draft terhapus tidak bangkit.
+            cancelPendingDraftPersist69()
+            PersistenceStore.saveChatDrafts(
+                chatDrafts, updatedAt: chatDraftUpdatedAt70)
+        }
+    }
+
+    /// RONDE70_DRAFT_LRU: wipe semua draft lewat satu pintu agar
+    /// meta ikut bersih + pending debounce dibatalkan (dulu
+    /// SettingsView mengosongkan chatDrafts langsung).
+    func clearAllDrafts70() {
+        cancelPendingDraftPersist69()
+        chatDrafts = [:]
+        chatDraftUpdatedAt70 = [:]
+        PersistenceStore.saveChatDrafts([:], updatedAt: [:])
     }
 
     func newChat() {
@@ -763,12 +790,64 @@ final class AppStore {
         if capped.isEmpty {
             if chatDrafts[key] != nil {
                 chatDrafts.removeValue(forKey: key)
-                PersistenceStore.saveChatDrafts(chatDrafts)
+                chatDraftUpdatedAt70.removeValue(forKey: key)
+                // RONDE69_DRAFT_DEBOUNCE: kosong (termasuk sesudah
+                // kirim) tulis sinkron + batal pending; kalau
+                // ditunda, crash bisa membangkitkan draft terkirim.
+                cancelPendingDraftPersist69()
+                PersistenceStore.saveChatDrafts(
+                    chatDrafts, updatedAt: chatDraftUpdatedAt70)
             }
         } else if chatDrafts[key] != capped {
             chatDrafts[key] = capped
-            PersistenceStore.saveChatDrafts(chatDrafts)
+            // RONDE70_DRAFT_LRU: sentuh = timestamp kini sebelum
+            // sanitasi, jadi draft aktif tidak pernah korban cap
+            // dan urutan eviksi mengikuti sentuhan terakhir.
+            chatDraftUpdatedAt70[key] = Date().timeIntervalSince1970
+            // RONDE58_DRAFT_PROTECTED_KEYS: hasil sanitasi ditugaskan
+            // kembali agar evict terlihat di sesi yang sama (bukan
+            // hilang diam-diam sesudah restart); draft aktif dan
+            // __draft__ tidak pernah jadi korban cap.
+            chatDrafts = PersistenceStore.sanitizedChatDrafts(
+                chatDrafts, protectedKeys: [key, "__draft__"],
+                updatedAt: chatDraftUpdatedAt70)
+            chatDraftUpdatedAt70 = PersistenceStore
+                .sanitizedDraftMeta70(chatDraftUpdatedAt70,
+                                      keeping: chatDrafts)
+            scheduleDraftPersist69(protectedKey: key)
         }
+    }
+
+    // RONDE69_DRAFT_DEBOUNCE: satu task tertunda; ketikan berikut
+    // membatalkan + menjadwal ulang. Task membaca chatDrafts
+    // terkini saat bangun (bukan snapshot basi), kunci terlindungi
+    // diakumulasi agar pindah chat dalam jendela debounce tidak
+    // mengorbankan draft sebelumnya. Crash dalam 800 ms hanya
+    // kehilangan ketikan terakhir; flush background sinkron.
+    private func scheduleDraftPersist69(protectedKey: String) {
+        if !draftPersistProtectedKeys69.contains(protectedKey) {
+            draftPersistProtectedKeys69.append(protectedKey)
+        }
+        draftPersistTask69?.cancel()
+        draftPersistTask69 = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.draftPersistTask69 = nil
+            let keys69 = self.draftPersistProtectedKeys69
+            self.draftPersistProtectedKeys69 = []
+            if !PersistenceStore.saveChatDrafts(
+                self.chatDrafts,
+                protectedKeys: keys69 + ["__draft__"],
+                updatedAt: self.chatDraftUpdatedAt70) {
+                self.errorBanner = "DRAFT_NOT_PERSISTED: draft ketikan belum tertulis ke disk."
+            }
+        }
+    }
+
+    private func cancelPendingDraftPersist69() {
+        draftPersistTask69?.cancel()
+        draftPersistTask69 = nil
+        draftPersistProtectedKeys69 = []
     }
 
     func flushStateToDisk() {
@@ -786,7 +865,12 @@ final class AppStore {
         for dirtyID55 in Array(chatPersistDirtyIDs) {
             _ = persistChat(id: dirtyID55)
         }
-        PersistenceStore.saveChatDrafts(chatDrafts)
+        // RONDE69_DRAFT_DEBOUNCE: flush background menulis versi
+        // terkini sinkron; pending dibatalkan agar tidak menulis
+        // ulang sesudahnya (termasuk di tengah fence restore).
+        cancelPendingDraftPersist69()
+        PersistenceStore.saveChatDrafts(
+            chatDrafts, updatedAt: chatDraftUpdatedAt70)
         // Ronde32: yang persisten selalu versi teredaksi+tercap.
         // RONDE50_HISTORY_GATE: sebelum merge, activityItems masih
         // []/parsial; menulisnya menimpa activity_items.json asli.
@@ -803,11 +887,17 @@ final class AppStore {
     /// scenePhase otomatis) membangkitkan state pra-restore menimpa
     /// hasil restore. Epoch naik membatalkan merge async basi.
     func reloadAllDomainsAfterRestore() {
+        // RONDE69_DRAFT_DEBOUNCE: pending pra-restore tidak boleh
+        // menulis sesudah swap restore.
+        cancelPendingDraftPersist69()
         restoreEpoch += 1
         // RONDE50_HISTORY_GATE: pemanggil menyet chats hasil restore
         // sinkron sebelum ini; riwayat dianggap termuat.
         historyLoaded = true
-        chatDrafts = PersistenceStore.loadChatDrafts()
+        let restoredDrafts70 = PersistenceStore
+            .loadChatDraftsWithMeta70()
+        chatDrafts = restoredDrafts70.drafts
+        chatDraftUpdatedAt70 = restoredDrafts70.updatedAt
         activityItems = PersistenceStore.loadActivityItems().map {
             sanitizedActivityItem32($0)
         }
@@ -1038,11 +1128,10 @@ final class AppStore {
     }
 
     var colorScheme: ColorScheme? {
-        switch settings.appearance {
-        case "light": return .light
-        case "dark": return .dark
-        default: return nil
-        }
+        // RONDE96_EFFECTIVE_APPEARANCE: tema custom gelap memaksa
+        // skema gelap ke seluruh app (nav/material/sheet), bukan hanya
+        // latar chat; tema custom terang memaksa terang.
+        settings.theme.forcedColorScheme(appearance: settings.appearance)
     }
 
     var isFreeMode: Bool {
@@ -3946,8 +4035,13 @@ final class AppStore {
                 + "Skor final tidak dihitung dan tidak dicatat.")
             return (lines.joined(separator: "\n"), true)
         }
+        // RONDE97_APEX_BADGE_REGRESSION: skor sebelumnya ditangkap
+        // sebelum recordRun menulis entri run ini, agar gate regresi
+        // badge tidak membandingkan skor dengan dirinya sendiri.
+        let previousScore97 = ApexBenchmarkSuite.previousScore(source: "loopback")
         ApexBenchmarkSuite.recordRun(results, source: "loopback")
-        let body = ApexBenchmarkSuite.report(results, source: "loopback")
+        let body = ApexBenchmarkSuite.report(
+            results, source: "loopback", previousScore: previousScore97)
         return (header + "\n" + body, results.contains { !$0.passed })
     }
 
@@ -5795,9 +5889,13 @@ final class AppStore {
         // token Keychain, tema/avatar tersanitasi, persona/skill/JS tool
         // tersanitasi (JS nonaktif), job nonaktif + cap 50, clamp
         // navBar + numerik agar tidak lockout.
-        importedSettings.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
+        // RONDE66_ORPHAN_DEFER: token yatim dihapus sesudah commit
+        // penuh saja; abort/rollback di bawah tidak menyentuhnya.
+        let sanitized66 = ConnectorSecurityPolicy.sanitizeStoredConnectors66(
             importedSettings.connectors, isExternalRestore: true,
             previousLocal: settings.connectors)
+        importedSettings.connectors = sanitized66.connectors
+        let orphanTokenAccounts66 = sanitized66.orphanTokenAccounts
         importedSettings.theme = ThemeSecurityPolicy.sanitizedTheme(
             importedSettings.theme, mode: .local,
             mediaExists: { PersistenceStore.mediaImageExists(fileName: $0) })
@@ -5831,6 +5929,7 @@ final class AppStore {
         // Ronde32 staging: semua nilai staged disiapkan sebelum
         // commit; commit satu blok tanpa await di tengah.
         let stagedChats = bundle.chats.filter { !$0.messages.isEmpty }
+        let stagedIDs66 = Set(stagedChats.map(\.id))
         let stagedMemories = bundle.memories
         let stagedOutbox = Array(bundle.outbox.prefix(100))
 
@@ -5859,6 +5958,18 @@ final class AppStore {
         let oldActivity = activityItems
         let oldSelectedChatID = selectedChatID
         let oldDraftChat = draftChat
+        // RONDE66_DRAFT_ROLLBACK: draft ikut snapshot; dulu filter
+        // draft saat commit tidak di-rollback (checkpoint/vault
+        // gagal = draft chat lama hilang di memori + disk).
+        let oldChatDrafts66 = chatDrafts
+        let filteredDrafts66 = oldChatDrafts66.filter {
+            stagedIDs66.contains(UUID(uuidString: $0.key) ?? UUID())
+        }
+        // RONDE70_DRAFT_LRU: meta ikut snapshot/filter/rollback.
+        let oldChatDraftUpdatedAt70 = chatDraftUpdatedAt70
+        let filteredDraftMeta70 = PersistenceStore
+            .sanitizedDraftMeta70(oldChatDraftUpdatedAt70,
+                                  keeping: filteredDrafts66)
         let oldCheckpoint = CheckpointStore.load()
         // Ronde 19: hanya account allowlist ekspor sah yang dipulihkan;
         // account arbitrer (mis. google-refresh-token) ditolak.
@@ -5900,6 +6011,9 @@ final class AppStore {
             if !PersistenceStore.saveProposals(oldProposals, strict: true) { ok = false }
             if !PersistenceStore.saveOutbox(oldOutbox, strict: true) { ok = false }
             if !PersistenceStore.saveActivityItems(oldActivity) { ok = false }
+            if !PersistenceStore.saveChatDrafts(
+                oldChatDrafts66,
+                updatedAt: oldChatDraftUpdatedAt70) { ok = false }
             for (account, _) in vaultEntries {
                 let oldValue = oldVaultMissing.contains(account)
                     ? "" : (oldVaultValues[account] ?? "")
@@ -5915,6 +6029,8 @@ final class AppStore {
             self.syncService.outbox = oldOutbox
             self.activityItems = oldActivity
             self.chats = oldChatsMemory
+            self.chatDrafts = oldChatDrafts66
+            self.chatDraftUpdatedAt70 = oldChatDraftUpdatedAt70
             self.draftChat = oldDraftChat
             self.selectedChatID = oldSelectedChatID
             return ok
@@ -5937,14 +6053,17 @@ final class AppStore {
                 memories: oldMemories, evalLogs: oldEvalLogs,
                 proposals: oldProposals, outbox: oldOutbox,
                 keychainVault: nil),
-            activity: oldActivity, checkpoint: oldCheckpoint)
+            activity: oldActivity, checkpoint: oldCheckpoint,
+            chatDrafts: oldChatDrafts66,
+            chatDraftUpdatedAt70: oldChatDraftUpdatedAt70)
         let journalNew = PersistenceStore.BundleJournalSnapshot(
             bundle: FullAppBackupBundle(
                 settings: importedSettings, chats: stagedChats,
                 memories: stagedMemories, evalLogs: bundle.evalLogs,
                 proposals: bundle.proposals, outbox: stagedOutbox,
                 keychainVault: nil),
-            activity: [], checkpoint: nil)
+            activity: [], checkpoint: nil, chatDrafts: filteredDrafts66,
+            chatDraftUpdatedAt70: filteredDraftMeta70)
         guard PersistenceStore.writeBundleJournal(
                 old: journalOld, new: journalNew,
                 vaultCount: vaultEntries.count) else {
@@ -6013,8 +6132,12 @@ final class AppStore {
         let checkpointCleared = CheckpointStore.clear() // RONDE38_CHECKPOINT_BOOL
         activityItems = []
         // RONDE39_DRAFT_ORPHAN: draft hanya untuk chat hasil restore.
-        chatDrafts = chatDrafts.filter { stagedIDs.contains(UUID(uuidString: $0.key) ?? UUID()) }
-        PersistenceStore.saveChatDrafts(chatDrafts)
+        // RONDE66_DRAFT_ROLLBACK: hasil simpan dicek; gagal = rollback
+        // (draft lama dipulihkan), bukan sukses palsu.
+        chatDrafts = filteredDrafts66
+        chatDraftUpdatedAt70 = filteredDraftMeta70
+        let draftsSaved66 = PersistenceStore.saveChatDrafts(
+            chatDrafts, updatedAt: chatDraftUpdatedAt70)
         draftChat = Chat(personaID: importedSettings.activePersonaID,
                          privacyLevel: importedSettings.defaultPrivacyLevel)
         chats = stagedChats
@@ -6023,7 +6146,7 @@ final class AppStore {
         backfillActivityItemsFromExistingHistory()
         selectedChatID = chats.first?.id
 
-        guard checkpointCleared else {
+        guard checkpointCleared, draftsSaved66 else {
             let rolledBack = rollbackBundleRestore()
             if rolledBack { PersistenceStore.clearBundleJournal() }
             errorBanner = "RESTORE_BUNDLE_CHECKPOINT_FAILED_RONDE38: checkpoint lama gagal dihapus; rollback \(rolledBack ? "selesai, data lama dipulihkan" : "TIDAK lengkap; jurnal dipertahankan, tutup dan buka ulang aplikasi")."
@@ -6054,6 +6177,12 @@ final class AppStore {
         PersistenceStore.updateBundleJournalPhase("done")
         if !PersistenceStore.clearBundleJournal() {
             logActivity("RONDE38_BUNDLE_JOURNAL: cleanup jurnal gagal; dibersihkan recovery launch berikutnya")
+        }
+        // RONDE66_ORPHAN_DEFER: commit penuh terverifikasi; baru
+        // sekarang token connector host-swap yang yatim dihapus.
+        // Gagal hapus hanya menyisakan yatim tak terpakai.
+        for account in orphanTokenAccounts66 {
+            _ = KeychainStore.delete(account: account)
         }
         return restoredKeys
     }

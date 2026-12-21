@@ -396,12 +396,19 @@ enum PayloadBuilder {
         } else {
             try applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
         }
-        let bodyData = try JSONSerialization.data(withJSONObject: body)
-        // Sentinel ronde 11: body LLM TIDAK PERNAH di-inject secret. Placeholder
-        // {{SECRET:...}} di body = upaya eksfiltrasi ke provider; tolak keras
-        // sebelum kirim, jangan substitusi nilai Keychain apa pun.
-        if let bodyText = String(data: bodyData, encoding: .utf8), bodyText.contains("{{SECRET:") {
-            throw LLMError(message: "SENTINEL_LLM_INJECT_BLOCKED: placeholder {{SECRET:...}} di body request LLM ditolak; secret tidak pernah disuntik ke prompt/body provider.")
+        var bodyData = try JSONSerialization.data(withJSONObject: body)
+        // Sentinel ronde 11 + RONDE96_SENTINEL_EXAMPLE_GATE: body LLM
+        // TIDAK PERNAH di-inject secret. Placeholder nama nyata/rusak
+        // ditolak keras; placeholder contoh/redaksi (dari instruksi
+        // sistem lama/hasil tool) dinetralkan ber-spasi agar prompt
+        // normal tidak terblokir. Nilai Keychain tidak pernah disubstitusi.
+        if let bodyText = String(data: bodyData, encoding: .utf8),
+           bodyText.contains("{{SECRET:") {
+            guard let cleaned = LocalSentinel
+                .sanitizeExamplePlaceholdersForLLM(bodyText) else {
+                throw LLMError(message: "SENTINEL_LLM_INJECT_BLOCKED: placeholder sentinel nama nyata di body request LLM ditolak; secret tidak pernah disuntik ke prompt/body provider.")
+            }
+            bodyData = Data(cleaned.utf8)
         }
         req.httpBody = bodyData
 
@@ -980,9 +987,27 @@ enum LLMClient {
     /// Validasi SEMUA tool-call sebelum satu pun di-flush: nama wajib
     /// non-kosong, argumen wajib JSON object valid ("" = "{}" sah untuk
     /// tool tanpa argumen).
+    /// RONDE61_TOOL_CALL_CAPS: jumlah/nama/id/argumen tool-call
+    /// respons model ber-cap; provider rusak/jahat tidak bisa
+    /// mengamplify persist/konteks dengan ratusan ribu call.
+    static let maxToolCalls61 = 32
+
     private static func validatedToolCalls(_ slots: [ToolSlot]) throws -> [ToolCallRecord] {
+        guard slots.count <= maxToolCalls61 else {
+            throw LLMError(message: "SSE_TOO_MANY_TOOL_CALLS: \(slots.count) tool call melewati cap \(maxToolCalls61); tidak dieksekusi.")
+        }
         var out: [ToolCallRecord] = []
+        var totalArgsBytes61 = 0
         for slot in slots {
+            guard slot.record.name.utf8.count <= 128,
+                  slot.record.id.utf8.count <= 256,
+                  slot.record.argumentsJSON.utf8.count <= 262_144 else {
+                throw LLMError(message: "SSE_TOOL_CALL_TOO_LARGE: nama/id/argumen tool call melewati cap; tidak dieksekusi.")
+            }
+            totalArgsBytes61 += slot.record.argumentsJSON.utf8.count
+            guard totalArgsBytes61 <= 1_048_576 else {
+                throw LLMError(message: "SSE_TOOL_CALL_TOO_LARGE: total argumen tool call melewati cap 1MB; tidak dieksekusi.")
+            }
             var rec = slot.record
             let args = rec.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
             let argsValid = !slot.argsInvalid && (args.isEmpty ||
@@ -1069,6 +1094,11 @@ enum LLMClient {
             maxLineBytes: CappedNetwork.llmStreamLineMaxBytes,
             maxTotalBytes: CappedNetwork.llmStreamMaxBytes) {
             try Task.checkCancellation()
+            // RONDE61_TOOL_CALL_CAPS: berhenti dini, akumulasi slot
+            // + cek duplikat O(n^2) tidak tumbuh tanpa batas.
+            if toolSlots.count > Self.maxToolCalls61 {
+                throw LLMError(message: "SSE_TOO_MANY_TOOL_CALLS: tool call stream melewati cap \(Self.maxToolCalls61); tidak dieksekusi.")
+            }
             if !line.isEmpty { onRawLine?(String(line.prefix(600))) }
             // Baris komentar SSE (": ...") dan baris kosong diabaikan.
             if line.hasPrefix(":") { continue }
@@ -1491,11 +1521,9 @@ enum LLMClient {
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
-        // RONDE33_C13_LLM_BUCKET_MATCH (lihat streamRequest).
-        if let host = req.url?.host {
-            if isFreeGateway { try await LocalTools.assertHostResolvesPublic(host) }
-            else { try await LocalTools.assertResolvedBucketMatches(host: host) }
-        }
+        // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: gate DNS tunggal di
+        // CappedNetwork hostPolicy di bawah (kebijakan sama persis,
+        // sebelum request keluar); preflight pemanggil dihapus.
         // Ronde 12: cap 16MB strict, respons raksasa tidak OOM.
         let (data, response) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.llmResponseMaxBytes,
             maxRedirectHops: isFreeGateway ? 0 : 2,
@@ -1730,6 +1758,8 @@ enum LLMClient {
         let matches = regex.matches(in: content, options: [], range: nsRange)
         guard !matches.isEmpty else { return (content, []) }
 
+        // RONDE61_TOOL_CALL_CAPS: inline XML juga ber-cap.
+        guard matches.count <= maxToolCalls61 else { return (content, []) }
         var extracted: [ToolCallRecord] = []
         for (idx, m) in matches.enumerated() where m.numberOfRanges >= 2 {
             guard let jsonRange = Range(m.range(at: 1), in: content) else { continue }
@@ -1750,6 +1780,7 @@ enum LLMClient {
             } else {
                 argsJSON = "{}"
             }
+            guard fnName.utf8.count <= 128, argsJSON.utf8.count <= 262_144 else { continue }
             extracted.append(ToolCallRecord(
                 id: "xmlcall_\(idx)_\(UUID().uuidString.prefix(6))",
                 name: fnName,
@@ -1775,8 +1806,8 @@ enum LLMClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         try PayloadBuilder.applyAuthAndCustomHeaders(to: &req, settings: settings, profile: profile, apiKey: apiKey)
-        // RONDE33_C13_LLM_BUCKET_MATCH: /models bawa key, bucket-match.
-        if let host = url.host { try await LocalTools.assertResolvedBucketMatches(host: host) }
+        // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: /models bawa key;
+        // gate bucketMatch tunggal di CappedNetwork di bawah.
         let (data, response) = try await CappedNetwork.data(for: req, maxBytes: min(CappedNetwork.modelsMaxBytes, 2_097_152),
             maxRedirectHops: 2, hostPolicy: .bucketMatch) // RONDE33_C13_LLM_BUCKET_MATCH
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

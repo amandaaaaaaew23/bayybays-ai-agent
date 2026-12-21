@@ -1381,14 +1381,17 @@ final class MiniShellEngine {
         guard let url = URL(string: rawURL), let host = url.host else {
             return ("curl: URL tidak valid: \(rawURL)", true)
         }
-        if (blockPrivateHostsProvider?() ?? true) && LocalTools.isPrivateHost(host) {
+        // RONDE57_CURL_DNS_ASYNC: kebijakan dibaca sekali (dulu 3x,
+        // bisa berubah di tengah) dan preflight DNS async timeout
+        // 5 dtk; getaddrinfo sinkron di MainActor (MiniShellEngine)
+        // tanpa batas sudah dihapus.
+        let blockPrivate57 = blockPrivateHostsProvider?() ?? true
+        if blockPrivate57 && LocalTools.isPrivateHost(host) {
             return ("curl: host lokal/private (\(host)) diblokir oleh pengaturan keamanan web.", true)
         }
-        // RONDE33_C6_CURL_DNS_AND_HOP_CAP: preflight resolusi publik.
-        if (blockPrivateHostsProvider?() ?? true)
-            && !LocalTools.hostResolvesPublicSync(host) {
-            return ("curl: DNS_SSRF_BLOCKED host \(host) tidak ter-resolve murni publik.", true)
-        }
+        // RONDE59_CURL_DNS_SINGLE_GATE: preflight dihapus; gate
+        // .publicOnly fetchLimited di bawah satu-satunya DNS, error
+        // bays.dns di-map ke string lama di catch.
 
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -1406,15 +1409,19 @@ final class MiniShellEngine {
             // bukan hanya host awal.
             let (data, status) = try await LocalTools.fetchLimited(
                 req: req, maxKB: 512,
-                blockPrivateRedirects: blockPrivateHostsProvider?() ?? true,
+                blockPrivateRedirects: blockPrivate57,
                 maxRedirectHops: 3,
-                hostPolicy: (blockPrivateHostsProvider?() ?? true) ? .publicOnly : .any) // RONDE33_C6_CURL_DNS_AND_HOP_CAP
+                hostPolicy: blockPrivate57 ? .publicOnly : .any) // RONDE33_C6_CURL_DNS_AND_HOP_CAP + RONDE57_CURL_DNS_ASYNC
             let text = String(decoding: data, as: UTF8.self)
             if includeHeaders {
                 return ("HTTP \(status)\n\n\(text)", false)
             }
             return (text, false)
         } catch {
+            // RONDE59_CURL_DNS_SINGLE_GATE: string persis perilaku lama.
+            if blockPrivate57, (error as NSError).domain == "bays.dns" {
+                return ("curl: DNS_SSRF_BLOCKED host \(host) tidak ter-resolve murni publik.", true)
+            }
             return ("curl error: \(error.localizedDescription)", true)
         }
     }

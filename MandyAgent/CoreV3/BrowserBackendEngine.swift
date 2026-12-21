@@ -390,9 +390,21 @@ final class V3SubmitJournal: ObservableObject {
     }
     @discardableResult
     private func upsert(_ entry: V3SubmitEntry) -> Bool {
-        entries.removeAll { $0.id == entry.id }
-        entries.append(entry)
-        if entries.count > 200 { entries.removeFirst(entries.count - 200) }
+        // RONDE57_JOURNAL_EVICT_FINAL_ONLY: cap 200 dulu membuang
+        // entri tertua apa pun state-nya — submitted/unknown yang
+        // belum terverifikasi hilang = bukti anti-duplikat lenyap.
+        // Sekarang hanya final (verified/rejected) tertua yang
+        // dievict; semua pending + penuh = gagal terang tanpa
+        // mutasi (reserve -> notPersisted, kirim ditolak).
+        var next57 = entries.filter { $0.id != entry.id }
+        next57.append(entry)
+        while next57.count > 200 {
+            guard let idx57 = next57.firstIndex(where: {
+                $0.id != entry.id && ($0.state == .verified || $0.state == .rejected)
+            }) else { return false }
+            next57.remove(at: idx57)
+        }
+        entries = next57
         return save()
     }
     /// RONDE38_RESERVE_FENCE: sesudah swap restore Drive, jurnal di

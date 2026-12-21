@@ -993,7 +993,8 @@ struct JSToolsSettingsView: View {
                         const val = String(args.input || "");
                         console.log("Memproses:", val);
                         return { length: val.length, upper: val.toUpperCase() };
-                        """
+                        """,
+                        grantedPermissions: MarketplacePermissionManifest() // RONDE65
                     )
                     store.settings.customJSTools.append(created)
                 } label: { Label("Buat Tool JavaScript Baru", systemImage: "plus.circle.fill") }
@@ -1059,6 +1060,10 @@ struct JSToolsSettingsView: View {
                 }
                 tool.id = UUID()
                 tool.enabled = false
+                // RONDE62_GRANTED_PERMISSIONS: grant dari file impor
+                // diabaikan; izin dihitung ulang dari kode.
+                tool.grantedPermissions = MarketplacePackage
+                    .detectJSPermissions62(code: tool.code)
                 tool.timeoutSeconds = PersonaAndCatalogPolicy.clampedTimeout(tool.timeoutSeconds)
                 imported.append(tool)
             }
@@ -1107,6 +1112,26 @@ struct JSToolEditorView: View {
                     Toggle("Wajib konfirmasi user sebelum eksekusi", isOn: binding(\.requireConfirmation, fallback: true))
                     Stepper("Timeout watchdog: \(Int(current.timeoutSeconds)) dtk",
                             value: binding(\.timeoutSeconds, fallback: 8), in: 1...30)
+                }
+
+                Section("Izin Bridge JS") {
+                    // RONDE62_GRANTED_PERMISSIONS: label jujur izin yang
+                    // ditegakkan runtime untuk tool ini.
+                    if let grant62 = current.grantedPermissions {
+                        ForEach(grant62.summaryLines, id: \.self) { line in
+                            Text(line).font(.callout)
+                        }
+                    } else {
+                        Text("Belum ada izin bridge (fail-closed). Tekan Perbarui izin untuk menyetujui dari kode.") // RONDE65
+                            .font(.callout)
+                    }
+                    Button("Perbarui izin dari kode saat ini") {
+                        if let i = index {
+                            store.settings.customJSTools[i].grantedPermissions =
+                                MarketplacePackage.detectJSPermissions62(
+                                    code: store.settings.customJSTools[i].code)
+                        }
+                    }
                 }
 
                 Section("Parameter Input (`args.<nama>`)") {
@@ -1207,7 +1232,8 @@ struct JSToolEditorView: View {
             timeoutSeconds: tool.timeoutSeconds,
             outputLimit: store.settings.toolOutputLimit,
             blockPrivateHosts: store.settings.advanced.blockPrivateHosts,
-            maxFetchKB: store.settings.advanced.maxFetchKB
+            maxFetchKB: store.settings.advanced.maxFetchKB,
+            permissions: tool.effectivePermissions65 // RONDE65
         )
         testOutput = (res.isError ? "⚠️ Error:\n" : "✅ Hasil:\n") + res.output
         testing = false

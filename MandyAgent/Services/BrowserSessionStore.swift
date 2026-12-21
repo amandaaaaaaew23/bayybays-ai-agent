@@ -53,6 +53,174 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
     weak var session: BrowserSessionStore?
     weak var tab: BrowserTabController?
 
+    // RONDE89_BRIDGE_FLOOD_GATE: handler baysWeb3 terpasang di
+    // contentWorld .page, jadi JS halaman mana pun bisa memanggil
+    // window.webkit.messageHandlers.baysWeb3.postMessage langsung
+    // tanpa lewat provider. Sebelumnya tiap pesan (s.d. 1 MiB /
+    // 50.000 node) divalidasi + di-encode di bridge, spawn Task
+    // MainActor yang menahan payloadData, lalu divalidasi ulang +
+    // di-parse di handler SEBELUM cek nonce/token: flood postMessage
+    // = antrean MainActor + memori tak terikat (1.000 pesan antre
+    // = s.d. ~1 GiB payload tertahan). Gate ini berjalan SEBELUM
+    // validasi/encode/parse/Task: token bucket per channel +
+    // bound in-flight per tab (bridge dibuat per tab; rebuild
+    // script hanya dari aksi user/settings, bukan halaman, jadi
+    // reset bucket bukan celah halaman). Ditantang cap seragam
+    // 10/dtk: GM xhr paralel + setValue beruntun userscript sah
+    // bisa melewatinya, dan approval Web3 menahan slot in-flight
+    // selama user memutuskan. Direvisi per channel: baysWeb3
+    // (page, tak tepercaya) burst 30, refill 5/dtk, in-flight 4
+    // (dApp sah: startup <30 panggilan, polling <=1-2/dtk,
+    // approval berurutan); baysGM (world userscript terpasang
+    // user) burst 120, refill 30/dtk, in-flight 16 (xhr paralel
+    // s.d. 16; ke-17 ditolak BRIDGE_RATE_LIMITED dan boleh
+    // di-retry script). Biaya pesan string = 1 + byte/65.536
+    // (string 1 MiB = 17 token) agar flood string raksasa tidak
+    // semurah pesan kecil; body dict sah (termasuk GM xhr 512 KiB
+    // di dalam dict) biaya 1. Channel tak dikenal ditolak di
+    // gate tanpa validasi sama sekali. Sisa: agregat 12 tab
+    // maks = 12x bound per tab (payload tertahan Web3 maks
+    // 12 x 4 x 1 MiB = 48 MiB), flood dict 50.000 node Web3
+    // terikat refill 5/dtk.
+    private let gateLock89 = NSLock()
+    private var web3Tokens89: Double = 30
+    private var web3LastRefill89: Double = 0
+    private var web3InFlight89 = 0
+    private var gmTokens89: Double = 120
+    private var gmLastRefill89: Double = 0
+    private var gmInFlight89 = 0
+
+    // RONDE93_BRIDGE_GLOBAL_GATE: sisa ronde89 — bound per tab
+    // berlipat 12 tab (Web3 burst 360, refill 60/dtk, in-flight
+    // 48 = payload tertahan maks 48 MiB; GM burst 1.440, refill
+    // 360/dtk, in-flight 192). Bucket global STATIS (hidup
+    // seumur proses; halaman tidak bisa meresetnya lewat rebuild
+    // tab/script) memotong agregat: baysWeb3 burst 60, refill
+    // 15/dtk, in-flight 8 (payload maks 8 MiB; antrean approval
+    // memang serial 1, sisa slot untuk read saat user
+    // memutuskan); baysGM burst 240, refill 60/dtk, in-flight
+    // 32 (2 tab xhr paralel penuh). Urutan acquire: per-tab
+    // DULU lalu global, jadi 1 tab jahat maks menguras separuh
+    // burst/refill global (per-tab 30/5 dari 60/15; GM 120/30
+    // dari 240/60) dan tab lain tetap kebagian; global menolak
+    // -> token+slot per-tab di-refund agar tab sah tidak kena
+    // hukuman ganda. Lock per-tab dan global tidak pernah
+    // bersarang (acquire/refund/release terpisah) jadi tidak
+    // ada urutan lock yang bisa deadlock. Ditantang refill
+    // Web3 10/dtk: 12 dApp polling 1/dtk sah akan kena tolak;
+    // direvisi 15/dtk (tetap 4x lebih ketat dari agregat lama
+    // 60/dtk; bound memori utama in-flight 8). Penolakan tetap
+    // terang BRIDGE_RATE_LIMITED89 yang sama, boleh retry.
+    private static let globalLock93 = NSLock()
+    private static var web3Tokens93: Double = 60
+    private static var web3LastRefill93: Double = 0
+    private static var web3InFlight93 = 0
+    private static var gmTokens93: Double = 240
+    private static var gmLastRefill93: Double = 0
+    private static var gmInFlight93 = 0
+
+    /// RONDE93_BRIDGE_GLOBAL_GATE: true = slot global terambil
+    /// (wajib releaseGlobal93 sesudah selesai).
+    private static func acquireGlobal93(channel: String,
+                                        cost: Double) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        globalLock93.lock()
+        defer { globalLock93.unlock() }
+        if channel == "baysWeb3" {
+            web3Tokens93 = min(60, web3Tokens93
+                + max(now - web3LastRefill93, 0) * 15)
+            web3LastRefill93 = now
+            guard web3InFlight93 < 8, web3Tokens93 >= cost else {
+                return false
+            }
+            web3Tokens93 -= cost
+            web3InFlight93 += 1
+            return true
+        }
+        if channel == "baysGM" {
+            gmTokens93 = min(240, gmTokens93
+                + max(now - gmLastRefill93, 0) * 60)
+            gmLastRefill93 = now
+            guard gmInFlight93 < 32, gmTokens93 >= cost else {
+                return false
+            }
+            gmTokens93 -= cost
+            gmInFlight93 += 1
+            return true
+        }
+        return false
+    }
+
+    private static func releaseGlobal93(channel: String) {
+        globalLock93.lock()
+        defer { globalLock93.unlock() }
+        if channel == "baysWeb3" {
+            web3InFlight93 = max(web3InFlight93 - 1, 0)
+        } else if channel == "baysGM" {
+            gmInFlight93 = max(gmInFlight93 - 1, 0)
+        }
+    }
+
+    /// True = pesan boleh lanjut (token terpotong + slot
+    /// in-flight terambil; wajib releaseGate89 sesudah selesai).
+    private func acquireGate89(channel: String, stringBytes: Int) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let cost = 1.0 + Double(max(stringBytes, 0) / 65_536)
+        var perTabOK93 = false
+        gateLock89.lock()
+        if channel == "baysWeb3" {
+            web3Tokens89 = min(30, web3Tokens89
+                + max(now - web3LastRefill89, 0) * 5)
+            web3LastRefill89 = now
+            if web3InFlight89 < 4, web3Tokens89 >= cost {
+                web3Tokens89 -= cost
+                web3InFlight89 += 1
+                perTabOK93 = true
+            }
+        } else if channel == "baysGM" {
+            gmTokens89 = min(120, gmTokens89
+                + max(now - gmLastRefill89, 0) * 30)
+            gmLastRefill89 = now
+            if gmInFlight89 < 16, gmTokens89 >= cost {
+                gmTokens89 -= cost
+                gmInFlight89 += 1
+                perTabOK93 = true
+            }
+        }
+        gateLock89.unlock()
+        guard perTabOK93 else { return false }
+        // RONDE93_BRIDGE_GLOBAL_GATE: global menolak -> refund
+        // persis per-tab (token cap burst, slot kembali) agar
+        // pemanggil tidak perlu releaseGate89 dan tab sah tidak
+        // kena hukuman ganda.
+        if Self.acquireGlobal93(channel: channel, cost: cost) {
+            return true
+        }
+        gateLock89.lock()
+        if channel == "baysWeb3" {
+            web3Tokens89 = min(30, web3Tokens89 + cost)
+            web3InFlight89 = max(web3InFlight89 - 1, 0)
+        } else {
+            gmTokens89 = min(120, gmTokens89 + cost)
+            gmInFlight89 = max(gmInFlight89 - 1, 0)
+        }
+        gateLock89.unlock()
+        return false
+    }
+
+    private func releaseGate89(channel: String) {
+        // RONDE93_BRIDGE_GLOBAL_GATE: slot global dilepas di luar
+        // gateLock89 (lock tidak bersarang).
+        Self.releaseGlobal93(channel: channel)
+        gateLock89.lock()
+        defer { gateLock89.unlock() }
+        if channel == "baysWeb3" {
+            web3InFlight89 = max(web3InFlight89 - 1, 0)
+        } else if channel == "baysGM" {
+            gmInFlight89 = max(gmInFlight89 - 1, 0)
+        }
+    }
+
     init(session: BrowserSessionStore, tab: BrowserTabController) {
         self.session = session
         self.tab = tab
@@ -81,6 +249,16 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
         }()
 
         let box = ScriptReplyBox(replyHandler)
+        // RONDE89_BRIDGE_FLOOD_GATE: tolak flood SEBELUM validasi
+        // pohon/encode/parse dan sebelum spawn Task MainActor;
+        // pesan tertolak tidak menahan payload dan tidak
+        // mengantre. Biaya string dihitung dari utf8.count body.
+        let stringBytes89 = (message.body as? String)?.utf8.count ?? 0
+        guard acquireGate89(channel: name, stringBytes: stringBytes89) else {
+            box.resolve(value: nil,
+                        error: "BRIDGE_RATE_LIMITED89: terlalu banyak pesan bridge; coba lagi sebentar.")
+            return
+        }
         // Ronde 16: body dari halaman web = tak tepercaya. Pohon Any
         // divalidasi iteratif (depth/node/string/finite) SEBELUM
         // isValidJSONObject/data(withJSONObject:) agar NaN/Infinity
@@ -107,6 +285,10 @@ private final class WeakScriptReplyBridge: NSObject, WKScriptMessageHandlerWithR
         let weakSession = session
         let weakTab = tab
         Task { @MainActor in
+            // RONDE89_BRIDGE_FLOOD_GATE: slot in-flight dilepas di
+            // semua jalur keluar, termasuk tab/session sudah tutup
+            // dan approval Web3 yang lama menunggu user.
+            defer { self.releaseGate89(channel: name) }
             guard let s = weakSession, let t = weakTab else {
                 box.resolve(value: nil, error: "Tab browser sudah ditutup.")
                 return
@@ -308,7 +490,7 @@ private final class BrowserDownloadBridge: NSObject, WKDownloadDelegate {
             ? "RESTORE_FENCE: unduhan dibatalkan karena restore berjalan; coba lagi sesudah restore selesai."
             : capCancelTriggered
             ? "Unduhan dihentikan: melebihi cap 256MB atau ruang bebas di bawah cadangan 256MB; file parsial dihapus."
-            : error.localizedDescription
+            : BrowserSessionStore.scrubbedError95(error)
         if capCancelTriggered || fenceCancelTriggered, let dest = destinationURL {
             // RONDE41_08: hapus parsial gated; saat fence tree sedang
             // di-swap jadi tidak dimutasi sekarang, tetapi path-nya
@@ -370,6 +552,14 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     var lastKnownThreadURL: String = ""
     var webContentRecoveryCount: Int = 0
     var lastRecoveryAt: Date? = nil
+    /// RONDE94_USERINFO_GATE: hitungan userinfo dibuang/diblokir
+    /// di tab ini; alert hanya pertama, log pertama + tiap 100
+    /// agar loop redirect/iframe tidak mengusir jejak audit.
+    private var userinfoBlocked94: Int = 0
+    /// RONDE95_SUBFRAME_SCHEME_GATE: iframe file:/javascript:/tel:
+    /// dsb diblokir senyap terhitung (tanpa alert/log: halaman
+    /// bisa memicu ribuan iframe, log audit tidak boleh terusir).
+    private var subframeSchemeBlocked95: Int = 0
 
     init(id: UUID = UUID(),
          urlString: String,
@@ -378,7 +568,11 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
          isDesktopMode: Bool = false,
          owner: BrowserSessionStore) {
         self.id = id
-        self.urlString = urlString
+        // RONDE95_LEGACY_USERINFO_PURGE: snapshot pra-ronde94 di
+        // disk bisa berisi userinfo; bersihkan di pintu init agar
+        // tidak tampil dan tidak ter-persist ulang apa adanya.
+        self.urlString = BrowserSessionStore.cleanedURLString95(urlString)
+            ?? "about:blank"
         self.title = title
         self.isPrivate = isPrivate
         self.isDesktopMode = isDesktopMode
@@ -419,7 +613,20 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             savedInteractionState = nil
         }
         if wv.url == nil && !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            load(urlString)
+            // RONDE98_BROWSER_OPEN_CRASH_GATE: auto-load saat
+            // browser dibuka hanya http/https <=8.192 byte.
+            // Skema lain/URL raksasa dari state lama = tab segar,
+            // bukan pencarian string raksasa / load data: yang
+            // bisa jetsam berulang tiap browser dibuka.
+            let scheme98 = URL(string: urlString)?.scheme?
+                .lowercased() ?? ""
+            if (scheme98 == "http" || scheme98 == "https")
+                && urlString.utf8.count <= 8_192 {
+                load(urlString)
+            } else if let blank98 = URL(string: "about:blank") {
+                urlString = "about:blank"
+                wv.load(URLRequest(url: blank98))
+            }
         }
         return wv
     }
@@ -427,8 +634,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func suspendToSaveMemory() {
         flushLoadContinuations()
         guard let wv = webViewInstance else { return }
-        if let current = wv.url?.absoluteString, !current.isEmpty {
-            urlString = current
+        if let currentURL = wv.url, !currentURL.absoluteString.isEmpty {
+            // RONDE94_USERINFO_GATE: snapshot suspend tanpa kredensial.
+            urlString = (BrowserSessionStore.strippedUserinfo94(currentURL)
+                ?? currentURL).absoluteString
         }
         if let t = wv.title, !t.isEmpty {
             title = t
@@ -473,7 +682,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             wv.configuration.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .mobile
             applyEffectiveUserAgent(to: wv)
             if let url = wv.url {
-                wv.load(URLRequest(url: url))
+                // RONDE95_LEGACY_USERINFO_PURGE: reload tidak pernah
+                // mengirim ulang kredensial URL yang lolos jalur lain.
+                wv.load(URLRequest(url:
+                    BrowserSessionStore.strippedUserinfo94(url) ?? url))
             } else {
                 wv.reload()
             }
@@ -501,7 +713,20 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         errorMessage = nil
         let wv = self.webView
 
-        if let directURL = BrowserSessionStore.resolveInputURL(trimmed) {
+        if var directURL = BrowserSessionStore.resolveInputURL(trimmed) {
+            // RONDE94_USERINFO_GATE: ketikan/agent https://user:pass@host
+            // atau https://bank@evil: userinfo dibuang, host asli yang
+            // dimuat dan ditampilkan; kredensial tidak masuk history/
+            // snapshot/log dan tidak terkirim sebagai Basic-auth.
+            if directURL.user != nil || directURL.password != nil {
+                guard let stripped94 = BrowserSessionStore.strippedUserinfo94(directURL) else {
+                    errorMessage = "USERINFO_BLOCKED94: URL ber-userinfo tidak bisa dibersihkan, navigasi dibatalkan."
+                    return
+                }
+                noteUserinfo94(host: directURL.host ?? "-",
+                               action: "dibuang sebelum muat")
+                directURL = stripped94
+            }
             urlString = directURL.absoluteString
             if let host = directURL.host?.lowercased(), owner?.isDesktopPreferred(host: host) == true, !isDesktopMode {
                 isDesktopMode = true
@@ -511,6 +736,36 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             return
         }
 
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: input ber-skema asing
+        // (data:/file:/javascript:/about: selain blank) ditolak
+        // terang, bukan jatuh jadi pencarian web string raksasa.
+        // Host:port/localhost sudah tertangkap resolveInputURL
+        // di atas; pencarian sah ber-spasi tidak kena gate ini.
+        if !trimmed.contains(" "),
+           let colon98 = trimmed.firstIndex(of: ":") {
+            let scheme98 = trimmed[..<colon98].lowercased()
+            let schemeChars98 = scheme98.allSatisfy {
+                $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-"
+                    || $0 == "."
+            }
+            // Denylist saja: pencarian "kata:lain" sah tetap
+            // jadi pencarian, skema berbahaya yang ditolak.
+            let denied98: Set<String> = [
+                "data", "file", "javascript", "blob", "about",
+                "chrome", "view-source", "ws", "wss", "ftp",
+                "tel", "mailto", "sms", "intent", "vbscript",
+            ]
+            if schemeChars98, denied98.contains(scheme98) {
+                if trimmed.lowercased() == "about:blank",
+                   let blank98 = URL(string: "about:blank") {
+                    urlString = "about:blank"
+                    wv.load(URLRequest(url: blank98))
+                    return
+                }
+                errorMessage = "Skema URL tidak didukung browser: \(scheme98):"
+                return
+            }
+        }
         let query = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
         let engine = owner?.searchEngine ?? "duckduckgo"
         let searchURLStr: String
@@ -556,7 +811,7 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             }
             wv.evaluateJavaScript(script) { result, error in
                 if let err = error {
-                    box.resumeOnce(with: "JS Error: \(err.localizedDescription)")
+                    box.resumeOnce(with: "JS Error: \(PersistenceStore.capUTF8(err.localizedDescription, maxBytes: 512))") // RONDE72_JS_ERROR_JSON
                 } else if let str = result as? String {
                     // Ronde 16: hasil JS bridge cap 4MB; string JSON
                     // (diawali {/[) juga depth<=64.
@@ -803,8 +1058,12 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                     self.estimatedProgress = wv.estimatedProgress
                     self.canGoBack = wv.canGoBack
                     self.canGoForward = wv.canGoForward
-                    if let u = wv.url?.absoluteString, !u.isEmpty {
-                        self.urlString = u
+                    if let u = wv.url, !u.absoluteString.isEmpty {
+                        // RONDE95_LEGACY_USERINFO_PURGE: poll tidak
+                        // menimpa bilah alamat bersih syncNavState.
+                        self.urlString =
+                            (BrowserSessionStore.strippedUserinfo94(u)
+                                ?? u).absoluteString
                     }
                     if let t = wv.title, !t.isEmpty {
                         self.title = t
@@ -818,14 +1077,30 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         }
     }
 
+    /// RONDE94_USERINFO_GATE: pemberitahuan terbound; host saja
+    /// yang dicatat, userinfo tidak pernah masuk alert/log.
+    private func noteUserinfo94(host: String, action: String) {
+        userinfoBlocked94 = min(userinfoBlocked94 + 1, 1_000_000)
+        if userinfoBlocked94 == 1 {
+            owner?.jsAlertMessage = "USERINFO_STRIPPED94: userinfo pada URL ke \(host) \(action). Kredensial di URL tidak dipakai/disimpan; periksa host asli di bilah alamat."
+        }
+        if userinfoBlocked94 == 1 || userinfoBlocked94 % 100 == 0 {
+            owner?.recordAgentLog(tool: "userinfo_blocked",
+                summary: "Userinfo URL ke \(host) \(action) (total \(userinfoBlocked94) di tab ini, USERINFO_STRIPPED94)",
+                succeeded: false)
+        }
+    }
+
     private func syncNavState(loading: Bool) {
         guard let wv = webViewInstance else { return }
         isLoading = loading
         estimatedProgress = loading ? max(wv.estimatedProgress, 0.08) : 1.0
         canGoBack = wv.canGoBack
         canGoForward = wv.canGoForward
-        if let u = wv.url?.absoluteString, !u.isEmpty {
-            urlString = u
+        if let u = wv.url, !u.absoluteString.isEmpty {
+            // RONDE94_USERINFO_GATE: bilah alamat/history/snapshot
+            // tidak pernah menampilkan userinfo walau lolos jalur lain.
+            urlString = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString
         }
         if let t = wv.title, !t.isEmpty {
             title = t
@@ -848,7 +1123,50 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             // .user.js; jalur instal tidak lagi melewati SSRF guard.
             let scheme = (url.scheme ?? "").lowercased()
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-            if isMainFrame && !["http", "https", "about", "blob"].contains(scheme) {
+            // RONDE94_USERINFO_GATE: sebelumnya https://bank@evil dan
+            // https://user:pass@host lolos semua jalur: host menipu di
+            // bilah alamat, kredensial masuk history/snapshot/log dan
+            // terkirim Basic-auth. Link/redirect (.other) main-frame:
+            // cancel lalu muat versi bersih host asli. Form/back-
+            // forward/reload: cancel tanpa reload (jangan resubmit/
+            // ubah POST jadi GET). Subframe: cancel senyap terhitung
+            // (iframe ber-kredensial = leak/CSRF terautentikasi).
+            if (scheme == "http" || scheme == "https"),
+               url.user != nil || url.password != nil {
+                let type94 = navigationAction.navigationType
+                if isMainFrame,
+                   type94 == .linkActivated || type94 == .other,
+                   let stripped94 = BrowserSessionStore.strippedUserinfo94(url) {
+                    decisionHandler(.cancel, preferences)
+                    noteUserinfo94(host: url.host ?? "-",
+                                   action: "dibuang, lanjut host asli")
+                    urlString = stripped94.absoluteString
+                    webView.load(URLRequest(url: stripped94))
+                } else {
+                    decisionHandler(.cancel, preferences)
+                    if isMainFrame {
+                        noteUserinfo94(host: url.host ?? "-",
+                                       action: "diblokir tanpa reload")
+                    } else {
+                        userinfoBlocked94 = min(userinfoBlocked94 + 1, 1_000_000)
+                    }
+                }
+                return
+            }
+            // RONDE95_SUBFRAME_SCHEME_GATE: allowlist skema kini
+            // dua-duanya. Main: http/https/about/blob (data:/file:
+            // tetap tertutup). Subframe: +data: (embed buram-origin
+            // sah; halaman bisa merender konten sama sendiri),
+            // tetapi file:/javascript:/tel:/mailto:/skema aplikasi
+            // diblokir senyap terhitung.
+            let allowedSchemes95 = isMainFrame
+                ? ["http", "https", "about", "blob"]
+                : ["http", "https", "about", "blob", "data"]
+            if !allowedSchemes95.contains(scheme) {
+                if !isMainFrame {
+                    subframeSchemeBlocked95 =
+                        min(subframeSchemeBlocked95 + 1, 1_000_000)
+                }
                 decisionHandler(.cancel, preferences)
                 return
             }
@@ -950,6 +1268,20 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // RONDE95_LEGACY_USERINFO_PURGE: respons redirect yang
+        // mendarat di URL ber-userinfo dibatalkan sebelum render/
+        // unduh/DOM terbaca agent, walau decidePolicy terlewat.
+        if let respURL95 = navigationResponse.response.url,
+           respURL95.user != nil || respURL95.password != nil {
+            if navigationResponse.isForMainFrame {
+                noteUserinfo94(host: respURL95.host ?? "-",
+                               action: "diblokir pada respons")
+            } else {
+                userinfoBlocked94 = min(userinfoBlocked94 + 1, 1_000_000)
+            }
+            decisionHandler(.cancel)
+            return
+        }
         // RONDE34_A2_NAV_RESPONSE_PRIVATE_HOST: redirect yang
         // mendarat di host privat literal tidak dirender/diunduh
         // (pasca-request, mencegah baca DOM; request-nya sendiri
@@ -983,11 +1315,17 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        owner?.registerWKDownload(download, sourceURL: navigationAction.request.url?.absoluteString ?? urlString)
+        owner?.registerWKDownload(download, sourceURL:
+            navigationAction.request.url.flatMap {
+                BrowserSessionStore.cleanedURLString95($0.absoluteString)
+            } ?? urlString) // RONDE95_LEGACY_USERINFO_PURGE
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        owner?.registerWKDownload(download, sourceURL: navigationResponse.response.url?.absoluteString ?? urlString)
+        owner?.registerWKDownload(download, sourceURL:
+            navigationResponse.response.url.flatMap {
+                BrowserSessionStore.cleanedURLString95($0.absoluteString)
+            } ?? urlString) // RONDE95_LEGACY_USERINFO_PURGE
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -999,6 +1337,15 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // RONDE94_USERINFO_GATE: bfcache/interactionState lama yang
+        // memuat userinfo dikosongkan sebelum agent membaca DOM.
+        if let u = webView.url, u.user != nil || u.password != nil {
+            webView.stopLoading()
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+            noteUserinfo94(host: u.host ?? "-",
+                           action: "dikosongkan pasca-commit")
+            return
+        }
         // Ronde8 B1: cek ulang pasca-commit (bfcache/SPA) — host privat yang
         // lolos jalur lain dihentikan dan dikosongkan sebelum agent membaca DOM.
         if let u = webView.url, let host = u.host,
@@ -1013,14 +1360,18 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             return
         }
         syncNavState(loading: true)
-        if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
+        if let u = webView.url, u.scheme?.hasPrefix("http") == true { lastKnownThreadURL = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Navigasi selesai: WKUserScript terbaru sudah berlaku.
         hasPendingUserscriptChanges = false
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: halaman terbukti
+        // selesai dimuat = marker crash-loop URL ini gugur.
+        BrowserSessionStore.clearCrashLoopMarker98(
+            url: webView.url?.absoluteString ?? urlString)
         syncNavState(loading: false)
-        if let u = webView.url?.absoluteString, u.hasPrefix("http") { lastKnownThreadURL = u }
+        if let u = webView.url, u.scheme?.hasPrefix("http") == true { lastKnownThreadURL = (BrowserSessionStore.strippedUserinfo94(u) ?? u).absoluteString }
         flushLoadContinuations()
         if !isPrivate {
             owner?.recordHistoryVisit(title: title, urlString: urlString)
@@ -1044,10 +1395,18 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     /// DILARANG mengirim ulang pesan/form — recovery hanya membaca ulang thread,
     /// agent memverifikasi bubble/balasan via browser_wait/browser_read_dom.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        let recoveryURL = webView.url?.absoluteString
+        let recoveryRaw94 = webView.url?.absoluteString
             ?? (lastKnownThreadURL.isEmpty ? urlString : lastKnownThreadURL)
+        // RONDE94_USERINFO_GATE: URL recovery lama tanpa kredensial.
+        let recoveryURL = URL(string: recoveryRaw94).map {
+            (BrowserSessionStore.strippedUserinfo94($0) ?? $0).absoluteString
+        } ?? recoveryRaw94
         syncNavState(loading: false)
         flushLoadContinuations()
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: marker persisten
+        // lintas restart; tanpa ini halaman penyebab jetsam
+        // auto-load lagi tiap browser dibuka sesudah FC.
+        BrowserSessionStore.noteCrashLoop98(url: recoveryURL)
         let now = Date()
         processCrashTimestamps = processCrashTimestamps.filter { now.timeIntervalSince($0) < 60 }
         webContentRecoveryCount += 1
@@ -1081,7 +1440,9 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
            (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102) {
             return
         }
-        errorMessage = error.localizedDescription
+        // RONDE95_LEGACY_USERINFO_PURGE: pesan error tidak
+        // membocorkan kredensial URL gagal ke UI/log.
+        errorMessage = BrowserSessionStore.scrubbedError95(error)
     }
 
     // MARK: WKUIDelegate
@@ -1090,9 +1451,34 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let targetURL = navigationAction.request.url {
-            owner?.openNewTab(urlString: targetURL.absoluteString, isPrivate: isPrivate, makeActive: true)
+        // RONDE92_WINDOW_OPEN_GATE: sebelumnya window.open/
+        // target=_blank tanpa batas laju/skema/panjang: loop
+        // popup mengevic tab user (cap 12 LRU), membajak tab
+        // aktif, membangunkan WKWebView + persist snapshot disk
+        // per panggilan; GM_openInTab sudah 2/10 dtk per tab
+        // tetapi jalur halaman ini bypass total. URL non-http(s)
+        // (data:/file:/javascript:) jatuh ke load() menjadi
+        // pencarian web string raksasa. Kini gate global di
+        // store; saat agentWorking tab dibuat di latar agar
+        // popup halaman tidak membajak tab aktif agent (agent
+        // tetap bisa pindah via daftar tab), mode user tetap
+        // aktif seperti popup biasa. Return tetap nil: halaman
+        // tidak pernah memegang handle WKWebView popup.
+        // RONDE94_USERINFO_GATE: popup ber-userinfo dibuka sebagai
+        // host asli bersih (token popup tetap terpakai normal),
+        // bukan tab berkredensial yang ter-persist snapshot.
+        let target92 = navigationAction.request.url.map {
+            BrowserSessionStore.strippedUserinfo94($0) ?? $0
         }
+        guard let owner, owner.windowOpenAllowed92(url: target92) else {
+            return nil
+        }
+        let isBlank92 = target92 == nil
+            || target92?.absoluteString.lowercased() == "about:blank"
+        owner.openNewTab(
+            urlString: isBlank92 ? nil : target92?.absoluteString,
+            isPrivate: isPrivate,
+            makeActive: owner.controlMode != .agentWorking)
         return nil
     }
 
@@ -1100,8 +1486,15 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                  runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping () -> Void) {
-        if owner?.controlMode != .agentWorking {
-            owner?.jsAlertMessage = message
+        // RONDE91_JS_DIALOG_GATE: pesan halaman tak ter-cap dan
+        // tanpa batas laju sebelumnya; loop alert() bisa memaksa
+        // render SwiftUI pesan raksasa beruntun. Saat agentWorking
+        // tetap diredam total tanpa memakan token dialog user.
+        // completionHandler selalu dipanggil sekali & segera:
+        // menahan completion = menggantung JS halaman.
+        if owner?.controlMode != .agentWorking,
+           let shown91 = owner?.jsDialogDisplay91(message: message) {
+            owner?.jsAlertMessage = shown91
         }
         completionHandler()
     }
@@ -1113,10 +1506,17 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         // Ronde8 B3: confirm() TIDAK pernah disetujui otomatis — halaman
         // tidak boleh memperoleh persetujuan destruktif tanpa manusia.
         // Pesan ditampilkan ke user; jawaban selalu Batal (false).
-        owner?.jsAlertMessage = "Dialog konfirmasi halaman ditolak otomatis demi keamanan: \(message)"
-        owner?.recordAgentLog(tool: "js_confirm_denied",
-            summary: "confirm() ditolak otomatis: \(String(message.prefix(120)))",
-            succeeded: false)
+        // RONDE91_JS_DIALOG_GATE: display+log hanya bila lolos gate;
+        // flood confirm() sebelumnya menulis log tiap panggilan dan
+        // mengusir 120 entri agentActionLogs sah (jejak audit) serta
+        // menimpa jsAlertMessage pesan raksasa beruntun. Yang diredam
+        // dihitung dan dilaporkan pada dialog berikutnya yang lolos.
+        if let shown91 = owner?.jsDialogDisplay91(message: message) {
+            owner?.jsAlertMessage = "Dialog konfirmasi halaman ditolak otomatis demi keamanan: \(shown91)"
+            owner?.recordAgentLog(tool: "js_confirm_denied",
+                summary: "confirm() ditolak otomatis: \(String(shown91.prefix(120)))",
+                succeeded: false)
+        }
         completionHandler(false)
     }
 
@@ -1125,7 +1525,16 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                  defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (String?) -> Void) {
-        completionHandler(defaultText ?? "")
+        // RONDE91_JS_DIALOG_GATE: prompt() tidak pernah diisi
+        // otomatis — defaultText dari halaman bukan input user,
+        // mengembalikannya memalsukan persetujuan/isian manusia
+        // (konsisten confirm ronde8). nil = Batal yang jujur.
+        // Tanpa display/log dan tanpa memakan token gate, jadi
+        // flood prompt tidak bisa mengeringkan dialog sah; sisi
+        // native tidak menyimpan state apa pun per panggilan.
+        _ = prompt
+        _ = defaultText
+        completionHandler(nil)
     }
 }
 
@@ -1244,6 +1653,30 @@ final class BrowserSessionStore {
 
     // Download delegates aktif
     private var activeDownloads: [UUID: (WKDownload, BrowserDownloadBridge)] = [:]
+    // RONDE90_DOWNLOAD_FLOOD_GATE: sebelumnya tidak ada cap
+    // konkurensi/rate unduhan sama sekali. Halaman (mode bukan
+    // agentWorking) bisa memicu unduhan beruntun lewat respons
+    // attachment/iframe: tiap unduhan s.d. 256 MiB, satu Task poll
+    // 250 ms, satu entri riwayat yang tidak pernah diprune, dan
+    // cek DiskGuard.hasFree per unduhan membaca ruang bebas yang
+    // sama sehingga N unduhan paralel lolos bersama; cek reserve
+    // progress per 16 MiB per unduhan berarti overshoot melewati
+    // cadangan 256 MiB bisa s.d. N x 16 MiB sebelum cancel.
+    // Gate di registerWKDownload (MainActor, sebelum delegate/
+    // poll dipasang): konkurensi maks 4 (overshoot reserve
+    // terbound ~64 MiB, poll maks 4), token bucket start burst
+    // 12 refill 6/menit (flood sekuensial file kecil/raksasa
+    // terbound; batch sah 18 unduhan menit pertama lolos),
+    // riwayat diprune ke 120 entri terminal-terbaru (aktif tidak
+    // pernah diprune), sourceURL item di-cap 2.048 byte.
+    // Ditantang antrean: WKDownload tidak punya pause, menahan
+    // objek = menahan koneksi server tanpa batas waktu; ditolak
+    // terang sebagai item failed DOWNLOAD_RATE_LIMITED90 yang
+    // bisa diklik ulang user lebih jujur. Sisa: unduhan sah yang
+    // selesai tetap mengisi disk s.d. cadangan DiskGuard (itu
+    // memang fungsi unduhan), 6/menit x 256 MiB terbound reserve.
+    private var downloadTokens90: Double = 12
+    private var downloadLastRefill90: Double = 0
     // RONDE41_09: parsial unduhan yang pembatalan fence/cap-nya
     // gagal dihapus gated (fence restore berjalan). Dilacak per
     // path tujuan persis + generation + creationDate agar cleanup
@@ -1264,6 +1697,104 @@ final class BrowserSessionStore {
     /// ditampilkan di sheet konsen; nil = tidak tercatat.
     var pendingUserscriptInstallSource: String? = nil
     var jsAlertMessage: String? = nil
+    // RONDE91_JS_DIALOG_GATE: satu bucket global (bukan per tab)
+    // karena permukaan dialognya memang satu jsAlertMessage untuk
+    // 12 tab; per-tab berarti flood agregat 12x. Burst 4, refill
+    // 1 per 5 dtk (16 dialog menit pertama, 12/menit sesudahnya;
+    // dialog sah manusia jauh di bawah itu). Ditantang menahan
+    // completion untuk throttle JS: menggantung tugas agent yang
+    // menunggu halaman, jadi yang dibatasi hanya display+log
+    // native, completion tetap segera. Sisa: loop JS halaman
+    // sendiri tetap membakar CPU WebContent-nya (batas iOS).
+    private var jsDialogTokens91: Double = 4
+    private var jsDialogLastRefill91: Double = 0
+    private var jsDialogSuppressed91: Int = 0
+
+    /// RONDE91_JS_DIALOG_GATE: nil = diredam (dihitung, dilaporkan
+    /// pada dialog lolos berikutnya); selain itu teks tampil aman:
+    /// cap 1.024 byte DULU baru strip kontrol/bidi — stripControls
+    /// mengiterasi semua scalar, menjalankannya pada pesan raksasa
+    /// mentah adalah amplifikasi yang justru mau dicegah. Newline
+    /// dipertahankan (alert sah multi-baris), bidi/control dibuang
+    /// agar pesan halaman tidak memalsukan dialog sistem.
+    fileprivate func jsDialogDisplay91(message: String) -> String? {
+        let now91 = ProcessInfo.processInfo.systemUptime
+        jsDialogTokens91 = min(4, jsDialogTokens91
+            + max(now91 - jsDialogLastRefill91, 0) / 5)
+        jsDialogLastRefill91 = now91
+        // Epsilon 1e-9 sama ronde90: akumulasi float refill.
+        guard jsDialogTokens91 >= 1 - 0.000000001 else {
+            jsDialogSuppressed91 = min(jsDialogSuppressed91 + 1, 1_000_000)
+            return nil
+        }
+        jsDialogTokens91 = max(jsDialogTokens91 - 1, 0)
+        let capped91 = PersistenceStore.capUTF8(message, maxBytes: 1_024)
+        var clean91 = PersonaAndCatalogPolicy.stripControls(
+            capped91, keepNewlines: true)
+        clean91 = PersistenceStore.capUTF8(clean91, maxBytes: 1_024)
+        if jsDialogSuppressed91 > 0 {
+            let suppressed91 = jsDialogSuppressed91
+            jsDialogSuppressed91 = 0
+            clean91 = PersistenceStore.capUTF8(clean91, maxBytes: 896)
+                + "\n(\(suppressed91) dialog halaman sebelumnya diredam: JS_DIALOG_RATE_LIMITED91)"
+        }
+        return clean91
+    }
+
+    // RONDE92_WINDOW_OPEN_GATE: satu bucket global (bukan per
+    // tab) karena cap 12 tab + tab aktif adalah permukaan
+    // bersama; per-tab berarti flood agregat 12x mengevic semua
+    // tab user. Burst 4, refill 1 per 10 dtk (10 popup menit
+    // pertama, 6/menit sesudahnya; klik target=_blank manusia
+    // dan popup OAuth jauh di bawah itu, GM_openInTab pembanding
+    // 2/10 dtk). Ditantang antre popup yang diredam: URL halaman
+    // basi/antrean tanpa batas lebih buruk daripada ditolak
+    // terang terhitung dan dilaporkan pada popup lolos berikut.
+    private var windowOpenTokens92: Double = 4
+    private var windowOpenLastRefill92: Double = 0
+    private var windowOpenSuppressed92: Int = 0
+
+    /// RONDE92_WINDOW_OPEN_GATE: true = boleh buat tab popup.
+    /// Validasi SEBELUM token: skema selain http/https/about:blank
+    /// dan URL >8.192 byte (cap sama riwayat ronde60) ditolak
+    /// tanpa memakan token dan tanpa state, jadi flood data:/
+    /// file: raksasa tidak bisa mengeringkan popup sah.
+    fileprivate func windowOpenAllowed92(url: URL?) -> Bool {
+        if let url {
+            let scheme92 = (url.scheme ?? "").lowercased()
+            let isBlank92 = scheme92 == "about"
+                && url.absoluteString.lowercased() == "about:blank"
+            guard isBlank92 || scheme92 == "http" || scheme92 == "https" else {
+                return false
+            }
+            guard url.absoluteString.utf8.count <= 8_192 else {
+                return false
+            }
+            // RONDE94_USERINFO_GATE: pemanggil lain yang lupa strip
+            // ditolak sebelum token, sama skema asing ronde92.
+            guard url.user == nil, url.password == nil else {
+                return false
+            }
+        }
+        let now92 = ProcessInfo.processInfo.systemUptime
+        windowOpenTokens92 = min(4, windowOpenTokens92
+            + max(now92 - windowOpenLastRefill92, 0) / 10)
+        windowOpenLastRefill92 = now92
+        // Epsilon 1e-9 sama ronde90/91: akumulasi float refill.
+        guard windowOpenTokens92 >= 1 - 0.000000001 else {
+            windowOpenSuppressed92 = min(windowOpenSuppressed92 + 1, 1_000_000)
+            return false
+        }
+        windowOpenTokens92 = max(windowOpenTokens92 - 1, 0)
+        if windowOpenSuppressed92 > 0 {
+            let suppressed92 = windowOpenSuppressed92
+            windowOpenSuppressed92 = 0
+            recordAgentLog(tool: "window_open_rate_limited",
+                summary: "\(suppressed92) popup halaman sebelumnya diredam: WINDOW_OPEN_RATE_LIMITED92",
+                succeeded: false)
+        }
+        return true
+    }
 
     // Web3 approval sheet & per-session bridge nonce
     var pendingWeb3Request: Web3PendingRequest? = nil
@@ -1347,6 +1878,17 @@ final class BrowserSessionStore {
             }
             self.tabs = restored
             self.activeTabID = restored.last?.id
+            // RONDE98_BROWSER_OPEN_CRASH_GATE: URL tab aktif
+            // yang WebContent-nya terminate >=2x dalam 10 menit
+            // (termasuk lintas restart aplikasi) tidak auto-load
+            // lagi; degrade tab segar + pesan terang. User tetap
+            // bisa mengetik/membuka URL itu manual sesudahnya.
+            if let active98 = restored.last,
+               Self.crashLoopBlocked98(url: active98.urlString) {
+                active98.urlString = "about:blank"
+                active98.title = "Tab Baru"
+                active98.errorMessage = "Tab sebelumnya dihentikan iOS berulang (beban memori), jadi dibuka sebagai tab segar agar browser tidak FC lagi. Buka URL-nya manual bila perlu."
+            }
         }
 
         Task { await recompileAdblockRules() }
@@ -1361,15 +1903,28 @@ final class BrowserSessionStore {
         let walletChanged = (walletConfig != settings.web3Wallet)
         let scriptsToggleChanged = (userscriptsEnabled != settings.browserUserscriptsEnabled)
 
-        homepage = adv.browserHomepage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "https://duckduckgo.com" : adv.browserHomepage
+        // RONDE95_LEGACY_USERINFO_PURGE: homepage setting lama
+        // ber-userinfo tidak jadi tab/snapshot berkredensial.
+        let rawHomepage95 = adv.browserHomepage
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: config dari settings
+        // lama/korup di-cap sebelum menyentuh WKWebView/rule
+        // list saat browser dibuka (homepage/UA/domain raksasa).
+        homepage = (rawHomepage95.isEmpty
+            || rawHomepage95.utf8.count > 2_048)
+            ? "https://duckduckgo.com"
+            : (Self.cleanedURLString95(rawHomepage95)
+                ?? "https://duckduckgo.com")
         searchEngine = adv.searchEngine
         javaScriptEnabled = adv.javaScriptEnabled
-        customUserAgent = adv.webUserAgent
+        customUserAgent = PersistenceStore.capUTF8(
+            adv.webUserAgent, maxBytes: 512)
         blockPrivateHosts = adv.blockPrivateHosts
         adblockEnabled = settings.browserAdblockEnabled
         userscriptsEnabled = settings.browserUserscriptsEnabled
-        customBlockedDomains = settings.browserCustomBlockedDomains
+        customBlockedDomains = Array(
+            settings.browserCustomBlockedDomains
+                .filter { $0.utf8.count <= 253 }.prefix(500))
         walletConfig = settings.web3Wallet
 
         if adblockChanged {
@@ -1413,13 +1968,25 @@ final class BrowserSessionStore {
         // Ronde8 B5: cap tab keras; window.open beruntun tidak menumbuhkan
         // tab/snapshot tanpa batas. Evict tab non-aktif tertua.
         let maxOpenTabs = 12
+        // RONDE58_TAB_EVICT_LRU: korban = lastAccessedAt tertua
+        // non-aktif (komentar lama bilang tertua tapi kode mengambil
+        // urutan array; tab baru dipakai bisa terevict duluan).
         while tabs.count >= maxOpenTabs,
-              let victim = tabs.first(where: { $0.id != activeTabID }) {
+              let victim = tabs.filter({ $0.id != activeTabID })
+                  .min(by: { $0.lastAccessedAt < $1.lastAccessedAt }) {
+            purgeTabState60(victim.id) // RONDE60_TAB_STATE_PURGE
             victim.suspendToSaveMemory()
             tabs.removeAll { $0.id == victim.id }
         }
         let target = (urlString ?? homepage).trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = target.isEmpty ? homepage : target
+        var resolved = target.isEmpty ? homepage : target
+        // RONDE94_USERINFO_GATE: sanitasi SEBELUM tab dibuat dan
+        // snapshot ter-persist; semua pemanggil (agent/GM/popup/
+        // benchmark) tercakup, bukan hanya jalur popup.
+        if let parsed94 = Self.resolveInputURL(resolved),
+           let stripped94 = Self.strippedUserinfo94(parsed94) {
+            resolved = stripped94.absoluteString
+        }
         let hostPrefDesktop = URL(string: resolved)?.host.map { isDesktopPreferred(host: $0) } ?? false
         let tab = BrowserTabController(
             urlString: resolved,
@@ -1447,11 +2014,22 @@ final class BrowserSessionStore {
         enforceLRUMemoryCap()
     }
 
-    func closeTab(_ id: UUID) {
-        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        // Ronde 26: token GM tab tertutup dihapus (kunci struct R29).
+    /// RONDE60_TAB_STATE_PURGE: semua state per-tab dibuang saat
+    /// tab ditutup/terevict (dulu dict per-UUID + token GM korban
+    /// evict tertinggal selamanya, tumbuh tanpa batas saat churn).
+    func purgeTabState60(_ id: UUID) {
         gmTokens = gmTokens.filter { $0.key.tabID != id }
         clearGMMenuCommands(tabID: id)
+        gmClipboardHits.removeValue(forKey: id)
+        gmOpenTabHits.removeValue(forKey: id)
+        domRevisionByTab.removeValue(forKey: id)
+        scrollBucketByTab.removeValue(forKey: id)
+        BrowserDOMEngine.forgetChatTurn60(tabID: id)
+    }
+
+    func closeTab(_ id: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        purgeTabState60(id) // RONDE60_TAB_STATE_PURGE
         tabs[idx].suspendToSaveMemory()
         tabs.remove(at: idx)
         if tabs.isEmpty {
@@ -1471,9 +2049,10 @@ final class BrowserSessionStore {
             for id in toRemove { closeTab(id) }
             return
         }
-        for t in tabs { t.suspendToSaveMemory() }
-        gmTokens.removeAll() // Ronde 26: semua tab tertutup
-        gmMenuCommandIDs.removeAll()
+        for t in tabs {
+            purgeTabState60(t.id) // RONDE60_TAB_STATE_PURGE
+            t.suspendToSaveMemory()
+        }
         let fresh = BrowserTabController(urlString: homepage, title: "Tab Baru", owner: self)
         tabs = [fresh]
         activeTabID = fresh.id
@@ -1494,25 +2073,43 @@ final class BrowserSessionStore {
         let records = tabs.filter { !$0.isPrivate }.map {
             BrowserTabSnapshotRecord(
                 id: $0.id,
-                urlString: $0.urlString,
+                // RONDE95_LEGACY_USERINFO_PURGE: batas tulis.
+                urlString: Self.cleanedURLString95($0.urlString)
+                    ?? "about:blank",
                 title: $0.title,
                 isDesktopMode: $0.isDesktopMode
             )
         }
-        PersistenceStore.saveBrowserTabs(records)
+        // RONDE58_TAB_SANITIZE: hasil persist tidak lagi dibuang
+        // diam-diam; gagal = log terang (sanitasi membuat gagal
+        // praktis hanya soal disk).
+        if !PersistenceStore.saveBrowserTabs(records) {
+            NSLog("BrowserSessionStore: persistTabsSnapshot gagal menulis browser_tabs")
+        }
     }
 
     // MARK: - Riwayat, Bookmark & Preferensi Desktop Domain
 
     func recordHistoryVisit(title: String, urlString: String) {
-        let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanURL.isEmpty, cleanURL != "about:blank" else { return }
+        // RONDE95_LEGACY_USERINFO_PURGE: pemanggil mana pun;
+        // URL tak bisa dibersihkan tidak dicatat sama sekali.
+        guard let cleanURL = Self.cleanedURLString95(
+            urlString.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return }
+        // RONDE60_HISTORY_CAPS: URL >8 KB tidak dicatat; title
+        // cap 512 byte (fallback URL ikut ter-cap).
+        guard !cleanURL.isEmpty, cleanURL != "about:blank",
+              cleanURL.utf8.count <= 8_192 else { return }
+        let cappedTitle60 = PersistenceStore.capUTF8(
+            title.isEmpty ? cleanURL
+                : (Self.cleanedURLString95(title) ?? cleanURL),
+            maxBytes: 512) // RONDE95_LEGACY_USERINFO_PURGE
         if let first = history.first, first.urlString == cleanURL {
-            history[0].title = title.isEmpty ? cleanURL : title
+            history[0].title = cappedTitle60
             history[0].visitedAt = Date()
         } else {
             history.insert(BrowserHistoryItem(
-                title: title.isEmpty ? cleanURL : title,
+                title: cappedTitle60,
                 urlString: cleanURL
             ), at: 0)
             if history.count > 500 {
@@ -1532,22 +2129,30 @@ final class BrowserSessionStore {
     }
 
     func isBookmarked(_ urlString: String) -> Bool {
-        let norm = urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        // RONDE95_LEGACY_USERINFO_PURGE: bandingkan bentuk bersih.
+        let norm = (Self.cleanedURLString95(urlString) ?? urlString)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !norm.isEmpty else { return false }
         return bookmarks.contains { $0.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) == norm }
     }
 
     @discardableResult
     func toggleBookmark(title: String, urlString: String, folder: String = "Utama") -> Bool {
-        let norm = urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        // RONDE95_LEGACY_USERINFO_PURGE: bookmark tidak pernah
+        // menyimpan kredensial; tak bisa dibersihkan = tolak.
+        guard let cleanBookmark95 = Self.cleanedURLString95(urlString)
+        else { return false }
+        let norm = cleanBookmark95
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !norm.isEmpty else { return false }
         let before = bookmarks
         if let idx = bookmarks.firstIndex(where: { $0.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) == norm }) {
             bookmarks.remove(at: idx)
         } else {
             bookmarks.insert(BrowserBookmarkItem(
-                title: title.isEmpty ? urlString : title,
-                urlString: urlString,
+                title: title.isEmpty ? cleanBookmark95
+                    : (Self.cleanedURLString95(title) ?? cleanBookmark95),
+                urlString: cleanBookmark95,
                 folder: folder
             ), at: 0)
         }
@@ -1608,14 +2213,22 @@ final class BrowserSessionStore {
             return
         }
 
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: dedupe Set O(n) +
+        // cap total 600 rule; daftar custom raksasa dari
+        // settings lama tidak lagi O(n^2) + compile rule list
+        // raksasa di jalur buka browser.
         var allDomains = Self.builtInAdDomains
-        for custom in customBlockedDomains {
+        var seenDomains98 = Set(allDomains)
+        for custom in customBlockedDomains.prefix(500) {
+            if allDomains.count >= 600 { break }
             let clean = custom.lowercased()
                 .replacingOccurrences(of: "https://", with: "")
                 .replacingOccurrences(of: "http://", with: "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            if !clean.isEmpty && clean.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) {
-                if !allDomains.contains(clean) { allDomains.append(clean) }
+            if !clean.isEmpty && clean.utf8.count <= 253
+                && clean.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") })
+                && seenDomains98.insert(clean).inserted {
+                allDomains.append(clean)
             }
         }
 
@@ -1799,6 +2412,12 @@ final class BrowserSessionStore {
 
         // Matikan total wallet injector & bridge saat Browser Agent sedang bekerja
         if walletConfig.enabled && controlMode != .agentWorking {
+            // RONDE98_BROWSER_OPEN_CRASH_GATE: add handler nama
+            // sama di world sama = NSException WebKit (FC).
+            // Rebuild/install ulang tidak boleh bergantung pada
+            // removeAll pemanggil; lepas dulu handler lama.
+            ucc.removeScriptMessageHandler(
+                forName: "baysWeb3", contentWorld: .page)
             ucc.addScriptMessageHandler(bridge, contentWorld: .page, name: "baysWeb3")
             let web3JS = buildWeb3InpageScript()
             ucc.addUserScript(WKUserScript(
@@ -1812,7 +2431,24 @@ final class BrowserSessionStore {
         tab.installedUserscriptWorldNames = []
         if userscriptsEnabled {
             // Ronde 28 B1: cap 24 script aktif per tab (selaras maxScripts).
+            // RONDE98_BROWSER_OPEN_CRASH_GATE: dedupe per world
+            // (script ID/world sama = handler baysGM duplikat =
+            // NSException FC saat WKWebView dibuat), skip code
+            // >512 KB, budget total injeksi 2 MB per tab agar
+            // set userscript korup/raksasa tidak jetsam saat
+            // browser dibuka. Script sah kecil tidak terpengaruh.
+            var seenWorlds98 = Set<String>()
+            var injectedBytes98 = 0
             for script in userscripts.filter(\.enabled).prefix(UserscriptSecurityPolicy.maxScripts) {
+                let worldName98 = Self.userscriptWorldName(
+                    scriptID: script.id)
+                guard seenWorlds98.insert(worldName98).inserted,
+                      script.code.utf8.count
+                        <= UserscriptSecurityPolicy.maxCodeBytes,
+                      injectedBytes98 + script.code.utf8.count
+                        <= 2_097_152
+                else { continue }
+                injectedBytes98 += script.code.utf8.count
                 // Ronde 26: token stabil per (tab,script) selama tab hidup;
                 // rebuild tidak mematikan GM di halaman yang sudah hidup.
                 // Ronde 29: kunci (tabID,scriptID,revision); revisi baru
@@ -1825,6 +2461,10 @@ final class BrowserSessionStore {
                 let wrapped = buildWrappedUserscript(script, gmToken: token)
                 let time: WKUserScriptInjectionTime = (script.runAt == "document-start") ? .atDocumentStart : .atDocumentEnd
                 let world = Self.userscriptWorld(scriptID: script.id)
+                // RONDE98_BROWSER_OPEN_CRASH_GATE: lepas handler
+                // lama world ini sebelum add (anti NSException).
+                ucc.removeScriptMessageHandler(
+                    forName: "baysGM", contentWorld: world)
                 ucc.addScriptMessageHandler(bridge, contentWorld: world, name: "baysGM")
                 tab.installedUserscriptWorldNames.insert(Self.userscriptWorldName(scriptID: script.id))
                 ucc.addUserScript(WKUserScript(
@@ -2578,17 +3218,11 @@ final class BrowserSessionStore {
                 req.httpBody = Data(body.utf8)
             }
             do {
-                // RONDE33_C11_GM_USERSCRIPT_DNS_GATE: preflight publik.
-                try await LocalTools.assertHostResolvesPublic(host)
-                // RONDE45_GM_XHR_REVALIDATE: dicabut selama DNS =
-                // request tidak pernah dikirim.
-                guard gmXHRStillAuthorized45(
-                    scriptID: scriptID, gmKey: gmKey, token: token,
-                    tab: tab, verifiedOrigin: verifiedOrigin, target: url)
-                else {
-                    reply.resolve(value: nil, error: "GM_SCRIPT_REVOKED_NEEDS_RELOAD: userscript dicabut sebelum GM_xmlhttpRequest dikirim.")
-                    return
-                }
+                // RONDE59_GM_PRESEND: DNS tunggal di gate CappedNetwork
+                // .publicOnly; RONDE45_GM_XHR_REVALIDATE pindah ke preSend
+                // sesudah gate itu, sebelum resume. Dicabut selama DNS
+                // tetap = request tidak pernah dikirim, tanpa membayar
+                // getaddrinfo kedua (dulu s.d. 5 dtk sesudah revalidasi).
                 // Ronde 30 A2: redirect GM XHR tidak diikuti sama
                 // sekali (maxRedirectHops 0). Mengikuti hop dulu baru
                 // menolak final URL berarti host di luar @connect
@@ -2596,7 +3230,16 @@ final class BrowserSessionStore {
                 // 512KB (lebih ketat dari keputusan Carbon 2MB).
                 let (data, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.browserXHRMaxBytes,
                     blockPrivateRedirects: true, maxRedirectHops: 0,
-                    hostPolicy: .publicOnly) // RONDE33_C11_GM_USERSCRIPT_DNS_GATE
+                    hostPolicy: .publicOnly, // RONDE33_C11_GM_USERSCRIPT_DNS_GATE
+                    preSend: { [self] in
+                        guard self.gmXHRStillAuthorized45(
+                            scriptID: scriptID, gmKey: gmKey, token: token,
+                            tab: tab, verifiedOrigin: verifiedOrigin, target: url)
+                        else {
+                            throw NSError(domain: "bays.gm", code: 45, userInfo: [
+                                NSLocalizedDescriptionKey: "GM_SCRIPT_REVOKED_NEEDS_RELOAD: userscript dicabut sebelum GM_xmlhttpRequest dikirim."])
+                        }
+                    })
                 // RONDE45_GM_XHR_REVALIDATE: dicabut selama jaringan
                 // berjalan = respons tidak diserahkan ke kode lama.
                 guard gmXHRStillAuthorized45(
@@ -2854,7 +3497,9 @@ final class BrowserSessionStore {
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: rpcBody)
             do {
-                try await LocalTools.assertResolvedBucketMatches(host: rpcHost) // RONDE33_C17_WEB3_RPC_VALIDATE
+                // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: gate bucketMatch
+                // tunggal di CappedNetwork di bawah.
+                _ = rpcHost
                 let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.browserRPCMaxBytes,
                     maxRedirectHops: 0, hostPolicy: .bucketMatch) // RONDE33_C17_WEB3_RPC_VALIDATE
                 if let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] {
@@ -3058,10 +3703,8 @@ final class BrowserSessionStore {
             return
         }
         do {
-            // RONDE33_C11_GM_USERSCRIPT_DNS_GATE: preflight publik.
-            if let host = url.host {
-                try await LocalTools.assertHostResolvesPublic(host)
-            }
+            // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: gate publicOnly
+            // tunggal di CappedNetwork di bawah.
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
             // Ronde 26: unduh .user.js selalu blokir redirect privat.
@@ -3143,6 +3786,10 @@ final class BrowserSessionStore {
             jsAlertMessage = "\(err): userscript tidak dipasang."
             return err
         }
+        // RONDE57_USERSCRIPT_INSTALL_ROLLBACK: snapshot pra-mutasi;
+        // save gagal (requireAll RONDE57) = rollback + error terang,
+        // bukan klaim sukses atas script yang tidak persisten.
+        let beforeScripts57 = userscripts
         if let idx = existingIdx {
             let old = userscripts[idx]
             candidate.id = old.id
@@ -3171,7 +3818,13 @@ final class BrowserSessionStore {
         }
         userscripts = UserscriptSecurityPolicy.sanitizedScripts(
             userscripts, externalRestore: false)
-        PersistenceStore.saveBrowserUserscripts(userscripts)
+        if !PersistenceStore.saveBrowserUserscripts(userscripts) {
+            userscripts = beforeScripts57
+            refreshAllLiveTabScripts()
+            let err57 = "USERSCRIPT_NOT_PERSISTED: koleksi userscript melebihi cap simpan; hapus script lama dulu."
+            jsAlertMessage = err57
+            return err57
+        }
         refreshAllLiveTabScripts()
         return nil
     }
@@ -3275,19 +3928,62 @@ final class BrowserSessionStore {
 
     // MARK: - Download Manager (WKDownload -> Files > bays > Downloads)
 
+    /// RONDE90_DOWNLOAD_FLOOD_GATE: prune riwayat ke 120 entri;
+    /// entri aktif (downloading) tidak pernah dibuang, yang
+    /// dibuang terminal tertua lebih dulu.
+    private func pruneDownloadHistory90() {
+        while downloads.count > 120 {
+            guard let idx = downloads.lastIndex(
+                where: { $0.state != "downloading" }) else { break }
+            downloads.remove(at: idx)
+        }
+    }
+
     fileprivate func registerWKDownload(_ download: WKDownload, sourceURL: String) {
         // RONDE41_12: kesempatan aman opportunistic membersihkan
         // orphan parsial fence bila poll sudah berhenti.
         cleanupFenceOrphanPartials()
-        let item = BrowserDownloadItem(
-            fileName: URL(string: sourceURL)?.lastPathComponent.isEmpty == false
-                ? (URL(string: sourceURL)?.lastPathComponent ?? "unduhan")
+        // RONDE90_DOWNLOAD_FLOOD_GATE: gate SEBELUM delegate/poll
+        // dipasang; tertolak = cancel + item failed terang,
+        // tidak menahan koneksi/payload/poll.
+        let now90 = ProcessInfo.processInfo.systemUptime
+        downloadTokens90 = min(12, downloadTokens90
+            + max(now90 - downloadLastRefill90, 0) / 10)
+        downloadLastRefill90 = now90
+        // RONDE95_LEGACY_USERINFO_PURGE: batas persist unduhan;
+        // pemanggil mana pun tidak bisa menitipkan kredensial.
+        let cleanSource95 = Self.cleanedURLString95(sourceURL) ?? ""
+        let cappedSource90 = PersistenceStore.capUTF8(cleanSource95, maxBytes: 2_048)
+        let fileName90 = PersistenceStore.capUTF8(
+            URL(string: cleanSource95)?.lastPathComponent.isEmpty == false
+                ? (URL(string: cleanSource95)?.lastPathComponent ?? "unduhan")
                 : "unduhan",
-            sourceURL: sourceURL,
+            maxBytes: 140)
+        // Epsilon 1e-9: akumulasi refill /10 per detik bisa
+        // 0,9999999998 tepat di boundary 10 dtk (float), bukan
+        // kekurangan token nyata; keuntungan flood ~5e-10 token.
+        guard activeDownloads.count < 4,
+              downloadTokens90 >= 1 - 0.000000001 else {
+            download.cancel()
+            downloads.insert(BrowserDownloadItem(
+                fileName: fileName90,
+                sourceURL: cappedSource90,
+                progress: 0,
+                state: "failed",
+                errorNote: "DOWNLOAD_RATE_LIMITED90: terlalu banyak unduhan bersamaan/beruntun (maks 4 aktif, 6/menit sesudah burst 12); coba lagi sebentar."
+            ), at: 0)
+            pruneDownloadHistory90()
+            return
+        }
+        downloadTokens90 = max(downloadTokens90 - 1, 0)
+        let item = BrowserDownloadItem(
+            fileName: fileName90,
+            sourceURL: cappedSource90,
             progress: 0.02,
             state: "downloading"
         )
         downloads.insert(item, at: 0)
+        pruneDownloadHistory90()
         let bridge = BrowserDownloadBridge(session: self, itemID: item.id)
         download.delegate = bridge
         activeDownloads[item.id] = (download, bridge)
@@ -3852,6 +4548,123 @@ final class BrowserSessionStore {
             return str
         }
         return "\"\""
+    }
+
+    /// RONDE94_USERINFO_GATE: nil = tidak ada userinfo (URL utuh
+    /// tidak diubah, termasuk @ di path/query/fragment) atau gagal
+    /// bangun ulang; selain itu URL sama persis tanpa user/password
+    /// (host/port/path/query/fragment dipertahankan URLComponents).
+    nonisolated static func strippedUserinfo94(_ url: URL) -> URL? {
+        guard url.user != nil || url.password != nil else { return nil }
+        guard var comps94 = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps94.user = nil
+        comps94.password = nil
+        return comps94.url
+    }
+
+    /// RONDE95_LEGACY_USERINFO_PURGE: bentuk string bersih
+    /// untuk batas persist/tampil. Tanpa userinfo = string asli
+    /// utuh (termasuk @ di path/query, about:blank, teks biasa).
+    /// Ber-userinfo = versi strip; nil hanya bila ber-userinfo
+    /// tetapi gagal dibersihkan/di-parse (pemanggil fail-closed:
+    /// buang entri history/bookmark/unduhan, about:blank tab).
+    nonisolated static func cleanedURLString95(_ raw: String) -> String? {
+        guard let url = URL(string: raw) else {
+            // Tak ter-parse tetapi berbentuk scheme://...@ = curiga
+            // kredensial; teks biasa tanpa pola itu lolos utuh.
+            return (raw.contains("://") && raw.contains("@"))
+                ? nil : raw
+        }
+        guard url.user != nil || url.password != nil else { return raw }
+        return strippedUserinfo94(url)?.absoluteString
+    }
+
+    /// RONDE95_LEGACY_USERINFO_PURGE: localizedDescription error
+    /// WebKit/URLSession bisa menyisipkan URL gagal lengkap
+    /// ber-userinfo. Bila URL gagal (termasuk underlying) atau
+    /// pola scheme://...@ pada pesan terdeteksi, ganti pesan
+    /// generik host+kode saja; selain itu pesan asli utuh.
+    nonisolated static func scrubbedError95(_ error: Error) -> String {
+        let ns = error as NSError
+        var failing95: [String] = []
+        var cursor95: NSError? = ns
+        var depth95 = 0
+        while let cur = cursor95, depth95 < 3 {
+            if let f = cur.userInfo[NSURLErrorFailingURLStringErrorKey]
+                as? String {
+                failing95.append(f)
+            }
+            if let u = cur.userInfo[NSURLErrorFailingURLErrorKey]
+                as? URL {
+                failing95.append(u.absoluteString)
+            }
+            cursor95 = cur.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth95 += 1
+        }
+        let desc95 = error.localizedDescription
+        // @ hanya curiga bila di otoritas (sebelum / pertama),
+        // bukan @ path/query/email pada pesan sah.
+        let descSuspect95 = desc95.components(separatedBy: "://")
+            .dropFirst().contains {
+                $0.prefix(while: { $0 != "/" && !$0.isWhitespace })
+                    .contains("@")
+            }
+        let suspect95 = failing95.contains {
+            cleanedURLString95($0) != $0
+        } || descSuspect95
+        guard suspect95 else { return desc95 }
+        let host95 = failing95.first.flatMap { URL(string: $0)?.host }
+            ?? "-"
+        return "Gagal memuat \(host95) (kode \(ns.code)). "
+            + "Detail URL disembunyikan: mengandung kredensial."
+    }
+
+    // RONDE98_BROWSER_OPEN_CRASH_GATE: marker crash-loop
+    // WebContent persisten (UserDefaults, tanpa URL query
+    // sensitif dibuang: hanya scheme+host+path yang disimpan).
+    private static func crashLoopKey98(_ url: String) -> String {
+        guard let u = URL(string: url), let host = u.host else {
+            return ""
+        }
+        return "\((u.scheme ?? "").lowercased())://\(host.lowercased())\(u.path)"
+    }
+
+    static func noteCrashLoop98(url: String) {
+        let key = crashLoopKey98(url)
+        guard !key.isEmpty else { return }
+        let d = UserDefaults.standard
+        let now = Date().timeIntervalSince1970
+        let prevKey = d.string(forKey: "bays.browserCrashLoop98.key")
+        let prevAt = d.double(forKey: "bays.browserCrashLoop98.at")
+        let prevCount = d.integer(forKey: "bays.browserCrashLoop98.count")
+        let count = (prevKey == key && now - prevAt < 600)
+            ? min(prevCount + 1, 99) : 1
+        d.set(key, forKey: "bays.browserCrashLoop98.key")
+        d.set(count, forKey: "bays.browserCrashLoop98.count")
+        d.set(now, forKey: "bays.browserCrashLoop98.at")
+    }
+
+    static func crashLoopBlocked98(url: String) -> Bool {
+        let key = crashLoopKey98(url)
+        guard !key.isEmpty else { return false }
+        let d = UserDefaults.standard
+        return d.string(forKey: "bays.browserCrashLoop98.key") == key
+            && d.integer(forKey: "bays.browserCrashLoop98.count") >= 2
+            && Date().timeIntervalSince1970
+                - d.double(forKey: "bays.browserCrashLoop98.at") < 600
+    }
+
+    static func clearCrashLoopMarker98(url: String) {
+        let key = crashLoopKey98(url)
+        let d = UserDefaults.standard
+        if !key.isEmpty,
+           d.string(forKey: "bays.browserCrashLoop98.key") == key {
+            d.removeObject(forKey: "bays.browserCrashLoop98.key")
+            d.removeObject(forKey: "bays.browserCrashLoop98.count")
+            d.removeObject(forKey: "bays.browserCrashLoop98.at")
+        }
     }
 
     static func resolveInputURL(_ trimmed: String) -> URL? {

@@ -758,7 +758,16 @@ enum PersistenceStore {
         let url = root.appendingPathComponent("mcp_audit.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(MCPAuditEntry.self, from: data, sourceURL: url) else { return [] }
-        return list
+        // RONDE60_MCP_AUDIT_CAPS: sanitasi ingress restore/file lama
+        // sama seperti recordAudit; maks 300 entri terbaru.
+        return Array(list.prefix(300)).map { e in
+            var c = e
+            c.source = capUTF8(e.source, maxBytes: 128)
+            c.toolName = capUTF8(e.toolName, maxBytes: 128)
+            c.argsPreview = capUTF8(e.argsPreview, maxBytes: 512)
+            c.decision = capUTF8(e.decision, maxBytes: 64)
+            return c
+        }
     }
 
     /// RONDE39_SAVE_BOOL: hasil dilaporkan; encode/tulis gagal = false.
@@ -800,12 +809,38 @@ enum PersistenceStore {
         return order.compactMap { byID[$0] }
     }
 
+    /// RONDE59_MEMORY_INGRESS_CAPS: cap ronde58 (total 2.000, per
+    /// item 16 KB, label sumber 128 byte) ditegakkan di semua pintu
+    /// masuk eksternal (sync PC, bundle, restore Drive) sebagai
+    /// tolak-terang, bukan truncasi senyap. State beracun tidak lagi
+    /// bisa membuat save requireAll gagal selamanya.
+    nonisolated static func memoryIngressValid59(_ items: [MemoryItem]) -> Bool {
+        items.count <= 2_000 && items.allSatisfy {
+            $0.content.utf8.count <= 16_384 && $0.sourceRef.utf8.count <= 128
+        }
+    }
+
+    /// RONDE62_CHAT_INGRESS_CAPS: cap hitungan chat/pesan bundle.
+    /// Cap byte 64 MB saja tidak cukup: decode Chat/Message
+    /// serba-default membuat {} elemen sah (~21 jt elemen/64 MB).
+    /// Tolak terang sebelum checksum/sort/commit; tanpa truncasi.
+    nonisolated static func chatIngressValid62(_ chats: [Chat]) -> Bool {
+        guard chats.count <= 5_000 else { return false }
+        var total62 = 0
+        for chat in chats {
+            guard chat.messages.count <= 20_000 else { return false }
+            total62 += chat.messages.count
+            guard total62 <= 200_000 else { return false }
+        }
+        return true
+    }
+
     @discardableResult
     static func saveMemoriesV3(_ items: [MemoryItem], strict: Bool = false) -> Bool {
         let url = root.appendingPathComponent("memories_v3.json")
         let encoded = strict
             ? encodeArrayStrict(items, label: "memories_v3")
-            : encodeCappedArray(items, label: "memories_v3")
+            : encodeCappedArray(items, label: "memories_v3", requireAll: true) // RONDE57_MEMORIES_REQUIRE_ALL: newest-first, prefix membuang pinned tertua diam-diam; gagal terang + banner pemanggil
         if let data = encoded {
             if !saveDataReporting(data, to: url, keepBackup: true) {
                 NSLog("PersistenceStore: saveMemoriesV3 gagal tertulis")
@@ -900,7 +935,7 @@ enum PersistenceStore {
             if path55.contains("/webhooks/") || path55.contains("/services/") {
                 var segments55 = path55.split(separator: "/").map(String.init)
                 if segments55.count >= 2 {
-                    segments55[segments55.count - 1] = "{{SECRET:•••}}"
+                    segments55[segments55.count - 1] = "{{ SECRET : ••• }}"
                     c.path = "/" + segments55.joined(separator: "/")
                 }
             }
@@ -933,6 +968,15 @@ enum PersistenceStore {
     }
 
     static func exportFullBundle(_ bundle: FullAppBackupBundle) -> Data? {
+        // RONDE62_CHAT_INGRESS_CAPS: export tidak boleh menghasilkan
+        // bundle yang restore-nya sendiri tolak.
+        guard chatIngressValid62(bundle.chats),
+              bundle.evalLogs.count <= 5_000,
+              bundle.proposals.count <= 5_000,
+              bundle.outbox.count <= 5_000 else {
+            NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS exportFullBundle melebihi cap hitungan, ditolak")
+            return nil
+        }
         // ronde31-export-bundle-redact-unless-vault: PersistenceStore tidak
         // tahu enkripsi pemanggil; bundle bervault (jalur terenkripsi
         // bersecret) utuh, selain itu diredaksi agar export plaintext aman.
@@ -965,7 +1009,12 @@ enum PersistenceStore {
             hasKeychainVault: payload.keychainVault != nil,
             checksumAlgorithm: "SHA-256")
         payload.fullBundleChecksum = checksum
-        return try? encoder.encode(payload)
+        guard let data62 = try? encoder.encode(payload),
+              data62.count <= CappedFile.importBundleMaxBytes else {
+            NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS exportFullBundle melebihi cap byte impor, ditolak")
+            return nil
+        }
+        return data62
     }
 
     /// Versi schema teratas bundle/settings bila terbaca dari JSON mentah.
@@ -996,6 +1045,15 @@ enum PersistenceStore {
             || rawObj?["fullBundleChecksum"] != nil
         if var full = try? decodeState(FullAppBackupBundle.self, from: data) {
             if full.schemaVersion > supportedSchemaVersion { return nil }
+            // RONDE62_CHAT_INGRESS_CAPS: sebelum checksum kanonik
+            // (re-encode menggandakan memori) dan sort.
+            guard chatIngressValid62(full.chats),
+                  full.evalLogs.count <= 5_000,
+                  full.proposals.count <= 5_000,
+                  full.outbox.count <= 5_000 else {
+                NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS bundle melebihi cap hitungan, ditolak")
+                return nil
+            }
             if declaresIntegrity
                 || full.fullBundleManifest != nil
                 || full.fullBundleChecksum != nil {
@@ -1035,6 +1093,11 @@ enum PersistenceStore {
             }
             full.chats = byID.values.sorted { $0.updatedAt > $1.updatedAt }
             full.memories = dedupeMemories(full.memories)
+            // RONDE59_MEMORY_INGRESS_CAPS
+            guard memoryIngressValid59(full.memories) else {
+                NSLog("PersistenceStore: RONDE59_MEMORY_INGRESS_CAPS bundle memori melebihi cap, ditolak")
+                return nil
+            }
             return full
         }
         // RONDE42_FULL_BUNDLE_CHECKSUM: bundle berintegritas yang
@@ -1048,6 +1111,8 @@ enum PersistenceStore {
             let migratedMems = legacySettings.memories.map {
                 MemoryItem(category: .fact, content: $0, sensitivity: .personal, sourceRef: "import-v1")
             }
+            // RONDE59_MEMORY_INGRESS_CAPS
+            guard memoryIngressValid59(migratedMems) else { return nil }
             return FullAppBackupBundle(
                 settings: legacySettings,
                 chats: legacyChats,
@@ -1099,6 +1164,11 @@ enum PersistenceStore {
     }
 
     static func exportAll(settings: AppSettings, chats: [Chat]) -> Data? {
+        // RONDE62_CHAT_INGRESS_CAPS
+        guard chatIngressValid62(chats) else {
+            NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS exportAll melebihi cap hitungan, ditolak")
+            return nil
+        }
         // ronde31-export-all-redacted-plaintext
         // ronde41_03_export_all_embed_manifest_checksum: payload
         // dinormalisasi round-trip encode->decode dulu agar clamp/
@@ -1125,7 +1195,12 @@ enum PersistenceStore {
                                      exportedAt: payload.exportedAt,
                                      manifest: manifest,
                                      checksum: checksum)
-        return try? encoder.encode(bundle)
+        guard let data62 = try? encoder.encode(bundle),
+              data62.count <= CappedFile.importBundleMaxBytes else {
+            NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS exportAll melebihi cap byte impor, ditolak")
+            return nil
+        }
+        return data62
     }
 
     static func importAll(data: Data) -> (AppSettings, [Chat])? {
@@ -1134,6 +1209,11 @@ enum PersistenceStore {
             return nil
         }
         guard let b = try? decodeState(ExportAllBundle.self, from: data) else { return nil }
+        // RONDE62_CHAT_INGRESS_CAPS: sebelum checksum/sort.
+        guard chatIngressValid62(b.chats) else {
+            NSLog("PersistenceStore: RONDE62_CHAT_INGRESS_CAPS importAll melebihi cap hitungan, ditolak")
+            return nil
+        }
         // ronde41_04_import_all_legacy_no_checksum: bundle lama tanpa
         // manifest DAN tanpa checksum diterima apa adanya (data lama
         // Bayu tidak dikunci); tepat satu dari keduanya ada = bundle
@@ -1177,64 +1257,265 @@ enum PersistenceStore {
     static let chatDraftMaxBytesPerDraft = 128 * 1024
     static let chatDraftMaxCount = 200
 
+    // RONDE70_DRAFT_LRU: eviksi cap 200 dulu alfabet (kecuali
+    // kunci terlindungi ronde58), jadi draft yang baru disentuh
+    // bisa terbuang mengalahkan draft lama alfabet-awal.
+    // Timestamp sentuh terakhir di file pendamping
+    // chat_drafts_meta.json; chat_drafts.json TETAP format lama
+    // [String:String] agar downgrade tetap membaca draft (meta
+    // diabaikan versi lama) dan meta rusak/hilang hanya
+    // mengembalikan eviksi alfabet, tidak menghilangkan draft.
+    static let chatDraftMetaMaxBytes70 = 256 * 1024
+
     static func loadChatDrafts() -> [String: String] {
-        let url = root.appendingPathComponent("chat_drafts.json")
-        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
-              let map = try? decodeState([String: String].self, from: data) else { return [:] }
-        return sanitizedChatDrafts(map)
+        loadChatDraftsWithMeta70().drafts
     }
 
-    nonisolated static func sanitizedChatDrafts(_ drafts: [String: String]) -> [String: String] {
+    static func loadChatDraftsWithMeta70()
+        -> (drafts: [String: String], updatedAt: [String: Double]) {
+        let url = root.appendingPathComponent("chat_drafts.json")
+        guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
+              let map = try? decodeState([String: String].self, from: data) else {
+            return ([:], [:])
+        }
+        let meta70 = loadChatDraftMeta70()
+        let drafts70 = sanitizedChatDrafts(map, updatedAt: meta70)
+        return (drafts70, sanitizedDraftMeta70(meta70, keeping: drafts70))
+    }
+
+    private static func loadChatDraftMeta70() -> [String: Double] {
+        let url = root.appendingPathComponent("chat_drafts_meta.json")
+        guard let data = try? CappedFile.data(
+                at: url, maxBytes: chatDraftMetaMaxBytes70),
+              let map = try? decodeState([String: Double].self, from: data)
+        else { return [:] }
+        return map
+    }
+
+    /// Meta hanya untuk draft yang bertahan; nilai non-finite/
+    /// negatif dibuang (= tertua), masa depan di-clamp ke now
+    /// agar clock skew/restore tidak mengunci slot selamanya.
+    nonisolated static func sanitizedDraftMeta70(
+        _ meta: [String: Double],
+        keeping drafts: [String: String],
+        now: Double = Date().timeIntervalSince1970
+    ) -> [String: Double] {
+        var out: [String: Double] = [:]
+        for (key, value) in meta where drafts[key] != nil {
+            guard value.isFinite, value > 0 else { continue }
+            out[key] = min(value, now)
+        }
+        return out
+    }
+
+    nonisolated static func sanitizedChatDrafts(
+        _ drafts: [String: String],
+        protectedKeys: [String] = ["__draft__"],
+        updatedAt: [String: Double] = [:]
+    ) -> [String: String] {
+        // RONDE58_DRAFT_PROTECTED_KEYS: kunci terlindungi (aktif +
+        // __draft__) didahulukan; kunci asing dari file restore
+        // (bukan UUID/__draft__) dibuang. RONDE70_DRAFT_LRU:
+        // sisanya terbaru-dulu menurut timestamp, seri/tanpa meta
+        // (upgrade v1) jatuh ke alfabet = perilaku lama persis.
+        var seen70 = Set<String>()
+        let protected70 = protectedKeys.filter {
+            seen70.insert($0).inserted
+        }
+        let rest70 = drafts.keys
+            .filter { !seen70.contains($0) }
+            .sorted { a, b in
+                let ta70 = updatedAt[a] ?? 0
+                let tb70 = updatedAt[b] ?? 0
+                if ta70 != tb70 { return ta70 > tb70 }
+                return a < b
+            }
         var out: [String: String] = [:]
-        for key in drafts.keys.sorted() {
+        for key in protected70 + rest70 {
             if out.count >= chatDraftMaxCount { break }
-            out[key] = capUTF8(drafts[key] ?? "", maxBytes: chatDraftMaxBytesPerDraft)
+            guard key == "__draft__" || UUID(uuidString: key) != nil,
+                  let value = drafts[key] else { continue }
+            out[key] = capUTF8(value, maxBytes: chatDraftMaxBytesPerDraft)
         }
         return out
     }
 
     @discardableResult
-    static func saveChatDrafts(_ drafts: [String: String]) -> Bool {
+    static func saveChatDrafts(_ drafts: [String: String],
+                               protectedKeys: [String] = ["__draft__"],
+                               updatedAt: [String: Double]? = nil) -> Bool {
+        // updatedAt nil = pertahankan meta disk untuk kunci yang
+        // bertahan (replay jurnal/rollback jalur lama); eksplisit
+        // (termasuk [:]) = meta persis itu, terprune ke survivor.
+        let clean70 = sanitizedChatDrafts(
+            drafts, protectedKeys: protectedKeys,
+            updatedAt: updatedAt ?? loadChatDraftMeta70())
         let url = root.appendingPathComponent("chat_drafts.json")
-        guard let data = try? encoder.encode(sanitizedChatDrafts(drafts)) else {
+        guard let data = try? encoder.encode(clean70) else {
             NSLog("PersistenceStore: saveChatDrafts gagal encode")
             return false
         }
-        return writeProtectedAtomic(data, to: url)
+        guard writeProtectedAtomic(data, to: url) else { return false }
+        // Meta sesudah draft: crash di antaranya = meta basi yang
+        // diprune saat load. Gagal meta tidak menggagalkan draft
+        // yang sudah tertulis (banner DRAFT_NOT_PERSISTED hanya
+        // untuk draft), cukup dicatat.
+        let meta70 = sanitizedDraftMeta70(
+            updatedAt ?? loadChatDraftMeta70(), keeping: clean70)
+        let metaURL70 = root.appendingPathComponent(
+            "chat_drafts_meta.json")
+        if let metaData70 = try? encoder.encode(meta70),
+           !writeProtectedAtomic(metaData70, to: metaURL70,
+                                 maxBytes: chatDraftMetaMaxBytes70) {
+            NSLog("PersistenceStore: saveChatDrafts meta gagal tulis, draft tetap tersimpan")
+        }
+        return true
+    }
+
+    // RONDE58_TAB_SANITIZE: cap jumlah hanya di pintu buka tab;
+    // load/restore dulu memulihkan semua record (file 32 MB =
+    // ribuan controller) dan title/urlString bebas membuat save
+    // requireAll gagal selamanya diam-diam. Sanitasi sama di
+    // baca/tulis: maks 12 suffix (tab aktif di ekor), title cap
+    // 1 KB, URL >256 KB di-skip (jangan dipotong: URL terpotong
+    // menavigasi ke tempat salah).
+    nonisolated static func sanitizedBrowserTabs(
+        _ list: [BrowserTabSnapshotRecord]
+    ) -> [BrowserTabSnapshotRecord] {
+        // RONDE98_BROWSER_OPEN_CRASH_GATE: tab restore adalah
+        // yang pertama dimuat saat browser dibuka. URL s.d.
+        // 256 KB / skema data:/file:/javascript: dari snapshot
+        // lama/korup tidak boleh auto-load (jetsam/FC berulang
+        // tiap buka): degrade jadi tab segar about:blank.
+        // ID duplikat diregenerasi: ForEach Identifiable dengan
+        // ID sama adalah undefined behavior SwiftUI.
+        var seenIDs98 = Set<UUID>()
+        return list.suffix(12).compactMap { rec in
+            // RONDE95_LEGACY_USERINFO_PURGE: batas disk tab;
+            // snapshot lama ber-userinfo di-strip, tak bisa
+            // dibersihkan dibuang (bukan ditulis ulang mentah).
+            guard !rec.urlString.isEmpty,
+                  let clean95 = BrowserSessionStore
+                    .cleanedURLString95(rec.urlString)
+            else { return nil }
+            var r = rec
+            if !seenIDs98.insert(r.id).inserted {
+                r.id = UUID()
+                seenIDs98.insert(r.id)
+            }
+            let scheme98 = URL(string: clean95)?.scheme?
+                .lowercased() ?? ""
+            let loadable98 = clean95.utf8.count <= 8_192
+                && (scheme98 == "http" || scheme98 == "https"
+                    || clean95.lowercased() == "about:blank")
+            if loadable98 {
+                r.urlString = clean95
+                r.title = capUTF8(
+                    BrowserSessionStore.cleanedURLString95(rec.title)
+                        ?? clean95, maxBytes: 1_024)
+            } else {
+                r.urlString = "about:blank"
+                r.title = "Tab Baru"
+            }
+            return r
+        }
     }
 
     static func loadBrowserTabs() -> [BrowserTabSnapshotRecord] {
         let url = root.appendingPathComponent("browser_tabs.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(BrowserTabSnapshotRecord.self, from: data, sourceURL: url) else { return [] }
-        return list
+        let clean95 = sanitizedBrowserTabs(list)
+        // RONDE95_LEGACY_USERINFO_PURGE: tulis ulang proaktif
+        // agar kredensial lama tidak tinggal di disk menunggu
+        // save berikutnya; saat restore-fenced tulis ditolak
+        // gate (false) dan hanya memori yang bersih.
+        if clean95 != list { _ = saveBrowserTabs(clean95) }
+        return clean95
     }
 
     @discardableResult
     static func saveBrowserTabs(_ list: [BrowserTabSnapshotRecord]) -> Bool {
         let url = root.appendingPathComponent("browser_tabs.json")
-        guard let data = encodeCappedArray(list, label: "browser_tabs") else {
+        guard let data = encodeCappedArray(sanitizedBrowserTabs(list), label: "browser_tabs", requireAll: true) else { // RONDE57_TABS_REQUIRE_ALL
             NSLog("PersistenceStore: saveBrowserTabs gagal encode")
             return false
         }
         return writeProtectedAtomic(data, to: url)
     }
 
+    /// RONDE60_HISTORY_CAPS: title cap 512 byte, URL >8 KB di-skip
+    /// (jangan dipotong: URL terpotong menavigasi ke tempat salah),
+    /// maks 500. Situs jahat ber-title/URL raksasa tidak lagi
+    /// menumbuhkan memori + encode-penuh tiap didFinish.
+    nonisolated static func sanitizedBrowserHistory60(
+        _ list: [BrowserHistoryItem]
+    ) -> [BrowserHistoryItem] {
+        var seenIDs98 = Set<UUID>() // RONDE98_BROWSER_OPEN_CRASH_GATE
+        return Array(list.prefix(500)).compactMap { item in
+            // RONDE95_LEGACY_USERINFO_PURGE: batas disk riwayat.
+            guard !item.urlString.isEmpty,
+                  item.urlString.utf8.count <= 8_192,
+                  let clean95 = BrowserSessionStore
+                    .cleanedURLString95(item.urlString)
+            else { return nil }
+            var c = item
+            if !seenIDs98.insert(c.id).inserted {
+                c.id = UUID()
+                seenIDs98.insert(c.id)
+            }
+            c.urlString = clean95
+            c.title = capUTF8(
+                BrowserSessionStore.cleanedURLString95(item.title)
+                    ?? clean95, maxBytes: 512)
+            return c
+        }
+    }
+
     static func loadBrowserHistory() -> [BrowserHistoryItem] {
         let url = root.appendingPathComponent("browser_history.json")
         guard let data = try? CappedFile.data(at: url, maxBytes: CappedFile.stateJSONMaxBytes),
               let list = decodeArrayDefensively(BrowserHistoryItem.self, from: data, sourceURL: url) else { return [] }
-        return Array(list.prefix(500)) // RONDE39_CAP_TULIS_BACA: baca=tulis 500
+        let clean95 = sanitizedBrowserHistory60(list)
+        if clean95 != list { _ = saveBrowserHistory(clean95) } // RONDE95_LEGACY_USERINFO_PURGE
+        return clean95
     }
 
     @discardableResult
     static func saveBrowserHistory(_ list: [BrowserHistoryItem]) -> Bool {
         let url = root.appendingPathComponent("browser_history.json")
-        guard let data = encodeCappedArray(Array(list.prefix(500)), label: "browser_history") else {
+        guard let data = encodeCappedArray(sanitizedBrowserHistory60(list), label: "browser_history") else {
             NSLog("PersistenceStore: saveBrowserHistory gagal encode")
             return false
         }
         return writeProtectedAtomic(data, to: url)
+    }
+
+    /// RONDE95_LEGACY_USERINFO_PURGE: bookmark dulu tanpa
+    /// sanitizer sama sekali; kini cap judul/URL + strip
+    /// userinfo di batas disk, maks 500 entri.
+    nonisolated static func sanitizedBrowserBookmarks95(
+        _ list: [BrowserBookmarkItem]
+    ) -> [BrowserBookmarkItem] {
+        var seenIDs98 = Set<UUID>() // RONDE98_BROWSER_OPEN_CRASH_GATE
+        return Array(list.prefix(500)).compactMap { item in
+            guard !item.urlString.isEmpty,
+                  item.urlString.utf8.count <= 8_192,
+                  let clean95 = BrowserSessionStore
+                    .cleanedURLString95(item.urlString)
+            else { return nil }
+            var c = item
+            if !seenIDs98.insert(c.id).inserted {
+                c.id = UUID()
+                seenIDs98.insert(c.id)
+            }
+            c.urlString = clean95
+            c.title = capUTF8(
+                BrowserSessionStore.cleanedURLString95(item.title)
+                    ?? clean95, maxBytes: 512)
+            c.folder = capUTF8(item.folder, maxBytes: 128)
+            return c
+        }
     }
 
     static func loadBrowserBookmarks() -> [BrowserBookmarkItem] {
@@ -1243,13 +1524,15 @@ enum PersistenceStore {
               let list = decodeArrayDefensively(BrowserBookmarkItem.self, from: data, sourceURL: url) else {
             return BrowserBookmarkItem.defaultDAppsAndSites
         }
-        return list
+        let clean95 = sanitizedBrowserBookmarks95(list)
+        if clean95 != list { _ = saveBrowserBookmarks(clean95) } // RONDE95_LEGACY_USERINFO_PURGE
+        return clean95
     }
 
     @discardableResult
     static func saveBrowserBookmarks(_ list: [BrowserBookmarkItem]) -> Bool {
         let url = root.appendingPathComponent("browser_bookmarks.json")
-        guard let data = encodeCappedArray(list, label: "browser_bookmarks") else {
+        guard let data = encodeCappedArray(sanitizedBrowserBookmarks95(list), label: "browser_bookmarks", requireAll: true) else { // RONDE57_BOOKMARKS_REQUIRE_ALL: insert-0, prefix membuang tertua/default; rollback pemanggil sudah ada
             NSLog("PersistenceStore: saveBrowserBookmarks gagal encode")
             return false
         }
@@ -1271,8 +1554,12 @@ enum PersistenceStore {
     @discardableResult
     static func saveBrowserUserscripts(_ list: [BrowserUserscript]) -> Bool {
         let url = root.appendingPathComponent("browser_userscripts.json")
+        // RONDE57_USERSCRIPTS_REQUIRE_ALL: 24x512KB sah = 12MB >
+        // cap 8MB; prefix membuang user script tertua diam-diam
+        // sementara install klaim sukses.
         guard let data = encodeCappedArray(list, label: "browser_userscripts",
-                                           maxBytes: CappedFile.smallJSONMaxBytes) else {
+                                           maxBytes: CappedFile.smallJSONMaxBytes,
+                                           requireAll: true) else {
             NSLog("PersistenceStore: saveBrowserUserscripts gagal encode")
             return false
         }
@@ -1315,7 +1602,14 @@ enum PersistenceStore {
     @discardableResult
     static func saveBrowserDesktopDomains(_ domains: Set<String>) -> Bool {
         let url = root.appendingPathComponent("browser_desktop_domains.json")
-        guard let data = try? encoder.encode(Array(domains.sorted().prefix(500))) else {
+        // RONDE57_DESKTOP_DOMAINS_GUARD: >500 dulu dipotong alfabet
+        // dan return true (host baru berawalan akhir hilang diam-
+        // diam); sekarang gagal terang, pemanggil rollback.
+        guard domains.count <= 500 else {
+            NSLog("PersistenceStore: RONDE57_DESKTOP_DOMAINS_GUARD %d domain > 500, ditolak utuh", domains.count)
+            return false
+        }
+        guard let data = try? encoder.encode(Array(domains.sorted())) else {
             NSLog("PersistenceStore: saveBrowserDesktopDomains gagal encode")
             return false
         }
@@ -1421,6 +1715,16 @@ extension PersistenceStore {
         var bundle: FullAppBackupBundle // keychainVault SELALU nil
         var activity: [AgentActivityItem]
         var checkpoint: AgentCheckpoint?
+        // RONDE66_DRAFT_ROLLBACK: draft snapshot lama/baru agar
+        // crash sesudah filter draft tetap bisa di-replay utuh.
+        // Opsional: jurnal lama tanpa field ini tetap ter-decode
+        // (nil = draft tidak disentuh replay, perilaku lama).
+        var chatDrafts: [String: String]?
+        // RONDE70_DRAFT_LRU: timestamp draft ikut snapshot agar
+        // replay tidak mengembalikan eviksi alfabet. Opsional:
+        // jurnal lama tanpa field tetap ter-decode (nil = meta
+        // disk dipertahankan untuk survivor).
+        var chatDraftUpdatedAt70: [String: Double]? = nil
     }
 
     private struct BundleJournalMeta: Codable {
@@ -1584,6 +1888,11 @@ extension PersistenceStore {
         if !saveProposals(snap.bundle.proposals, strict: strict) { ok = false }
         if !saveOutbox(snap.bundle.outbox, strict: strict) { ok = false }
         if !saveActivityItems(snap.activity) { ok = false }
+        if let drafts66 = snap.chatDrafts,
+           !saveChatDrafts(drafts66,
+                           updatedAt: snap.chatDraftUpdatedAt70) {
+            ok = false
+        }
         if let checkpoint = snap.checkpoint {
             if !CheckpointStore.save(checkpoint) { ok = false }
         } else if !CheckpointStore.clear() { ok = false }

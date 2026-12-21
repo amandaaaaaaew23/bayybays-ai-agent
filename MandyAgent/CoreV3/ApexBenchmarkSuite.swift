@@ -120,7 +120,19 @@ enum ApexBenchmarkSuite {
         }
     }
 
-    static func badgeEarned(_ results: [ApexResult], source: String = "agent") -> Bool {
+    /// RONDE97_APEX_BADGE_REGRESSION: skor run terakhir source ini
+    /// SEBELUM run berjalan dicatat. Pemanggil wajib menangkapnya
+    /// sebelum recordRun; badgeEarned tidak lagi membaca history
+    /// sendiri karena jalur produksi mencatat dulu baru menilai,
+    /// sehingga gate regresi membandingkan skor dengan dirinya
+    /// sendiri dan tidak pernah bisa menggugurkan badge.
+    static func previousScore(source: String) -> Double? {
+        let capped = PersistenceStore.capUTF8(source, maxBytes: 64)
+        return loadHistory().last(where: { $0.source == capped })?.score
+    }
+
+    static func badgeEarned(_ results: [ApexResult],
+                            previousScore: Double?) -> Bool {
         // ronde31: badge wajib tepat set A01-A12, tanpa ID palsu/duplikat
         // entri, dan semua lulus.
         guard results.count == ApexCase.all.count,
@@ -129,8 +141,10 @@ enum ApexBenchmarkSuite {
         guard deduped.allSatisfy({ $0.passed && $0.duplicates == 0 }) else { return false }
         let current = score(deduped)
         guard current >= 85 else { return false }
-        if let previous = loadHistory().last(where: { $0.source == source }) {
-            return current >= previous.score - 0.001
+        // RONDE97: regresi terhadap run sebelumnya menggugurkan
+        // badge; run pertama (previousScore nil) tidak dihukum.
+        if let previousScore {
+            return current >= previousScore - 0.001
         }
         return true
     }
@@ -199,7 +213,8 @@ enum ApexBenchmarkSuite {
         return "Apex12 \(passed)/12 lulus (\(source))"
     }
 
-    static func report(_ results: [ApexResult], source: String = "agent") -> String {
+    static func report(_ results: [ApexResult], source: String = "agent",
+                       previousScore: Double?) -> String {
         let deduped = dedupe(results)
         var lines: [String] = []
         for testCase in ApexCase.all {
@@ -223,7 +238,7 @@ enum ApexBenchmarkSuite {
         lines.append("SKOR Apex12 (\(source)): "
             + "\(String(format: "%.1f", finalScore)) "
             + "grade \(grade(forScore: finalScore)) "
-            + "badge \(badgeEarned(results, source: source) ? "LULUS" : "gugur")")
+            + "badge \(badgeEarned(results, previousScore: previousScore) ? "LULUS" : "gugur")")
         return lines.joined(separator: "\n")
     }
 

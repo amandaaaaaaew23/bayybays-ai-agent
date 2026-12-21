@@ -113,7 +113,20 @@ struct LiquidGlassNavBar: View {
 
     /// Warna nav mengikuti tema aktif; warna custom user (selain default lama) tetap dihormati.
     private var activeHex: String {
-        config.activeColorHex.uppercased() == "#0A84FF" ? theme.accentHex : config.activeColorHex
+        let raw = config.activeColorHex.uppercased() == "#0A84FF" ? theme.accentHex : config.activeColorHex
+        // RONDE96: aksen putih di kapsul terang (atau hitam di kapsul
+        // gelap) membuat pil terpilih hilang; ganti warna terbaca.
+        let capsuleDark = ColorHex.relativeLuminance(capsuleHex) <= 0.179
+        if !capsuleDark && ColorHex.relativeLuminance(raw) > 0.80 { return "#2563EB" }
+        if capsuleDark && ColorHex.relativeLuminance(raw) < 0.02 { return "#FFFFFF" }
+        return raw
+    }
+    /// RONDE96: opacity tint bawaan 0,20 kalah oleh ultraThinMaterial
+    /// terang sehingga kapsul putih di atas chat hitam. Kapsul bawaan
+    /// diberi lantai opacity; warna kapsul custom user dihormati apa adanya.
+    private var effectiveCapsuleOpacity: Double {
+        config.capsuleColorHex.uppercased() == "#141824"
+            ? max(config.capsuleOpacity, 0.72) : config.capsuleOpacity
     }
     private var capsuleHex: String {
         config.capsuleColorHex.uppercased() == "#141824" ? (theme.useCustomColors ? theme.surfaceHex : (colorScheme == .dark ? "#17172B" : "#FFFFFF")) : config.capsuleColorHex
@@ -259,15 +272,15 @@ struct LiquidGlassNavBar: View {
                     shape.fill(.ultraThinMaterial)
                 }
 
-                if config.capsuleOpacity > 0.01 {
-                    shape.fill(tintCol.opacity(config.capsuleOpacity))
+                if effectiveCapsuleOpacity > 0.01 {
+                    shape.fill(tintCol.opacity(effectiveCapsuleOpacity))
                 }
 
                 if config.showEdgeHighlight {
                     shape.fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.10 : 0.34),
+                                Color.white.opacity(colorScheme == .dark ? 0.06 : 0.34),
                                 Color.white.opacity(0.02),
                                 Color.clear,
                             ],
@@ -287,9 +300,9 @@ struct LiquidGlassNavBar: View {
             shape.strokeBorder(
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(colorScheme == .dark ? 0.36 : 0.68),
+                        Color.white.opacity(colorScheme == .dark ? 0.18 : 0.68),
                         Color.primary.opacity(0.10),
-                        Color.white.opacity(colorScheme == .dark ? 0.16 : 0.32),
+                        Color.white.opacity(colorScheme == .dark ? 0.08 : 0.32),
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing

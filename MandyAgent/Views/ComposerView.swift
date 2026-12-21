@@ -447,7 +447,10 @@ struct ComposerView: View {
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .background(theme.useCustomColors
+                        ? ColorHex.color(theme.surfaceHex)
+                        : Color(uiColor: .secondarySystemGroupedBackground),
+                        in: Capsule())
         }
     }
 

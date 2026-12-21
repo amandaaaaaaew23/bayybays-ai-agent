@@ -739,7 +739,8 @@ enum LocalTools {
                         outputLimit: context.outputLimit,
                         blockPrivateHosts: context.blockPrivateHosts,
                         maxFetchKB: context.maxFetchKB,
-                        requireOutput: true
+                        requireOutput: true,
+                        permissions: customTool.effectivePermissions65 // RONDE65
                     )
                     return (String(evalRes.output.prefix(context.outputLimit)), evalRes.isError)
                 }
@@ -1133,7 +1134,7 @@ enum LocalTools {
 
     static func fetchLimited(req: URLRequest, maxKB: Int,
                              blockPrivateRedirects: Bool = false,
-                             maxRedirectHops: Int? = nil,
+                             maxRedirectHops: Int? = 0, // RONDE60_REDIRECT_DEFAULT_LOCKED
                              hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int) {
         let (data, status, _) = try await fetchLimitedWithHeaders(
             req: req, maxKB: maxKB, blockPrivateRedirects: blockPrivateRedirects,
@@ -1143,7 +1144,7 @@ enum LocalTools {
 
     static func fetchLimitedWithHeaders(req: URLRequest, maxKB: Int,
                                         blockPrivateRedirects: Bool = false,
-                                        maxRedirectHops: Int? = nil,
+                                        maxRedirectHops: Int? = 0, // RONDE60_REDIRECT_DEFAULT_LOCKED
                                         hostPolicy: CappedNetwork.HostPolicy = .any) async throws -> (Data, Int, [String: String]) {
         // Ronde 12: clamp ke rentang UI 64...8192KB (settings rusak tidak
         // bisa membuka cap raksasa) + terima per chunk via CappedNetwork,
@@ -1172,9 +1173,9 @@ enum LocalTools {
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) ditolak karena blokir host private aktif."])
         }
-        // RONDE33_C3_TOOL_WEB_DNS_GATE: nama publik yang me-resolve ke
-        // privat (rebinding) ditolak sebelum request dibuat.
-        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
+        // RONDE58_DNS_NO_DOUBLE_PREFLIGHT: nama publik yang
+        // me-resolve ke privat (rebinding) ditolak gate publicOnly
+        // CappedNetwork sebelum request keluar.
         var req = URLRequest(url: url)
         req.timeoutInterval = context.timeoutSeconds
         req.setValue(effectiveUserAgent(context.webUserAgent), forHTTPHeaderField: "User-Agent")
@@ -1219,8 +1220,7 @@ enum LocalTools {
         if context.blockPrivateHosts && isPrivateHost(host) {
             throw NSError(domain: "tool", code: 2, userInfo: [NSLocalizedDescriptionKey: "Host lokal/private (\(host)) diblokir. Matikan 'Blokir host lokal/private' di Pengaturan > Browser & web bila ingin mengakses jaringan lokal."])
         }
-        // RONDE33_C3_TOOL_WEB_DNS_GATE
-        if context.blockPrivateHosts { try await assertHostResolvesPublic(host) }
+        // RONDE58_DNS_NO_DOUBLE_PREFLIGHT (lihat webFetchResult).
         var req = URLRequest(url: url)
         req.httpMethod = (args["method"] as? String ?? "GET").uppercased()
         req.timeoutInterval = context.timeoutSeconds
@@ -1305,11 +1305,25 @@ enum LocalTools {
         content.title = String(title.prefix(500))
         content.body = String(body.prefix(2000))
         content.sound = .default
+        // RONDE61_NOTIFY_CAP: pending milik tool maks 8 + dedupe
+        // identik; spam model tidak menggeser pengingat sideload
+        // dari 64 pending iOS.
+        let pending61 = await center.pendingNotificationRequests()
+            .filter { $0.identifier.hasPrefix("bays-notify-") }
+        if pending61.contains(where: {
+            $0.content.title == content.title && $0.content.body == content.body
+        }) {
+            return "Notifikasi identik sudah terjadwal; tidak diduplikat."
+        }
+        guard pending61.count < 8 else {
+            throw NSError(domain: "tool", code: 21,
+                          userInfo: [NSLocalizedDescriptionKey: "NOTIFY_PENDING_CAP: sudah ada 8 notifikasi tool terjadwal; tunggu sebagian terkirim."])
+        }
         // RONDE32_C10_CLAMP_NOTIFY_DELAY: delay NaN/inf/1e30 tidak
         // boleh trap Int() / trigger tak valid; clamp 1 dtk..7 hari.
         let safeDelay = delay.isFinite ? min(max(delay, 1), 604_800) : 1
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: safeDelay, repeats: false)
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger)
+        let req = UNNotificationRequest(identifier: "bays-notify-\(UUID().uuidString)", content: content, trigger: trigger)
         try await center.add(req)
         return "Notifikasi dijadwalkan \(Int(safeDelay)) detik lagi."
     }

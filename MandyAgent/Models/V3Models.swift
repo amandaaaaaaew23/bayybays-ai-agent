@@ -351,6 +351,10 @@ struct TeamAgentProgressItem: Identifiable, Equatable {
 // MARK: - 7. Marketplace Skill & Tool Lokal (Terverifikasi SHA-256)
 
 struct MarketplacePermissionManifest: Codable, Equatable {
+    enum CodingKeys: String, CodingKey {
+        case filesystemWorkspace, networkHTTP, networkDomains
+        case localShell, remotePC, deviceSensors
+    }
     var filesystemWorkspace: Bool = false
     var networkHTTP: Bool = false
     var networkDomains: [String] = []
@@ -362,7 +366,7 @@ struct MarketplacePermissionManifest: Codable, Equatable {
         var lines: [String] = []
         if filesystemWorkspace { lines.append("📁 Baca/Tulis File Workspace Sandbox") }
         if networkHTTP {
-            let dom = networkDomains.isEmpty ? "domain eksternal" : networkDomains.joined(separator: ", ")
+            let dom = networkDomains.isEmpty ? "domain eksternal" : networkDomains.joined(separator: ", ") + " + subdomain, http/https" // RONDE63_GRANT_SUMMARY
             lines.append("🌐 Akses Jaringan HTTP (\(dom))")
         }
         if localShell { lines.append("⌨️ Eksekusi Mini-Shell Lokal") }
@@ -370,6 +374,34 @@ struct MarketplacePermissionManifest: Codable, Equatable {
         if !deviceSensors.isEmpty { lines.append("📱 Fitur iOS: \(deviceSensors.joined(separator: ", "))") }
         if lines.isEmpty { lines.append("✅ Murni Instruksi / Komputasi Memori (Tanpa Izin Sensitif)") }
         return lines
+    }
+}
+
+/// RONDE62_MANIFEST_UNKNOWN_KEYS: key izin tak dikenal ditolak
+/// terang, bukan diabaikan diam-diam (izin masa depan tidak hilang).
+extension MarketplacePermissionManifest {
+    private struct AnyKey62: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+        init?(intValue: Int) { self.stringValue = String(intValue); self.intValue = intValue }
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.container(keyedBy: AnyKey62.self)
+        let known: Set<String> = ["filesystemWorkspace", "networkHTTP",
+            "networkDomains", "localShell", "remotePC", "deviceSensors"]
+        guard raw.allKeys.allSatisfy({ known.contains($0.stringValue) }) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "RONDE62_MANIFEST_UNKNOWN_KEYS: key izin manifest tak dikenal"))
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        filesystemWorkspace = try c.decodeIfPresent(Bool.self, forKey: .filesystemWorkspace) ?? false
+        networkHTTP = try c.decodeIfPresent(Bool.self, forKey: .networkHTTP) ?? false
+        networkDomains = try c.decodeIfPresent([String].self, forKey: .networkDomains) ?? []
+        localShell = try c.decodeIfPresent(Bool.self, forKey: .localShell) ?? false
+        remotePC = try c.decodeIfPresent(Bool.self, forKey: .remotePC) ?? false
+        deviceSensors = try c.decodeIfPresent([String].self, forKey: .deviceSensors) ?? []
     }
 }
 
@@ -444,10 +476,44 @@ struct MarketplacePackage: Identifiable, Codable, Equatable {
             m.deviceSensors.append(sensorTool)
         }
         if let code = jsTool?.code {
-            if code.contains("fs.") { m.filesystemWorkspace = true }
-            if code.contains("http.") { m.networkHTTP = true }
+            let js = detectJSPermissions62(code: code)
+            if js.filesystemWorkspace { m.filesystemWorkspace = true }
+            if js.networkHTTP { m.networkHTTP = true }
         }
         return m
+    }
+
+    /// RONDE62_GRANTED_PERMISSIONS: deteksi izin dari kode JS saja.
+    /// Substring obfuscated yang lolos deteksi tidak mendapat izin,
+    /// dan runtime menolak bridge-nya (gate di native block).
+    static func detectJSPermissions62(code: String) -> MarketplacePermissionManifest {
+        var m = MarketplacePermissionManifest()
+        if code.contains("fs.") || code.contains("__native_fs") {
+            m.filesystemWorkspace = true
+        }
+        if code.contains("http.") || code.contains("__native_http") {
+            m.networkHTTP = true
+        }
+        return m
+    }
+
+    /// Izin yang benar-benar ditegakkan untuk JS tool paket ini:
+    /// hasil deteksi yang ditampilkan ke user; domain deklarasi
+    /// manifest hanya mempersempit, tidak pernah memperluas.
+    static func grantedPermissions62(
+        for pkg: MarketplacePackage) -> MarketplacePermissionManifest {
+        var g = detectPermissions(skill: nil, jsTool: pkg.jsTool)
+        if g.networkHTTP { g.networkDomains = pkg.permissions.networkDomains }
+        return g
+    }
+
+    /// Ringkasan izin yang ditampilkan sheet install (skill + JS),
+    /// selaras dengan yang ditegakkan.
+    static func displayPermissions62(
+        for pkg: MarketplacePackage) -> MarketplacePermissionManifest {
+        var d = detectPermissions(skill: pkg.skill, jsTool: pkg.jsTool)
+        if d.networkHTTP { d.networkDomains = pkg.permissions.networkDomains }
+        return d
     }
 
     static var builtInCatalog: [MarketplacePackage] {

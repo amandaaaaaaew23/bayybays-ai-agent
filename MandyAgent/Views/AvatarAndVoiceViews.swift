@@ -438,7 +438,9 @@ struct VoiceCallView: View {
     private var transcriptPanel: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                // RONDE61_TRANSCRIPT_LAZY: LazyVStack + cap tampilan
+                // per turn; 100 turn x 20rb char tidak dilayout semua.
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if vc.turns.isEmpty && vc.liveTranscript.isEmpty && vc.assistantLiveText.isEmpty {
                         Text("Transkrip percakapan dua arah akan muncul di sini. Saat AI berbicara, kamu bisa langsung bicara atau mengetuk avatar untuk memotong (barge-in).")
                             .font(.caption)
@@ -452,7 +454,7 @@ struct VoiceCallView: View {
                             Text(turn.role == .user ? "🎙️ Kamu:" : "✨ AI:")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(turn.role == .user ? store.accentColor : .secondary)
-                            Text(turn.text)
+                            Text(turn.text.count > 2_000 ? String(turn.text.prefix(2_000)) + "\u{2026}" : turn.text)
                                 .font(.callout)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }

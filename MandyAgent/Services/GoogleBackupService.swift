@@ -449,7 +449,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var req = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
         let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         profileName = json["name"] as? String ?? ""
         profileEmail = json["email"] as? String ?? ""
@@ -510,6 +510,18 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         return id
     }
 
+    /// RONDE60_REDIRECT_ALLOWLIST: tujuan redirect sah download
+    /// Drive alt=media. Host awal www.googleapis.com; 302 ke
+    /// subdomain *.googleusercontent.com bertanda tangan atau
+    /// drive.usercontent.google.com. Bearer di-strip CappedNetwork
+    /// saat host berubah. Tanpa wildcard googleapis/google.com,
+    /// tanpa storage.googleapis.com (bucket siapa pun).
+    private static let driveRedirectAllowlist60 = [
+        "www.googleapis.com",
+        "drive.usercontent.google.com",
+        ".googleusercontent.com",
+    ]
+
     /// URL Drive hanya via URLComponents; nilai query mentah (tanpa
     /// percent-encoding manual) agar tidak double-encode (%2520).
     private static func driveURL(path: String, query: [URLQueryItem] = []) throws -> URL {
@@ -534,7 +546,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+        let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw NSError(domain: "bays.google", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "Drive error \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
@@ -640,7 +652,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             "name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parentID],
             "appProperties": ["managedBy": "bays.Ai"],
         ])
-        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+        let (data, _) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
         let json = (try? CappedJSON.parseObject(with: data)) as? [String: Any] ?? [:]
         guard let id = json["id"] as? String else {
             throw NSError(domain: "bays.google", code: 7, userInfo: [NSLocalizedDescriptionKey: "Gagal membuat folder \(name) di Drive"])
@@ -725,7 +737,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             req.httpBody = try JSONSerialization.data(withJSONObject: [
                 "appProperties": ["managedBy": "bays.Ai"],
             ])
-            let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+            let (_, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleJSONMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                 rootScanHadError = true
                 throw Self.driveError(30, "DRIVE_AMBIGUOUS_ROOT_FOLDER: adopsi folder root legacy '\(Self.folderName)' gagal menandai appProperties (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)); operasi dibatalkan, tidak ada orphan yang dihapus.")
@@ -1548,17 +1560,44 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             _ = try Self.validatedDriveID(parentID)
             uploadPath = "/upload/drive/v3/files"
         }
+        // RONDE57_DRIVE_UPLOAD_VERIFY: minta md5Checksum/size/id
+        // agar byte yang diterima Drive bisa diverifikasi, bukan
+        // hanya status 200 (manifest dulu mengklaim md5 lokal
+        // tanpa bukti Drive memegang byte itu).
         var req = URLRequest(url: try Self.driveURL(
-            path: uploadPath, query: [.init(name: "uploadType", value: "multipart")]))
+            path: uploadPath, query: [.init(name: "uploadType", value: "multipart"),
+                                      .init(name: "fields", value: "id,name,md5Checksum,size")]))
         req.timeoutInterval = 120
         req.httpMethod = existingID == nil ? "POST" : "PATCH"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/related; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        let (respData, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+        let (respData, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) // RONDE59_GOOGLE_NO_REDIRECT
         guard [200, 201].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) else {
             throw NSError(domain: "bays.google", code: 9,
                           userInfo: [NSLocalizedDescriptionKey: "Upload \(name) gagal: \(String(decoding: respData, as: UTF8.self).prefix(160))"])
+        }
+        // RONDE57_DRIVE_UPLOAD_VERIFY: field yang DIKEMBALIKAN wajib
+        // cocok persis; mismatch = throw (manifest/lastBackupAt
+        // tidak naik). Field absen tidak menggagalkan (perilaku
+        // fields multipart belum terverifikasi device) — sisa
+        // dicatat di evaluasi, bukan diklaim terverifikasi penuh.
+        if let obj57 = (try? CappedJSON.parseObject(with: respData)) as? [String: Any] {
+            if let md5Remote57 = obj57["md5Checksum"] as? String,
+               md5Remote57.lowercased() != Self.md5Hex(data) {
+                throw NSError(domain: "bays.google", code: 57,
+                              userInfo: [NSLocalizedDescriptionKey: "Upload \(name) md5 Drive tidak cocok dengan byte lokal, backup tidak diklaim sukses."])
+            }
+            if let sizeRemote57 = obj57["size"] as? String,
+               Int64(sizeRemote57) != Int64(data.count) {
+                throw NSError(domain: "bays.google", code: 57,
+                              userInfo: [NSLocalizedDescriptionKey: "Upload \(name) size Drive tidak cocok dengan byte lokal, backup tidak diklaim sukses."])
+            }
+            if let existingID, let idRemote57 = obj57["id"] as? String,
+               idRemote57 != existingID {
+                throw NSError(domain: "bays.google", code: 57,
+                              userInfo: [NSLocalizedDescriptionKey: "Upload \(name) id Drive berubah dari target PATCH, backup tidak diklaim sukses."])
+            }
         }
     }
 
@@ -1569,7 +1608,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.timeoutInterval = 30
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        guard let (_, resp) = try? await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, hostPolicy: .publicOnly) else { return false } // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+        guard let (_, resp) = try? await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.googleSmallMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly) else { return false } // RONDE59_GOOGLE_NO_REDIRECT
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         return code == 200 || code == 204 || code == 404
     }
@@ -2653,7 +2692,8 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await CappedNetwork.data(
             for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes,
-            hostPolicy: .publicOnly)
+            maxRedirectHops: 3, hostPolicy: .publicOnly,
+            redirectAllowlist60: Self.driveRedirectAllowlist60) // RONDE60_REDIRECT_ALLOWLIST
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               Int64(data.count) == entry.item.sizeBytes,
               entry.item.md5.isEmpty
@@ -2686,29 +2726,35 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
         if writtenPaths.contains("memories_v3.json") {
             let memURL = staging.appendingPathComponent("memories_v3.json")
             guard let data = try? CappedFile.data(
-                      at: memURL, maxBytes: CappedFile.stateJSONMaxBytes),
-                  (try? CappedJSON.decode(
-                      [MemoryItem].self, from: data, using: decoder,
-                      maxDepth: JSONDepthGuard.persistenceMaxDepth)) != nil
-                    || {
-                        let frac = JSONDecoder()
-                        frac.dateDecodingStrategy = .custom { dec in
-                            let c = try dec.singleValueContainer()
-                            let s = try c.decode(String.self)
-                            let f = ISO8601DateFormatter()
-                            f.formatOptions = [.withInternetDateTime,
-                                               .withFractionalSeconds]
-                            if let v = f.date(from: s) { return v }
-                            let p = ISO8601DateFormatter()
-                            p.formatOptions = [.withInternetDateTime]
-                            if let v = p.date(from: s) { return v }
-                            throw DecodingError.dataCorruptedError(
-                                in: c, debugDescription: "tanggal tidak dikenal")
-                        }
-                        return (try? CappedJSON.decode(
-                            [MemoryItem].self, from: data, using: frac,
-                            maxDepth: JSONDepthGuard.persistenceMaxDepth)) != nil
-                    }()
+                      at: memURL, maxBytes: CappedFile.stateJSONMaxBytes)
+            else { return nil }
+            // RONDE59_MEMORY_INGRESS_CAPS: decode ke nilai lalu cap
+            // divalidasi sebelum swap (dulu hanya terbukti ter-decode).
+            var decoded59 = try? CappedJSON.decode(
+                [MemoryItem].self, from: data, using: decoder,
+                maxDepth: JSONDepthGuard.persistenceMaxDepth)
+            if decoded59 == nil {
+                let frac = JSONDecoder()
+                frac.dateDecodingStrategy = .custom { dec in
+                    let c = try dec.singleValueContainer()
+                    let s = try c.decode(String.self)
+                    let f = ISO8601DateFormatter()
+                    f.formatOptions = [.withInternetDateTime,
+                                       .withFractionalSeconds]
+                    if let v = f.date(from: s) { return v }
+                    let p = ISO8601DateFormatter()
+                    p.formatOptions = [.withInternetDateTime]
+                    if let v = p.date(from: s) { return v }
+                    throw DecodingError.dataCorruptedError(
+                        in: c, debugDescription: "tanggal tidak dikenal")
+                }
+                decoded59 = try? CappedJSON.decode(
+                    [MemoryItem].self, from: data, using: frac,
+                    maxDepth: JSONDepthGuard.persistenceMaxDepth)
+            }
+            guard let items59 = decoded59,
+                  PersistenceStore.memoryIngressValid59(
+                      PersistenceStore.dedupeMemories(items59))
             else { return nil }
         }
         var loadableChatIDs = Set<UUID>()
@@ -3203,7 +3249,7 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                         query: [.init(name: "alt", value: "media")]))
                     req.timeoutInterval = 120
                     req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-                    let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes, hostPolicy: .publicOnly) // RONDE33_C18_GOOGLE_REDIRECT_ALLOWLIST
+                    let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.driveDownloadMaxBytes, maxRedirectHops: 3, hostPolicy: .publicOnly, redirectAllowlist60: Self.driveRedirectAllowlist60) // RONDE60_REDIRECT_ALLOWLIST
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                         throw NSError(domain: "bays.google", code: 10,
                                       userInfo: [NSLocalizedDescriptionKey: "Unduh \(path) gagal"])
@@ -3371,6 +3417,9 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             // store pasca-swap terverifikasi. Reload gagal ->
             // kembalikan rollback (RESTORE_RELOAD_ROLLED_BACK).
             var restoredSettings: AppSettings?
+            // RONDE66_ORPHAN_DEFER: dihapus hanya di ekor sukses
+            // commit; jalur rollback di bawah tidak menyentuhnya.
+            var orphanTokenAccounts66: [String] = []
             var journalWriteWarning = ""
             // RONDE41_04_JOURNAL_FILE_HASH: mismatch ganda root+
             // rollback = jurnal dipertahankan untuk recovery
@@ -3453,9 +3502,12 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 }
                 // Ronde 23: restore eksternal = semua konektor nonaktif +
                 // host-swap UUID sama tidak mewarisi token Keychain lama.
-                reloaded.connectors = ConnectorSecurityPolicy.sanitizeStoredConnectors(
-                    reloaded.connectors, isExternalRestore: true,
-                    previousLocal: previousConnectors)
+                let sanitized66 = ConnectorSecurityPolicy
+                    .sanitizeStoredConnectors66(
+                        reloaded.connectors, isExternalRestore: true,
+                        previousLocal: previousConnectors)
+                reloaded.connectors = sanitized66.connectors
+                orphanTokenAccounts66 = sanitized66.orphanTokenAccounts
                 // Ronde 24: tema/avatar/preset restore disanitasi; media yang
                 // tidak ada di lokal dikosongkan, wallpaper -> solid.
                 reloaded.theme = ThemeSecurityPolicy.sanitizedTheme(
@@ -3564,6 +3616,11 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 // mencoba lagi, bukan sukses palsu.
                 store.settingsPersistDirty =
                     !PersistenceStore.saveSettings(restoredSettings)
+                // RONDE66_ORPHAN_DEFER: restore Drive sudah commit;
+                // token yatim host-swap baru dihapus sekarang.
+                for account in orphanTokenAccounts66 {
+                    _ = KeychainStore.delete(account: account)
+                }
                 LocalTools.mcpSessions.clearAll()
             }
             lastRestoreAt = Date()

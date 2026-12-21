@@ -335,6 +335,10 @@ extension AppStore {
                     return ("JSTOOL_CODE_TOO_LARGE: maks \(PersonaAndCatalogPolicy.maxJSToolCodeBytes) byte.", true)
                 }
                 s.customJSTools[idx].code = code; s.customJSTools[idx].enabled = true
+                // RONDE62_GRANTED_PERMISSIONS: kode baru = izin dihitung
+                // ulang dari kode; obfuscated tidak mendapat bridge.
+                s.customJSTools[idx].grantedPermissions =
+                    MarketplacePackage.detectJSPermissions62(code: code)
                 return commit("JS tool diperbarui: \(toolName) (export/module dibersihkan otomatis). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya.")
             }
             if let err = PersonaAndCatalogPolicy.validateNewJSTool(
@@ -346,7 +350,8 @@ extension AppStore {
                 description: PersonaAndCatalogPolicy.cleanLine(
                     (args["description"] as? String) ?? "Tool JS buatan agent",
                     maxBytes: PersonaAndCatalogPolicy.maxJSToolDescriptionBytes),
-                parameters: [], code: code, enabled: true))
+                parameters: [], code: code, enabled: true,
+                grantedPermissions: MarketplacePackage.detectJSPermissions62(code: code)))
             return commit("JS tool baru dibuat & aktif: \(toolName). Sekarang panggil tool `\(toolName)` sendiri untuk mengujinya dan laporkan hasil eksekusinya; jangan suruh user menjalankannya.")
         case "set_voice":
             let v = (value.isEmpty ? name : value).lowercased()

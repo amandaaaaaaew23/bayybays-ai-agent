@@ -289,7 +289,7 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
         let tier = tierOverride ?? tier(forTool: tool, tainted: tainted)
         var reasons: [String] = []
         if containsRawSecret(text) {
-            reasons.append("secret mentah terdeteksi, hanya {{SECRET:nama}} yang boleh keluar")
+            reasons.append("secret mentah terdeteksi, hanya placeholder sentinel ber-spasi {{ SECRET : nama }} yang boleh disebut")
             return SentinelVerdict(decision: .block, tier: .destructive, reasons: reasons)
         }
         let foreign = surrogateNames(in: text).filter { !allowedSurrogates.contains($0) }
@@ -315,14 +315,14 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
     /// dan token berprefix spesifik sebelum pola penugasan generik.
     /// Placeholder {{SECRET:...}} sengaja tidak cocok pola mana pun.
     nonisolated private static let secretPatterns: [GovernorSecretPattern] = [
-        GovernorSecretPattern(pattern: #"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"[sr]k_live_[A-Za-z0-9]{16,}"#, template: "{{SECRET:REDACTED}}"), GovernorSecretPattern(pattern: #"gh[pousr]_[A-Za-z0-9]{20,}"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"github_pat_[A-Za-z0-9_]{20,}"#, template: "{{SECRET:REDACTED}}"), GovernorSecretPattern(pattern: #"AKIA[0-9A-Z]{16}"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"AIza[0-9A-Za-z_-]{20,}"#, template: "{{SECRET:REDACTED}}"), GovernorSecretPattern(pattern: #"xox[baprs]-[A-Za-z0-9-]{10,}"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#, template: "{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"(?i)(bearer\s+)[A-Za-z0-9._-]{16,}"#, template: "$1{{SECRET:REDACTED}}"),
-        GovernorSecretPattern(pattern: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_ ]?key|seed phrase|mnemonic|secret)\s*[:=]\s*(?!\{\{)[^\s,;]{8,}"#, template: "$1={{SECRET:REDACTED}}"),
+        GovernorSecretPattern(pattern: #"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"[sr]k_live_[A-Za-z0-9]{16,}"#, template: "{{ SECRET : REDACTED }}"), GovernorSecretPattern(pattern: #"gh[pousr]_[A-Za-z0-9]{20,}"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"github_pat_[A-Za-z0-9_]{20,}"#, template: "{{ SECRET : REDACTED }}"), GovernorSecretPattern(pattern: #"AKIA[0-9A-Z]{16}"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"AIza[0-9A-Za-z_-]{20,}"#, template: "{{ SECRET : REDACTED }}"), GovernorSecretPattern(pattern: #"xox[baprs]-[A-Za-z0-9-]{10,}"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#, template: "{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"(?i)(bearer\s+)[A-Za-z0-9._-]{16,}"#, template: "$1{{ SECRET : REDACTED }}"),
+        GovernorSecretPattern(pattern: #"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_ ]?key|seed phrase|mnemonic|secret)\s*[:=]\s*(?!\{\{)[^\s,;]{8,}"#, template: "$1={{ SECRET : REDACTED }}"),
     ]
     /// Prefix legacy: deteksi lama dipertahankan walau token pendek.
     nonisolated private static let legacyPrefixes = [ "sk-", "ghp_", "AKIA", "xoxb-", "-----BEGIN", ]
@@ -352,12 +352,12 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
             while let r = out.range(of: prefix) {
                 let tail = out[r.lowerBound...].prefix(while: { !$0.isWhitespace })
                 let end = out.index(r.lowerBound, offsetBy: tail.count)
-                out.replaceSubrange(r.lowerBound..<end, with: "{{SECRET:REDACTED}}")
+                out.replaceSubrange(r.lowerBound..<end, with: "{{ SECRET : REDACTED }}")
             }
         }
         // Blok BEGIN tanpa END: buang dari penanda sampai akhir teks.
         if let r = out.range(of: "-----BEGIN") {
-            out.replaceSubrange(r.lowerBound..., with: "{{SECRET:REDACTED}}")
+            out.replaceSubrange(r.lowerBound..., with: "{{ SECRET : REDACTED }}")
         }
         return out
     }
@@ -365,7 +365,7 @@ final class PhysicalAndSecurityGovernor: ObservableObject {
     nonisolated static func redactForLog(_ text: String) -> String {
         var out = redact(text)
         for name in surrogateNames(in: out) {
-            out = out.replacingOccurrences( of: "{{SECRET:\(name)}}", with: "{{SECRET:***}}")
+            out = out.replacingOccurrences( of: "{{SECRET:\(name)}}", with: "{{ SECRET : *** }}")
         }
         return out
     }

@@ -396,7 +396,9 @@ struct ChatThreadView: View {
                 ComposerView()
                     .background(
                         LinearGradient(
-                            colors: [Color.clear, Color(uiColor: .systemBackground).opacity(0.92)],
+                            // RONDE96: halo ikut latar tema efektif, bukan
+                            // systemBackground terang di atas chat hitam.
+                            colors: [Color.clear, composerHaloColor.opacity(0.92)],
                             startPoint: .top, endPoint: .bottom
                         )
                         .padding(.top, -18)
@@ -824,6 +826,17 @@ struct ChatThreadView: View {
         }
     }
 
+    /// RONDE96: warna halo di belakang composer = latar chat efektif.
+    private var composerHaloColor: Color {
+        if theme.backgroundMode == "gradient" {
+            return ColorHex.color(theme.gradientEndHex)
+        }
+        if theme.useCustomColors || theme.backgroundMode == "wallpaper" {
+            return ColorHex.color(theme.backgroundHex)
+        }
+        return Color(uiColor: .systemBackground)
+    }
+
     // MARK: - Header Pill Model Ringkas & Bersih (Muat Utuh + Menu Telepon/Mode)
 
     private var headerModelPill: some View {
@@ -875,7 +888,12 @@ struct ChatThreadView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 34)
-            .background(.ultraThinMaterial, in: Capsule())
+            // RONDE96: pil model permukaan tema (material sistem terang
+            // membuat pil abu terang di chat hitam).
+            .background(theme.useCustomColors
+                        ? ColorHex.color(theme.surfaceHex)
+                        : Color(uiColor: .secondarySystemBackground),
+                        in: Capsule())
             .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.8))
         }
         .buttonStyle(.plain)

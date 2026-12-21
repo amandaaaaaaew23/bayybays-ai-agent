@@ -19,7 +19,10 @@ struct HermesPalette: Equatable {
             card = ColorHex.color(theme.surfaceHex)
             text = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.textHex, autoContrast: theme.autoContrastText)
             muted = ColorHex.readableTextColor(on: theme.surfaceHex, preferredHex: theme.mutedTextHex, autoContrast: theme.autoContrastText)
-            accentBlue = ColorHex.color(theme.accentHex)
+            // RONDE96: aksen putih di atas kartu terang hilang.
+            accentBlue = (ColorHex.relativeLuminance(theme.accentHex) > 0.80
+                          && ColorHex.relativeLuminance(theme.surfaceHex) > 0.179)
+                ? ColorHex.color("#2563EB") : ColorHex.color(theme.accentHex)
         } else {
             let dark = appearance == "dark" || (appearance != "light" && systemDark)
             navy = dark ? ColorHex.color("#05051A") : ColorHex.color("#F2F2F7")

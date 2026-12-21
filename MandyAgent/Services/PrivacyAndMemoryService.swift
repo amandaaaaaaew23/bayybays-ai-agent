@@ -712,12 +712,22 @@ enum MemoryManager {
         sourceName: String = "markdown",
         redactSecrets: Bool = true,
         existing: [MemoryItem]
-    ) -> (added: [MemoryItem], skippedDuplicates: Int, secretsFiltered: Int) {
+    ) -> (added: [MemoryItem], skippedDuplicates: Int, secretsFiltered: Int,
+          skippedOverLimit: Int) {
+        // RONDE58_MEMORY_IMPORT_CAPS: pintu impor dulu tanpa cap —
+        // file 8 MB baris pendek = orde juta item, encode save
+        // raksasa lalu requireAll menolak selamanya (state beracun,
+        // klaim sukses tetap tampil). Cap: total maks 2.000 (sama
+        // jalur agent RONDE54), per item maks 16 KB, label sumber
+        // maks 128 byte (diulang di sourceRef tiap item).
+        let maxAdded58 = max(0, 2_000 - existing.count)
+        let source58 = String(sourceName.prefix(128))
         var currentCategory: MemoryCategory = .fact
         var existingNormalized = Set(existing.map { normalizeKey($0.content) })
         var added: [MemoryItem] = []
         var skipped = 0
         var secretHits = 0
+        var overLimit58 = 0
 
         let rawLines = markdown.components(separatedBy: .newlines)
         // Ronde 32: scan utuh multi-baris SEBELUM per-baris; blok
@@ -781,6 +791,14 @@ enum MemoryManager {
                 }
             }
 
+            // RONDE58_MEMORY_IMPORT_CAPS: kelebihan kuota/ukuran
+            // di-skip + dihitung terang, bukan dimasukkan lalu
+            // gagal persist diam-diam.
+            guard content.utf8.count <= 16_384,
+                  added.count < maxAdded58 else {
+                overLimit58 += 1
+                continue
+            }
             let key = normalizeKey(content)
             if existingNormalized.contains(key) {
                 skipped += 1
@@ -793,10 +811,10 @@ enum MemoryManager {
                 content: content,
                 sensitivity: sensitivity,
                 pinned: currentCategory == .preference,
-                sourceRef: "\(sourceName)#L\(idx + 1)"
+                sourceRef: "\(source58)#L\(idx + 1)"
             ))
         }
-        return (added, skipped, secretHits)
+        return (added, skipped, secretHits, overLimit58)
     }
 
     static func exportMarkdown(items: [MemoryItem]) -> String {

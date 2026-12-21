@@ -37,6 +37,19 @@ final class RemoteTestService {
         return obj
     }()
     private var generation = 0
+    // RONDE61_REMOTE_INGRESS: throttle log MAC gagal.
+    private var lastMACFailLog61: Date?
+    // RONDE86_REMOTE_MQTT_INGEST_BOUND: throttle log payload
+    // non-JSON (lihat handleCommand).
+    private var lastNonJSONLog86: Date?
+    // RONDE87_REMOTE_PUBLISH_RATE_BOUND: token bucket PUBLISH
+    // masuk antar-frame + throttle log drop/topik asing
+    // (lihat handlePacket).
+    private var publishTokens87: Double = 60
+    private var publishBucketLast87: Double =
+        ProcessInfo.processInfo.systemUptime
+    private var lastPublishDropLog87: Date?
+    private var lastForeignTopicLog87: Date?
     // Ronde 32: nonce perintah yang sudah diterima (anti-replay).
     private var seenRemoteNonces: [String: Date] = [:]
     private var isSocketOpen = false
@@ -246,13 +259,36 @@ final class RemoteTestService {
         // RONDE34_B2_REMOTE_BROKER_PUBLIC_GATE: broker hardcode
         // publik wajib me-resolve publik semua A/AAAA; rebinding
         // ke LAN/loopback ditahan + retry backoff tetap hidup.
-        guard let brokerHost = brokerURL.host,
-              LocalTools.hostResolvesPublicSync(brokerHost) else {
+        // RONDE57_REMOTE_DNS_ASYNC: resolusi async timeout 5 dtk
+        // (RONDE56), MainActor tidak lagi diblokir getaddrinfo
+        // sinkron tanpa batas tiap reconnect. Generation guard:
+        // disable/ganti kode/connect ulang selama await membatalkan
+        // pembukaan socket generasi lama.
+        guard let brokerHost = brokerURL.host else {
             scheduleReconnect(gen: gen)
             statusLabel = "BROKER_DNS_BLOCKED: broker me-resolve non-publik, coba lagi otomatis"
             return
         }
         statusLabel = "Menghubungkan ke broker…"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await LocalTools.assertHostResolvesPublic(brokerHost)
+            } catch {
+                guard gen == self.generation, self.isEnabled else { return }
+                self.scheduleReconnect(gen: gen)
+                self.statusLabel = "BROKER_DNS_BLOCKED: broker me-resolve non-publik, coba lagi otomatis"
+                return
+            }
+            guard gen == self.generation, self.isEnabled,
+                  self.task == nil, !self.reconnectScheduled else { return }
+            self.openSocket57(gen: gen)
+        }
+    }
+
+    /// RONDE57_REMOTE_DNS_ASYNC: socket hanya dibuka sesudah gate
+    /// DNS async lulus dan generasi masih berlaku.
+    private func openSocket57(gen: Int) {
         var req = URLRequest(url: brokerURL)
         req.timeoutInterval = 30
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
@@ -276,6 +312,21 @@ final class RemoteTestService {
         let s = URLSession(configuration: .default, delegate: delegate, delegateQueue: .main)
         session = s
         let t = s.webSocketTask(with: req)
+        // RONDE88_REMOTE_WS_FRAME_BOUND: bound frame MQTT dibuat
+        // eksplisit, tidak lagi bergantung bawaan URLSession
+        // 1 MiB yang bisa berubah. Ditantang menurunkan ke
+        // 512 KiB (maks declared remaining satu paket, ronde86):
+        // broker boleh menggabung beberapa paket MQTT dalam satu
+        // frame WebSocket (mis. CONNACK+SUBACK+PUBLISH), jadi cap
+        // per-paket di transport bisa membunuh frame gabungan sah
+        // dan memicu loop reconnect. Direvisi 1 MiB + slack
+        // 64 KiB selaras cap receiveBuffer ingest 1.048.576:
+        // frame gabungan sah s.d. 1 MiB tidak berubah, frame
+        // sedikit di atasnya mencapai jalur log+reconnect ingest
+        // (bukan receive() throw buram), frame jauh lebih besar
+        // tetap gagal di transport dengan buffer terikat
+        // ~1,125 MiB. Wajib diset sebelum resume.
+        t.maximumMessageSize = 1_048_576 + 65_536
         task = t
         t.resume()
         // CONNECT MQTT hanya dikirim di socketDidOpen, setelah WebSocket benar-benar open.
@@ -448,30 +499,81 @@ final class RemoteTestService {
             scheduleReconnect(gen: generation)
             return
         }
+        // RONDE86_REMOTE_MQTT_INGEST_BOUND: dulu (a) remaining-length
+        // 4 byte semua continuation (malformed, maks MQTT 4 byte)
+        // membuat parser menunggu selamanya sampai buffer 1 MiB
+        // penuh; (b) declared remaining sampai ~268 MB juga
+        // ditunggu sampai cap buffer; (c) removeSubrange(0..<total)
+        // per paket = O(n^2) untuk frame berisi banyak paket kecil,
+        // semua di MainActor; (d) jumlah paket per frame tak ber-cap
+        // (flood PUBLISH kecil = parse+log per paket tanpa batas).
+        // TopicID bocor ke subscriber wildcard baysai/# lewat topik
+        // result, jadi flood ke cmd tidak butuh kode pairing (MAC
+        // melindungi perintah, bukan CPU/log). Kini: malformed atau
+        // declared remaining >512 KiB putus dini sebelum body
+        // ditampung (perintah sah maks teks 20.000 karakter; 512 KiB
+        // >2x worst-case escape JSON-nya, CONNACK/SUBACK/PINGRESP
+        // jauh lebih kecil), parse memakai kursor offset atas salinan
+        // [UInt8] (indeks pasti 0-based, sisa buffer ditulis sekali),
+        // maks 1.024 paket per ingest (klien QoS0 1 subscription
+        // tidak pernah sah menerima lebih dalam satu frame), dan
+        // sesudah handlePacket menjadwalkan reconnect sisa buffer
+        // basi dibuang, tidak diproses.
+        let buf86 = [UInt8](receiveBuffer)
+        var offset86 = 0
+        var packets86 = 0
         while true {
-            guard receiveBuffer.count >= 2 else { return }
-            var idx = 1; var multiplier = 1; var remaining = 0; var complete = false
-            while idx < receiveBuffer.count && idx <= 4 {
-                let b = receiveBuffer[idx]
+            guard buf86.count - offset86 >= 2 else { break }
+            var idx = offset86 + 1; var multiplier = 1
+            var remaining = 0; var complete = false
+            var malformed86 = false
+            while idx < buf86.count && idx <= offset86 + 4 {
+                let b = buf86[idx]
                 remaining += Int(b & 0x7F) * multiplier
                 multiplier *= 128
                 idx += 1
                 if b & 0x80 == 0 { complete = true; break }
+                if idx == offset86 + 5 { malformed86 = true }
             }
-            guard complete else { return }
-            let total = idx + remaining
-            guard receiveBuffer.count >= total else { return }
-            let first = receiveBuffer[0]
-            let body = receiveBuffer.subdata(in: idx..<total)
-            receiveBuffer.removeSubrange(0..<total)
+            if malformed86 || (complete && remaining > 524_288) {
+                receiveBuffer.removeAll()
+                log("Paket MQTT malformed/raksasa, koneksi diputus")
+                scheduleReconnect(gen: generation)
+                return
+            }
+            guard complete else { break }
+            let total = (idx - offset86) + remaining
+            guard buf86.count - offset86 >= total else { break }
+            packets86 += 1
+            if packets86 > 1_024 {
+                receiveBuffer.removeAll()
+                log("Flood paket MQTT per frame, koneksi diputus")
+                scheduleReconnect(gen: generation)
+                return
+            }
+            let first = buf86[offset86]
+            let body = Data(buf86[idx..<(offset86 + total)])
+            offset86 += total
             handlePacket(firstByte: first, body: body)
+            if reconnectScheduled {
+                receiveBuffer.removeAll()
+                return
+            }
         }
+        receiveBuffer = Data(buf86[offset86...])
     }
 
     private func handlePacket(firstByte: UInt8, body: Data) {
         switch firstByte & 0xF0 {
         case 0x20: // CONNACK
             if body.count >= 2, body[1] == 0 {
+                // RONDE87_REMOTE_PUBLISH_RATE_BOUND: CONNACK
+                // duplikat dari broker jahat/rusak dulu memicu
+                // subscribe ulang + log per paket tanpa batas;
+                // kini diabaikan selama sudah terhubung. Reconnect
+                // sah selalu melewati scheduleReconnect/disconnect
+                // yang mengosongkan isConnected lebih dulu.
+                guard !isConnected else { return }
                 isConnected = true
                 reconnectAttempt = 0
                 statusLabel = "Terhubung, menunggu perintah penguji"
@@ -483,6 +585,41 @@ final class RemoteTestService {
                 scheduleReconnect(gen: generation)
             }
         case 0x30: // PUBLISH masuk
+            // RONDE87_REMOTE_PUBLISH_RATE_BOUND: ronde86 membatasi
+            // per frame, tetapi flood antar-frame kecil tetap
+            // memicu parse topik + JSON (payload s.d. 512 KiB) +
+            // verifikasi MAC per paket tanpa batas rate di
+            // MainActor; topicID bocor lewat topik result ke
+            // subscriber wildcard, jadi flood tidak butuh kode
+            // pairing. Token bucket: kapasitas 60, isi ulang
+            // 10/dtk memakai jam monoton systemUptime (lompatan
+            // jam dinding tidak berpengaruh), biaya
+            // 1 + body/64KiB agar paket raksasa lebih mahal
+            // daripada ping kecil (body maks 512 KiB = biaya 9,
+            // selalu terjangkau bucket penuh). Kelebihan dibuang
+            // diam-diam dengan log maks 1/5 dtk, BUKAN putus
+            // koneksi: putus + backoff justru memberi penyerang
+            // kendali memutus penguji sah berulang sampai delay
+            // reconnect 60 dtk. Perintah sah manusia maupun
+            // automasi ping/state 1/dtk jauh di bawah batas.
+            // CONNACK/SUBACK/PINGRESP tidak kena bucket agar
+            // reconnect sah tidak tertahan bucket terkuras flood.
+            // Bucket tidak di-reset saat reconnect agar flood
+            // tidak bisa mengisi ulang lewat siklus putus-sambung.
+            let now87 = ProcessInfo.processInfo.systemUptime
+            let elapsed87 = max(0, now87 - publishBucketLast87)
+            publishBucketLast87 = now87
+            publishTokens87 = min(60, publishTokens87 + elapsed87 * 10)
+            let cost87 = 1.0 + Double(body.count) / 65_536.0
+            guard publishTokens87 >= cost87 else {
+                let dropNow87 = Date()
+                if lastPublishDropLog87.map({ dropNow87.timeIntervalSince($0) >= 5 }) ?? true {
+                    lastPublishDropLog87 = dropNow87
+                    log("Flood PUBLISH MQTT dibuang (rate bound)")
+                }
+                return
+            }
+            publishTokens87 -= cost87
             let qos = (firstByte >> 1) & 0x03
             guard body.count >= 2 else { return }
             let topicLen = Int(body[0]) << 8 | Int(body[1])
@@ -492,7 +629,15 @@ final class RemoteTestService {
             guard body.count >= offset else { return }
             let topic = String(decoding: body.subdata(in: 2..<(2 + topicLen)), as: UTF8.self)
             guard topic == cmdTopic else {
-                log("PUBLISH topik asing ditolak")
+                // RONDE87_REMOTE_PUBLISH_RATE_BOUND: log topik
+                // asing dulu per paket tanpa throttle (churn log
+                // MainActor + eviksi 30 entri); kini maks 1/5 dtk,
+                // penolakan tetap per paket.
+                let foreignNow87 = Date()
+                if lastForeignTopicLog87.map({ foreignNow87.timeIntervalSince($0) >= 5 }) ?? true {
+                    lastForeignTopicLog87 = foreignNow87
+                    log("PUBLISH topik asing ditolak")
+                }
                 return
             }
             let payload = body.subdata(in: offset..<body.count)
@@ -506,7 +651,8 @@ final class RemoteTestService {
 
     private func log(_ s: String) {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-        commandLog.insert("\(f.string(from: Date())) \(s)", at: 0)
+        // RONDE61_REMOTE_INGRESS: entri log ber-cap byte/char.
+        commandLog.insert(String("\(f.string(from: Date())) \(s)".prefix(512)), at: 0)
         if commandLog.count > 30 { commandLog.removeLast(commandLog.count - 30) }
     }
 
@@ -527,15 +673,31 @@ final class RemoteTestService {
 
     private func handleCommand(_ payload: Data) {
         guard let obj = try? CappedJSON.parseObject(with: payload) as? [String: Any] else {
-            log("Perintah bukan JSON, ditolak"); return
+            // RONDE86_REMOTE_MQTT_INGEST_BOUND: log non-JSON dulu
+            // per paket tanpa throttle (flood payload sampah ke
+            // topik cmd = churn log MainActor + eviksi 30 entri);
+            // kini maks 1 log/5 dtk, penolakan tetap per paket.
+            let now86 = Date()
+            if lastNonJSONLog86.map({ now86.timeIntervalSince($0) >= 5 }) ?? true {
+                lastNonJSONLog86 = now86
+                log("Perintah bukan JSON, ditolak")
+            }
+            return
         }
         let id = obj["id"] as? String ?? UUID().uuidString
         let type = obj["type"] as? String ?? ""
+        // RONDE61_REMOTE_INGRESS: id/type tak ber-cap dari broker
+        // publik = drop diam-diam sebelum MAC/log/balasan apa pun.
+        guard id.utf8.count <= 128, type.utf8.count <= 32 else { return }
         // Ronde 32: HMAC+nonce+timestamp, tanpa token plaintext.
         guard verifyRemoteCommandMAC(obj) else {
-            log("MAC/nonce/timestamp tidak valid, perintah \(type) ditolak")
-            publishResult(["id": id, "ok": false,
-                           "error": "autentikasi perintah tidak valid (wajib HMAC v2)"])
+            // RONDE61_REMOTE_INGRESS: MAC gagal TIDAK dibalas
+            // (anti amplifikasi egress id raksasa), log di-throttle.
+            let now61 = Date()
+            if lastMACFailLog61.map({ now61.timeIntervalSince($0) >= 5 }) ?? true {
+                lastMACFailLog61 = now61
+                log("MAC/nonce/timestamp tidak valid, perintah \(type) ditolak")
+            }
             return
         }
         log("Perintah masuk: \(type)")

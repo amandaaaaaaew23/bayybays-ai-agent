@@ -354,6 +354,7 @@ struct MemoryItemEditorSheet: View {
     @State private var content: String = ""
     @State private var sensitivity: PrivacyLevel = .personal
     @State private var pinned: Bool = false
+    @State private var saveError58: String?
 
     var body: some View {
         NavigationStack {
@@ -375,7 +376,7 @@ struct MemoryItemEditorSheet: View {
                     TextEditor(text: $content)
                         .frame(minHeight: 140)
                 } header: { Text("Isi Memori") }
-                footer: { Text("Memori berlabel Secret tidak pernah disuntikkan saat chat memakai Gateway Gratis publik.") }
+                footer: { Text(saveError58 ?? "Memori berlabel Secret tidak pernah disuntikkan saat chat memakai Gateway Gratis publik.") }
             }
             .navigationTitle(existing == nil ? "Tambah Memori" : "Edit Memori")
             .navigationBarTitleDisplayMode(.inline)
@@ -387,6 +388,23 @@ struct MemoryItemEditorSheet: View {
                     Button("Simpan") {
                         let clean = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
+                        // RONDE58_MEMORY_EDITOR_CAPS: editor manual
+                        // dulu tanpa cap; paste raksasa membuat save
+                        // requireAll gagal selamanya. Tolak terang
+                        // tanpa dismiss; edit yang mengecilkan item
+                        // lama tetap boleh (jalur pemulihan).
+                        let isShrink58 = existing.map {
+                            clean.utf8.count < $0.content.utf8.count
+                        } ?? false
+                        if clean.utf8.count > 16_384 && !isShrink58 {
+                            saveError58 = "MEMORY_TOO_LARGE: satu memori maks 16 KB; ringkas dulu, tidak ada yang disimpan."
+                            return
+                        }
+                        if existing == nil && store.memoriesV3.count >= 2_000 {
+                            saveError58 = "MEMORY_FULL: sudah 2.000 memori; hapus yang lama dulu, tidak ada yang disimpan."
+                            return
+                        }
+                        saveError58 = nil
                         if let ex = existing,
                            let idx = store.memoriesV3.firstIndex(where: { $0.id == ex.id }) {
                             store.memoriesV3[idx].category = category
@@ -465,7 +483,13 @@ struct MemoryMarkdownImportSheet: View {
                             existing: store.memoriesV3
                         )
                         store.memoriesV3.insert(contentsOf: res.added, at: 0)
-                        onImported("✅ Diimpor \(res.added.count) memori baru · \(res.skippedDuplicates) duplikat dilewati · \(res.secretsFiltered) pola secret disaring.")
+                        // RONDE58_MEMORY_IMPORT_CAPS: laporan jujur —
+                        // kelebihan cap + status persist disebut,
+                        // bukan ✅ polos saat belum tertulis.
+                        let persist58 = store.memoriesPersistDirty
+                            ? " ⚠️ Belum tertulis ke disk, akan dicoba lagi saat background."
+                            : ""
+                        onImported("✅ Diimpor \(res.added.count) memori baru · \(res.skippedDuplicates) duplikat dilewati · \(res.secretsFiltered) pola secret disaring · \(res.skippedOverLimit) melewati batas (maks total 2.000, per item 16 KB).\(persist58)")
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -2019,15 +2043,28 @@ struct MarketplaceView: View {
 
     private func fetchCustomURL() async {
         let raw = store.settings.customMarketplaceURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: raw) else {
-            statusBanner = "URL tidak valid."
+        // RONDE59_MARKETPLACE_URL_GATE: dulu URL apa pun (http/LAN/
+        // loopback/rebinding, redirect tak terbatas) diterima.
+        // Kini https publik saja, tanpa kredensial di URL.
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            statusBanner = "URL tidak valid: wajib https publik tanpa kredensial."
             return
         }
         loadingURL = true
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
-            let (data, _) = try await LocalTools.fetchLimited(req: req, maxKB: 1024)
+            let (data, status) = try await LocalTools.fetchLimited(
+                req: req, maxKB: 1024, blockPrivateRedirects: true,
+                maxRedirectHops: 3, hostPolicy: .publicOnly)
+            guard (200...299).contains(status) else {
+                statusBanner = "Gagal memuat URL: HTTP \(status)."
+                loadingURL = false
+                return
+            }
             parseIncomingCatalogData(data)
         } catch {
             statusBanner = "Gagal memuat URL: \(error.localizedDescription)"
@@ -2037,8 +2074,12 @@ struct MarketplaceView: View {
 
     private func parseIncomingCatalogData(_ data: Data) {
         if let list = try? CappedJSON.decode([MarketplacePackage].self, from: data) {
-            remotePackages = list
-            statusBanner = "✅ Ditemukan \(list.count) paket dari katalog."
+            // RONDE59_MARKETPLACE_URL_GATE: cap jumlah paket katalog
+            // (1 MB JSON bisa berisi puluhan ribu entri -> UI berat).
+            remotePackages = Array(list.prefix(200))
+            statusBanner = list.count > 200
+                ? "✅ Ditemukan \(list.count) paket, ditampilkan 200 pertama."
+                : "✅ Ditemukan \(list.count) paket dari katalog."
         } else if let single = try? CappedJSON.decode(MarketplacePackage.self, from: data) {
             pendingInstallPackage = single
         } else {
@@ -2108,8 +2149,8 @@ struct MarketplaceManifestConfirmSheet: View {
                     // RONDE54_MARKETPLACE_INSTALL_SANITIZE: izin ditampilkan
                     // dari hasil hitung ulang kode, bukan manifest kiriman
                     // paket yang bisa mengaku tanpa izin.
-                    ForEach(MarketplacePackage.detectPermissions(
-                        skill: pkg.skill, jsTool: pkg.jsTool).summaryLines,
+                    ForEach(MarketplacePackage.displayPermissions62(
+                        for: pkg).summaryLines,
                         id: \.self) { line in
                         Text(line).font(.callout)
                     }
@@ -2173,11 +2214,18 @@ struct MarketplaceManifestConfirmSheet: View {
         // cap kode) SEBELUM diterapkan; item terpotong cap = gagal
         // terang, bukan terpasang mentah lalu hilang saat restart.
         var candidate = store.settings
-        if let skill = pkg.skill {
+        if var skill = pkg.skill {
+            // RONDE62_GRANTED_PERMISSIONS: skill marketplace selalu
+            // terbatas allowedTools-nya; user bisa mengubah manual.
+            skill.restrictTools = true
             candidate.skills.removeAll { $0.name == skill.name }
             candidate.skills.append(skill)
         }
-        if let js = pkg.jsTool {
+        if var js = pkg.jsTool {
+            // RONDE62_GRANTED_PERMISSIONS: izin yang disetujui user di
+            // sheet disimpan dan ditegakkan runtime; grant kiriman
+            // paket tidak dipercaya.
+            js.grantedPermissions = MarketplacePackage.grantedPermissions62(for: pkg)
             candidate.customJSTools.removeAll { $0.sanitizedName == js.sanitizedName }
             candidate.customJSTools.append(js)
         }

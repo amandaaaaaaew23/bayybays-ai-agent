@@ -681,6 +681,20 @@ final class PCPTYSession {
         statusMessage = isAutoRetry ? "Menyambung ulang (\(autoReconnectAttempts)/3)…" : "Menghubungkan ke \(pc.name)…"
         isConnected = false
         let task = URLSession.shared.webSocketTask(with: req)
+        // RONDE88_PTY_WS_FRAME_BOUND: maximumMessageSize bawaan
+        // 1 MiB jauh di atas frame sah daemon: bays_daemon membaca
+        // PTY 4.096 byte/frame, bayybays_pcd 8.192 byte/frame, dan
+        // decode errors=replace lalu re-encode memperluas terburuk
+        // 3x (8.192 byte non-UTF8 -> 24.576 byte). Frame 1 MiB dari
+        // daemon rusak/bermusuhan dulu masuk utuh ke MainActor:
+        // decode String + append pending + suffix + regex ANSI
+        // per flush. Ditantang cap 16 KiB: membunuh frame sah
+        // terburuk 24.576 byte. Direvisi 64 KiB (2,6x terburuk
+        // sah, buffer terikat 16x lebih kecil dari bawaan).
+        // Frame di atas cap membuat receive() throw ->
+        // handleUnexpectedDrop + reconnect maks 3x, bukan proses
+        // sebagian. Wajib diset sebelum resume.
+        task.maximumMessageSize = 65_536
         self.wsTask = task
         task.resume()
 
@@ -808,14 +822,38 @@ final class PCPTYSession {
         // RONDE56_PTY_TASK_IDENTITY: error socket lama tidak boleh
         // menandai sesi baru sebagai terputus.
         let task56 = wsTask
-        task56.send(.string(toSend)) { [weak self] err in
-            if let err {
-                Task { @MainActor in
-                    guard let self, self.wsTask === task56 else { return }
-                    self.isConnected = false
-                    self.statusMessage = "Terputus: \(err.localizedDescription)"
+        // RONDE88_PTY_WS_FRAME_BOUND: paste besar dulu dikirim satu
+        // frame utuh; daemon menolak frame >2 MiB
+        // (ws_recv_frame/ws_read_frame return None) sehingga paste
+        // >2 MiB memutus sesi PTY, dan frame raksasa menahan memori
+        // di kedua sisi. Kini terchunk 8.192 karakter/frame
+        // (terburuk 4 byte/karakter = 32 KiB/frame, jauh di bawah
+        // cap daemon); daemon menulis payload tiap frame ke PTY
+        // berurutan sehingga byte gabungan identik dengan paste
+        // asli. Transformasi ctrl hanya menyentuh karakter pertama
+        // sebelum chunking. String kosong tetap satu frame kosong
+        // seperti perilaku lama.
+        var start88 = toSend.startIndex
+        var sentAny88 = false
+        while start88 < toSend.endIndex {
+            let end88 = toSend.index(start88, offsetBy: 8_192,
+                                     limitedBy: toSend.endIndex)
+                ?? toSend.endIndex
+            let chunk88 = String(toSend[start88..<end88])
+            start88 = end88
+            sentAny88 = true
+            task56.send(.string(chunk88)) { [weak self] err in
+                if let err {
+                    Task { @MainActor in
+                        guard let self, self.wsTask === task56 else { return }
+                        self.isConnected = false
+                        self.statusMessage = "Terputus: \(err.localizedDescription)"
+                    }
                 }
             }
+        }
+        if !sentAny88 {
+            task56.send(.string("")) { _ in }
         }
     }
 

@@ -105,41 +105,100 @@ final class SpeechService: NSObject {
         }
     }
 
+    /// RONDE61_TTS_CHUNKS: pecah teks TTS jadi antrean utterance
+    /// <=maxChars di batas kalimat/spasi; gabungan chunk = teks utuh.
+    nonisolated static func ttsChunks61(_ text: String, maxChars: Int = 1_000) -> [String] {
+        var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var chunks: [String] = []
+        while rest.count > maxChars {
+            let head = Array(rest.prefix(maxChars))
+            var cut = maxChars
+            if let i = head.lastIndex(where: { ".!?\u{2026}\n".contains($0) }), i > maxChars / 2 {
+                cut = i + 1
+            } else if let i = head.lastIndex(where: { $0 == " " }), i > maxChars / 2 {
+                cut = i
+            }
+            let piece = String(rest.prefix(cut)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty { chunks.append(piece) }
+            rest = String(rest.dropFirst(cut)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !rest.isEmpty { chunks.append(rest) }
+        return chunks
+    }
+
+    /// RONDE61_TTS_WATCHDOG_RATE: watchdog diskalakan rate; bila
+    /// synthesizer masih bicara saat watchdog jatuh, pasang ulang
+    /// (bukan memotong ucapan sah), berhenti hanya bila macet diam.
+    private func armTTSWatchdog61(utterance: AVSpeechUtterance, seconds: Double) {
+        ttsWatchdogTask?.cancel()
+        ttsWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(seconds, 1) * 1_000_000_000))
+            guard let self, !Task.isCancelled,
+                  self.currentUtterance === utterance else { return }
+            if self.synthesizer.isSpeaking {
+                self.armTTSWatchdog61(utterance: utterance, seconds: 30)
+            } else {
+                self.stopSpeaking()
+            }
+        }
+    }
+
     func speak(_ text: String, language: String, rate: Double, messageID: UUID? = nil) {
         // Ronde 9 (V5): TTS chat ditolak, bukan antre, selama panggilan
         // suara memegang sesi audio.
-        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
+        // RONDE64_TTS_CLAIM_RELEASE: claim gagal karena apply kategori
+        // gagal meninggalkan owner speechTTS di arbiter; lepas bila
+        // memang tidak sedang bicara (no-op bila ditolak voiceCall).
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else {
+            if !isSpeaking { AudioSessionArbiter.shared.release(.speechTTS) }
+            return
+        }
         if isRecording {
             stopDictation()
         }
         stopSpeaking()
         // stopSpeaking melepas claim di atas; ambil lagi untuk utterance ini.
-        guard AudioSessionArbiter.shared.claim(.speechTTS) else { return }
-        let clean = text
+        guard AudioSessionArbiter.shared.claim(.speechTTS) else {
+            if !isSpeaking { AudioSessionArbiter.shared.release(.speechTTS) }
+            return
+        }
+        // RONDE61_SPEAK_CAP: cap 20.000 char SEBELUM regex agar
+        // balasan raksasa tidak membekukan MainActor; truncasi
+        // diucapkan terang, bukan diam-diam.
+        let capped61 = String(text.prefix(20_000))
+        var clean = capped61
             .replacingOccurrences(of: "```[\\s\\S]*?```", with: " blok kode ", options: .regularExpression)
             .replacingOccurrences(of: "[#*_>`]", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > 20_000, !clean.isEmpty {
+            clean += " Teks dipotong pada batas dua puluh ribu karakter."
+        }
         guard !clean.isEmpty else {
             AudioSessionArbiter.shared.release(.speechTTS)
             return
         }
-        let utterance = AVSpeechUtterance(string: clean)
-        utterance.voice = AVSpeechSynthesisVoice(language: language)
-        utterance.rate = Float(rate)
+        // RONDE61_TTS_CHUNKS: antrean utterance <=1.000 char;
+        // currentUtterance = chunk terakhir (delegate selesai).
+        let chunks61 = Self.ttsChunks61(clean)
+        var lastUtterance: AVSpeechUtterance?
+        for chunk in chunks61 {
+            let utterance = AVSpeechUtterance(string: chunk)
+            utterance.voice = AVSpeechSynthesisVoice(language: language)
+            utterance.rate = Float(rate)
+            synthesizer.speak(utterance)
+            lastUtterance = utterance
+        }
+        guard let utterance = lastUtterance else {
+            AudioSessionArbiter.shared.release(.speechTTS)
+            return
+        }
         speakingMessageID = messageID
         isSpeaking = true
         currentUtterance = utterance
-        synthesizer.speak(utterance)
-        // RONDE35_C1_TTS_WATCHDOG: delegate hilang/synthesizer diam =
-        // bersihkan state + lepas claim sesudah batas wajar.
-        ttsWatchdogTask?.cancel()
-        let watchdogSeconds = min(max(Double(clean.count) / 6.0 + 10, 15), 240)
-        ttsWatchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(watchdogSeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled,
-                  self.currentUtterance === utterance else { return }
-            self.stopSpeaking()
-        }
+        // RONDE61_TTS_WATCHDOG_RATE: ~12 char/dtk pada rate 1,0.
+        let clampedRate61 = min(max(rate, 0.05), 1.0)
+        armTTSWatchdog61(utterance: utterance,
+                         seconds: min(max(Double(clean.count) / (12.0 * clampedRate61) + 15, 20), 1_800))
     }
 
     func stopSpeaking() {
@@ -166,6 +225,9 @@ final class SpeechService: NSObject {
         // RONDE46_DICTATION_PENDING_CANCEL
         startingDictationGeneration = generation
         isStartingDictation = true
+        // RONDE61_DICTATION_STATUS: status sukses lama tidak boleh
+        // tampil sebagai error start berikutnya.
+        dictationStatusText = "" 
         defer {
             if startingDictationGeneration == generation {
                 isStartingDictation = false
@@ -179,8 +241,20 @@ final class SpeechService: NSObject {
                 SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0 == .authorized) }
             }
         }
-        guard speechAuth, generation == dictationGeneration else { return false }
-        let micAuth = await AVAudioApplication.requestRecordPermission()
+        guard speechAuth, generation == dictationGeneration else {
+            if generation == dictationGeneration {
+                dictationStatusText = "Izin pengenalan suara belum aktif; dikte tidak dimulai."
+            }
+            return false
+        }
+        // RONDE61_DICTATION_MIC_TIMEOUT: izin mic ber-timeout 15 dtk
+        // sama seperti izin speech (callback hilang != menggantung).
+        let micAuth = await Self.withTimeout15 {
+            await AVAudioApplication.requestRecordPermission()
+        }
+        if !micAuth, generation == dictationGeneration {
+            dictationStatusText = "Izin mikrofon belum aktif; dikte tidak dimulai."
+        }
         // Panggilan kedua yang menang selama await izin: yang ini batal,
         // tidak menimpa task/engine pemenang (V3 double-start).
         guard micAuth, generation == dictationGeneration, !isRecording else { return false }
@@ -188,6 +262,8 @@ final class SpeechService: NSObject {
         let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "id-ID" : language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cleanLang)) ?? self.fallbackRecognizer
         guard let recognizer, recognizer.isAvailable else {
+            // RONDE61_DICTATION_STATUS
+            dictationStatusText = "Pengenalan suara bahasa \(cleanLang) tidak tersedia; dikte tidak dimulai."
             if privacyLevel == .secret {
                 dictationStatusText = "SECRET_VOICE_STT_UNAVAILABLE: pengenalan suara bahasa \(cleanLang) tidak tersedia; dikte Secret tidak dimulai."
             }
@@ -438,6 +514,15 @@ extension SpeechService: AVSpeechSynthesizerDelegate {
         Task { @MainActor in
             guard self.currentUtterance === utterance else { return }
             self.stopSpeaking()
+        }
+    }
+    // RONDE61_TTS_DIDCONTINUE: pause sistem yang lanjut lagi
+    // memasang ulang watchdog penuh; watchdog pause 10 dtk tidak
+    // membunuh ucapan yang sudah jalan lagi.
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            guard self.currentUtterance === utterance else { return }
+            self.armTTSWatchdog61(utterance: utterance, seconds: 120)
         }
     }
 }

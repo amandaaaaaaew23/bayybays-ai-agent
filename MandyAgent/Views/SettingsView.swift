@@ -1104,8 +1104,7 @@ struct DataSettingsView: View {
                 if failed > 0 {
                     status = "WIPE_PARTIAL: \(failed) chat gagal dihapus dari disk dan dipertahankan."
                 } else {
-                    store.chatDrafts = [:]
-                    PersistenceStore.saveChatDrafts([:])
+                    store.clearAllDrafts70()
                     store.newChat()
                 }
             }

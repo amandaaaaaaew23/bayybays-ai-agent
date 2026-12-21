@@ -108,6 +108,14 @@ final class MCPServerService {
     private var allowBucketTokens: Double = 20
     private var allowBucketLastRefill = Date()
     private var relayDispatchActive = 0
+    // RONDE83_MCP_RELAY_FRAME_INVALID: koalesi audit+balasan frame
+    // relay rusak maks 1x/detik; sisanya dihitung, bukan dibalas.
+    private var lastRelayInvalidFrameAt83 = Date.distantPast
+    private var suppressedRelayInvalidFrames83 = 0
+    // RONDE64_AUDIT_DEBOUNCE: persist audit maks 1x/detik.
+    private var auditPersistTask64: Task<Void, Never>?
+    private var auditPersistDirty64 = false
+    private var lastAuditPersistAt64 = Date.distantPast
     /// Ronde 29 B8a: dedupe relay per (authFingerprint, reqId) +
     /// payloadHash; in-flight tidak pernah di-evict, LRU hanya
     /// completed. B8b ditunda: lanEnabled tetap false (fail-closed).
@@ -119,6 +127,16 @@ final class MCPServerService {
         let payloadHash: String
         var lastUsedAt: Date
         var reply: String? // nil = in-flight
+        // RONDE64_DEDUPE_EPOCH: reply tercache hanya sah untuk epoch
+        // token saat ia dibuat; rotasi token membatalkannya.
+        let tokenEpoch64: UInt64
+    }
+
+    /// RONDE64_DEDUPE_EPOCH: buang reply completed (in-flight tetap
+    /// agar reqId tidak terkunci); dipanggil saat rotasi token,
+    /// panic, disable, atau permission berubah.
+    private func clearCompletedRelayDedupe64() {
+        relaySeenReqIds = relaySeenReqIds.filter { $0.value.reply == nil }
     }
     private var relaySeenReqIds: [RelayDedupeKey: RelayDedupeEntry] = [:]
     private static let relayInFlightCap = 32
@@ -239,6 +257,7 @@ final class MCPServerService {
             return (old, false)
         }
         tokenEpoch &+= 1
+        clearCompletedRelayDedupe64() // RONDE64_DEDUPE_EPOCH
         cancelCurrentApproval()
         return (hex, true)
     }
@@ -260,6 +279,12 @@ final class MCPServerService {
     // MARK: - Lifecycle Server & Relay
 
     func applyConfig(_ config: MCPServerConfig) {
+        // RONDE64_DEDUPE_EPOCH: disable/permission berubah membatalkan
+        // reply relay tercache (jangan layani output lama sesudahnya).
+        if !config.enabled
+            || config.toolPermissions != currentConfig.toolPermissions {
+            clearCompletedRelayDedupe64()
+        }
         currentConfig = config
         if config.enabled { isPanicActive = false }
         if !config.enabled {
@@ -299,6 +324,7 @@ final class MCPServerService {
 
     func handleSceneDidEnterBackground() {
         isBackgroundSuspended = true
+        flushAuditPersist64() // RONDE64_AUDIT_DEBOUNCE
         listenerGeneration &+= 1
         // RONDE43_BG_CLEANUP: batalkan SEMUA approval (aktif+antre);
         // cancelCurrentApproval saja mempromosikan waiter berikutnya
@@ -326,6 +352,7 @@ final class MCPServerService {
         cancelActiveExecutions { _, _ in true }
         stopServer()
         disconnectRelay()
+        clearCompletedRelayDedupe64() // RONDE64_DEDUPE_EPOCH
         cancelAllApprovals()
         showOLEDDimmer = false
         updateKeepAwake(enabled: false)
@@ -342,6 +369,7 @@ final class MCPServerService {
                     argsPreview: didRotate ? "Server dimatikan & token dirotasi"
                         : (rotateAuthToken ? "Server dimatikan; rotasi token GAGAL, token lama masih berlaku" : "Server dimatikan"),
                     decision: "killed", durationMs: 0)
+        flushAuditPersist64() // RONDE64_AUDIT_DEBOUNCE
         return updated
     }
 
@@ -589,9 +617,39 @@ final class MCPServerService {
             let headerStr = String(decoding: headerData, as: UTF8.self)
             let lines = headerStr.components(separatedBy: "\r\n")
             guard let reqLine = lines.first else { conn.cancel(); return }
-            let reqParts = reqLine.split(separator: " ")
-            guard reqParts.count >= 2 else { conn.cancel(); return }
-            let method = String(reqParts[0]).uppercased()
+            // RONDE77_MCP_REQUEST_LINE: dulu split(" ") membuang
+            // segmen kosong, cukup >=2 token, versi HTTP diabaikan,
+            // dan method di-uppercase, jadi "POST /mcp" (tanpa
+            // versi), "POST  /mcp HTTP/9.9 EKSTRA", "post /mcp
+            // HTTP/1.1", target "*" / absolute-URI semua terbaca
+            // request sah (parser differential RFC 9112: request-
+            // line = method SP request-target SP HTTP-version).
+            // Kini wajib tepat 3 token berpisah satu SP: method
+            // 1*tchar case-sensitive (tanpa uppercase), target
+            // origin-form "/" + ASCII terlihat, versi HTTP/1.0
+            // atau HTTP/1.1; selain itu 400. Klien sah MCP/REST
+            // (curl/URLSession) selalu mengirim bentuk ini.
+            let reqParts = reqLine.split(separator: " ",
+                                         omittingEmptySubsequences: false)
+            let tchar77 = Set("!#$%&'*+-.^_`|~")
+            guard reqParts.count == 3,
+                  !reqParts[0].isEmpty,
+                  reqParts[0].allSatisfy({ $0.isASCII
+                      && ($0.isLetter || $0.isNumber
+                          || tchar77.contains($0)) }),
+                  reqParts[1].hasPrefix("/"),
+                  reqParts[1].allSatisfy({ $0.isASCII
+                      && ($0.asciiValue ?? 0) > 0x20
+                      && ($0.asciiValue ?? 0) != 0x7F }),
+                  reqParts[2] == "HTTP/1.0" || reqParts[2] == "HTTP/1.1"
+            else {
+                self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                    statusCode: 400, statusText: "Bad Request",
+                    contentType: "application/json", extraHeaders: [:],
+                    body: Data(#"{"error":"Request-line tidak valid"}"#.utf8)))
+                return
+            }
+            let method = String(reqParts[0])
             let rawTarget = String(reqParts[1])
             let cleanPath = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
 
@@ -604,22 +662,88 @@ final class MCPServerService {
             }
             var headers: [String: String] = [:]
             var duplicateSensitive = false
+            var malformedHeaderLine76 = false
+            // RONDE76_MCP_HEADER_LINE: dulu baris header tanpa kolon
+            // diabaikan diam-diam dan nama header di-trimming
+            // .whitespaces, jadi obs-fold " Content-Length: 5",
+            // "Content-Length : 5", dan NBSP sebelum kolon terbaca
+            // header sah (parser differential, RFC 9112 mewajibkan
+            // 400 untuk whitespace sebelum kolon / obs-fold).
+            // Kini tiap baris wajib "nama: nilai" dengan nama
+            // 1*tchar RFC 9110 (ALPHA/DIGIT/!#$%&'*+-.^_`|~);
+            // selain itu 400. Nilai dan duplikat sensitif tidak
+            // berubah; klien sah (curl/URLSession) tidak terdampak.
+            let tchar76 = Set("!#$%&'*+-.^_`|~")
             for line in lines.dropFirst() {
-                if let colon = line.firstIndex(of: ":") {
-                    let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                    if headers[k] != nil,
-                       ["content-length", "transfer-encoding", "host"].contains(k) {
-                        duplicateSensitive = true
-                    }
-                    headers[k] = v
+                guard let colon = line.firstIndex(of: ":") else {
+                    malformedHeaderLine76 = true
+                    continue
                 }
+                let name76 = String(line[..<colon])
+                guard !name76.isEmpty,
+                      name76.allSatisfy({ $0.isASCII
+                          && ($0.isLetter || $0.isNumber
+                              || tchar76.contains($0)) }) else {
+                    malformedHeaderLine76 = true
+                    continue
+                }
+                let k = name76.lowercased()
+                // RONDE78_MCP_HEADER_VALUE: dulu nilai header
+                // diterima apa adanya (CTL/NUL/DEL/bare-LF di dalam
+                // nilai lolos, RFC 9110 field-content hanya HTAB/SP/
+                // VCHAR/obs-text) dan OWS di-trimming .whitespaces
+                // (Unicode Zs: NBSP/em-space/ideographic-space ikut
+                // hilang), jadi "Content-Length: NBSP 5",
+                // "Transfer-Encoding: chunked NBSP", Host/token
+                // ber-NBSP terbaca sah dan Origin NBSP terbaca
+                // kosong (parser differential). Kini nilai wajib
+                // tanpa CTL (selain HTAB) dan tanpa DEL, selain itu
+                // 400; OWS hanya SP/HTAB di nilai dan di semua
+                // trimming hilir (TE/Host/token/parseHostHeader).
+                // Non-ASCII >= 0x80 (obs-text/UTF-8) tetap lolos.
+                let rawValue78 = line[line.index(after: colon)...]
+                guard rawValue78.unicodeScalars.allSatisfy({
+                    $0.value == 0x09
+                        || ($0.value >= 0x20 && $0.value != 0x7F)
+                }) else {
+                    malformedHeaderLine76 = true
+                    continue
+                }
+                let v = String(rawValue78).trimmingCharacters(
+                    in: CharacterSet(charactersIn: " \t"))
+                // RONDE79_MCP_DUP_SENSITIVE_HEADER: dulu hanya
+                // Content-Length/Transfer-Encoding/Host yang
+                // duplikatnya ditolak; Authorization/Origin/
+                // X-Api-Key/Mcp-Method/Mcp-Name last-wins, jadi
+                // "Origin: jahat" lalu "Origin: localhost",
+                // Authorization kosong lalu Bearer sah, dan
+                // Mcp-Method tidak cocok lalu cocok terbaca sah
+                // (parser differential thd pembaca first-wins).
+                // Kini semua header yang dipakai keputusan
+                // auth/origin/routing validasi duplikatnya 400,
+                // termasuk identik/kosong+valid. Header daftar
+                // non-sensitif (Accept/Content-Type/dll) tetap
+                // last-wins; klien sah tidak menggandakan ini.
+                if headers[k] != nil,
+                   ["content-length", "transfer-encoding", "host",
+                    "authorization", "origin", "x-api-key",
+                    "mcp-method", "mcp-name"].contains(k) {
+                    duplicateSensitive = true
+                }
+                headers[k] = v
+            }
+            if malformedHeaderLine76 {
+                self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                    statusCode: 400, statusText: "Bad Request",
+                    contentType: "application/json", extraHeaders: [:],
+                    body: Data(#"{"error":"Baris header tidak valid"}"#.utf8)))
+                return
             }
             if duplicateSensitive {
                 self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
                     statusCode: 400, statusText: "Bad Request",
                     contentType: "application/json", extraHeaders: [:],
-                    body: Data(#"{"error":"Header Content-Length/Transfer-Encoding/Host duplikat ditolak"}"#.utf8)))
+                    body: Data(#"{"error":"Header sensitif duplikat ditolak"}"#.utf8)))
                 return
             }
 
@@ -633,7 +757,7 @@ final class MCPServerService {
                 return
             }
 
-            let teRaw = headers["transfer-encoding"]?.lowercased().trimmingCharacters(in: .whitespaces)
+            let teRaw = headers["transfer-encoding"]?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             let isChunked = teRaw == "chunked"
             if teRaw != nil && (!isChunked || headers["content-length"] != nil) {
                 self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
@@ -686,7 +810,23 @@ final class MCPServerService {
                         body: Data(#"{"error":"Content-Length harus digit non-negatif"}"#.utf8)))
                     return
                 }
-                let contentLen = clRaw.flatMap(Int.init) ?? 0
+                // RONDE73_MCP_CL_OVERFLOW: clRaw sudah terbukti digit
+                // non-negatif di atas, jadi Int(clRaw) == nil hanya
+                // berarti overflow > Int.max, jauh di atas cap 1 MB.
+                // Dulu flatMap(...) ?? 0 mengubahnya jadi 0 dan request
+                // diteruskan dengan body kosong; kini 413 seperti
+                // Content-Length > cap. Tanpa header tetap 0, dan
+                // leading-zero bernilai kecil tetap ter-parse normal.
+                let parsedContentLen73 = clRaw.flatMap(Int.init)
+                if clRaw != nil && parsedContentLen73 == nil {
+                    self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
+                        statusCode: 413, statusText: "Payload Too Large",
+                        contentType: "application/json", extraHeaders: [:],
+                        body: Data(#"{"error":"Content-Length melebihi 1 MB"}"#.utf8)
+                    ))
+                    return
+                }
+                let contentLen = parsedContentLen73 ?? 0
                 if contentLen > maxBodyBytes {
                     self.sendHTTPResponse(conn: conn, response: HTTPResponsePayload(
                         statusCode: 413, statusText: "Payload Too Large",
@@ -737,7 +877,29 @@ final class MCPServerService {
                 return .needMore
             }
             let sizeLine = String(decoding: raw[cursor..<lineEnd.lowerBound], as: UTF8.self)
-            let hexPart = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            // RONDE74_MCP_CHUNK_EMPTY_SIZE: split Swift default
+            // membuang subsekuens kosong, jadi size-line ";a"/";0"
+            // dulu terbaca chunk-size a/0 padahal ukurannya kosong
+            // (chunk-ext tanpa chunk-size, RFC 9112 tidak sah).
+            // omittingEmptySubsequences:false mempertahankan segmen
+            // pertama kosong -> guard 1...6 di bawah menolaknya
+            // sebagai .invalid. Chunk sah "5;ext"/"5" tidak berubah.
+            let sizeSeg75 = sizeLine.split(separator: ";", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            // RONDE75_MCP_CHUNK_SIZE_WS: trimming .whitespaces dulu
+            // menerima chunk-size ber-whitespace depan/belakang,
+            // termasuk NBSP/Unicode (CharacterSet.whitespaces),
+            // padahal RFC 9112 chunk-size = 1*HEXDIG dan BWS hanya
+            // sah sebelum ';' chunk-ext. Kini hanya SP/HTAB ekor
+            // sebelum ';' yang dibuang ("5 ;ext" tetap sah);
+            // " 5", "5 ", NBSP -> guard hex di bawah .invalid.
+            let hexPart: String
+            if sizeLine.contains(";") {
+                var seg75 = sizeSeg75
+                while seg75.last == " " || seg75.last == "\t" { seg75.removeLast() }
+                hexPart = seg75
+            } else {
+                hexPart = sizeSeg75
+            }
             guard (1...6).contains(hexPart.count),
                   hexPart.allSatisfy({ $0.isHexDigit }),
                   let chunkSize = Int(hexPart, radix: 16) else {
@@ -794,12 +956,12 @@ final class MCPServerService {
             if !isOriginAllowed(origin) {
                 recordAudit(source: req.remoteSource, toolName: "ORIGIN_BLOCK",
                             argsPreview: origin, decision: "forbidden_origin", durationMs: 0)
-                return jsonHTTP(403, "Forbidden", ["error": "Origin tidak diizinkan: \(origin)"])
+                return jsonHTTP(403, "Forbidden", ["error": "Origin tidak diizinkan: \(PersistenceStore.capUTF8(origin, maxBytes: 128))"]) // RONDE60_MCP_AUDIT_CAPS
             }
         }
         // Bind selalu loopback (lanEnabled=false): Host wajib ada di jalur langsung
         // dan harus persis loopback; jalur relay Host dievaluasi bila dikirim.
-        let rawHostHeader = req.headers["host"]?.trimmingCharacters(in: .whitespaces) ?? ""
+        let rawHostHeader = req.headers["host"]?.trimmingCharacters(in: CharacterSet(charactersIn: " \t")) ?? ""
         if req.remoteSource.hasPrefix("LAN:"), rawHostHeader.isEmpty {
             return jsonHTTP(400, "Bad Request", ["error": "Header Host wajib ada."])
         }
@@ -808,7 +970,7 @@ final class MCPServerService {
             if hostOnly != "127.0.0.1" && hostOnly != "localhost" && hostOnly != "::1" {
                 recordAudit(source: req.remoteSource, toolName: "HOST_REBIND_BLOCK",
                             argsPreview: rawHostHeader, decision: "forbidden_host", durationMs: 0)
-                return jsonHTTP(403, "Forbidden", ["error": "Host header ditolak (proteksi DNS Rebinding): \(rawHostHeader)"])
+                return jsonHTTP(403, "Forbidden", ["error": "Host header ditolak (proteksi DNS Rebinding): \(PersistenceStore.capUTF8(rawHostHeader, maxBytes: 128))"]) // RONDE60_MCP_AUDIT_CAPS
             }
         }
 
@@ -817,12 +979,21 @@ final class MCPServerService {
             return jsonHTTP(200, "OK", ["ok": true])
         }
 
+        // RONDE64_ROUTE_GUARD: koneksi yang sudah diterima tidak boleh
+        // tetap dilayani (daftar tool dll) sesudah MCP dimatikan/
+        // panic/background; guard eksekusi saja tidak cukup.
+        guard currentConfig.enabled, !isPanicActive,
+              !isBackgroundSuspended else {
+            return jsonHTTP(403, "Forbidden",
+                            ["error": "MCP_NONAKTIF: server MCP mati/panic/background."])
+        }
+
         // 3. Validasi Bearer Token 256-bit untuk semua endpoint selain /health
         let expectedToken = ensureToken()
         let authHeader = req.headers["authorization"] ?? ""
         let providedToken: String
         if authHeader.lowercased().hasPrefix("bearer ") {
-            providedToken = String(authHeader.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            providedToken = String(authHeader.dropFirst(7)).trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         } else {
             providedToken = ""
         }
@@ -868,7 +1039,7 @@ final class MCPServerService {
             ])
         }
 
-        return jsonHTTP(404, "Not Found", ["error": "Endpoint tidak ditemukan: \(req.method) \(req.path)"])
+        return jsonHTTP(404, "Not Found", ["error": "Endpoint tidak ditemukan: \(req.method) \(PersistenceStore.capUTF8(req.path, maxBytes: 128))"]) // RONDE60_MCP_AUDIT_CAPS
     }
 
     private func isOriginAllowed(_ origin: String) -> Bool {
@@ -889,7 +1060,7 @@ final class MCPServerService {
 
     /// Parse Host header: "127.0.0.1:8765" -> 127.0.0.1, "[::1]:8765" -> ::1.
     nonisolated static func parseHostHeader(_ raw: String) -> String {
-        let h = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        let h = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased()
         if h.hasPrefix("[") {
             guard let close = h.firstIndex(of: "]") else { return "" }
             let inside = String(h[h.index(after: h.startIndex)..<close])
@@ -1171,7 +1342,7 @@ final class MCPServerService {
         guard allowedSpecs.contains(where: { $0.name == name }) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                         decision: "blocked_unknown", durationMs: 0)
-            return ("Tool '\(name)' tidak tersedia atau diblokir demi keamanan.", true, 403)
+            return ("Tool '\(PersistenceStore.capUTF8(name, maxBytes: 128))' tidak tersedia atau diblokir demi keamanan.", true, 403) // RONDE60_MCP_AUDIT_CAPS
         }
 
         let perm = permission(for: name)
@@ -1191,7 +1362,7 @@ final class MCPServerService {
         case .deny:
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                         decision: "denied_policy", durationMs: 0)
-            return ("Tool '\(name)' dilarang oleh kebijakan izin konektor di iPhone.", true, 403)
+            return ("Tool '\(PersistenceStore.capUTF8(name, maxBytes: 128))' dilarang oleh kebijakan izin konektor di iPhone.", true, 403) // RONDE60_MCP_AUDIT_CAPS
 
         case .confirm:
             // RONDE56_MCP_PEER_GONE_TOMBSTONE: jangan tampilkan
@@ -1437,20 +1608,54 @@ final class MCPServerService {
     }
 
     private func recordAudit(source: String, toolName: String, argsPreview: String, decision: String, durationMs: Int) {
-        let redacted = PrivacyGate.redactForDiagnosticExport(argsPreview)
+        // RONDE60_MCP_AUDIT_CAPS: semua field di-cap byte SEBELUM
+        // redact/encode. Path/Origin/Host relay tak terauth bisa
+        // ~1 MB per frame; dulu toolName/source/decision mentah
+        // masuk 300 entri + encode-penuh tiap recordAudit
+        // (amplifikasi freeze/OOM + racun file audit).
+        let cappedArgs60 = PersistenceStore.capUTF8(argsPreview, maxBytes: 2_048)
+        let redacted = PrivacyGate.redactForDiagnosticExport(cappedArgs60)
         let cleanPreview = String(redacted.replacingOccurrences(of: "\n", with: " ").prefix(180))
         let entry = MCPAuditEntry(
             timestamp: Date(),
-            source: source,
-            toolName: toolName,
+            source: PersistenceStore.capUTF8(source, maxBytes: 128),
+            toolName: PersistenceStore.capUTF8(toolName, maxBytes: 128),
             argsPreview: cleanPreview,
-            decision: decision,
+            decision: PersistenceStore.capUTF8(decision, maxBytes: 64),
             durationMs: durationMs
         )
         auditLogs.insert(entry, at: 0)
         if auditLogs.count > 300 {
             auditLogs.removeLast(auditLogs.count - 300)
         }
+        scheduleAuditPersist64()
+    }
+
+    /// RONDE64_AUDIT_DEBOUNCE: request tak terauth beruntun tidak
+    /// boleh memaksa encode+tulis ulang 300 entri audit tiap frame
+    /// (amplifikasi freeze/disk di MainActor). Entri tetap masuk
+    /// memori seketika; persist di-coalesce maks 1x/detik + flush
+    /// eksplisit saat panic/background/disable.
+    private func scheduleAuditPersist64() {
+        auditPersistDirty64 = true
+        if Date().timeIntervalSince(lastAuditPersistAt64) >= 1 {
+            flushAuditPersist64()
+        } else if auditPersistTask64 == nil {
+            auditPersistTask64 = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.auditPersistTask64 = nil
+                self.flushAuditPersist64()
+            }
+        }
+    }
+
+    private func flushAuditPersist64() {
+        auditPersistTask64?.cancel()
+        auditPersistTask64 = nil
+        guard auditPersistDirty64 else { return }
+        auditPersistDirty64 = false
+        lastAuditPersistAt64 = Date()
         PersistenceStore.saveMCPAudit(auditLogs)
     }
 
@@ -1508,6 +1713,19 @@ final class MCPServerService {
 
         relayStatusText = "Menghubungkan ke relay…"
         let task = URLSession.shared.webSocketTask(with: req)
+        // RONDE85_MCP_RELAY_OVERSIZE_FLOOD: maximumMessageSize
+        // bawaan URLSession 1 MiB membuat receive() throw untuk
+        // frame >1 MiB SEBELUM cek cap semantik di loop, jadi satu
+        // frame kebesaran membunuh koneksi, membatalkan approval
+        // generasi ini, dan memicu reconnect 4 dtk (audit
+        // RELAY_FRAME_TOO_LARGE praktis kode mati untuk frame
+        // string). Ditantang memori: slack besar = buffer DoS.
+        // Direvisi slack sempit 64 KiB di atas cap semantik
+        // 1_048_576: frame sedikit kebesaran mencapai audit +
+        // continue (koneksi selamat, frame sah berikut jalan),
+        // frame jauh lebih besar tetap gagal receive dengan
+        // buffer terikat ~1,125 MiB. Wajib diset sebelum resume.
+        task.maximumMessageSize = 1_048_576 + 65_536
         relayTask = task
         task.resume()
         relayConnected = false
@@ -1596,24 +1814,260 @@ final class MCPServerService {
                 @unknown default: rawText = ""
                 }
                 if rawText.utf8.count > 1_048_576 {
-                    recordAudit(source: "RELAY", toolName: "RELAY_FRAME_TOO_LARGE",
-                                argsPreview: "\(rawText.utf8.count) byte",
-                                decision: "rejected", durationMs: 0)
+                    // RONDE85_MCP_RELAY_OVERSIZE_FLOOD: audit frame
+                    // terlalu besar dulu per frame tanpa koalesi,
+                    // jadi flood frame ~1 MiB mengeviksi audit
+                    // 300 entri. Kini berbagi bucket ronde83
+                    // (maks 1 audit/detik total jalur frame rusak/
+                    // tak dikenal/terlalu besar/reqId rusak);
+                    // tetap tanpa balasan seperti sebelumnya.
+                    let now85a = Date()
+                    if now85a.timeIntervalSince(
+                        lastRelayInvalidFrameAt83) >= 1 {
+                        let suppressed85a =
+                            suppressedRelayInvalidFrames83
+                        suppressedRelayInvalidFrames83 = 0
+                        lastRelayInvalidFrameAt83 = now85a
+                        recordAudit(source: "RELAY", toolName: "RELAY_FRAME_TOO_LARGE",
+                                    argsPreview: "\(rawText.utf8.count) byte, \(suppressed85a) ditekan",
+                                    decision: "rejected", durationMs: 0)
+                    } else {
+                        suppressedRelayInvalidFrames83 &+= 1
+                    }
                     continue
                 }
+                // RONDE83_MCP_RELAY_FRAME_INVALID: dulu frame relay
+                // JSON rusak, non-object (array/string/angka/null/
+                // bool), atau melebihi cap kedalaman hilang diam
+                // tanpa audit/balasan, jadi relay rusak/menyerang
+                // tidak terlihat dan client menggantung. Kini frame
+                // kosong/whitespace tetap diam (keepalive/@unknown),
+                // frame lain yang bukan object JSON diaudit +
+                // dibalas 400 MCP_RELAY_FRAME_INVALID reqId null.
+                // Ditantang flood: frame 1 byte tidak boleh memicu
+                // balasan ~200 byte + eviksi audit 300 entri per
+                // frame, jadi audit+balasan dikoalesi maks 1x/detik
+                // dan frame tertekan dihitung untuk audit berikut.
+                // Preview audit hanya jumlah byte, tanpa isi frame
+                // (rahasia/racun tidak masuk log).
                 guard let data = rawText.data(using: .utf8),
-                      let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else { continue }
+                      let obj = try? CappedJSON.parseObject(with: data) as? [String: Any] else {
+                    if !rawText.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty {
+                        let now83 = Date()
+                        if now83.timeIntervalSince(
+                            lastRelayInvalidFrameAt83) >= 1 {
+                            let suppressed83 =
+                                suppressedRelayInvalidFrames83
+                            suppressedRelayInvalidFrames83 = 0
+                            lastRelayInvalidFrameAt83 = now83
+                            recordAudit(
+                                source: "RELAY",
+                                toolName: "MCP_RELAY_FRAME_INVALID",
+                                argsPreview: "\(rawText.utf8.count) byte, \(suppressed83) ditekan",
+                                decision: "rejected", durationMs: 0)
+                            let errObj83: [String: Any] = [
+                                "reqId": NSNull(), "status": 400,
+                                "headers": ["Content-Type": "application/json"],
+                                "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_RELAY_FRAME_INVALID: frame relay wajib object JSON.\"}}",
+                            ]
+                            if let d = try? JSONSerialization.data(
+                                withJSONObject: errObj83) {
+                                try? await task.send(.string(
+                                    String(decoding: d, as: UTF8.self)))
+                            }
+                        } else {
+                            suppressedRelayInvalidFrames83 &+= 1
+                        }
+                    }
+                    continue
+                }
+
+                // RONDE82_MCP_RELAY_REQID_STRICT: dulu reqId hadir
+                // tetapi non-string (angka/bool/null/array/object)
+                // atau string kosong jatuh diam-diam ke cek mode
+                // mentah: tanpa jsonrpc frame hilang tanpa balasan
+                // (client relay menggantung), dengan jsonrpc balasannya
+                // menyesatkan RELAY_RAW_MODE_DISABLED. reqId string
+                // berisi CTL/DEL lolos ke kunci dedupe/connectionId,
+                // dan reqId >128 byte baru ditolak sesudah parsing
+                // header + mutasi eviksi dedupe. Kini reqId hadir
+                // wajib string 1...relayReqIdMaxBytes byte tanpa
+                // CTL/DEL (opaque: spasi/unicode/:/ tetap sah,
+                // generatornya di relay eksternal); selain itu
+                // audit + 400 MCP_REQID_INVALID reqId null sebelum
+                // dedupe/eksekusi. reqId ABSEN tidak berubah: mode
+                // mentah jsonrpc tetap ditolak, frame kontrol relay
+                // (ping/hello/ack) tetap diam agar tidak memicu loop.
+                if let rawReqId82 = obj["reqId"],
+                   !((rawReqId82 as? String).map {
+                       !$0.isEmpty
+                           && $0.utf8.count <= Self.relayReqIdMaxBytes
+                           && $0.unicodeScalars.allSatisfy {
+                               $0.value >= 0x20 && $0.value != 0x7F
+                           }
+                   } ?? false) {
+                    // RONDE85_MCP_RELAY_OVERSIZE_FLOOD: audit +
+                    // balasan reqId rusak dulu per frame tanpa
+                    // koalesi (frame ~15 byte memicu balasan
+                    // ~230 byte + eviksi audit). Balasannya
+                    // reqId null alias tidak terkorelasi ke client
+                    // mana pun, jadi menekan banjirnya tidak
+                    // menggantung client sah; sinyal debug relay
+                    // tetap maks 1x/detik lewat bucket ronde83,
+                    // frame tertekan dihitung di audit berikut.
+                    let now85b = Date()
+                    if now85b.timeIntervalSince(
+                        lastRelayInvalidFrameAt83) >= 1 {
+                        let suppressed85b =
+                            suppressedRelayInvalidFrames83
+                        suppressedRelayInvalidFrames83 = 0
+                        lastRelayInvalidFrameAt83 = now85b
+                        recordAudit(source: "RELAY", toolName: "MCP_REQID_INVALID",
+                                    argsPreview: "reqId tidak sah, \(suppressed85b) ditekan",
+                                    decision: "rejected", durationMs: 0)
+                        let errObj82: [String: Any] = [
+                            "reqId": NSNull(), "status": 400,
+                            "headers": ["Content-Type": "application/json"],
+                            "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_REQID_INVALID: reqId relay wajib string 1-128 byte tanpa CTL/DEL.\"}}",
+                        ]
+                        if let d = try? JSONSerialization.data(withJSONObject: errObj82) {
+                            try? await task.send(.string(String(decoding: d, as: UTF8.self)))
+                        }
+                    } else {
+                        suppressedRelayInvalidFrames83 &+= 1
+                    }
+                    continue
+                }
 
                 if let reqId = obj["reqId"] as? String, !reqId.isEmpty {
                     // Mode 1: envelope HTTP tunnel. Header mulai dari kosong:
                     // kredensial client wajib datang di envelope, tidak diinjeksi lokal.
-                    let method = (obj["method"] as? String ?? "POST").uppercased()
-                    let path = obj["path"] as? String ?? "/mcp"
-                    var hdrs: [String: String] = [:]
-                    if let incomingHdrs = obj["headers"] as? [String: Any] {
-                        for (k, v) in incomingHdrs { hdrs[k.lowercased()] = "\(v)" }
+                    // RONDE81_MCP_RELAY_ENVELOPE_STRICT: dulu method/
+                    // path/body non-string (termasuk null eksplisit)
+                    // diam-diam jadi POST//mcp/{} dan method di-
+                    // uppercase, jadi envelope rusak terbaca request
+                    // sah dan "post" relay lolos padahal jalur
+                    // langsung ronde77 case-sensitive; path string
+                    // pun bebas ("*", absolute-URI, spasi/CTL,
+                    // query tidak di-strip seperti jalur langsung).
+                    // Kini default hanya bila field ABSEN (kompat
+                    // relay lama); field hadir wajib string sah:
+                    // method 1-64 tchar case-sensitive, path
+                    // origin-form "/" + ASCII terlihat <=16 KB
+                    // (query di-strip saat routing, hash dedupe
+                    // tetap path asli), body string apa adanya
+                    // (parse JSON tetap urusan route). Selain itu
+                    // 400 sebelum dedupe/eksekusi.
+                    var invalidRelayEnvelope81 = false
+                    let tchar81 = Set("!#$%&'*+-.^_`|~")
+                    let method: String
+                    if let rawMethod81 = obj["method"] {
+                        if let m81 = rawMethod81 as? String,
+                           (1...64).contains(m81.count),
+                           m81.allSatisfy({ $0.isASCII
+                               && ($0.isLetter || $0.isNumber
+                                   || tchar81.contains($0)) }) {
+                            method = m81
+                        } else {
+                            invalidRelayEnvelope81 = true
+                            method = "POST"
+                        }
+                    } else {
+                        method = "POST"
                     }
-                    let bodyStr = obj["body"] as? String ?? "{}"
+                    let path: String
+                    if let rawPath81 = obj["path"] {
+                        if let p81 = rawPath81 as? String,
+                           p81.utf8.count <= 16 * 1024,
+                           p81.hasPrefix("/"),
+                           p81.allSatisfy({ $0.isASCII
+                               && ($0.asciiValue ?? 0) > 0x20
+                               && ($0.asciiValue ?? 0) != 0x7F }) {
+                            path = p81
+                        } else {
+                            invalidRelayEnvelope81 = true
+                            path = "/mcp"
+                        }
+                    } else {
+                        path = "/mcp"
+                    }
+                    let cleanRelayPath81 = path.split(separator: "?")
+                        .first.map(String.init) ?? path
+                    var hdrs: [String: String] = [:]
+                    var duplicateSensitiveRelay79 = false
+                    // RONDE80_MCP_RELAY_HEADERS_STRICT: dulu headers
+                    // non-object diabaikan diam-diam dan nilai
+                    // non-string distringify "\(v)" (angka 5 ->
+                    // "5", true -> "1", null -> "<null>", array ->
+                    // "[\"Bearer x\"]"), nama header tidak
+                    // divalidasi, dan nilai string boleh berisi
+                    // CTL/CR/LF/NUL -- semua yang jalur langsung
+                    // tolak sejak ronde76/78. Relay sah meneruskan
+                    // header HTTP sebagai object string->string.
+                    // Kini selaras jalur langsung: headers wajib
+                    // object <=64 entri, total nama+nilai <=16 KB,
+                    // nama 1*tchar, nilai wajib string tanpa CTL
+                    // (selain HTAB)/DEL; OWS SP/HTAB di-trim seperti
+                    // jalur langsung (NBSP tidak). Selain itu 400.
+                    var invalidRelayHeaders80 = false
+                    if let rawHdrs80 = obj["headers"] {
+                        if let incomingHdrs = rawHdrs80 as? [String: Any] {
+                            if incomingHdrs.count > 64 {
+                                invalidRelayHeaders80 = true
+                            }
+                            var totalHeaderBytes80 = 0
+                            let tchar80 = Set("!#$%&'*+-.^_`|~")
+                            for (k, v) in incomingHdrs {
+                                totalHeaderBytes80 += k.utf8.count
+                                    + ((v as? String)?.utf8.count ?? 0)
+                                guard !k.isEmpty,
+                                      k.allSatisfy({ $0.isASCII
+                                          && ($0.isLetter || $0.isNumber
+                                              || tchar80.contains($0)) }),
+                                      let sv80 = v as? String,
+                                      sv80.unicodeScalars.allSatisfy({
+                                          $0.value == 0x09
+                                              || ($0.value >= 0x20
+                                                  && $0.value != 0x7F)
+                                      }) else {
+                                    invalidRelayHeaders80 = true
+                                    continue
+                                }
+                                let lk79 = k.lowercased()
+                                if hdrs[lk79] != nil,
+                                   ["content-length", "transfer-encoding", "host",
+                                    "authorization", "origin", "x-api-key",
+                                    "mcp-method", "mcp-name"].contains(lk79) {
+                                    duplicateSensitiveRelay79 = true
+                                }
+                                var tv80 = sv80
+                                while tv80.first == " " || tv80.first == "\t" {
+                                    tv80.removeFirst()
+                                }
+                                while tv80.last == " " || tv80.last == "\t" {
+                                    tv80.removeLast()
+                                }
+                                hdrs[lk79] = tv80
+                            }
+                            if totalHeaderBytes80 > 16 * 1024 {
+                                invalidRelayHeaders80 = true
+                            }
+                        } else {
+                            invalidRelayHeaders80 = true
+                        }
+                    }
+                    let bodyStr: String
+                    if let rawBody81 = obj["body"] {
+                        if let b81 = rawBody81 as? String {
+                            bodyStr = b81
+                        } else {
+                            invalidRelayEnvelope81 = true
+                            bodyStr = "{}"
+                        }
+                    } else {
+                        bodyStr = "{}"
+                    }
                     // Ronde 29 B8a: kunci dedupe (authFingerprint, reqId)
                     // + payloadHash sha256(method+path+body). reqId sama
                     // dari kredensial sama tetapi payload beda = konflik,
@@ -1645,6 +2099,24 @@ final class MCPServerService {
                             try? await task.send(.string(String(decoding: d, as: UTF8.self)))
                         }
                     }
+                    if invalidRelayEnvelope81 {
+                        await sendRelayError(
+                            status: 400, code: -32600,
+                            message: "MCP_RELAY_ENVELOPE_INVALID: method/path/body relay yang hadir wajib string sah (method 1-64 tchar, path origin-form <=16 KB, body string).")
+                        continue
+                    }
+                    if invalidRelayHeaders80 {
+                        await sendRelayError(
+                            status: 400, code: -32600,
+                            message: "MCP_RELAY_HEADERS_INVALID: headers relay wajib object <=64 entri string->string, nama tchar, nilai tanpa CTL/DEL, total <=16 KB.")
+                        continue
+                    }
+                    if duplicateSensitiveRelay79 {
+                        await sendRelayError(
+                            status: 400, code: -32600,
+                            message: "MCP_DUP_SENSITIVE_HEADER: header sensitif duplikat (varian huruf) ditolak.")
+                        continue
+                    }
                     if reqId.utf8.count > Self.relayReqIdMaxBytes {
                         await sendRelayError(
                             status: 400, code: -32600,
@@ -1656,10 +2128,22 @@ final class MCPServerService {
                             await sendRelayError(
                                 status: 400, code: -32600,
                                 message: "MCP_REQID_PAYLOAD_CONFLICT: reqId sama dengan payload berbeda.")
-                        } else if let cachedReply = seen.reply {
+                        } else if let cachedReply = seen.reply,
+                                  seen.tokenEpoch64 == tokenEpoch,
+                                  currentConfig.enabled, !isPanicActive,
+                                  currentConfig.relayEnabled {
+                            // RONDE64_DEDUPE_EPOCH: cache hit wajib
+                            // epoch token sama + MCP masih aktif;
+                            // dulu token lama sesudah rotasi/panic
+                            // bisa replay output tool tercache.
                             seen.lastUsedAt = now
                             relaySeenReqIds[dedupeKey] = seen
                             try? await task.send(.string(cachedReply))
+                        } else if seen.reply != nil {
+                            relaySeenReqIds.removeValue(forKey: dedupeKey)
+                            await sendRelayError(
+                                status: 401, code: -32600,
+                                message: "MCP_DEDUPE_STALE: reply tercache batal (token/MCP berubah); kirim reqId baru.")
                         } else {
                             let busy: [String: Any] = ["reqId": reqId, "status": 409,
                                 "headers": ["Content-Type": "application/json"],
@@ -1686,8 +2170,10 @@ final class MCPServerService {
                         relaySeenReqIds.removeValue(forKey: oldest)
                     }
                     evictRelayDedupeOverByteCap()
+                    let epochAtInsert64 = tokenEpoch
                     relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
-                        payloadHash: payloadHash, lastUsedAt: now, reply: nil)
+                        payloadHash: payloadHash, lastUsedAt: now, reply: nil,
+                        tokenEpoch64: epochAtInsert64)
                     // RONDE43_DEDUPE_GENERATION: cap waktu insert agar
                     // dispatch generasi lama tidak menghapus entri
                     // in-flight generasi baru ber-key sama.
@@ -1696,7 +2182,7 @@ final class MCPServerService {
                     // Dispatch di child task: approval 60 dtk tidak memblokir receive loop.
                     Task { [weak self] in
                         guard let self else { return }
-                        let parsed = ParsedHTTPRequest(method: method, path: path, headers: hdrs,
+                        let parsed = ParsedHTTPRequest(method: method, path: cleanRelayPath81, headers: hdrs,
                                                        body: Data(bodyStr.utf8), remoteSource: "RELAY",
                                                        connectionId: "relay:\(generation):\(reqId)")
                         let resp = await self.routeRequest(parsed)
@@ -1712,7 +2198,8 @@ final class MCPServerService {
                             if generation == self.relayGeneration {
                                 self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
                                     payloadHash: payloadHash, lastUsedAt: Date(),
-                                    reply: replyText)
+                                    reply: replyText,
+                                    tokenEpoch64: epochAtInsert64)
                                 self.evictRelayDedupeOverByteCap()
                                 try? await task.send(.string(replyText))
                             } else if self.relaySeenReqIds[dedupeKey]?.reply == nil,
@@ -1735,6 +2222,60 @@ final class MCPServerService {
                     ]
                     if let d = try? JSONSerialization.data(withJSONObject: errObj) {
                         try? await task.send(.string(String(decoding: d, as: UTF8.self)))
+                    }
+                } else {
+                    // RONDE84_MCP_RELAY_FRAME_UNKNOWN: dulu frame relay
+                    // object tanpa reqId (reqId sah = envelope, reqId
+                    // rusak sudah ditolak ronde82) dan tanpa
+                    // jsonrpc=="2.0" hilang diam: {} kosong, sampah
+                    // {"foo":1}, request tanpa jsonrpc, dan jsonrpc
+                    // versi/tipe salah semua tak terlihat dan client
+                    // menggantung. Ditantang loop/amplifikasi: balasan
+                    // ke frame kontrol relay (ping/hello/ack) bisa
+                    // memicu loop dan heartbeat berkala tidak boleh
+                    // mengeviksi audit. Direvisi: kontrol sah hanya
+                    // type string persis allowlist sempit tanpa
+                    // jsonrpc/method (field ekstra hello dibiarkan,
+                    // tanpa balasan/audit); object lain diaudit +
+                    // dibalas 400 MCP_RELAY_FRAME_UNKNOWN reqId null,
+                    // berbagi bucket koalesi ronde83 agar total
+                    // audit+balasan frame rusak/tak dikenal maks
+                    // 1x/detik. Preview audit hanya jumlah byte.
+                    let controlTypes84: Set<String> = [
+                        "ping", "pong", "hello", "ack", "heartbeat",
+                        "keepalive", "connected", "welcome",
+                    ]
+                    let isControl84 = obj["jsonrpc"] == nil
+                        && obj["method"] == nil
+                        && ((obj["type"] as? String).map {
+                            controlTypes84.contains($0)
+                        } ?? false)
+                    if !isControl84 {
+                        let now84 = Date()
+                        if now84.timeIntervalSince(
+                            lastRelayInvalidFrameAt83) >= 1 {
+                            let suppressed84 =
+                                suppressedRelayInvalidFrames83
+                            suppressedRelayInvalidFrames83 = 0
+                            lastRelayInvalidFrameAt83 = now84
+                            recordAudit(
+                                source: "RELAY",
+                                toolName: "MCP_RELAY_FRAME_UNKNOWN",
+                                argsPreview: "\(rawText.utf8.count) byte, \(suppressed84) ditekan",
+                                decision: "rejected", durationMs: 0)
+                            let errObj84: [String: Any] = [
+                                "reqId": NSNull(), "status": 400,
+                                "headers": ["Content-Type": "application/json"],
+                                "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"MCP_RELAY_FRAME_UNKNOWN: frame relay wajib envelope reqId, jsonrpc 2.0, atau kontrol type sah.\"}}",
+                            ]
+                            if let d = try? JSONSerialization.data(
+                                withJSONObject: errObj84) {
+                                try? await task.send(.string(
+                                    String(decoding: d, as: UTF8.self)))
+                            }
+                        } else {
+                            suppressedRelayInvalidFrames83 &+= 1
+                        }
                     }
                 }
             } catch {

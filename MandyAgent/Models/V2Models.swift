@@ -364,6 +364,42 @@ struct ThemeConfig: Codable, Equatable {
         hiddenTabs = decodedHidden
     }
 
+    /// RONDE96_EFFECTIVE_APPEARANCE: gelap/terang EFEKTIF satu sumber
+    /// kebenaran. Tema custom/gradien/wallpaper memaksa permukaan chat
+    /// gelap/terang apa pun mode sistem; tanpa ini material, nav, sheet,
+    /// dan Color.primary mengikuti sistem (terang) sementara chat hitam
+    /// (cacat device 21 Des 2026). Luminansi latar tema yang menentukan;
+    /// tema adaptif (tanpa custom) mengikuti pilihan appearance/sistem.
+    func effectiveIsDark(appearance: String, systemDark: Bool) -> Bool {
+        if backgroundMode == "wallpaper" { return true }
+        if backgroundMode == "gradient" {
+            return ColorHex.relativeLuminance(gradientStartHex) <= 0.179
+        }
+        if useCustomColors {
+            return ColorHex.relativeLuminance(backgroundHex) <= 0.179
+        }
+        if appearance == "dark" { return true }
+        if appearance == "light" { return false }
+        return systemDark
+    }
+
+    /// Skema paksa untuk preferredColorScheme: tema custom/gradien/
+    /// wallpaper selalu eksplisit agar SEMUA permukaan (material, nav,
+    /// composer, pill, sheet, Color.primary) sejalan dengan latar chat;
+    /// adaptif+system = nil (ikut iOS).
+    func forcedColorScheme(appearance: String) -> ColorScheme? {
+        if backgroundMode == "wallpaper" || backgroundMode == "gradient"
+            || useCustomColors {
+            return effectiveIsDark(appearance: appearance,
+                                   systemDark: true) ? .dark : .light
+        }
+        switch appearance {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
     var fontDesign: Font.Design {
         switch fontFamily {
         case "rounded": return .rounded
@@ -779,10 +815,15 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
     var enabled: Bool = true
     var requireConfirmation: Bool = true
     var timeoutSeconds: Double = 8
+    /// RONDE62_GRANTED_PERMISSIONS: izin bridge yang disetujui saat
+    /// install/impor/buat. nil = tool lama/user-authored (fs+http
+    /// penuh, label jujur di editor); non-nil ditegakkan runtime.
+    var grantedPermissions: MarketplacePermissionManifest? = nil
 
     init(id: UUID = UUID(), name: String, label: String, description: String,
          parameters: [JSToolParam] = [], rawSchemaOverride: String = "", code: String,
-         enabled: Bool = true, requireConfirmation: Bool = true, timeoutSeconds: Double = 8) {
+         enabled: Bool = true, requireConfirmation: Bool = true, timeoutSeconds: Double = 8,
+         grantedPermissions: MarketplacePermissionManifest? = nil) {
         self.id = id
         self.name = name
         self.label = label
@@ -793,6 +834,7 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
         self.enabled = enabled
         self.requireConfirmation = requireConfirmation
         self.timeoutSeconds = timeoutSeconds
+        self.grantedPermissions = grantedPermissions
     }
 
     init(from decoder: Decoder) throws {
@@ -807,6 +849,25 @@ struct CustomJSTool: Identifiable, Codable, Equatable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         requireConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requireConfirmation) ?? true
         timeoutSeconds = c.ronde31Double(forKey: .timeoutSeconds, default: 8, range: 0.5...60) // ronde31-js-timeout-clamp
+        grantedPermissions = try c.decodeIfPresent(
+            MarketplacePermissionManifest.self, forKey: .grantedPermissions)
+    }
+
+    /// RONDE65_EFFECTIVE_PERMISSIONS: izin yang ditegakkan saat
+    /// eksekusi = grant tersimpan diiris deteksi kode SAAT INI,
+    /// jadi edit kode tidak mewarisi grant lama yang lebih luas.
+    /// nil (belum termigrasi) = kosong, bukan penuh.
+    var effectivePermissions65: MarketplacePermissionManifest {
+        guard let grant65 = grantedPermissions else {
+            return MarketplacePermissionManifest()
+        }
+        let detected65 = MarketplacePackage.detectJSPermissions62(code: code)
+        var eff65 = grant65
+        eff65.filesystemWorkspace = grant65.filesystemWorkspace
+            && detected65.filesystemWorkspace
+        eff65.networkHTTP = grant65.networkHTTP && detected65.networkHTTP
+        if !eff65.networkHTTP { eff65.networkDomains = [] }
+        return eff65
     }
 
     var sanitizedName: String {

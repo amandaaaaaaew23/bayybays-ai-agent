@@ -36,7 +36,7 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
             maxSteps: 5),
         SpecialistProfile(
             id: "security", name: "Keamanan", emoji: "🛡️",
-            soul: "Kamu subagent KEAMANAN bays.Ai. Audit izin, secret, egress, dan risiko. Secret tidak pernah ditampilkan; pakai placeholder {{SECRET:nama}}.",
+            soul: "Kamu subagent KEAMANAN bays.Ai. Audit izin, secret, egress, dan risiko. Secret tidak pernah ditampilkan; sebut placeholder sentinel ber-spasi {{ SECRET : nama }} dan jangan menulis bentuk tanpa spasi di prompt/body LLM.",
             allowedTools: ["app_knowledge", "app_control", "device_info", "file_list", "file_read"],
             maxSteps: 4),
         SpecialistProfile(
@@ -262,6 +262,38 @@ enum LocalSentinel {
         lock.unlock()
     }
 
+    /// RONDE96_SENTINEL_EXAMPLE_GATE: placeholder CONTOH/redaksi di
+    /// body LLM (nama/nama contoh, REDACTED, •••, ***, ...) dinetralkan
+    /// jadi bentuk ber-spasi agar prompt normal tidak terblokir gate;
+    /// placeholder nama NYATA (termasuk contoh yang ternyata terdaftar
+    /// di Keychain) dan bentuk rusak/tak tertutup tetap ditolak (nil).
+    /// Nilai secret tidak pernah disuntik ke body LLM dalam kasus apa pun.
+    static func sanitizeExamplePlaceholdersForLLM(_ text: String) -> String? {
+        guard text.contains("{{SECRET:") else { return text }
+        let exampleNames: Set<String> = ["nama", "name", "contoh", "example",
+            "redacted", "•••", "***", "...", "xxx", "placeholder"]
+        let pattern = #"\{\{SECRET:([A-Za-z0-9_\-\.\*•]+)\}\}"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        let matches = regex.matches(in: text,
+                                    range: NSRange(location: 0, length: ns.length))
+        // Bentuk rusak/tak tertutup: jumlah pembuka != jumlah cocok.
+        guard matches.count == text.components(separatedBy: "{{SECRET:").count - 1
+        else { return nil }
+        var result = text
+        for match in matches.reversed() {
+            guard match.numberOfRanges > 1 else { return nil }
+            let name = ns.substring(with: match.range(at: 1))
+            let stored = KeychainStore.loadStatus(
+                account: keychainAccount(for: name)).value ?? ""
+            guard exampleNames.contains(name.lowercased()), stored.isEmpty
+            else { return nil }
+            result = (result as NSString).replacingCharacters(
+                in: match.range, with: "{{ SECRET : \(name) }}")
+        }
+        return result
+    }
+
     /// Sensor nilai secret yang pernah disuntik/didaftarkan dari output
     /// model/tool sebelum tampil/tersimpan. Nilai terpanjang dulu agar
     /// varian turunan tidak menyisakan potongan secret induk.
@@ -271,7 +303,7 @@ enum LocalSentinel {
         var result = text
         for value in values.sorted(by: { $0.count > $1.count })
         where value.count >= 4 && result.contains(value) {
-            result = result.replacingOccurrences(of: value, with: "{{SECRET:•••}}")
+            result = result.replacingOccurrences(of: value, with: "{{ SECRET : ••• }}")
         }
         return result
     }

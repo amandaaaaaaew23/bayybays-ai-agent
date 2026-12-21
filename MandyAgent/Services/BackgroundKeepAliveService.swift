@@ -87,6 +87,7 @@ final class BackgroundKeepAliveService {
     private(set) var lastWakeKind: BackgroundWakeKind?
     private var silentPlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
+    private var mediaResetObserver97: NSObjectProtocol? // RONDE97
 
     init() {
         // Ronde 9 (V5): saat voiceCall/dikte/TTS melepas sesi dan
@@ -100,7 +101,14 @@ final class BackgroundKeepAliveService {
     var statusLabel: String {
         if !keepAliveEnabled { return "Mati" }
         if activeReasons.isEmpty { return "Siaga (tidak ada tugas/Remote Test)" }
-        return "Aktif: " + activeReasons.sorted().joined(separator: ", ")
+        let reasons60 = activeReasons.sorted().joined(separator: ", ")
+        // RONDE60_KEEPALIVE_STATUS_HONEST: "Aktif" hanya bila audio
+        // senyap benar-benar jalan; toggle mati/arbiter dipegang
+        // voice/play() gagal = Terbatas, bukan sukses palsu.
+        if silentAudioEnabled && isSilentAudioPlaying {
+            return "Aktif: " + reasons60
+        }
+        return "Terbatas: audio senyap tidak jalan (" + reasons60 + ")"
     }
 
     // MARK: - Alasan aktif (ref-count per nama)
@@ -127,13 +135,18 @@ final class BackgroundKeepAliveService {
     }
 
     func release(reason: String) {
-        // RONDE46_KEEPALIVE_REFCOUNT: release reason asing tidak
-        // mencuri bucket overflow milik reason lain.
+        // RONDE64_KEEPALIVE_OVERFLOW_RELEASE: reason ke-257+ masuk
+        // bucket overflow anonim saat acquire, jadi release nama
+        // aslinya wajib mengurangi bucket itu; dulu hanya release
+        // literal "__overflow__" yang mengurangi, sehingga sekali
+        // overflow activeReasons tidak pernah kosong (audio senyap
+        // menyala permanen). Model refcount berbasis pasangan
+        // acquire/release yang jujur, sama seperti nama terdaftar.
         let key = Self.normalizedReason(reason)
         if let count = reasonCounts[key] {
             if count <= 1 { reasonCounts[key] = nil }
             else { reasonCounts[key] = count - 1 }
-        } else if key == "__overflow__", overflowReasonCount > 0 {
+        } else if overflowReasonCount > 0 {
             overflowReasonCount -= 1
         }
         refreshAudioState()
@@ -160,28 +173,43 @@ final class BackgroundKeepAliveService {
             isSilentAudioPlaying = false
             return
         }
+        // RONDE97_KEEPALIVE_MEDIA_RESET: observer dipasang sebelum
+        // percobaan play pertama, agar kegagalan pertama pun punya
+        // jalur pemulihan interupsi/media-reset.
+        observeInterruptions()
         do {
             if silentPlayer == nil {
-                silentPlayer = try AVAudioPlayer(data: Self.silentWAVData())
-                silentPlayer?.numberOfLoops = -1
-                silentPlayer?.volume = 0
-                silentPlayer?.prepareToPlay()
+                silentPlayer = try Self.makeSilentPlayer97()
             }
             // RONDE54_AUDIO_INVALIDATE: hasil play() dicek; gagal =
             // invalidasi + claim ulang + satu retry, bukan status
             // "Aktif" palsu sementara audio senyap mati.
+            // RONDE97: retry memakai player BARU — player lama bisa
+            // invalid permanen sesudah media server reset, play()
+            // ulang pada objek yang sama tidak pernah pulih.
             if silentPlayer?.play() != true {
                 AudioSessionArbiter.shared.invalidateApplied54()
                 AudioSessionArbiter.shared.claim(.keepAlive)
                 if AudioSessionArbiter.shared.topOwner == .keepAlive {
+                    silentPlayer?.stop()
+                    silentPlayer = try Self.makeSilentPlayer97()
                     _ = silentPlayer?.play()
                 }
             }
             isSilentAudioPlaying = silentPlayer?.isPlaying ?? false
-            observeInterruptions()
         } catch {
             isSilentAudioPlaying = false
         }
+    }
+
+    /// RONDE97: player senyap terkonfigurasi, dibuat ulang tiap
+    /// pemulihan media-reset/retry play gagal.
+    private static func makeSilentPlayer97() throws -> AVAudioPlayer {
+        let player = try AVAudioPlayer(data: silentWAVData())
+        player.numberOfLoops = -1
+        player.volume = 0
+        player.prepareToPlay()
+        return player
     }
 
     private func stopSilentAudio() {
@@ -191,6 +219,10 @@ final class BackgroundKeepAliveService {
             NotificationCenter.default.removeObserver(obs)
             interruptionObserver = nil
         }
+        if let obs = mediaResetObserver97 { // RONDE97
+            NotificationCenter.default.removeObserver(obs)
+            mediaResetObserver97 = nil
+        }
         // Release hanya melepas claim keepAlive; arbiter menonaktifkan
         // sesi hanya bila tidak ada pemilik lain (dulu setActive(false)
         // sepihak mematikan sesi panggilan suara).
@@ -198,15 +230,47 @@ final class BackgroundKeepAliveService {
     }
 
     private func observeInterruptions() {
-        guard interruptionObserver == nil else { return }
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let self else { return }
-            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
-                .flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
-            if type == .ended {
-                Task { @MainActor in self.refreshAudioState() }
+        if interruptionObserver == nil {
+            interruptionObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                guard let self else { return }
+                let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+                    .flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+                if type == .began {
+                    // RONDE97: sistem menghentikan player; flag wajib
+                    // turun sekarang agar status jujur "Terbatas",
+                    // bukan "Aktif" selama interupsi berlangsung.
+                    Task { @MainActor in
+                        self.isSilentAudioPlaying =
+                            self.silentPlayer?.isPlaying ?? false
+                    }
+                } else if type == .ended {
+                    Task { @MainActor in self.refreshAudioState() }
+                }
+            }
+        }
+        // RONDE97_KEEPALIVE_MEDIA_RESET: media server reset mematikan
+        // player senyap tanpa interupsi berakhir; dulu tidak ada
+        // observer di layanan ini (SpeechService/VoiceCallEngine/
+        // arbiter punya), jadi penjaga latar mati diam-diam dan
+        // status tetap mengaku "Aktif" dari flag basi. Player lama
+        // dibuang, applied arbiter digugurkan eksplisit (tidak
+        // bergantung urutan observer), lalu refresh memulai ulang
+        // bila alasan masih aktif / melepas claim bila sudah kosong.
+        if mediaResetObserver97 == nil {
+            mediaResetObserver97 = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.silentPlayer?.stop()
+                    self.silentPlayer = nil
+                    self.isSilentAudioPlaying = false
+                    AudioSessionArbiter.shared.invalidateApplied54()
+                    self.refreshAudioState()
+                }
             }
         }
     }

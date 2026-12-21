@@ -24,6 +24,40 @@ private final class AsyncJSOnceBox: @unchecked Sendable {
 // MARK: - Ekstensi Eksekusi Async JS Terisolasi di BrowserTabController
 
 extension BrowserTabController {
+    /// RONDE72_JS_ERROR_JSON: envelope error JS wajib JSON valid.
+    /// Dulu detail localizedDescription (bisa berisi pesan exception
+    /// halaman) hanya di-escape backslash + quote; newline/tab/CR/
+    /// kontrol lain membuatnya JSON tidak valid, parseEnvelopeJSON
+    /// jatuh ke fallback ok:false tanpa error_code, dan detailnya
+    /// tanpa cap. Kini detail di-cap 512 byte lalu di-escape penuh
+    /// RFC 8259 per scalar: quote, backslash, \b \f \n \r \t, dan
+    /// kontrol <0x20 lain sebagai \u00XX. Bentuk envelope dan urutan
+    /// kunci sama seperti lama; detail normal yang dulu valid
+    /// menghasilkan byte yang sama.
+    static func jsErrorEnvelope72(detail: String) -> String {
+        let capped72 = PersistenceStore.capUTF8(detail, maxBytes: 512)
+        var esc72 = ""
+        esc72.reserveCapacity(capped72.utf8.count + 8)
+        for scalar in capped72.unicodeScalars {
+            switch scalar.value {
+            case 0x22: esc72 += "\\\""
+            case 0x5C: esc72 += "\\\\"
+            case 0x08: esc72 += "\\b"
+            case 0x0C: esc72 += "\\f"
+            case 0x0A: esc72 += "\\n"
+            case 0x0D: esc72 += "\\r"
+            case 0x09: esc72 += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    esc72 += String(format: "\\u%04x", scalar.value)
+                } else {
+                    esc72.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return "{\"ok\":false,\"error_code\":\"JS_ERROR\",\"detail\":\"\(esc72)\"}"
+    }
+
     /// Jalankan fungsi JavaScript async (mendukung `await` & `MutationObserver`) di `WKContentWorld.defaultClient`
     /// sehingga registry `ref` agent terisolasi dari skrip situs namun memiliki akses penuh ke DOM halaman.
     func callAgentDOMAsyncJS(
@@ -75,10 +109,8 @@ extension BrowserTabController {
                         box.resumeOnce("")
                     }
                 case .failure(let err):
-                    let escaped = err.localizedDescription
-                        .replacingOccurrences(of: "\\", with: "\\\\")
-                        .replacingOccurrences(of: "\"", with: "\\\"")
-                    box.resumeOnce("{\"ok\":false,\"error_code\":\"JS_ERROR\",\"detail\":\"\(escaped)\"}")
+                    box.resumeOnce(Self.jsErrorEnvelope72(
+                        detail: err.localizedDescription))
                 }
             }
         }
@@ -2004,6 +2036,12 @@ enum BrowserDOMEngine {
         lastChatTurnByTab[tabID] = record
     }
 
+    /// RONDE60_TAB_STATE_PURGE: catatan dedupe tab mati dibuang.
+    static func forgetChatTurn60(tabID: UUID) {
+        chatTurnLock.lock(); defer { chatTurnLock.unlock() }
+        lastChatTurnByTab.removeValue(forKey: tabID)
+    }
+
     static func markChatTurnCompleted(tabID: UUID) {
         chatTurnLock.lock(); defer { chatTurnLock.unlock() }
         lastChatTurnByTab[tabID]?.completed = true
@@ -2155,7 +2193,7 @@ extension BrowserSessionStore {
 
         switch name {
         case "browser_navigate":
-            let rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawURL.isEmpty else {
                 return ("Parameter 'url' wajib diisi.", true)
             }
@@ -2164,6 +2202,12 @@ extension BrowserSessionStore {
                blockPrivateHosts && LocalTools.isPrivateHost(host) {
                 recordAgentLog(tool: name, summary: "Ditolak host lokal \(host)", succeeded: false)
                 return ("Host lokal/privat (\(host)) diblokir oleh pengaturan keamanan browser.", true)
+            }
+            // RONDE94_USERINFO_GATE: label aksi, pesan error, tab,
+            // dan transkrip tool hanya melihat URL host asli bersih.
+            if let parsed94 = Self.resolveInputURL(rawURL),
+               let stripped94 = Self.strippedUserinfo94(parsed94) {
+                rawURL = stripped94.absoluteString
             }
             let openNew = (args["new_tab"] as? Bool) ?? false
             let waitMs = BrowserDOMEngine.clampedToolInt((args["wait_ms"] as? NSNumber)?.doubleValue, default: 8500, min: 0, max: 120_000)

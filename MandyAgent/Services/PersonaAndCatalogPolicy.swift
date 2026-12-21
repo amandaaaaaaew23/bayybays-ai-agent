@@ -332,6 +332,41 @@ enum PersonaAndCatalogPolicy {
                 sanitized = tool.sanitizedName
             }
             seenNames.insert(sanitized)
+            // RONDE62_GRANTED_PERMISSIONS: daftar izin ikut di-cap
+            // seperti field lain (domain/sensor dari bundle asing).
+            if var grant62 = tool.grantedPermissions {
+                // RONDE65_DOMAIN_FAILCLOSED: bersihkan+dedupe DULU, cap
+                // sesudahnya. Dulu prefix(32) sebelum filter: 32 kosong
+                // + example.com -> [] = SEMUA domain (bypass persetujuan).
+                let rawDomains65 = grant62.networkDomains
+                var seen65 = Set<String>(); var domains65: [String] = []
+                for raw65 in rawDomains65 {
+                    let c65 = cleanLine(raw65, maxBytes: 253).lowercased()
+                    if !c65.isEmpty, seen65.insert(c65).inserted {
+                        domains65.append(c65); if domains65.count >= 32 { break }
+                    }
+                }
+                grant62.networkDomains = domains65
+                // Daftar terbatas seluruhnya invalid != tak terbatas.
+                if !rawDomains65.isEmpty, domains65.isEmpty { grant62.networkHTTP = false }
+                seen65 = []; var sensors65: [String] = []
+                for raw65 in grant62.deviceSensors {
+                    let c65 = cleanLine(raw65, maxBytes: 64)
+                    if !c65.isEmpty, seen65.insert(c65).inserted {
+                        sensors65.append(c65); if sensors65.count >= 16 { break }
+                    }
+                }
+                grant62.deviceSensors = sensors65
+                tool.grantedPermissions = grant62
+            } else {
+                // RONDE65_NIL_GRANT_MIGRATION: nil dulu = fs+http penuh
+                // tanpa persetujuan. Bersih -> grant kosong tetap aktif;
+                // menyentuh bridge -> grant kosong + nonaktif (setujui
+                // ulang lewat tombol perbarui izin).
+                let detected65 = MarketplacePackage.detectJSPermissions62(code: tool.code)
+                tool.grantedPermissions = MarketplacePermissionManifest()
+                if detected65.filesystemWorkspace || detected65.networkHTTP { tool.enabled = false }
+            }
             if invalid || externalRestore { tool.enabled = false }
             out.append(tool)
             if out.count >= maxCustomJSTools { break }

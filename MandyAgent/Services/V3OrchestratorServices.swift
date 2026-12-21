@@ -731,7 +731,33 @@ extension PCRemoteService {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let decoded = try? CappedJSON.decode([MemoryItem].self, from: mergedData, using: decoder) {
-                return decoded
+                // RONDE59_MEMORY_INGRESS_CAPS + ratchet: hasil PC tidak
+                // boleh menanam state beracun atau menurunkan
+                // sensitivitas/pinned memori lokal per ID.
+                let deduped59 = PersistenceStore.dedupeMemories(decoded)
+                guard PersistenceStore.memoryIngressValid59(deduped59) else {
+                    throw NSError(domain: "sync", code: 59, userInfo: [
+                        NSLocalizedDescriptionKey: "MEMORY_INGRESS_CAP: hasil sync PC melebihi cap memori (maks 2.000 item, 16 KB/item); lokal tidak diubah."])
+                }
+                let localByID59 = Dictionary(
+                    localItems.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first })
+                func rank59(_ level: PrivacyLevel) -> Int {
+                    switch level {
+                    case .publicMode: return 0
+                    case .personal: return 1
+                    case .secret: return 2
+                    }
+                }
+                return deduped59.map { item in
+                    guard let local = localByID59[item.id] else { return item }
+                    var merged59 = item
+                    if rank59(local.sensitivity) > rank59(item.sensitivity) {
+                        merged59.sensitivity = local.sensitivity
+                    }
+                    merged59.pinned = item.pinned || local.pinned
+                    return merged59
+                }
             }
         }
         return localItems
