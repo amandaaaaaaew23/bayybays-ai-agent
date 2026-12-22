@@ -844,3 +844,15 @@ Wiring jalur utama dari audit nyata ronde150 + referensi DeepSeek Harness (PORT 
 ## Ronde152 Native-First (koreksi 22 Des 2026 14:12 WIB)
 
 Bayu belum punya VM/PC sendiri: Bays.AI native Swift adalah otak+runtime utama mandiri tanpa Hermes/DeepSeek/VM/PC. Keduanya optional capability extensions adapter masa depan, bukan dependency wajib; tidak ada instalasi/pengujian upstream diklaim, kode pihak ketiga tidak dijalankan. `NativeRuntime152.swift`: NativeExecutionRuntime + adapter Hermes/DeepSeek/Remote opsional aktif/nonaktif independen, ExecutionPolicy (default native-only, hybrid/remote-vm masa depan, secret selalu lokal, unavailable fallback native jujur), UnifiedSync satu logical memory (versioning/idempotency/konflik LWW deterministik/tombstone), checkpoint/resume/migrasi, worker discovery + reconnection backoff protokol. Integration layer lama diaudit: tool integration_task default native, adapter belum tersedia tidak lagi error fatal. Emulator 1223/1223, full_audit 22/22. Belum compile/device.
+
+## Ronde153 Native Execution Unification & Memory Integrity (22 Des 2026)
+
+Native-first dipertahankan, CognitiveCore tetap satu-satunya otak. NativeExecutionRuntime153.begin dipanggil AppStore.agentLoop sebagai interface sesi eksekusi utama: lifecycle queued→running→checkpointed→interrupted→resumed→succeeded/failed dengan checkpoint kaya (goal, criteria, route, complexity, plan/completed node, evidence digest, tool, recalled count), bukan prompt saja. Dispatch executor lama (graf/subagen/tool registry/verifier/legacy) tetap di bawah sesi ini, bukan engine kedua.
+
+Adapter truthfulness: configured/reachable/authenticated/capabilityVerified/executionReady dipisah; available hanya executionReady. Adapter Hermes/DeepSeek/Remote yang baru terkonfigurasi tidak dipilih policy dan execute unavailable jatuh fallback native jujur.
+
+Unified memory: memoriesV3 tetap source truth UI/recall lama, dicerminkan ke UnifiedSync152 domain memory id stabil, versioning, tombstone, konflik LWW deterministik, idempotency SHA-256 CryptoKit stabil lintas proses/restart (hashValue dicabut). Sistem lama tidak dihapus sebelum migrasi terbukti device.
+
+ParallelScheduler153 dependency-aware, resource browser serial via WavePlanner151, cancellation, failure isolation, aggregation urut input; graf wave paralel ronde150-151 tetap jalur eksekusi node.
+
+Tes: emulator 1231/1231 PASS termasuk 8 tes ronde153, full_audit 22/22, Apex12 simulasi 12/12. Ini unit/integration mirror+wiring VM, bukan compile Swift, bukan device, bukan E2E app. Sisa: compile/device belum, lifecycle succeeded/failed final belum terikat semua return agentLoop, tombstone hapus memory belum dari semua jalur UI, scheduler generik belum menggantikan loop graf, health probe adapter belum ada.

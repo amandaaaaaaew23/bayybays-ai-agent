@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Native-first runtime (ronde152 koreksi)
 //
@@ -20,12 +21,35 @@ enum RuntimeMode152: String, Codable {
     case hybrid
 }
 
+enum AdapterReadiness153: String, Codable {
+    case disabled, unconfigured, configured, reachable
+    case authenticated, capabilityVerified, executionReady
+}
 struct RuntimeCapability152: Codable, Equatable {
     var kind: RuntimeKind152
     var enabled: Bool
-    var available: Bool
+    var configured: Bool = false
+    var reachable: Bool = false
+    var authenticated: Bool = false
+    var capabilityVerified: Bool = false
+    var executionReady: Bool = false
+    var available: Bool { enabled && executionReady }
+    var readiness: AdapterReadiness153 {
+        if !enabled { return .disabled }
+        if executionReady { return .executionReady }
+        if capabilityVerified { return .capabilityVerified }
+        if authenticated { return .authenticated }
+        if reachable { return .reachable }
+        return configured ? .configured : .unconfigured
+    }
     var capabilities: [String]
     var reason: String
+}
+enum StableHash153 {
+    static func sha256(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 /// Kontrak semua runtime. Native selalu tersedia; adapter opsional
@@ -52,7 +76,9 @@ struct NativeExecutionRuntime152: ExecutionRuntime152 {
     let kind: RuntimeKind152 = .native
     func capability() -> RuntimeCapability152 {
         RuntimeCapability152(
-            kind: .native, enabled: true, available: true,
+            kind: .native, enabled: true, configured: true,
+            reachable: true, authenticated: true,
+            capabilityVerified: true, executionReady: true,
             capabilities: ["cognitive-core", "graph", "browser",
                            "memory", "skills", "tools", "verifier",
                            "checkpoint", "sync"],
@@ -96,15 +122,14 @@ struct OptionalRuntimeAdapter152: ExecutionRuntime152 {
         let configured = IntegrationLayerClient
             .fromStoredConfiguration() != nil
         return RuntimeCapability152(
-            kind: kind, enabled: enabled,
-            available: enabled && configured,
+            kind: kind, enabled: enabled, configured: configured,
             capabilities: kind == .hermes
                 ? ["skills", "subagents", "persistent-memory"]
                 : kind == .deepseek
                     ? ["dag", "checkpoint", "tool-pipeline"]
                     : ["remote-worker"],
             reason: !enabled ? "adapter dinonaktifkan"
-                : configured ? "terkonfigurasi operator"
+                : configured ? "configured saja; belum reachable/authenticated/capability-verified/execution-ready"
                 : "belum ada infrastruktur/konfigurasi; opsional")
     }
     func execute(operation: String, prompt: String,
@@ -162,7 +187,7 @@ enum ExecutionPolicy152 {
             ?? (lower.contains("deepseek") ? .deepseek
                 : lower.contains("hermes") ? .hermes : .remote)
         let cap = capabilities.first { $0.kind == wanted }
-        if cap?.available == true {
+        if cap?.available == true && cap?.executionReady == true {
             return ExecutionDecision152(
                 runtime: wanted, mode: mode, parallel: parallel,
                 stayLocalPrivacy: false, resumeAfterDisconnect: true,
@@ -239,14 +264,15 @@ final class UnifiedSync152 {
     @discardableResult
     func apply(_ r: SyncRecord152) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let boundKey = r.idempotencyKey + "|" + r.id + "|"
-            + String(r.payload.hashValue)
+        let boundKey = StableHash153.sha256(
+            r.idempotencyKey + "|" + r.id + "|" + r.domain
+            + "|" + r.payload + "|" + String(r.deleted))
         if r.idempotencyKey.isEmpty || seenKeys.contains(boundKey) {
             return false
         }
         seenKeys.insert(boundKey)
         if seenKeys.count > 5_000 { seenKeys = [boundKey] }
-        if records.count > 2_000, records[r.id] == nil { return false }
+        if records.values.filter({ $0.domain == r.domain }).count > 2_000, records[r.id] == nil { return false }
         if let old = records[r.id], !Self.wins(r, over: old) {
             saveLocked(); return false
         }
@@ -344,5 +370,197 @@ enum WorkerDiscovery152 {
     /// Backoff reconnection deterministik, cap 60 dtk.
     static func reconnectDelayMs(attempt: Int) -> Int {
         min(60_000, 1_000 * (1 << min(max(attempt, 0), 6)))
+    }
+}
+
+// MARK: - Ronde153 lifecycle, scheduler, unified memory
+
+enum TaskLifecycle153: String, Codable {
+    case queued, running, checkpointed, interrupted, resumed
+    case succeeded, failed
+    func canTransition(to next: TaskLifecycle153) -> Bool {
+        switch (self, next) {
+        case (.queued, .running), (.queued, .failed),
+             (.running, .checkpointed), (.running, .interrupted),
+             (.running, .succeeded), (.running, .failed),
+             (.checkpointed, .running), (.checkpointed, .interrupted),
+             (.checkpointed, .resumed), (.checkpointed, .succeeded),
+             (.checkpointed, .failed), (.interrupted, .resumed),
+             (.interrupted, .failed), (.resumed, .running),
+             (.resumed, .checkpointed), (.resumed, .succeeded),
+             (.resumed, .failed):
+            return true
+        default: return false
+        }
+    }
+}
+
+/// Checkpoint kaya: cukup melanjutkan, bukan prompt saja.
+struct TaskCheckpoint153: Codable, Equatable {
+    var taskID: String
+    var chatID: String
+    var goal: String
+    var criteria: [String]
+    var route: String
+    var complexity: Int
+    var planNodeIDs: [String]
+    var completedNodeIDs: [String]
+    var evidenceDigests: [String]
+    var toolNames: [String]
+    var recalledCount: Int
+    var lifecycle: TaskLifecycle153
+    var version: Int
+    var updatedAtMs: Int
+}
+
+extension UnifiedSync152 {
+    func saveLifecycle153(_ cp: TaskCheckpoint153) {
+        let payload = (try? JSONEncoder().encode(cp))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        apply(SyncRecord152(
+            id: "lifecycle-\(cp.taskID)", domain: "checkpoint",
+            version: cp.version, origin: "native",
+            updatedAtMs: cp.updatedAtMs,
+            payload: PhysicalAndSecurityGovernor.redact(
+                String(payload.prefix(6_000))),
+            idempotencyKey: "lifecycle-\(cp.taskID)-v\(cp.version)-"
+                + StableHash153.sha256(payload).prefix(16)))
+    }
+    func loadLifecycle153(taskID: String) -> TaskCheckpoint153? {
+        guard let r = record(id: "lifecycle-\(taskID)"), !r.deleted,
+              let data = r.payload.data(using: .utf8) else { return nil }
+        return try? CappedJSON.decode(TaskCheckpoint153.self, from: data)
+    }
+    /// Satu logical memory: memoriesV3 (source truth UI/recall
+    /// lama) dicerminkan ke sync record domain memory dengan
+    /// id stabil + SHA-256; tombstone untuk hapus. Sistem lama
+    /// tidak dihapus sebelum migrasi terbukti.
+    func mirrorMemory153(id: String, content: String,
+                         sensitivity: String, version: Int,
+                         deleted: Bool = false) {
+        let payload = sensitivity == "secret" ? sensitivity + "|redacted-" + StableHash153.sha256(content) : sensitivity + "|" + content
+        apply(SyncRecord152(
+            id: "memory-\(id)", domain: "memory", version: version,
+            origin: "native",
+            updatedAtMs: Int(Date().timeIntervalSince1970 * 1000),
+            payload: PhysicalAndSecurityGovernor.redact(
+                String(payload.prefix(4_000))),
+            deleted: deleted,
+            idempotencyKey: "memory-\(id)-v\(version)-"
+                + StableHash153.sha256(payload).prefix(16)))
+    }
+}
+
+/// Sesi eksekusi native: interface utama agentLoop. Bukan engine
+/// kedua — CognitiveCore tetap otak, sesi ini lifecycle +
+/// checkpoint + policy + verifier hook di sekeliling dispatch
+/// executor yang sudah ada (graf/subagent/tool/legacy).
+struct NativeTaskSession153 {
+    var checkpoint: TaskCheckpoint153
+    mutating func transition(_ next: TaskLifecycle153) -> Bool {
+        guard checkpoint.lifecycle.canTransition(to: next) else {
+            return false
+        }
+        checkpoint.lifecycle = next
+        checkpoint.version += 1
+        checkpoint.updatedAtMs = Int(Date().timeIntervalSince1970 * 1000)
+        UnifiedSync152.shared.saveLifecycle153(checkpoint)
+        return true
+    }
+}
+
+enum NativeExecutionRuntime153 {
+    static func begin(taskID: String, chatID: String, goal: String,
+                      criteria: [String], route: String,
+                      complexity: Int, planNodeIDs: [String],
+                      recalledCount: Int) -> NativeTaskSession153 {
+        let prior = UnifiedSync152.shared.loadLifecycle153(taskID: taskID)
+        var cp = TaskCheckpoint153(
+            taskID: taskID, chatID: chatID,
+            goal: String(PhysicalAndSecurityGovernor.redact(goal).prefix(600)),
+            criteria: criteria, route: route, complexity: complexity,
+            planNodeIDs: planNodeIDs,
+            completedNodeIDs: prior?.completedNodeIDs ?? [],
+            evidenceDigests: prior?.evidenceDigests ?? [],
+            toolNames: prior?.toolNames ?? [],
+            recalledCount: recalledCount, lifecycle: .queued,
+            version: (prior?.version ?? 0) + 1,
+            updatedAtMs: Int(Date().timeIntervalSince1970 * 1000))
+        UnifiedSync152.shared.saveLifecycle153(cp)
+        var session = NativeTaskSession153(checkpoint: cp)
+        if prior?.lifecycle == .interrupted
+            || prior?.lifecycle == .checkpointed {
+            cp.lifecycle = .interrupted
+            session.checkpoint = cp
+            _ = session.transition(.resumed)
+        }
+        _ = session.transition(.running)
+        return session
+    }
+}
+
+/// Scheduler paralel nyata: dependency-aware, resource
+/// constraint (browser serial), cancellation, failure isolation
+/// (satu gagal tidak membatalkan saudara), aggregation urut input.
+enum ParallelScheduler153 {
+    struct Job: Equatable {
+        var id: String
+        var dependsOn: [String]
+        var resource: String
+    }
+    struct Outcome: Equatable {
+        var id: String
+        var ok: Bool
+        var text: String
+    }
+    static func readyJobs(_ jobs: [Job],
+                          done: Set<String>) -> [Job] {
+        jobs.filter { !done.contains($0.id)
+            && $0.dependsOn.allSatisfy { done.contains($0) } }
+    }
+    static func run(
+        jobs: [Job], maxParallel: Int = 3,
+        operation: @escaping @Sendable (Job) async -> Outcome
+    ) async -> [Outcome] {
+        var done: Set<String> = []
+        var results: [String: Outcome] = [:]
+        var remaining = jobs
+        while !remaining.isEmpty {
+            if Task.isCancelled {
+                for j in remaining {
+                    results[j.id] = Outcome(id: j.id, ok: false,
+                                            text: "cancelled")
+                }
+                break
+            }
+            let ready = readyJobs(remaining, done: done)
+            if ready.isEmpty {
+                for j in remaining {
+                    results[j.id] = Outcome(
+                        id: j.id, ok: false,
+                        text: "dependency tidak terpenuhi/siklus")
+                }
+                break
+            }
+            let batches = WavePlanner151.batches(
+                ready, resource: { $0.resource })
+            for batch in batches {
+                let capped = Array(batch.prefix(max(1, maxParallel)))
+                let outs = await withTaskGroup(of: Outcome.self) { g in
+                    for job in capped {
+                        g.addTask { await operation(job) }
+                    }
+                    var acc: [Outcome] = []
+                    for await o in g { acc.append(o) }
+                    return acc
+                }
+                for o in outs {
+                    results[o.id] = o
+                    if o.ok { done.insert(o.id) }
+                    remaining.removeAll { $0.id == o.id }
+                }
+            }
+        }
+        return jobs.compactMap { results[$0.id] }
     }
 }

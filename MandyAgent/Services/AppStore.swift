@@ -119,6 +119,23 @@ final class AppStore {
     var memoriesV3: [MemoryItem] = [] {
         didSet {
             memoriesPersistDirty = !PersistenceStore.saveMemoriesV3(memoriesV3)
+            // ronde153 satu logical memory: cerminkan ke unified
+            // sync SHA-256, sistem lama tetap source truth UI.
+            for item153 in memoriesV3.prefix(2_000)
+            where !oldValue.contains(item153) {
+                UnifiedSync152.shared.mirrorMemory153(
+                    id: item153.id.uuidString, content: item153.content,
+                    sensitivity: item153.sensitivity.rawValue,
+                    version: Int(item153.updatedAt.timeIntervalSince1970))
+            }
+            for gone153 in oldValue
+            where !memoriesV3.contains(where: { $0.id == gone153.id }) {
+                UnifiedSync152.shared.mirrorMemory153(
+                    id: gone153.id.uuidString, content: "",
+                    sensitivity: gone153.sensitivity.rawValue,
+                    version: Int(Date().timeIntervalSince1970),
+                    deleted: true)
+            }
             if memoriesPersistDirty {
                 errorBanner = "MEMORIES_NOT_PERSISTED: perubahan memori belum tertulis ke disk; akan dicoba lagi saat aplikasi ke background."
             }
@@ -2641,6 +2658,17 @@ final class AppStore {
         agentTerminal.status(
             "Runtime152: \(decision152.runtime.rawValue) mode=\(decision152.mode.rawValue) paralel=\(decision152.parallel) lokalPrivasi=\(decision152.stayLocalPrivacy) (\(decision152.reason))",
             actor: "cognitive")
+        // ronde153: NativeExecutionRuntime interface utama sesi
+        // eksekusi (lifecycle+checkpoint kaya), CognitiveCore
+        // tetap otak satu-satunya, dispatch executor di bawah.
+        var session153 = NativeExecutionRuntime153.begin(
+            taskID: "chat-\(targetChatID.uuidString)",
+            chatID: targetChatID.uuidString, goal: v3Prompt,
+            criteria: cognitive149.criteria, route: route151.rawValue,
+            complexity: cognitive149.complexity,
+            planNodeIDs: cognitive149.plan.map(\.id), recalledCount: 0)
+        _ = session153.transition(.checkpointed)
+        _ = session153.transition(.running)
         // UnifiedSync ter-wire: task state satu logical memory,
         // payload diredaksi, idempotency per chat+prompt hash.
         UnifiedSync152.shared.apply(SyncRecord152(
