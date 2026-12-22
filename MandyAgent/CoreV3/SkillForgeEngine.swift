@@ -268,7 +268,8 @@ enum SkillForgeEngine {
     static func forgeAndActivate(goal: String, toolTrace: [String],
                                  name: String? = nil,
                                  cases: [V3ForgeTestCase]? = nil,
-                                 settings: inout AppSettings) async -> V3ForgedSkill? {
+                                 settings: AppSettings) async -> (forged: V3ForgedSkill, settings: AppSettings)? {
+        var settings = settings
         // RONDE142_SKILLFORGE_RESTORE_GATE: generasi ditangkap
         // di pintu forge, sebelum sandbox async yang panjang.
         let generation142 = PersistenceStore.currentRestoreGeneration
@@ -278,7 +279,7 @@ enum SkillForgeEngine {
                                 blockPrivateHosts: settings.advanced.blockPrivateHosts)
         var forged = V3ForgedSkill(skill: drafted, report: report)
         forged.restoreGeneration142 = generation142
-        guard report.passed else { return forged }   // draf gagal: tidak aktif
+        guard report.passed else { return (forged, settings) }   // draf gagal: tidak aktif
         // RONDE142_SKILLFORGE_RESTORE_GATE: sandbox menyeberang
         // swap = skill dunia lama tidak diaktifkan ke settings
         // dan tidak di-remember ke SQLite hasil restore.
@@ -288,7 +289,7 @@ enum SkillForgeEngine {
                 label: "Restore berjalan",
                 detail: restoreHeldText142, passed: false))
             forged.report = report
-            return forged
+            return (forged, settings)
         }
         if let i = settings.skills.firstIndex(where: { $0.name.lowercased() == drafted.name.lowercased() && !$0.isBuiltIn }) {
             forged.previousSkill = settings.skills[i]
@@ -299,17 +300,17 @@ enum SkillForgeEngine {
             drafted, settings: &settings,
             generation: generation142) // RONDE142_SKILLFORGE_RESTORE_GATE
         guard settings.skills.contains(where: { $0.name.lowercased() == drafted.name.lowercased() && $0.instruction == drafted.instruction && $0.restrictTools })
-        else { return forged } // aktivasi ditolak scan: stage tetap passed, tak aktif
+        else { return (forged, settings) } // aktivasi ditolak scan: stage tetap passed, tak aktif
         forged.report.stage = .activated
         // RONDE142_SKILLFORGE_RESTORE_GATE: remember menangkap
         // generasi di pintunya sendiri; jangan panggil bila
         // sudah menyeberang agar memori dunia lama tidak masuk
         // SQLite hasil restore.
-        guard !restoreCrossed142(generation142) else { return forged }
+        guard !restoreCrossed142(generation142) else { return (forged, settings) }
         await MemoryPromptEngine.remember(
             title: "SkillForge aktif: \(drafted.name)",
             body: report.summaryLine, tags: "skillforge")
-        return forged
+        return (forged, settings)
     }
 
     /// Masukkan/ganti skill by-name dan tandai aktif. Mengembalikan

@@ -982,7 +982,7 @@ enum CognitiveBenchmark {
           "kompleksitas \(complex.complexity) strategi \(complex.strategy.rawValue)")
         t("2 planning multi-step", complex.plan.count >= 2
             && !(complex.plan.last?.dependsOn.isEmpty ?? true),
-          "rencana \(complex.plan.map(\\.id).joined(separator: "→"))")
+          "rencana \(complex.plan.map(\.id).joined(separator: "→"))")
         let dyn = CognitiveCore.recoveryNode(
             failed: CognitivePlanNode(id: "main", title: "Browser",
                                       profile: "browser", task: "buka github"),

@@ -4492,9 +4492,14 @@ final class AppStore {
         guard !settings.skills.contains(where: {
             $0.name.lowercased() == forgeName151.lowercased()
         }) else { return }
-        guard let forged151 = await SkillForgeEngine.forgeAndActivate(
-            goal: goal, toolTrace: trace, settings: &settings)
+        guard let forgeResult151 = await SkillForgeEngine.forgeAndActivate(
+            goal: goal, toolTrace: trace, settings: settings)
         else { return }
+        let forged151 = forgeResult151.forged
+        if forged151.report.stage == .activated {
+            settings.skills = forgeResult151.settings.skills
+            settings.activeSkillIDs = forgeResult151.settings.activeSkillIDs
+        }
         if forged151.report.stage == .activated {
             logActivity("SkillForge151 aktif: \(forged151.skill.name)")
         } else {
@@ -5420,7 +5425,7 @@ final class AppStore {
         // hanya agentLoop internal yang sudah otorisasi boleh.
         let recalledGraph151 = authorizedRecall156 ? (args["recalled_memories"] as? [String] ?? []) : []
         let playbookGraph151 = authorizedRecall156 ? PhysicalAndSecurityGovernor.redact(
-            String((args["playbook"] as? String ?? "").prefix(1_200))) : 
+            String((args["playbook"] as? String ?? "").prefix(1_200))) : ""
         let goalGraph151 = args["goal"] as? String ?? "" 
         if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true, []) }
         // Ronde32: warisi chat/privasi pemanggil, bukan chat terlihat.

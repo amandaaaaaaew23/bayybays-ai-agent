@@ -33,3 +33,11 @@ Satu karakter dihapus, MandyAgent/Services/AppStore.swift:3149. Privacy authoriz
 - [ ] XcodeGen + Release build iphoneos arm64 berhasil (run baru)
 - [ ] IPA terpaket dan struktur tervalidasi
 - [ ] Artifact tersedia, ukuran + SHA-256 dicatat
+
+## Run #79 (51009455647, commit 6ec1199) — empat error berikutnya
+Melewati error kurung 3150. Perbaikan compile saja, privacy156 utuh:
+1. AppStore.swift:5424 ternary playbookGraph151 cabang false kosong dilengkapi "" (String).
+2. CognitiveCore.swift:985 map(\\.id) dobel backslash diperbaiki map(\.id).
+3. AppStore.swift:4496 + SkillForgeEngine.swift forgeAndActivate: settings inout async diubah snapshot value masuk, tuple (forged, settings) keluar; pemanggil tunggal menerapkan skills/activeSkillIDs hanya bila activated, restore gate tetap di dalam forge. Semua call site dicek: satu.
+4. AppStore.swift:5132 TaskNode acceptance: BlueprintEngine.swift TaskNode ditambah var acceptance String default "", acceptance criteria graph dipertahankan dan diteruskan ke subagen.
+Tes: emulator 1259/1259, full_audit 22/22. Build ulang menunggu push main; IPA/device belum terbukti.

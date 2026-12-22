@@ -192,6 +192,7 @@ struct BenchmarkScoreboardView: View {
 struct TaskNode: Identifiable, Codable {
     var id: String; var title: String; var profile: String; var task: String
     var dependsOn: [String] = []; var browser: Bool = false
+    var acceptance: String = ""
 }
 enum TaskGraphEngine {
     static func validate(_ nodes: [TaskNode]) -> String? {
