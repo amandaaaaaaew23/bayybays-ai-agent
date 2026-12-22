@@ -42,6 +42,20 @@ enum PrivacyGate {
         ("AIzaSy", "Google / Gemini API Key"),
         ("gsk_", "Groq API Key"),
         ("xoxb-", "Slack Bot Token"),
+        // RONDE161: prefix yang sebelumnya hanya dikenal
+        // detektor governor terpisah kini masuk detektor
+        // kanonik PrivacyGate agar satu sumber kebenaran
+        // tidak kehilangan cakupan.
+        ("xoxa-", "Slack Token"),
+        ("xoxp-", "Slack Token"),
+        ("xoxr-", "Slack Token"),
+        ("xoxs-", "Slack Token"),
+        ("AKIA", "AWS Access Key ID"),
+        ("sk_live_", "Stripe Secret Key"),
+        ("rk_live_", "Stripe Restricted Key"),
+        ("ghu_", "GitHub User-to-Server Token"),
+        ("ghs_", "GitHub Server-to-Server Token"),
+        ("ghr_", "GitHub Refresh Token"),
         ("ntn_", "Notion Integration Secret"),
         ("-----BEGIN PRIVATE KEY", "Private Key PEM"),
         ("-----BEGIN RSA PRIVATE KEY", "RSA Private Key"),
@@ -238,7 +252,10 @@ enum PrivacyGate {
             }
         }
         // Telegram Bot token pattern: 123456789:AA...
-        if text.range(of: #"\b\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, options: .regularExpression) != nil {
+        // RONDE161: tanpa \b sebelum digit agar bentuk URL
+        // bot<token> (huruf menempel digit) tertangkap;
+        // lookbehind digit mencegah potongan angka panjang.
+        if text.range(of: #"(?<!\d)\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, options: .regularExpression) != nil {
             hits.append("Telegram Bot Token")
         }
         // JWT 3-segmen (eyJ...)
@@ -511,7 +528,7 @@ enum PrivacyGate {
         out = out.replacingOccurrences(of: #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, with: "[REDACTED_JWT]", options: .regularExpression)
         out = out.replacingOccurrences(of: #"(?i)\bBearer\s+(?!unused\b)[A-Za-z0-9._\-]{20,}"#, with: "Bearer [REDACTED_TOKEN]", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\b0x[0-9a-fA-F]{64}\b"#, with: "[REDACTED_HEX_KEY]", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\b\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, with: "[REDACTED_BOT_TOKEN]", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(?<!\d)\d{8,11}:[A-Za-z0-9_-]{32,38}\b"#, with: "[REDACTED_BOT_TOKEN]", options: .regularExpression)
         out = out.replacingOccurrences(
             of: #"(?i)\b(sessionid|session_token|auth_token|cf_clearance|connect\.sid)\s*=\s*[^\s;\"']{10,}"#,
             with: "$1=[REDACTED_COOKIE]",

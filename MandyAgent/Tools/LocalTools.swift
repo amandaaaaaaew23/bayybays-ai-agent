@@ -593,6 +593,24 @@ enum LocalTools {
     }
 
     static func execute(name: String, argumentsJSON: String, context: ToolContext) async -> (String, Bool) {
+        // RONDE161 sink terakhir: gate secret-egress yang
+        // sama di pintu LocalTools.execute, sebelum parse/
+        // cabang tool apa pun. Pemanggil yang melewati
+        // dispatch universal AppStore tetap fail-closed
+        // untuk tool egress; tool lokal exempt tidak
+        // berubah. Audit hanya hash161.
+        if let blocked161 = SecretEgressGate159
+            .blockedText159(name: name,
+                            argumentsJSON: argumentsJSON) {
+            AppSecureLogger.warning(
+                "BLOCKED_SECRET_POLICY161",
+                detail: "argsHash="
+                    + SecretDetector161.auditHash161(
+                        name: name,
+                        argumentsJSON: argumentsJSON)
+                    + " 0 eksekusi sink LocalTools")
+            return (blocked161, true)
+        }
         let args: [String: Any]
         switch parseArguments(argumentsJSON) {
         case .success(let parsed):

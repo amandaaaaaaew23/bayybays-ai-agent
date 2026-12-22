@@ -58,6 +58,10 @@ enum EngineTaskKind157: String, Codable {
 enum EngineStatus157: String, Codable {
     case succeeded, failed, authRequired, clarification
     case unavailable
+    /// RONDE161: blokir secret-policy terminal. Bukan failed
+    /// biasa: router/loop TIDAK boleh fallback/retry/
+    /// strategi alternatif sesudah status ini.
+    case blockedSecretPolicy
 }
 
 /// Kontrak paket tugas antar-engine. Konteks selalu teredaksi +
@@ -130,8 +134,10 @@ struct EnginePacket157 {
             + toolCalls.flatMap { [$0.name, $0.argumentsJSON] }
     }
     static func textHasSecret158(_ text: String) -> Bool {
-        PhysicalAndSecurityGovernor.containsRawSecret(text)
-            || LocalSentinel.censor(text) != text
+        // RONDE161: satu detektor kanonik (PrivacyGate +
+        // normalisasi), placeholder sentinel BUKAN raw.
+        SecretDetector161.detect161(text: text)
+            .hasRawSecret161
     }
     var containsSecret158: Bool {
         privacy == .secret
@@ -183,6 +189,9 @@ struct EngineResult157 {
     /// engine lain tidak boleh menutupinya jadi sukses palsu.
     var isTerminalHonest157: Bool {
         status == .authRequired || status == .clarification
+            || status == .blockedSecretPolicy
+            || SecretDetector161.isTerminalBlocked161(
+                output: text, isError: status != .succeeded)
     }
 }
 
@@ -374,16 +383,20 @@ enum EngineRouter157 {
         // placeholder sentinel yang disuntik Keychain di
         // request keluar, bukan nilai di paket antar-engine.
         if packet.toolCallsContainSecret158 {
+            // RONDE161: terminal, bukan failed biasa yang
+            // di-fallback router ke engine berikutnya.
+            let verdict161 = SecretDetector161.detect161(
+                text: packet.toolCalls
+                    .map { $0.name + "\n" + $0.argumentsJSON }
+                    .joined(separator: "\n"))
             return EngineResult157(
-                engine: .nativeCore, status: .failed,
-                text: "ENGINE158_TOOLCALL_SECRET_BLOCKED: "
-                    + "tool call berisi secret mentah; "
-                    + "0 tool dieksekusi. Pakai placeholder "
-                    + "sentinel {{ SECRET : nama }} agar nilai "
-                    + "disuntik dari Keychain, jangan taruh "
-                    + "nilai secret di argumen tool.",
-                evidence: "deteksi semua field paket asli "
-                    + "sebelum redaksi (ronde158)")
+                engine: .nativeCore,
+                status: .blockedSecretPolicy,
+                text: SecretDetector161
+                    .terminalText161(verdict: verdict161),
+                evidence: "terminal161 deteksi kanonik "
+                    + "sebelum redaksi; 0 eksekusi, "
+                    + "0 fallback/retry")
         }
         var clean = packet.sanitized157
         if packet.containsSecret158 {
@@ -469,6 +482,14 @@ enum EngineRouter157 {
                     + skipped159.joined(separator: "; ")
                     + "; hasil akhir dari \(kind.rawValue) "
                     + "status \(result.status.rawValue)]"
+            }
+            // RONDE161: marker terminal dari executor mana
+            // pun = status terminal; rantai berhenti di
+            // sini (return di bawah), tanpa fallback sukses.
+            if result.status != .succeeded,
+               SecretDetector161.isTerminalBlocked161(
+                   output: result.text, isError: true) {
+                result.status = .blockedSecretPolicy
             }
             // RONDE159: circuit/health memakai timestamp
             // hasil selesai, bukan timestamp awal rantai
@@ -610,13 +631,19 @@ enum Harness157 {
         // walau Harness dipanggil langsung tanpa router.
         if packet.toolCallsContainSecret158 {
             logSession("blocked-secret",
-                "ENGINE158_TOOLCALL_SECRET_BLOCKED 0 eksekusi")
+                "BLOCKED_SECRET_POLICY terminal161 "
+                    + "0 eksekusi")
+            let verdict161 = SecretDetector161.detect161(
+                text: packet.toolCalls
+                    .map { $0.name + "\n" + $0.argumentsJSON }
+                    .joined(separator: "\n"))
             return EngineResult157(
-                engine: .harness157, status: .failed,
-                text: "ENGINE158_TOOLCALL_SECRET_BLOCKED: "
-                    + "tool call berisi secret mentah; "
-                    + "0 tool dieksekusi.",
-                evidence: "blokir sebelum dispatch ronde158")
+                engine: .harness157,
+                status: .blockedSecretPolicy,
+                text: SecretDetector161
+                    .terminalText161(verdict: verdict161),
+                evidence: "terminal161 blokir sebelum "
+                    + "dispatch; 0 retry/fallback")
         }
         guard !packet.toolCalls.isEmpty else {
             // Tanpa tool call eksplisit: pipeline menyiapkan
@@ -710,6 +737,23 @@ enum Harness157 {
                     text: EnginePacket157.redact158(
                         out, cap: 12_000))
             }
+        // RONDE161: satu hasil tool terminal menghentikan
+        // pipeline; hasil lain dalam batch yang sama tidak
+        // mengubahnya jadi sukses parsial/fallback.
+        if let terminal161 = outcomes.first(where: {
+            SecretDetector161.isTerminalBlocked161(
+                output: $0.text, isError: !$0.ok)
+        }) {
+            logSession("blocked-secret-terminal",
+                "BLOCKED_SECRET_POLICY terminal161")
+            return EngineResult157(
+                engine: .harness157,
+                status: .blockedSecretPolicy,
+                text: terminal161.text,
+                evidence: "terminal161 hasil tool terblokir; "
+                    + "pipeline berhenti, 0 retry/fallback",
+                toolNames: packet.toolCalls.map(\.name))
+        }
         let allOK = outcomes.allSatisfy(\.ok)
         let evidence = outcomes.map {
             "\($0.id): \($0.ok ? "ok" : "gagal") \($0.text)"
@@ -1544,14 +1588,370 @@ enum MemoryRecall157 {
     }
 }
 
-// MARK: - RONDE159 Secret egress gate universal
+// MARK: - RONDE161 Detektor secret kanonik + gate egress
 
-/// Akar: gate secret hanya di EnginePacket toolCalls yang
-/// tak terjangkau jalur tool biasa; dispatch universal
-/// executeSingleToolDirectInternal tanpa cek sehingga
-/// web_fetch/web_search/browser/subagent/shell membawa
-/// secret mentah keluar. Gate ini dipanggil SEBELUM cabang
-/// tool apa pun di dispatch universal.
+/// RONDE161: SATU detektor kanonik untuk semua gate secret
+/// egress (dispatch universal, sink LocalTools.execute,
+/// paket antar-engine). Basis pola = PrivacyGate
+/// .detectSecrets; detektor terpisah lama (governor +
+/// regex kunci JSON sendiri di gate159) dibuang agar tidak
+/// ada dua sumber kebenaran yang berbeda cakupan.
+///
+/// Normalisasi sebelum deteksi (BFS terbatas kedalaman 4,
+/// maks 64 varian, input >256KB fail-closed):
+/// - JSON decode rekursif: kunci+nilai nested object/array
+///   diratakan jadi baris "kunci: nilai" dan "kunci=nilai"
+///   (header dict dan {"password":"..."} tertangkap pola
+///   assignment PrivacyGate), nilai string yang sendirinya
+///   JSON/fragment JSON dipindai ulang sebagai varian.
+/// - Escape decode: \uXXXX (termasuk surrogate pair),
+///   \xXX, \/, \", \\, \n/\r/\t; escape ganda terurai
+///   antar-kedalaman BFS.
+/// - Percent decode berulang (%73%6B%2D...) + form '+'.
+/// - Header: unfold lipatan CRLF+WSP, normalisasi
+///   "Authorization = Bearer" / spasi kolon jadi
+///   "Authorization: Bearer".
+/// - Zero-width (U+200B/C/D, U+FEFF) dibuang.
+/// Nilai sentinel yang pernah terdaftar (LocalSentinel)
+/// tetap raw bila muncul persis di varian mana pun.
+///
+/// Placeholder sentinel {{SECRET:nama}} /
+/// {{ SECRET : nama }} TIDAK di-strip diam-diam seperti
+/// ronde159 (strip lama meloloskan {{SECRET:sk-...}}
+/// apa adanya ke egress). Placeholder terdeteksi dan
+/// tercatat terpisah di verdict.placeholderNames; hanya
+/// span placeholder SAH (nama [A-Za-z0-9_.-]{1,64} dan
+/// nama itu sendiri bukan pola secret) yang diganti token
+/// netral saat memindai SISA teks, agar raw secret di
+/// samping placeholder tetap tertangkap. Placeholder
+/// rusak/tak tertutup/nama berpola secret = raw
+/// fail-closed. Placeholder sah saja = bukan raw
+/// (jalur sentinel Keychain yang sah tetap jalan);
+/// placeholder + raw = blokir, placeholder tidak
+/// menutupi raw.
+struct SecretVerdict161 {
+    var rawLabels: [String] = []
+    var placeholderNames: [String] = []
+    var hasRawSecret161: Bool { !rawLabels.isEmpty }
+    var hasPlaceholder161: Bool { !placeholderNames.isEmpty }
+}
+
+enum SecretDetector161 {
+    static let terminalPrefix161 = "BLOCKED_SECRET_POLICY"
+    static let maxScanBytes161 = 262_144
+
+    /// Hasil tool terblokir = terminal. Marker dicari di
+    /// mana pun dalam output error karena sebagian wrapper
+    /// (subagent JSON, integration) membungkus teks blokir;
+    /// output sukses yang mengutip marker tidak terminal.
+    static func isTerminalBlocked161(output: String,
+                                     isError: Bool) -> Bool {
+        isError && output.contains(terminalPrefix161)
+    }
+    static func containsTerminal161(_ text: String) -> Bool {
+        text.contains(terminalPrefix161)
+    }
+    /// Audit hanya hash (FNV-1a atas nama+argumen persis);
+    /// isi argumen/nama mentah tidak pernah masuk log.
+    static func auditHash161(name: String,
+                             argumentsJSON: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in (name + "\n" + argumentsJSON).utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(hash, radix: 16)
+    }
+    static func terminalText161(
+        verdict: SecretVerdict161) -> String {
+        let labels = verdict.rawLabels.isEmpty
+            ? "pola secret mentah"
+            : verdict.rawLabels.joined(separator: ", ")
+        var text = terminalPrefix161
+            + ": tool egress mengandung pola secret mentah "
+            + "di nama/argumen (label161: " + labels + "); "
+            + "0 eksekusi, tidak ada yang dikirim keluar "
+            + "perangkat. TERMINAL161: loop agent berhenti "
+            + "di sini; jangan retry, jangan ganti "
+            + "tool/strategi, jangan fallback."
+        if verdict.hasPlaceholder161 {
+            text += " Placeholder sentinel terdeteksi "
+                + "terpisah dan tidak menutupi secret mentah."
+        }
+        return text
+    }
+
+    static func detect161(name: String,
+                          argumentsJSON: String)
+        -> SecretVerdict161 {
+        detect161(text: name + "\n" + argumentsJSON)
+    }
+
+    static func detect161(text: String) -> SecretVerdict161 {
+        var verdict = SecretVerdict161()
+        guard text.utf8.count <= maxScanBytes161 else {
+            verdict.rawLabels = [
+                "Argumen Melebihi Batas Pindai Secret161 "
+                    + "(fail-closed)"]
+            return verdict
+        }
+        var seen: Set<String> = []
+        var queue = [text]
+        var depth = 0
+        while !queue.isEmpty, depth <= 4, seen.count <= 64 {
+            var next: [String] = []
+            for variant in queue {
+                guard seen.insert(variant).inserted else {
+                    continue
+                }
+                scan161(variant, into: &verdict)
+                if depth < 4 {
+                    for transformed in transforms161(variant)
+                    where !seen.contains(transformed)
+                        && next.count < 32 {
+                        next.append(transformed)
+                    }
+                }
+            }
+            queue = next
+            depth += 1
+        }
+        return verdict
+    }
+
+    private static func merge161(_ label: String,
+                                 into verdict: inout SecretVerdict161) {
+        if !verdict.rawLabels.contains(label) {
+            verdict.rawLabels.append(label)
+        }
+    }
+
+    private static func scan161(
+        _ variant: String,
+        into verdict: inout SecretVerdict161) {
+        // Placeholder sah dicatat terpisah; span-nya diganti
+        // token netral HANYA untuk pindai sisa teks.
+        var remainder = variant
+        let placeholderPattern =
+            #"\{\{\s*SECRET\s*:\s*([A-Za-z0-9_.\-]{1,64})\s*\}\}"#
+        if let regex = try? NSRegularExpression(
+            pattern: placeholderPattern,
+            options: [.caseInsensitive]) {
+            let ns = variant as NSString
+            let matches = regex.matches(
+                in: variant,
+                range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let name = ns.substring(
+                    with: match.range(at: 1))
+                if PrivacyGate.detectSecrets(in: name).isEmpty {
+                    if !verdict.placeholderNames
+                        .contains(name) {
+                        verdict.placeholderNames.append(name)
+                    }
+                } else {
+                    // {{SECRET:sk-...}}: nama placeholder
+                    // sendiri pola secret = raw, bukan
+                    // placeholder sah.
+                    merge161("Placeholder Sentinel Berpola "
+                        + "Secret161", into: &verdict)
+                }
+                remainder = (remainder as NSString)
+                    .replacingCharacters(
+                        in: match.range,
+                        with: " PLACEHOLDER161 ")
+            }
+        }
+        // Sisa pembuka sentinel = rusak/tak tertutup/nama
+        // ilegal: fail-closed, bukan di-strip.
+        if remainder.range(
+            of: #"\u007b\u007b\s*SECRET\b"#,
+            options: [.regularExpression,
+                      .caseInsensitive]) != nil {
+            merge161("Placeholder Sentinel Rusak161",
+                     into: &verdict)
+        }
+        for label in PrivacyGate.detectSecrets(in: remainder) {
+            merge161(label, into: &verdict)
+        }
+        if LocalSentinel.censor(remainder) != remainder {
+            merge161("Nilai Sentinel Terdaftar161",
+                     into: &verdict)
+        }
+    }
+
+    private static func transforms161(_ variant: String)
+        -> [String] {
+        var out: [String] = []
+        if variant.contains("%"),
+           let decoded = variant.removingPercentEncoding,
+           decoded != variant {
+            out.append(decoded)
+        }
+        if variant.contains("+") {
+            out.append(variant.replacingOccurrences(
+                of: "+", with: " "))
+        }
+        let escaped = decodeEscapes161(variant)
+        if escaped != variant { out.append(escaped) }
+        let headers = normalizeHeaders161(variant)
+        if headers != variant { out.append(headers) }
+        let zeroWidth = variant.unicodeScalars.filter {
+            ![0x200B, 0x200C, 0x200D, 0xFEFF]
+                .contains($0.value)
+        }
+        if zeroWidth.count != variant.unicodeScalars.count {
+            out.append(zeroWidth.map { String($0) }
+                .joined())
+        }
+        out.append(contentsOf: flattenJSON161(variant))
+        // Fragment JSON di dalam teks bebas (mis. body
+        // "data={...}") dipindai sebagai varian sendiri.
+        if let open = variant.firstIndex(of: "\u{7B}"),
+           let close = variant.lastIndex(of: "\u{7D}"),
+           open < close {
+            let fragment = String(variant[open...close])
+            if fragment != variant { out.append(fragment) }
+        }
+        return out
+    }
+
+    /// JSON decode rekursif: baris "kunci: nilai" +
+    /// "kunci=nilai" untuk daun string di kedalaman mana
+    /// pun, plus tiap nilai string sebagai varian nested.
+    private static func flattenJSON161(_ variant: String)
+        -> [String] {
+        let trimmed = variant.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("\u{7B}")
+                || trimmed.hasPrefix("["),
+              let data = trimmed.data(using: .utf8),
+              let object = try? CappedJSON.parseObject(
+                  with: data, options: [.allowFragments])
+        else { return [] }
+        var lines: [String] = []
+        var stringValues: [String] = []
+        func walk(_ value: Any, key: String?) {
+            switch value {
+            case let dict as [String: Any]:
+                for k in dict.keys.sorted() {
+                    walk(dict[k] ?? "", key: k)
+                }
+            case let array as [Any]:
+                for item in array { walk(item, key: key) }
+            case let string as String:
+                if let key {
+                    lines.append(key + ": " + string)
+                    lines.append(key + "=" + string)
+                } else {
+                    lines.append(string)
+                }
+                if stringValues.count < 16 {
+                    stringValues.append(string)
+                }
+            default:
+                break
+            }
+        }
+        walk(object, key: nil)
+        guard !lines.isEmpty else { return [] }
+        return [lines.joined(separator: "\n")] + stringValues
+    }
+
+    private static func normalizeHeaders161(_ variant: String)
+        -> String {
+        var out = variant.replacingOccurrences(
+            of: #"\r?\n[ \t]+"#, with: " ",
+            options: .regularExpression)
+        out = out.replacingOccurrences(
+            of: #"(?im)^(authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie)\s*[:=]\s*"#,
+            with: "$1: ", options: .regularExpression)
+        return out
+    }
+
+    private static func decodeEscapes161(_ variant: String)
+        -> String {
+        guard variant.contains("\\") else { return variant }
+        var out = ""
+        out.reserveCapacity(variant.count)
+        var index = variant.startIndex
+        func hex161(_ count: Int, from start: String.Index)
+            -> (UInt32, String.Index)? {
+            var value: UInt32 = 0
+            var cursor = start
+            for _ in 0..<count {
+                guard cursor < variant.endIndex,
+                      let digit = variant[cursor]
+                          .hexDigitValue else { return nil }
+                value = value * 16 + UInt32(digit)
+                cursor = variant.index(after: cursor)
+            }
+            return (value, cursor)
+        }
+        while index < variant.endIndex {
+            let ch = variant[index]
+            let next = variant.index(after: index)
+            guard ch == "\\", next < variant.endIndex else {
+                out.append(ch)
+                index = next
+                continue
+            }
+            let esc = variant[next]
+            let afterEsc = variant.index(after: next)
+            switch esc {
+            case "u":
+                if let (value, cursor) = hex161(
+                    4, from: afterEsc) {
+                    // Surrogate pair \uD83D\uDE00.
+                    if (0xD800...0xDBFF).contains(value),
+                       cursor < variant.endIndex,
+                       variant[cursor] == "\\" {
+                        let uIndex = variant.index(
+                            after: cursor)
+                        if uIndex < variant.endIndex,
+                           variant[uIndex] == "u",
+                           let (low, end) = hex161(
+                               4, from: variant.index(
+                                   after: uIndex)),
+                           (0xDC00...0xDFFF).contains(low),
+                           let scalar = UnicodeScalar(
+                               0x10000
+                                   + ((value - 0xD800) << 10)
+                                   + (low - 0xDC00)) {
+                            out.unicodeScalars.append(scalar)
+                            index = end
+                            continue
+                        }
+                    }
+                    if let scalar = UnicodeScalar(value) {
+                        out.unicodeScalars.append(scalar)
+                        index = cursor
+                        continue
+                    }
+                }
+                out.append(ch); index = next
+            case "x":
+                if let (value, cursor) = hex161(
+                    2, from: afterEsc),
+                   let scalar = UnicodeScalar(value) {
+                    out.unicodeScalars.append(scalar)
+                    index = cursor
+                } else {
+                    out.append(ch); index = next
+                }
+            case "n": out.append("\n"); index = afterEsc
+            case "r": out.append("\r"); index = afterEsc
+            case "t": out.append("\t"); index = afterEsc
+            case "/", "\"", "\\", "'":
+                out.append(esc); index = afterEsc
+            default:
+                out.append(ch); index = next
+            }
+        }
+        return out
+    }
+}
+
 enum SecretEgressGate159 {
     /// Tool lokal murni yang boleh menerima pola secret
     /// (menyimpan/memproses lokal, tanpa egress): memori,
@@ -1589,52 +1989,35 @@ enum SecretEgressGate159 {
         return ToolCapabilityRegistry151
             .capability(for: key).egress
     }
-    /// Placeholder sentinel sah dibuang sebelum deteksi:
-    /// {{SECRET:nama}} dan {{ SECRET : nama }} lolos.
-    static func stripSentinel159(_ text: String) -> String {
-        var out = text
-        for pattern in [
-            #"\u007b\u007b\s*SECRET\s*:[^\u007d]*\u007d\u007d"#,
-        ] {
-            out = out.replacingOccurrences(
-                of: pattern, with: " ",
-                options: [.regularExpression,
-                          .caseInsensitive])
-        }
-        return out
+    /// RONDE161: verdict kanonik nama+argumen; raw dan
+    /// placeholder terpisah, placeholder tidak di-strip.
+    static func verdict161(name: String,
+                           argumentsJSON: String)
+        -> SecretVerdict161 {
+        SecretDetector161.detect161(
+            name: name, argumentsJSON: argumentsJSON)
     }
-    /// Pola secret di nama/argumen: pola governor + nilai
-    /// terdaftar sentinel + kunci JSON secret-ish bernilai
-    /// panjang ({"password":"..."} lolos pola governor
-    /// karena tanda kutip di antara kunci dan nilai).
     static func containsSecret159(name: String,
                                   argumentsJSON: String)
         -> Bool {
-        let hay = stripSentinel159(
-            name + "\n" + argumentsJSON)
-        if PhysicalAndSecurityGovernor.containsRawSecret(hay) {
-            return true
-        }
-        if LocalSentinel.censor(hay) != hay { return true }
-        let jsonKeyPattern =
-            #"(?i)"(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_ ]?key|seed|mnemonic|secret|credential)"\s*:\s*"(?!\u007b\u007b)[^"][^"][^"][^"][^"][^"][^"][^"]+""#
-        return hay.range(of: jsonKeyPattern,
-                         options: .regularExpression) != nil
+        verdict161(name: name,
+                   argumentsJSON: argumentsJSON)
+            .hasRawSecret161
     }
-    /// Teks blokir bila harus diblokir, nil bila boleh jalan.
-    /// Tanpa alternatif/jalan keluar lain; audit pemanggil
-    /// hanya hash, tanpa isi argumen.
+    /// Teks blokir terminal bila tool egress membawa raw
+    /// secret, nil bila boleh jalan (termasuk placeholder
+    /// sentinel sah saja). Fail-closed: tool tak dikenal
+    /// = egress (registry), argumen tak terpindai = raw.
+    /// Audit pemanggil hanya hash161, tanpa isi argumen.
     static func blockedText159(name: String,
                                argumentsJSON: String)
         -> String? {
-        guard isEgress159(tool: name),
-              containsSecret159(name: name,
-                                argumentsJSON: argumentsJSON)
-        else { return nil }
-        return "BLOCKED_SECRET_POLICY: tool egress "
-            + "mengandung pola secret mentah di nama/argumen; "
-            + "0 eksekusi, tidak ada yang dikirim keluar "
-            + "perangkat."
+        guard isEgress159(tool: name) else { return nil }
+        let verdict = verdict161(
+            name: name, argumentsJSON: argumentsJSON)
+        guard verdict.hasRawSecret161 else { return nil }
+        return SecretDetector161
+            .terminalText161(verdict: verdict)
     }
 }
 

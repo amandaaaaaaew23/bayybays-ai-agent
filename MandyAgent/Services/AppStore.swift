@@ -3227,7 +3227,10 @@ final class AppStore {
                     final: cleaned115, wanted: $0,
                     topic: newsTopic115)
             } ?? false
+            // RONDE161: blokir secret terminal tidak boleh
+            // di-fallback ke web_search deterministik.
             if !Task.isCancelled,
+               !SecretDetector161.containsTerminal161(answer),
                failed
                    || cleaned115.trimmingCharacters(
                        in: .whitespacesAndNewlines).isEmpty
@@ -4127,6 +4130,30 @@ final class AppStore {
             }
 
             var results: [Message] = []
+            // RONDE161: blokir secret = terminal loop ini.
+            var secretTerminal161: String? = nil
+            func denyRemaining161(from startIndex: Int) {
+                for j in startIndex..<toolCalls.count {
+                    var denied = toolCalls[j]
+                    denied.status = "denied"
+                    denied.isError = true
+                    denied.result = "BLOCKED_SECRET_POLICY: "
+                        + "tidak dijalankan, loop berhenti "
+                        + "terminal161."
+                    updateToolCallStatus(
+                        denied, in: assistant.id,
+                        chatID: targetChatID)
+                    recordToolCallActivity(
+                        denied, chatID: targetChatID,
+                        modelName: usedModelLabel,
+                        durationMs: nil, persistNow: false)
+                    results.append(Message(
+                        role: .tool,
+                        content: denied.result ?? "",
+                        toolCallID: denied.id,
+                        toolName: denied.name, isError: true))
+                }
+            }
 
             // Hanya tool yang belum jalan (atau batal sebelum jalan)
             // yang masuk sini: ditandai cancelled (status "denied" =
@@ -4195,6 +4222,39 @@ final class AppStore {
                     continue
                 }
 
+                // RONDE161 gate SEBELUM dispatch/konfirmasi:
+                // secret egress tidak pernah sampai sheet
+                // izin atau executor; terminal, sisa batch
+                // ditolak, loop berhenti tanpa retry/
+                // strategi alternatif/fallback sukses.
+                if let blocked161 = SecretEgressGate159
+                    .blockedText159(
+                        name: call.name,
+                        argumentsJSON: call.argumentsJSON) {
+                    logActivity("BLOCKED_SECRET_POLICY161 "
+                        + "argsHash="
+                        + SecretDetector161.auditHash161(
+                            name: call.name,
+                            argumentsJSON: call.argumentsJSON)
+                        + " 0 eksekusi terminal161 loop")
+                    call.status = "done"
+                    call.isError = true
+                    call.result = blocked161
+                    updateToolCallStatus(
+                        call, in: assistant.id,
+                        chatID: targetChatID)
+                    recordToolCallActivity(
+                        call, chatID: targetChatID,
+                        modelName: usedModelLabel,
+                        durationMs: nil, persistNow: true)
+                    results.append(Message(
+                        role: .tool, content: blocked161,
+                        toolCallID: call.id,
+                        toolName: call.name, isError: true))
+                    denyRemaining161(from: i + 1)
+                    secretTerminal161 = blocked161
+                    break
+                }
                 // Ronde 29 (A2): cek eskalasi sebelum tiap tool.
                 if secretEscalationAborts(
                     bound: boundPrivacy, chatID: targetChatID,
@@ -4399,6 +4459,15 @@ final class AppStore {
                     persistChat(id: targetChatID)
                 }
                 logActivity("Tool \(call.name) selesai (\(output.count) chars, error=\(isError))")
+                // RONDE161: hasil terblokir dari jalur mana
+                // pun menghentikan loop; PEMULIHAN MANDIRI/
+                // koreksi/sintesis final tidak boleh jalan.
+                if SecretDetector161.isTerminalBlocked161(
+                    output: output, isError: isError) {
+                    denyRemaining161(from: i + 1)
+                    secretTerminal161 = output
+                    break
+                }
                 if cancelledAfterTool {
                     preserveCheckpointOnStop = true
                     if i + 1 < toolCalls.count {
@@ -4410,6 +4479,26 @@ final class AppStore {
                     logActivity("Stop sesudah tool \(call.name) commit; hasil asli dipertahankan, tanpa LLM lanjutan")
                     return
                 }
+            }
+            if let secretTerminal161 {
+                toolStatus = nil
+                appendToolResults(results, to: targetChatID)
+                // Checkpoint dibersihkan agar resume tidak
+                // mengulang tool secret yang sama.
+                clearCheckpointReporting(
+                    context: "blocked secret terminal161")
+                legacyFailed155 = true
+                errorBanner = secretTerminal161
+                mutateChat(id: targetChatID) { chat in
+                    chat.messages.append(Message(
+                        role: .assistant,
+                        content: secretTerminal161,
+                        isError: true))
+                }
+                logActivity("BLOCKED_SECRET_POLICY161 "
+                    + "terminal161 loop agent berhenti; "
+                    + "0 retry/fallback")
+                return
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
@@ -5415,6 +5504,30 @@ final class AppStore {
                                         toolCallID: tc.id, toolName: tc.name, isError: true))
                     continue
                 }
+                // RONDE161 gate sebelum konfirmasi/dispatch
+                // sub-agen: terminal FAILED, tool sisa dan
+                // langkah model berikutnya tidak jalan.
+                if let blocked161 = SecretEgressGate159
+                    .blockedText159(
+                        name: tc.name,
+                        argumentsJSON: tc.argumentsJSON) {
+                    logActivity("BLOCKED_SECRET_POLICY161 "
+                        + "argsHash="
+                        + SecretDetector161.auditHash161(
+                            name: tc.name,
+                            argumentsJSON: tc.argumentsJSON)
+                        + " 0 eksekusi terminal161 subagen")
+                    failedTrace.append(tc.name)
+                    return jsonOutcome(
+                        status: "FAILED",
+                        summary: blocked161,
+                        evidence: "terminal161 gate sebelum "
+                            + "dispatch subagen; 0 retry/"
+                            + "fallback/sintesis",
+                        trace: trace,
+                        failedTrace: failedTrace,
+                        isError: true)
+                }
                 // A1: tool wajib-konfirmasi / mutasi (saat
                 // confirmMutatingTools aktif) memakai konfirmasi user
                 // yang sama dengan loop utama, berlabel [Sub-Agen];
@@ -5511,6 +5624,22 @@ final class AppStore {
                 evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(1000)))")
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
                                     toolCallID: tc.id, toolName: tc.name, isError: isErr))
+                // RONDE161: hasil terminal menghentikan
+                // sub-agen sekarang juga; sintesis laporan/
+                // repair/strategi lain tidak jalan dan
+                // status tidak pernah SUCCEEDED.
+                if SecretDetector161.isTerminalBlocked161(
+                    output: out, isError: isErr) {
+                    return jsonOutcome(
+                        status: "FAILED",
+                        summary: String(out.prefix(1200)),
+                        evidence: "terminal161 hasil tool "
+                            + "terblokir; subagen berhenti, "
+                            + "0 retry/fallback/sintesis",
+                        trace: trace,
+                        failedTrace: failedTrace,
+                        isError: true)
+                }
             }
             // Ronde 26: call di luar prefix(3) wajib tool result "dilewati"
             // agar tidak ada tool_call tanpa pasangan (provider 400).
@@ -5659,6 +5788,14 @@ final class AppStore {
                 }
                 for await r in group { report.append(r) }
             }
+            // RONDE161: terminal node menghentikan graf;
+            // gelombang/recovery berikutnya tidak jalan.
+            if report.contains(where: {
+                SecretDetector161.containsTerminal161($0)
+            }) {
+                return (SecretDetector161.terminalText161(
+                    verdict: SecretVerdict161()), true)
+            }
         }
         return (report.joined(separator: "\n---\n"), report.contains { $0.contains("FAILED") })
     }
@@ -5690,6 +5827,11 @@ final class AppStore {
         let (navOut, navErr) = await executeSingleToolDirect(
             name: "browser_navigate", argumentsJSON: navArgs)
         record112("browser_navigate", navArgs, navOut, navErr)
+        // RONDE161 terminal: tanpa read/fallback sintesis.
+        if SecretDetector161.isTerminalBlocked161(
+            output: navOut, isError: navErr) {
+            return (navOut, true, records112)
+        }
         if Task.isCancelled {
             return ("Dibatalkan sebelum halaman selesai dibaca.",
                     true, records112)
@@ -5709,6 +5851,10 @@ final class AppStore {
                 (name: "browser_read_dom",
                  output: String(LocalSentinel.censor(readOut).prefix(16000)),
                  isError: readErr))
+            if SecretDetector161.isTerminalBlocked161(
+                output: readOut, isError: readErr) {
+                return (readOut, true, records112)
+            }
         }
         let wanted = BrowserReadIntent110.requestedCount(prompt)
         // Isi = konten nyata terekstrak (judul HN/teks utama),
@@ -5777,6 +5923,10 @@ final class AppStore {
         let (navOut, navErr) = await executeSingleToolDirect(
             name: "browser_navigate", argumentsJSON: navArgs)
         record148("browser_navigate", navArgs, navOut, navErr)
+        if SecretDetector161.isTerminalBlocked161(
+            output: navOut, isError: navErr) {
+            return (navOut, true, records148)
+        }
         if navErr {
             return ("Gagal membuka \(goal.label) (\(goal.url)): "
                 + String(LocalSentinel.censor(navOut).prefix(400)),
@@ -5786,6 +5936,10 @@ final class AppStore {
         let (readOut, readErr) = await executeSingleToolDirect(
             name: "browser_read_dom", argumentsJSON: readArgs)
         record148("browser_read_dom", readArgs, readOut, readErr)
+        if SecretDetector161.isTerminalBlocked161(
+            output: readOut, isError: readErr) {
+            return (readOut, true, records148)
+        }
         let lines148 = SubagentReport106.contentLines112(
             readErr ? navOut : readOut, maxLines: 5)
         var grounded = "Browser sudah kubuka ke \(goal.label): \(goal.url)"
@@ -5855,6 +6009,12 @@ final class AppStore {
                               "task": groundedTask,
                               "browser": true]]])
         records148.append(contentsOf: graphRecords)
+        // RONDE161: terminal graf tidak ditutupi laporan
+        // grounding sukses/gagal generik.
+        if failed,
+           SecretDetector161.containsTerminal161(answer) {
+            return (answer, true, records148)
+        }
         let cleaned = IntentClassifier.cleanFinalAnswer(answer)
         if failed || cleaned.isEmpty
             || SubagentReport106.isJunkFinal114(cleaned) {
@@ -5932,6 +6092,13 @@ final class AppStore {
                              argumentsJSON: args)],
                 requestedCount: wanted,
                 requestedEngine: .harness157))
+            // RONDE161: status terminal harness menghentikan
+            // akumulasi query; tanpa query alternatif.
+            if harness157.status == .blockedSecretPolicy {
+                record113("web_search", args,
+                          harness157.text, true)
+                return (harness157.text, true, records113)
+            }
             let out = harness157.evidence
             // ok jujur berbasis bukti: HTTP error yang tetap
             // memuat hasil terbaca bukan kegagalan pencarian;
@@ -6019,6 +6186,8 @@ final class AppStore {
         var toolRecords147: [ToolCallRecord] = []
         var guardCycles = 0
         var cancelledByRestore = false
+        // RONDE161: terminal secret graf.
+        var secretTerminalGraph161: String? = nil
         // ronde149 dynamic replan: node gagal terminal memicu satu
         // node recovery beda strategi via addNode orchestrator.
         var recoveryAdded149: Set<String> = []
@@ -6114,6 +6283,35 @@ final class AppStore {
                 // artefak yang generasinya belum bump.
                 if ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) {
                     cancelledByRestore = true
+                    break graphLoop
+                }
+                // RONDE161: node terminal menghentikan graf
+                // sebelum acceptance/evaluasi/recovery/repair;
+                // node recovery adalah retry alternatif dan
+                // dilarang sesudah blokir secret.
+                if result.status != "SUCCEEDED",
+                   SecretDetector161.containsTerminal161(
+                       result.summary)
+                       || SecretDetector161
+                           .containsTerminal161(
+                               result.evidence) {
+                    evidenceByNode147[node.id] = result.evidence
+                    statusByNode151[node.id] = "FAILED"
+                    secretTerminalGraph161 =
+                        result.summary.hasPrefix(
+                            SecretDetector161
+                                .terminalPrefix161)
+                        ? result.summary
+                        : SecretDetector161.terminalText161(
+                            verdict: SecretVerdict161())
+                    orchestrator.recordFailed(
+                        nodeID: node.id,
+                        summary: secretTerminalGraph161 ?? "")
+                    agentTerminal.status(
+                        "BLOCKED_SECRET_POLICY terminal161 "
+                            + "graf berhenti; 0 recovery/"
+                            + "repair/fallback",
+                        actor: "graph", isError: true)
                     break graphLoop
                 }
                 // ronde150 acceptance = syarat keberhasilan node:
@@ -6252,6 +6450,12 @@ final class AppStore {
                     ? "Tugas belum menghasilkan laporan berbukti."
                     : String(summary.prefix(2400))
             }
+        }
+        // RONDE161: final graf = teks terminal apa adanya,
+        // bukan sintesis evidence/repair/fallback sukses.
+        if let secretTerminalGraph161 {
+            return (secretTerminalGraph161, true,
+                    toolRecords147)
         }
         // RONDE40_GRAPH_EPOCH: laporan jujur dibatalkan restore; node
         // berikutnya tidak dijalankan, laporan parsial tetap disertakan.
@@ -6711,11 +6915,13 @@ final class AppStore {
         if let blocked159 = SecretEgressGate159
             .blockedText159(name: name,
                             argumentsJSON: argumentsJSON) {
-            logActivity("BLOCKED_SECRET_POLICY159 "
+            // RONDE161 audit hanya hash161; tanpa nama/
+            // isi argumen mentah.
+            logActivity("BLOCKED_SECRET_POLICY161 "
                 + "argsHash="
-                + Self.ronde32ArgsHash(
+                + SecretDetector161.auditHash161(
                     name: name, argumentsJSON: argumentsJSON)
-                + " 0 eksekusi")
+                + " 0 eksekusi terminal161")
             return (blocked159, true)
         }
         // RONDE121_STALE_TOOL_GATE: tolak sebelum event terminal
@@ -8381,6 +8587,22 @@ final class AppStore {
             persistNow: true
         )
 
+        // RONDE161: terminal satu peran = terminal tim;
+        // sintesis koordinator tidak boleh menutupinya
+        // jadi jawaban sukses.
+        if let terminal161 = orderedOutputs.first(where: {
+            SecretDetector161.containsTerminal161($0.2)
+        }) {
+            assistant.content = terminal161.2
+            assistant.isError = true
+            updateStreamingMessage(assistant, in: targetChatID)
+            persistChat(id: targetChatID)
+            teamProgress = []
+            logActivity("BLOCKED_SECRET_POLICY161 "
+                + "terminal161 tim berhenti; 0 sintesis/"
+                + "fallback")
+            return
+        }
         // Koordinator menggabungkan hasil ke-3 sub-agent
         toolStatus = "Koordinator menggabungkan hasil Tim Agent…"
         let synthesisPrompt = """
@@ -8537,6 +8759,25 @@ final class AppStore {
                 safeParallelTools.contains($0.name)
             })
             for tc in teamExecuted {
+                // RONDE161 gate sebelum dispatch tim.
+                if let blocked161 = SecretEgressGate159
+                    .blockedText159(
+                        name: tc.name,
+                        argumentsJSON: tc.argumentsJSON) {
+                    logActivity("BLOCKED_SECRET_POLICY161 "
+                        + "argsHash="
+                        + SecretDetector161.auditHash161(
+                            name: tc.name,
+                            argumentsJSON: tc.argumentsJSON)
+                        + " 0 eksekusi terminal161 tim")
+                    updateTeamProgress(
+                        role: role, status: "error",
+                        stepInfo: "BLOCKED_SECRET_POLICY "
+                            + "terminal161",
+                        modelLabel: usedModelLabel,
+                        output: blocked161)
+                    return (role, usedModelLabel, blocked161)
+                }
                 updateTeamProgress(role: role, status: "running", stepInfo: "Tool \(tc.name)…", modelLabel: usedModelLabel, output: finalOutput)
                 let teamCtx32 = ToolExecutionContext(
                     chatID: generatingChatID, boundPrivacy: chatPrivacy,
@@ -8552,6 +8793,18 @@ final class AppStore {
                     }
                 }
                 msgs.append(Message(role: .tool, content: out, toolCallID: tc.id, toolName: tc.name, isError: isErr))
+                // RONDE161 hasil terminal: peran berhenti,
+                // langkah/model berikutnya tidak jalan.
+                if SecretDetector161.isTerminalBlocked161(
+                    output: out, isError: isErr) {
+                    updateTeamProgress(
+                        role: role, status: "error",
+                        stepInfo: "BLOCKED_SECRET_POLICY "
+                            + "terminal161",
+                        modelLabel: usedModelLabel,
+                        output: out)
+                    return (role, usedModelLabel, out)
+                }
             }
             for tc in stepCalls where !teamExecuted.contains(where: { $0.id == tc.id }) {
                 msgs.append(Message(role: .tool,
