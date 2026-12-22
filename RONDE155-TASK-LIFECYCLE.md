@@ -1,0 +1,3 @@
+# Ronde155 Task Lifecycle
+
+Execution ID UUID unik tiap run, taskID exec-{id}, pisah chat/task/execution, checkpoint hanya warisi resumedFrom eksplisit goal sama, idempotency task-exec+hash prompt lepas hitung pesan. Retry=execution sama idempoten, resume=execution baru resumedFrom, new=UUID baru tanpa warisan. Finalisasi terpusat defer finish154 semua exit agentLoop termasuk legacy, legacyFailed155 sukses normal/batas iterasi, cancel bukan sukses, terminal idempoten, interrupted dinormalisasi resumed-running. Sisa watchdog belum handle session, completedNodeIDs graf belum diisi. Tes ronde155_04-06 PASS; compile/device belum.

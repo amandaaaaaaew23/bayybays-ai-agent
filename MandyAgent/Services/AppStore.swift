@@ -1824,10 +1824,11 @@ final class AppStore {
                     prompt += memBlock
                     usedMemCount = count
                 }
-            } else if !settings.memories.isEmpty {
+            } else if !settings.memories.isEmpty, targetChat.privacyLevel != .secret {
+                let legacy155 = settings.memories.filter { !PhysicalAndSecurityGovernor.containsRawSecret($0) }.prefix(20)
                 prompt += "\n\nMemori jangka panjang tentang user:\n"
-                prompt += settings.memories.map { "- \($0)" }.joined(separator: "\n")
-                usedMemCount = settings.memories.count
+                prompt += legacy155.map { "- \(PhysicalAndSecurityGovernor.redact(String($0.prefix(300))))" }.joined(separator: "\n")
+                usedMemCount = legacy155.count
             }
         }
         // ronde150: episodik FTS5 ter-recall jalur utama, berlabel data.
@@ -2667,24 +2668,27 @@ final class AppStore {
         // ronde153: NativeExecutionRuntime interface utama sesi
         // eksekusi (lifecycle+checkpoint kaya), CognitiveCore
         // tetap otak satu-satunya, dispatch executor di bawah.
+        let executionID155 = UUID().uuidString
         var session153 = NativeExecutionRuntime153.begin(
-            taskID: "chat-\(targetChatID.uuidString)",
+            taskID: "exec-\(executionID155)",
             chatID: targetChatID.uuidString, goal: v3Prompt,
+            executionID: executionID155,
             criteria: cognitive149.criteria, route: route151.rawValue,
             complexity: cognitive149.complexity,
             planNodeIDs: cognitive149.plan.map(\.id), recalledCount: 0)
         _ = session153.transition(.checkpointed)
         _ = session153.transition(.running)
+        var legacyFailed155 = true
+        defer { session153.finish154(failed: legacyFailed155, cancelled: Task.isCancelled) }
         // UnifiedSync ter-wire: task state satu logical memory,
         // payload diredaksi, idempotency per chat+prompt hash.
         UnifiedSync152.shared.apply(SyncRecord152(
-            id: "task-\(targetChatID.uuidString)", domain: "task",
-            version: initialChat.messages.count, origin: "native",
+            id: "task-exec-\(executionID155)", domain: "task",
+            version: 1, origin: "native",
             updatedAtMs: Int(Date().timeIntervalSince1970 * 1000),
             payload: PhysicalAndSecurityGovernor.redact(
                 String(v3Prompt.prefix(300))),
-            idempotencyKey: "task-\(targetChatID.uuidString)-"
-                + "\(initialChat.messages.count)"))
+            idempotencyKey: "task-exec-\(executionID155)-" + StableHash153.sha256(v3Prompt).prefix(16)))
         // MemoryPromptEngine.recall jalur utama: query tujuan, relevansi
         // token, privacy gating (secret tidak recall ke gateway gratis,
         // toggle user dihormati, secret mentah dibuang, diredaksi).
@@ -2727,7 +2731,7 @@ final class AppStore {
             // ronde154 recall gabungan satu logical memory:
             // episodik + sync record hidup, dedupe, secret keluar.
             let syncRecall154 = UnifiedSync152.shared.recallMemory154(
-                query: v3Prompt, excluding: recalled151)
+                query: v3Prompt, excluding: recalled151, authorizedRank: initialChat.privacyLevel == .secret ? 0 : 1)
             recalled151 = Array((recalled151 + syncRecall154).prefix(5))
             recalled150 = recalled151
             session153.updateRecall154(recalled151.count)
@@ -3557,6 +3561,7 @@ final class AppStore {
                     detail: String(assistant.content.prefix(160)),
                     messageID: assistant.id
                 )
+                legacyFailed155 = assistant.isError
                 logActivity("Selesai (\(assistant.content.count) karakter)")
                 playSoundEffect(send: false)
                 if settings.advanced.autoSpeakReplies && !assistant.content.isEmpty {
@@ -3939,6 +3944,7 @@ final class AppStore {
         activeAgentRun = runState
         if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
         // Batas iterasi tercapai: wajib susun jawaban ringkas dari hasil tool yang sudah terkumpul
+        legacyFailed155 = Task.isCancelled
         await synthesizeFinalAnswerAfterLimit(
             targetChatID: targetChatID,
             maxIterations: max(settings.maxToolIterations, 1),
@@ -5445,71 +5451,28 @@ final class AppStore {
                 // ditawarkan (override/profil), bukan nama
                 // profil; researcher paralel tanpa browser_*
                 // konkuren, researcher tunggal tetap serial.
-                for batch150 in WavePlanner151.batches(
-                    wave, resource: { node151 in
-                        if node151.browser { return "browser" }
-                        let offered151 = node151.toolOverride.isEmpty
-                            ? SpecialistProfile.resolve(node151.profile)
-                                .allowedTools
-                            : node151.toolOverride
-                        return ToolCapabilityRegistry151
-                            .nodeResource(offeredTools: offered151)
-                    }) {
-                    if Task.isCancelled { break }
-                    if ScopedSubagentRunner.restoreCrossed144(
-                        graphRestoreGeneration) {
-                        cancelledByRestore = true; break
+                let jobs155 = wave.map { node151 -> ParallelScheduler153.Job in
+                    let resource155: String
+                    if node151.browser { resource155 = "browser" } else {
+                        let offered151 = node151.toolOverride.isEmpty ? SpecialistProfile.resolve(node151.profile).allowedTools : node151.toolOverride
+                        resource155 = ToolCapabilityRegistry151.nodeResource(offeredTools: offered151)
                     }
-                    if batch150.count > 1 {
-                        agentTerminal.status(
-                            "Wave paralel150: \(batch150.map(\.id).joined(separator: "+")) konkuren",
-                            actor: "graph")
+                    return ParallelScheduler153.Job(id: node151.id, dependsOn: [], resource: resource155)
+                }
+                if ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) { cancelledByRestore = true }
+                if wave.count > 1 { agentTerminal.status("Wave paralel155 scheduler: \(wave.map(\.id).joined(separator: "+"))", actor: "graph") }
+                let artifacts155 = artifacts
+                preResults150 = await ParallelScheduler153.run155(jobs: jobs155) { [weak self] job155 in
+                    guard let self, let node150 = wave.first(where: { $0.id == job155.id }) else {
+                        return (false, V3SubagentResult(profile: "", status: "FAILED", toolsUsed: [], evidence: "unavailable", summary: ""))
                     }
-                    await withTaskGroup(
-                        of: (String, String, String, [String], String, String).self
-                    ) { group in
-                        for node150 in batch150 {
-                            let deps150 = node150.dependsOn
-                                .compactMap { artifacts[$0] }
-                            group.addTask { [weak self] in
-                                guard let self else {
-                                    return (node150.id, node150.profile,
-                                            "FAILED", [], "unavailable", "")
-                                }
-                                let r150 = await ScopedSubagentRunner.run(
-                                    node: node150,
-                                    dependencyArtifacts: deps150
-                                ) { [weak self] profile, prompt, tools in
-                                    guard let self else {
-                                        return ("", [], true)
-                                    }
-                                    let outcome = await self
-                                        .runSpecialistSubagentDetailed(
-                                        args: ["profile": profile.id,
-                                               "task": prompt,
-                                               "allowed_tools_override": tools,
-                                               "prior_results": deps150,
-                                               "acceptance": node150.acceptance,
-                                               "recalled_memories": recalledGraph151, "playbook": playbookGraph151,
-                                               "tools_disabled": tools.isEmpty],
-                                        chatID: routeContext.chatID,
-                                        privacyLevel: routeContext.privacyLevel)
-                                    return (outcome.text, outcome.trace,
-                                            outcome.isError)
-                                }
-                                return (node150.id, r150.profile, r150.status,
-                                        r150.toolsUsed, r150.evidence,
-                                        r150.summary)
-                            }
-                        }
-                        for await (id150, prof150, status150, tools150,
-                                   ev150, sum150) in group {
-                            preResults150[id150] = V3SubagentResult(
-                                profile: prof150, status: status150,
-                                toolsUsed: tools150, evidence: ev150,
-                                summary: sum150)
-                        }
+                    let deps150 = node150.dependsOn.compactMap { artifacts155[$0] }
+                    let r150 = await ScopedSubagentRunner.run(node: node150, dependencyArtifacts: deps150) { [weak self] profile, prompt, tools in
+                        guard let self else { return ("", [], true) }
+                        let outcome = await self.runSpecialistSubagentDetailed(args: ["profile": profile.id, "task": prompt, "allowed_tools_override": tools, "prior_results": deps150, "acceptance": node150.acceptance, "recalled_memories": recalledGraph151, "playbook": playbookGraph151, "tools_disabled": tools.isEmpty], chatID: routeContext.chatID, privacyLevel: routeContext.privacyLevel)
+                        return (outcome.text, outcome.trace, outcome.isError)
                     }
+                    return (r150.status == "SUCCEEDED", r150)
                 }
             }
             for node in wave {

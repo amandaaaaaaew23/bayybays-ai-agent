@@ -13,7 +13,7 @@ import Foundation
 // membatalkan keberhasilan. Satu putaran perbaikan (repair) diizinkan
 // bila output tidak sesuai skema sama sekali.
 
-struct V3SubagentResult: Codable, Equatable {
+struct V3SubagentResult: Codable, Equatable, Sendable {
     var profile: String
     var status: String          // SUCCEEDED/FAILED/BLOCKED_AUTH
     var toolsUsed: [String]; var evidence: String

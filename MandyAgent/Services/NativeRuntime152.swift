@@ -411,6 +411,9 @@ struct TaskCheckpoint153: Codable, Equatable {
     var toolNames: [String]
     var recalledCount: Int
     var lifecycle: TaskLifecycle153
+    var executionID: String? = nil
+    var resumedFromExecutionID: String? = nil
+    var attempt: Int? = nil
     var version: Int
     var updatedAtMs: Int
 }
@@ -445,7 +448,8 @@ extension UnifiedSync152 {
             if records.values.filter({ $0.domain == r.domain }).count >= 2_000, records[r.id] == nil { continue }
             var rec = r
             if let old = records[r.id] {
-                // versi monoton: restore sesudah tombstone tidak terkunci
+                // ronde155: record basi tidak menghidupkan tombstone; restore sengaja harus versi lebih baru eksplisit
+                if old.deleted && !rec.deleted && rec.version <= old.version { continue }
                 if rec.version <= old.version { rec.version = old.version + 1 }
                 if !Self.wins(rec, over: old) { continue }
             }
@@ -469,15 +473,16 @@ extension UnifiedSync152 {
     /// Ronde154 recall gabungan satu logical memory: record sync
     /// hidup, secret/tombstone dikecualikan, relevansi token,
     /// dedupe terhadap episodik yang sudah ada.
-    func recallMemory154(query: String, excluding: [String], limit: Int = 5) -> [String] {
+    func recallMemory154(query: String, excluding: [String], authorizedRank: Int = 1, limit: Int = 5) -> [String] {
         let q = CognitiveCore.tokens(query)
         guard !q.isEmpty else { return [] }
         let seen = Set(excluding.map { $0.lowercased() })
         return live(domain: "memory").compactMap { r -> (String, Int)? in
             let parts = r.payload.split(separator: "|", maxSplits: 1).map(String.init)
-            guard parts.count == 2, parts[0] == "public" else { return nil }
+            let rank155 = parts.first == "public" ? 0 : parts.first == "personal" ? 1 : 99
+            guard parts.count == 2, rank155 <= authorizedRank, parts[0] != "secret" else { return nil }
             let content = parts[1]
-            if seen.contains(content.lowercased()) { return nil }
+            if seen.contains(content.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")) { return nil }
             if PhysicalAndSecurityGovernor.containsRawSecret(content) { return nil }
             let overlap = CognitiveCore.tokens(content).intersection(q).count
             return overlap > 0 ? (PhysicalAndSecurityGovernor.redact(String(content.prefix(300))), overlap) : nil
@@ -524,6 +529,7 @@ struct NativeTaskSession153 {
 extension NativeTaskSession153 {
     /// Ronde154: recalledCount nyata sesudah recall, checkpoint ulang.
     mutating func updateRecall154(_ count: Int) {
+        if [.succeeded, .failed, .cancelled].contains(checkpoint.lifecycle) { return }
         checkpoint.recalledCount = count
         checkpoint.version += 1
         checkpoint.updatedAtMs = Int(Date().timeIntervalSince1970 * 1000)
@@ -540,6 +546,7 @@ extension NativeTaskSession153 {
         }
         let target: TaskLifecycle153 = cancelled ? .cancelled : failed ? .failed : .succeeded
         if checkpoint.lifecycle == .queued { _ = transition(.running) }
+        if checkpoint.lifecycle == .interrupted { _ = transition(.resumed); _ = transition(.running) }
         if [.succeeded, .failed, .cancelled].contains(checkpoint.lifecycle) { return }
         _ = transition(target)
     }
@@ -547,11 +554,13 @@ extension NativeTaskSession153 {
 }
 
 enum NativeExecutionRuntime153 {
-    static func begin(taskID: String, chatID: String, goal: String,
+    static func begin(taskID: String, chatID: String, goal: String, executionID: String = UUID().uuidString, resumedFromExecutionID: String? = nil,
                       criteria: [String], route: String,
                       complexity: Int, planNodeIDs: [String],
                       recalledCount: Int) -> NativeTaskSession153 {
-        let prior = UnifiedSync152.shared.loadLifecycle153(taskID: taskID)
+        // ronde155: checkpoint hanya diwarisi dari execution asal eksplisit dengan goal sama; task baru tidak mewarisi chat
+        let priorRaw = resumedFromExecutionID.flatMap { UnifiedSync152.shared.loadLifecycle153(taskID: "exec-" + $0) }
+        let prior = priorRaw.flatMap { $0.goal == String(PhysicalAndSecurityGovernor.redact(goal).prefix(600)) ? $0 : nil }
         var cp = TaskCheckpoint153(
             taskID: taskID, chatID: chatID,
             goal: String(PhysicalAndSecurityGovernor.redact(goal).prefix(600)),
@@ -561,7 +570,8 @@ enum NativeExecutionRuntime153 {
             evidenceDigests: (prior.map { [.interrupted, .checkpointed].contains($0.lifecycle) } ?? false) ? (prior?.evidenceDigests ?? []) : [],
             toolNames: (prior.map { [.interrupted, .checkpointed].contains($0.lifecycle) } ?? false) ? (prior?.toolNames ?? []) : [],
             recalledCount: recalledCount, lifecycle: .queued,
-            version: (prior?.version ?? 0) + 1,
+            executionID: executionID, resumedFromExecutionID: resumedFromExecutionID, attempt: (prior?.attempt ?? 0) + 1,
+            version: 1,
             updatedAtMs: Int(Date().timeIntervalSince1970 * 1000))
         UnifiedSync152.shared.saveLifecycle153(cp)
         var session = NativeTaskSession153(checkpoint: cp)
@@ -599,7 +609,9 @@ enum ParallelScheduler153 {
         jobs: [Job], maxParallel: Int = 3,
         operation: @escaping @Sendable (Job) async -> Outcome
     ) async -> [Outcome] {
+        if Set(jobs.map(\.id)).count != jobs.count { return jobs.map { Outcome(id: $0.id, ok: false, text: "duplicate job id") } }
         var done: Set<String> = []
+        var failed155: Set<String> = []
         var results: [String: Outcome] = [:]
         var remaining = jobs
         while !remaining.isEmpty {
@@ -615,13 +627,14 @@ enum ParallelScheduler153 {
                 for j in remaining {
                     results[j.id] = Outcome(
                         id: j.id, ok: false,
-                        text: "dependency tidak terpenuhi/siklus")
+                        text: j.dependsOn.contains(where: { failed155.contains($0) }) ? "skipped: prerequisite failed" : "dependency tidak terpenuhi/siklus")
                 }
                 break
             }
             let batches = WavePlanner151.batches(
                 ready, resource: { $0.resource })
             for batch in batches {
+                if Task.isCancelled { for j in remaining { results[j.id] = Outcome(id: j.id, ok: false, text: "cancelled") }; remaining = []; break }
                 let capped = Array(batch.prefix(max(1, maxParallel)))
                 let outs = await withTaskGroup(of: Outcome.self) { g in
                     for job in capped {
@@ -633,11 +646,41 @@ enum ParallelScheduler153 {
                 }
                 for o in outs {
                     results[o.id] = o
-                    if o.ok { done.insert(o.id) }
+                    if o.ok { done.insert(o.id) } else { failed155.insert(o.id) }
                     remaining.removeAll { $0.id == o.id }
                 }
             }
         }
         return jobs.compactMap { results[$0.id] }
+    }
+
+    /// ronde155 generic: scheduler sama dipakai graf nyata AppStore, hasil aktual teragregasi per job.
+    static func run155<T: Sendable>(jobs: [Job], maxParallel: Int = 3,
+        operation: @escaping @Sendable (Job) async -> (Bool, T)) async -> [String: T] {
+        if Set(jobs.map(\.id)).count != jobs.count { return [:] }
+        var done: Set<String> = []; var failed: Set<String> = []
+        var results: [String: T] = [:]; var remaining = jobs
+        while !remaining.isEmpty {
+            if Task.isCancelled { break }
+            let ready = readyJobs(remaining, done: done)
+            if ready.isEmpty { break }
+            for batch in WavePlanner151.batches(ready, resource: { $0.resource }) {
+                if Task.isCancelled { break }
+                let capped = Array(batch.prefix(max(1, maxParallel)))
+                let outs = await withTaskGroup(of: (String, Bool, T).self) { g in
+                    for job in capped { g.addTask { let r = await operation(job); return (job.id, r.0, r.1) } }
+                    var acc: [(String, Bool, T)] = []
+                    for await o in g { acc.append(o) }
+                    return acc
+                }
+                for (id, ok, value) in outs {
+                    results[id] = value
+                    if ok { done.insert(id) } else { failed.insert(id) }
+                    remaining.removeAll { $0.id == id }
+                }
+            }
+            _ = failed
+        }
+        return results
     }
 }
