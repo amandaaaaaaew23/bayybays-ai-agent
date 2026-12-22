@@ -3731,7 +3731,7 @@ final class BrowserSessionStore {
             reply.resolve(value: nil, error: "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; operasi userscript ditahan, coba lagi sesudah restore selesai.")
             return
         }
-        let generation134 = PersistenceStore.currentRestoreGeneration""
+        let generation134 = PersistenceStore.currentRestoreGeneration
         // Ronde 29 B1/B2: token revisi lama yang sudah dicabut
         // (disable/delete/update) ditolak eksplisit; kode lama di
         // halaman yang belum reload tidak lagi punya akses GM.

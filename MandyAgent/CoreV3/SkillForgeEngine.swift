@@ -40,6 +40,11 @@ struct V3ForgedSkill: Codable, Equatable {
     var previousSkill: AgentSkill? = nil
     var previousWasActive: Bool? = nil
     var wasNewSkill: Bool? = nil
+    // RONDE142_SKILLFORGE_RESTORE_GATE: generasi restore saat
+    // forge; saveDraft/rollback generasi basi ditolak agar draf/
+    // snapshot dunia lama tidak masuk dunia hasil restore.
+    // Opsional agar draf lama tanpa field ini tetap terbaca.
+    var restoreGeneration142: Int? = nil
 }
 
 // MARK: - Pemindaian keamanan statis
@@ -114,6 +119,31 @@ enum V3SkillSafety {
 enum SkillForgeEngine {
     static var summary: String { "forge · sandbox · auto-aktif" }
 
+    // RONDE142_SKILLFORGE_RESTORE_GATE: sandbox JS ter-gate
+    // ronde133 dan saveDraft hanya fence via saveDataReporting,
+    // tetapi forge async yang menyeberang swap tetap
+    // mengaktifkan skill dunia lama + remember generasi baru,
+    // activate/rollback mutasi settings tanpa gate, dan
+    // saveDraft RMW tanpa generasi. Gate = fence + jurnal
+    // bundle + artefak staging/rollback/jurnal Drive (gate
+    // recovery ronde51, sama ronde138-141) + generasi forge.
+    // Tantangan putaran-2: draft/scan/digest/makeWakeGate/
+    // loadDrafts murni baca/hitung dan bebas; deactivate =
+    // pembersihan pengaman dan bebas; mesin stateless (hanya
+    // draftsLock) jadi tidak ada purge.
+    nonisolated static var restoreBlocked142: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static let restoreHeldText142 =
+        "RESTORE_IN_PROGRESS_RONDE142: restore berjalan; forge/aktivasi/rollback/simpan draf ditahan, coba lagi sesudah restore selesai."
+    nonisolated static func restoreCrossed142(
+        _ generation: Int?) -> Bool {
+        if restoreBlocked142 { return true }
+        guard let generation else { return false }
+        return generation
+            != PersistenceStore.currentRestoreGeneration
+    }
+
     // MARK: Tempa dari trace sukses
 
     /// Bangun draf skill prosedural dari urutan tool yang terbukti sukses.
@@ -174,12 +204,32 @@ enum SkillForgeEngine {
     static func test(_ skill: AgentSkill,
                      cases: [V3ForgeTestCase] = [],
                      blockPrivateHosts: Bool = true) async -> V3ForgeReport {
+        // RONDE142_SKILLFORGE_RESTORE_GATE: jangan jalankan
+        // sandbox di tengah restore; bukti jujur ditahan, bukan
+        // gagal sandbox. Generasi diikat di pintu test.
+        let generation142 = PersistenceStore.currentRestoreGeneration
+        guard !restoreCrossed142(generation142) else {
+            return V3ForgeReport(
+                stage: .rejected,
+                evidence: [.init(label: "Restore berjalan",
+                                 detail: restoreHeldText142,
+                                 passed: false)],
+                skillName: skill.name)
+        }
         var evidence = V3SkillSafety.scan(skill)
         // ronde31: cases kosong / tak valid = gagal, bukan lulus vakum.
         if cases.isEmpty || cases.count > 20 {
             evidence.append(.init(label: "Kasus sandbox wajib", detail: "\(cases.count) kasus (1-20)", passed: false))
         }
         for testCase in cases.prefix(20) {
+            // RONDE142_SKILLFORGE_RESTORE_GATE: kasus berikutnya
+            // tidak jalan sesudah menyeberang swap.
+            if restoreCrossed142(generation142) {
+                evidence.append(.init(label: "Restore berjalan",
+                                      detail: restoreHeldText142,
+                                      passed: false))
+                break
+            }
             guard !testCase.js.isEmpty, testCase.js.count <= 8_000, !testCase.expectContains.isEmpty else {
                 evidence.append(.init(label: "Sandbox: \(testCase.name)", detail: "kasus tak valid", passed: false)); continue
             }
@@ -219,21 +269,43 @@ enum SkillForgeEngine {
                                  name: String? = nil,
                                  cases: [V3ForgeTestCase]? = nil,
                                  settings: inout AppSettings) async -> V3ForgedSkill? {
+        // RONDE142_SKILLFORGE_RESTORE_GATE: generasi ditangkap
+        // di pintu forge, sebelum sandbox async yang panjang.
+        let generation142 = PersistenceStore.currentRestoreGeneration
         guard let drafted = draft(goal: goal, toolTrace: toolTrace, name: name)
         else { return nil }
-        let report = await test(drafted, cases: cases ?? defaultCases,
+        var report = await test(drafted, cases: cases ?? defaultCases,
                                 blockPrivateHosts: settings.advanced.blockPrivateHosts)
         var forged = V3ForgedSkill(skill: drafted, report: report)
+        forged.restoreGeneration142 = generation142
         guard report.passed else { return forged }   // draf gagal: tidak aktif
+        // RONDE142_SKILLFORGE_RESTORE_GATE: sandbox menyeberang
+        // swap = skill dunia lama tidak diaktifkan ke settings
+        // dan tidak di-remember ke SQLite hasil restore.
+        guard !restoreCrossed142(generation142) else {
+            report.stage = .rejected
+            report.evidence.append(.init(
+                label: "Restore berjalan",
+                detail: restoreHeldText142, passed: false))
+            forged.report = report
+            return forged
+        }
         if let i = settings.skills.firstIndex(where: { $0.name.lowercased() == drafted.name.lowercased() && !$0.isBuiltIn }) {
             forged.previousSkill = settings.skills[i]
             forged.previousWasActive = settings.activeSkillIDs.contains(settings.skills[i].id)
             forged.wasNewSkill = false
         } else { forged.wasNewSkill = true }
-        forged.previousInstruction = activate(drafted, settings: &settings)
+        forged.previousInstruction = activate(
+            drafted, settings: &settings,
+            generation: generation142) // RONDE142_SKILLFORGE_RESTORE_GATE
         guard settings.skills.contains(where: { $0.name.lowercased() == drafted.name.lowercased() && $0.instruction == drafted.instruction && $0.restrictTools })
         else { return forged } // aktivasi ditolak scan: stage tetap passed, tak aktif
         forged.report.stage = .activated
+        // RONDE142_SKILLFORGE_RESTORE_GATE: remember menangkap
+        // generasi di pintunya sendiri; jangan panggil bila
+        // sudah menyeberang agar memori dunia lama tidak masuk
+        // SQLite hasil restore.
+        guard !restoreCrossed142(generation142) else { return forged }
         await MemoryPromptEngine.remember(
             title: "SkillForge aktif: \(drafted.name)",
             body: report.summaryLine, tags: "skillforge")
@@ -244,7 +316,11 @@ enum SkillForgeEngine {
     /// instruksi lama (untuk rollback) atau nil bila skill baru.
     @discardableResult
     static func activate(_ skill: AgentSkill,
-                         settings: inout AppSettings) -> String? {
+                         settings: inout AppSettings,
+                         generation: Int? = nil) -> String? {
+        // RONDE142_SKILLFORGE_RESTORE_GATE: aktivasi di tengah
+        // restore / generasi basi ditolak tanpa mutasi settings.
+        guard !restoreCrossed142(generation) else { return nil }
         // ronde31: aktivasi wajib lulus scan; gagal = tanpa mutasi.
         guard V3SkillSafety.scan(skill).allSatisfy(\.passed) else { return nil }
         // RONDE39_SKILL_CAP: skill baru di atas maxSkills ditolak
@@ -277,6 +353,11 @@ enum SkillForgeEngine {
     @discardableResult
     static func rollback(_ forged: V3ForgedSkill,
                          settings: inout AppSettings) -> Bool {
+        // RONDE142_SKILLFORGE_RESTORE_GATE: rollback snapshot
+        // pra-restore memasukkan skill dunia lama / menghapus
+        // skill hasil restore by-name; ditolak tanpa mutasi.
+        guard !restoreCrossed142(forged.restoreGeneration142)
+        else { return false }
         // ronde31: rollback utuh bila snapshot ada (skill+status aktif),
         // skill baru dihapus utuh; jalur lama hanya instruksi.
         if let previousSkill = forged.previousSkill {
@@ -302,6 +383,8 @@ enum SkillForgeEngine {
     }
 
     /// Nonaktifkan tanpa menghapus (skill tetap ada untuk diaudit).
+    /// RONDE142_SKILLFORGE_RESTORE_GATE: bebas saat restore —
+    /// pembersihan pengaman yang hanya mengurangi risiko.
     static func deactivate(name: String, settings: inout AppSettings) {
         let ids = settings.skills
             .filter { $0.name.lowercased() == name.lowercased() }
@@ -328,11 +411,25 @@ enum SkillForgeEngine {
     }
 
     static func digest(for value: String) -> String {
+        // RONDE142_WAKEGATE_UTF16: JS charCodeAt = unit UTF-16;
+        // unicodeScalars membuat digest non-BMP (emoji) tidak
+        // pernah cocok dan gate selalu bangun. BMP tidak berubah.
         var h: Int32 = 0
-        for scalar in value.unicodeScalars {
-            h = (h &<< 5) &- h &+ Int32(scalar.value)
+        for unit in value.utf16 {
+            h = (h &<< 5) &- h &+ Int32(unit)
         }
         return String(h)
+    }
+
+    /// Literal string JS aman via JSON (kutip/backslash/newline
+    /// nilai pantau tidak merusak gate). RONDE142_WAKEGATE_UTF16
+    static func jsStringLiteral142(_ value: String) -> String {
+        guard let data = try? SafeJSON103.data(
+                withJSONObject: [value]),
+              let text = String(data: data, encoding: .utf8),
+              text.count >= 2
+        else { return "\"\"" }
+        return String(text.dropFirst().dropLast())
     }
 
     /// Buktikan gate: nilai sama dengan baseline TIDAK membangunkan,
@@ -341,12 +438,12 @@ enum SkillForgeEngine {
                                changedValue: String,
                                blockPrivateHosts: Bool = true) async -> [EvidenceItem] {
         let gate = makeWakeGate(
-            watchExpression: "\"\(watchValue.replacingOccurrences(of: "\"", with: ""))\"",
+            watchExpression: jsStringLiteral142(watchValue),
             baselineDigest: digest(for: watchValue))
         let still = await WakeGate.shouldWake(gateJS: gate,
                                               blockPrivateHosts: blockPrivateHosts)
         let changedGate = makeWakeGate(
-            watchExpression: "\"\(changedValue.replacingOccurrences(of: "\"", with: ""))\"",
+            watchExpression: jsStringLiteral142(changedValue),
             baselineDigest: digest(for: watchValue))
         let changed = await WakeGate.shouldWake(gateJS: changedGate,
                                                 blockPrivateHosts: blockPrivateHosts)
@@ -372,7 +469,14 @@ enum SkillForgeEngine {
 
     @discardableResult
     static func saveDraft(_ forged: V3ForgedSkill) -> Bool {
+        // RONDE142_SKILLFORGE_RESTORE_GATE: draf generasi basi
+        // tidak ditulis ke store hasil restore (trim 200 bisa
+        // membuang draf hasil restore); cek ulang di dalam lock.
+        guard !restoreCrossed142(forged.restoreGeneration142)
+        else { return false }
         draftsLock.lock(); defer { draftsLock.unlock() }
+        guard !restoreCrossed142(forged.restoreGeneration142)
+        else { return false }
         if let size = (try? draftsURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            size > CappedFile.smallJSONMaxBytes {
             NSLog("SkillForge: file draf lama %d byte > cap baca; RMW ditolak agar draf lama tidak tertimpa", size)
