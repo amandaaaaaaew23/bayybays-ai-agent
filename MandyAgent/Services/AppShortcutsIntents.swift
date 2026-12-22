@@ -10,10 +10,35 @@ enum ShortcutPromptStore {
     static let key = "bayybays_pending_shortcut_prompt"
     static let maxBytes = 65_536
 
+    /// RONDE131_SHORTCUT_RESTORE_GATE: pintu masuk eksternal
+    /// (Shortcut/deep link) sejajar MCP ronde129 + Remote Test
+    /// ronde130. Prompt antre di UserDefaults DI LUAR tree yang
+    /// di-swap restore: tanpa gate ia menyeberang swap dan mendarat
+    /// sebagai draft/chat baru di dunia hasil restore, dan konsumsi
+    /// di tengah fence membuat chat+draft pra-restore yang hilang
+    /// tertimpa reload. Gate = fence + jurnal bundle + artefak
+    /// staging/rollback/jurnal Drive (gate recovery ronde51).
+    nonisolated static var restoreBlocked131: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+
+    /// RONDE131_SHORTCUT_RESTORE_GATE: buang prompt antre
+    /// pra-restore; dipanggil sejak jurnal bundle tertulis dan
+    /// reload Drive (rollback tetap fail-closed, user antre ulang).
+    nonisolated static func purgeForRestore131() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
     /// Simpan prompt ter-cap. Kosong sesudah trim = tolak + bersihkan
     /// kunci lama, tidak menulis apa pun.
     @discardableResult
     static func queue(_ prompt: String) -> String? {
+        // RONDE131_SHORTCUT_RESTORE_GATE: jangan antre menyeberang
+        // restore; sekalian buang sisa antrean pra-restore.
+        guard !restoreBlocked131 else {
+            purgeForRestore131()
+            return nil
+        }
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             UserDefaults.standard.removeObject(forKey: key)
@@ -26,6 +51,13 @@ enum ShortcutPromptStore {
 
     /// Ambil + hapus atomik, cap ulang di sisi konsumen.
     static func take() -> String? {
+        // RONDE131_SHORTCUT_RESTORE_GATE: konsumsi di tengah
+        // restore membuang prompt terang, bukan membuat chat/draft
+        // pra-restore yang akan tertimpa swap.
+        guard !restoreBlocked131 else {
+            purgeForRestore131()
+            return nil
+        }
         let raw = UserDefaults.standard.string(forKey: key)
         UserDefaults.standard.removeObject(forKey: key)
         guard let raw else { return nil }
@@ -48,6 +80,13 @@ struct AskBayybaysIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        // RONDE131_SHORTCUT_RESTORE_GATE: tolak terang, jangan
+        // antre/post notifikasi selama restore (prompt tidak
+        // menyeberang swap; user ulangi sesudah restore selesai).
+        if ShortcutPromptStore.restoreBlocked131 {
+            ShortcutPromptStore.purgeForRestore131()
+            return .result(dialog: "bays.Ai sedang memulihkan data, coba lagi sesudah restore selesai.")
+        }
         if let capped = ShortcutPromptStore.queue(prompt) {
             NotificationCenter.default.post(name: .mandyShortcutPrompt, object: capped)
             // RONDE44_SHORTCUT_REPOST: prompt kedua <1 dtk ditolak
@@ -92,6 +131,9 @@ struct RunWorkspaceShellIntent: AppIntent {
     }
 
     private func audit(status: String, summary: String, detail: String) {
+        // RONDE131_SHORTCUT_RESTORE_GATE: audit pra-restore tidak
+        // menulis activity di tengah/sesudah swap.
+        guard !ShortcutPromptStore.restoreBlocked131 else { return }
         PersistenceStore.appendActivityItem(AgentActivityItem(
             kind: .terminal,
             title: "Shell Shortcut",
@@ -178,8 +220,19 @@ struct RunWorkspaceShellIntent: AppIntent {
             return .result(value: "SHELL_INTENT_RECOVERY_PENDING",
                            dialog: "Buka bays.Ai dulu untuk menyelesaikan pemulihan data, lalu jalankan lagi.")
         }
+        // RONDE131_SHORTCUT_RESTORE_GATE: eksekusi shell bisa lama;
+        // ikat generasi restore sebelum jalan. Restore yang mulai
+        // (fence/jurnal) atau selesai (generasi naik) selama eksekusi
+        // membuat output dunia pra-restore tidak boleh kembali ke
+        // Shortcut dan auditnya tidak boleh mengotori data restore.
+        let generation131 = PersistenceStore.currentRestoreGeneration
         let engine = MiniShellEngine(headlessIntentMode: true)
         let (output, isError) = await engine.executeForTool(clean)
+        if ShortcutPromptStore.restoreBlocked131
+            || PersistenceStore.currentRestoreGeneration != generation131 {
+            return .result(value: "SHELL_INTENT_RESTORE_CROSSED",
+                           dialog: "Restore data mulai selama perintah berjalan; output ditahan, jalankan lagi sesudah restore selesai.")
+        }
         let capped = Self.cappedOutput(output)
         audit(status: isError ? "error" : "done",
               summary: preview,

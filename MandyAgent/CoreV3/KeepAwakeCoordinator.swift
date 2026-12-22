@@ -64,6 +64,34 @@ final class KeepAwakeCoordinator {
     /// hold-nya sendiri, release manual melepas hold tanpa-timeout dulu.
     private var holds: [(id: UUID, reason: String, timed: Bool)] = []
     private var observers: [NSObjectProtocol] = []
+    // RONDE138_BG_RESTORE_GATE: hold agent pra-restore (counts/
+    // holds/timeout/idle timer/bg-task jembatan) menyeberang
+    // swap dan release lama bisa mencuri hold baru beralasan
+    // sama. Gate sama ronde137/138; idleOnly MCP/browser
+    // dipertahankan (pemilik berlanjut/timer terbatas, flag
+    // held mereka tidak boleh desync) dan acquireIdleOnly
+    // tetap bebas karena pintu pemiliknya sudah ter-gate.
+    private var staleReleaseDebt138: [String: Int] = [:]
+    static var restoreBlocked138: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    /// RONDE138_BG_RESTORE_GATE: hold agent dunia lama dibuang
+    /// di kedua situs purge; release lama membayar utang ini.
+    func purgeForRestore138() {
+        for (key, count) in counts {
+            staleReleaseDebt138[key, default: 0] += count
+            background?.release(reason: key)
+        }
+        counts.removeAll()
+        holds.removeAll()
+        for task in timeoutTasks.values { task.cancel() }
+        timeoutTasks.removeAll()
+        if idleOnlyCounts.isEmpty { restoreIdleTimer() }
+        else { applyIdleTimer() }
+        endBackgroundTask()
+        lastReleaseReason = "restore"
+        lastChangeAt = Date()
+    }
     private(set) var lastChangeAt: Date?
     private(set) var lastReleaseReason: String?
 
@@ -134,6 +162,10 @@ final class KeepAwakeCoordinator {
     private var acquireGeneration44 = 0
     @discardableResult
     func acquireToken(reason: String, timed: Bool = false) -> UUID {
+        // RONDE138_BG_RESTORE_GATE: acquire di tengah restore
+        // tidak mendaftar hold; token asing dikembalikan agar
+        // release(token:) pemanggil menjadi no-op jujur.
+        guard !Self.restoreBlocked138 else { return UUID() }
         acquireGeneration44 += 1
         let key = normalize(reason)
         let wasEmpty = counts.isEmpty && idleOnlyCounts.isEmpty
@@ -182,6 +214,9 @@ final class KeepAwakeCoordinator {
         // ronde31: validasi+clamp 1..14400 SEBELUM acquire; 0/negatif/
         // NaN -> 1 dtk, inf/berlebih -> 14400, tak ada hold bocor/crash.
         let clamped: TimeInterval = seconds.isFinite ? min(14_400, max(1, seconds)) : (seconds > 0 ? 14_400 : 1)
+        // RONDE138_BG_RESTORE_GATE: tanpa hold terdaftar tidak
+        // ada timeout yang perlu dipasang.
+        guard !Self.restoreBlocked138 else { return }
         let token = acquireToken(reason: reason, timed: true)
         timeoutTasks[token] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
@@ -194,6 +229,12 @@ final class KeepAwakeCoordinator {
     /// adalah no-op (bukan crash, bukan negatif).
     func release(reason: String) {
         let key = normalize(reason)
+        // RONDE138_BG_RESTORE_GATE: release selalu bebas,
+        // membayar utang pra-restore dulu.
+        if let debt = staleReleaseDebt138[key], debt > 0 {
+            staleReleaseDebt138[key] = debt <= 1 ? nil : debt - 1
+            return
+        }
         guard counts[key] != nil else { return }
         // ronde31: lepas hold tanpa-timeout dulu agar hold ber-timeout
         // campuran tetap punya batasnya; bila semua timed, tertua lepas.
@@ -213,6 +254,12 @@ final class KeepAwakeCoordinator {
         // RONDE52_RELEASEALL_NOOP: tidak aktif = no-op penuh; jangan
         // restoreIdleTimer menimpa pemilik idle timer lain.
         guard isActive || backgroundTaskID != .invalid else { return }
+        // RONDE138_BG_RESTORE_GATE: releaseAll (memori/terminate)
+        // juga mencatat utang agar finish lama sesudahnya tidak
+        // mencuri hold baru beralasan sama.
+        for (key, count) in counts {
+            staleReleaseDebt138[key, default: 0] += count
+        }
         for reason in counts.keys { background?.release(reason: reason) }
         counts.removeAll()
         holds.removeAll()

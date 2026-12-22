@@ -1638,7 +1638,7 @@ struct SyncBackupView: View {
     private var restoreBlocked: Bool {
         // RONDE39_RESTORE_BLOCKED_FENCE: wipe/import/restore tidak
         // boleh jalan di tengah fence/jurnal (delete-nya di-drop).
-        store.isGenerating || store.pendingToolConfirmation != nil
+        store.isGenerating || store.hasPendingToolApprovals125
             || PersistenceStore.isRestoreFenced
             || PersistenceStore.bundleJournalPending
             || !store.historyLoaded // RONDE50_HISTORY_GATE

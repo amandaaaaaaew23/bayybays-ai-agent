@@ -2981,6 +2981,16 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
             setStatus("Restore Drive ditahan: jurnal restore bundle belum terselesaikan (RONDE38_BUNDLE_JOURNAL); buka ulang aplikasi untuk menyelesaikannya")
             return
         }
+        // RONDE125_RESTORE_ACTIVITY_GATE: guard di service, bukan
+        // hanya tombol UI yang bisa dilewati jalur pemanggil lain
+        // atau keadaan berubah sesudah pratinjau. Swap tidak
+        // boleh menimpa run/approval yang sedang hidup.
+        guard !store.isGenerating,
+              !store.hasPendingToolApprovals125,
+              store.historyLoaded else {
+            setStatus("Restore Drive ditahan: agent sedang berjalan / ada persetujuan tool menunggu / riwayat belum termuat (RONDE125_RESTORE_ACTIVITY_GATE); hentikan dulu lalu coba lagi")
+            return
+        }
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
         // RONDE49_HELD_BEFORE_RECOVERY: lihat backupNow.
@@ -3466,6 +3476,19 @@ final class GoogleBackupService: NSObject, ASWebAuthenticationPresentationContex
                 await SQLiteStoreEngine.shared.reopen()
                 PersistenceStore.releaseRestoreFence(restoreFenceToken); restoreFenceToken = nil // RONDE49_FENCE_TOKEN
                 throw Self.driveError(31, "RESTORE_STAGING_INCOMPLETE: hash per file staging/rollback gagal ditangkap lengkap (RONDE41_04_JOURNAL_FILE_HASH); swap dibatalkan, data lokal utuh")
+            }
+            // RONDE125_RESTORE_ACTIVITY_GATE: unduh staging bisa
+            // lama; aktivitas yang mulai sesudah guard awal
+            // (voice/headless/run pra-fence yang baru generating)
+            // membatalkan swap sebelum jurnal swapping, data
+            // lokal utuh, staging+jurnal dibersihkan.
+            guard !store.isGenerating,
+                  !store.hasPendingToolApprovals125 else {
+                try? fm.removeItem(at: staging)
+                try? fm.removeItem(at: restoreJournalURL)
+                await SQLiteStoreEngine.shared.reopen()
+                PersistenceStore.releaseRestoreFence(restoreFenceToken); restoreFenceToken = nil // RONDE49_FENCE_TOKEN
+                throw Self.driveError(31, "RESTORE_ABORTED_AGENT_ACTIVE_RONDE125: agent/approval menjadi aktif selama unduh restore; swap dibatalkan sebelum menyentuh data lokal, hentikan agent lalu ulangi Restore")
             }
             // RONDE36_JOURNAL_HASH: swap tanpa jurnal tertulis dilarang.
             guard writeJournal(phase: "swapping", manifest: manifest,

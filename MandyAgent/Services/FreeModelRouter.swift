@@ -25,13 +25,57 @@ final class FreeModelRouter {
 
     /// Label siap tampil; kosong berarti router belum pernah berhasil memakai model gratis.
     var lastUsedFreeModelDescription: String {
-        lastUsedFreeModelLabel.isEmpty
+        // RONDE139_MODEL_RESTORE_GATE: label dunia lama tidak
+        // ditampilkan sebagai identitas dunia yang sedang di-swap.
+        if Self.restoreBlocked139 { return Self.restoreHeldText139 }
+        return lastUsedFreeModelLabel.isEmpty
             ? "belum ada (router gratis belum pernah berhasil dipakai)"
             : lastUsedFreeModelLabel
     }
     var isRefreshingCatalog = false
     var catalogStatus: String?
     var didFallbackRecently = false
+
+    // RONDE139_MODEL_RESTORE_GATE: keepalive/Live Activity sudah
+    // ter-gate ronde138, tetapi router model gratis + statistik
+    // usage belum: stream/probe/refresh katalog pra-restore yang
+    // selesai sesudah swap menulis cooldown (s.d. 3600 dtk) +
+    // lastUsed terpersist dunia lama ke dunia hasil restore,
+    // callback kandidat/failover memutasi UI dunia baru, event
+    // stream lama terus mengalir, dan merge katalog di view
+    // menyuntikkan kandidat lama ke settings hasil restore.
+    // Gate = fence + jurnal bundle + artefak staging/rollback/
+    // jurnal Drive (gate recovery ronde51, sama ronde138) +
+    // generasi restore + epoch purge lokal. Tantangan putaran-2:
+    // lastUsed terpersist + hitungan usage adalah statistik
+    // perangkat (tidak ada di bundle backup, terverifikasi grep),
+    // jadi dipertahankan; yang dibuang hanya state transien
+    // (cooldown/latency/error/kandidat in-memory/status katalog)
+    // dan tulisan yang menyeberang. resetAllCooldowns =
+    // pembersihan, selalu bebas; primaryDisplayCandidate murni
+    // baca untuk label, pemakaian stream-nya yang digate.
+    nonisolated static var restoreBlocked139: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static let restoreHeldText139 =
+        "RESTORE_IN_PROGRESS_RONDE139: restore berjalan; router model gratis/usage ditahan, periksa lagi sesudah restore selesai."
+    private var restoreEpoch139 = 0
+    private func restoreCrossed139(epoch: Int, generation: Int) -> Bool {
+        Self.restoreBlocked139 || epoch != restoreEpoch139
+            || generation != PersistenceStore.currentRestoreGeneration
+    }
+    /// RONDE139_MODEL_RESTORE_GATE: state transien router dunia
+    /// lama dibuang di kedua situs purge; lastUsed terpersist
+    /// (statistik perangkat) dipertahankan. isRefreshingCatalog
+    /// tidak disentuh: defer refresh in-flight yang membersihkan,
+    /// mengosongkannya di sini membuka refresh kedua tumpang tindih.
+    func purgeForRestore139() {
+        restoreEpoch139 += 1
+        states.removeAll()
+        lastUsedCandidate = nil
+        didFallbackRecently = false
+        catalogStatus = nil
+    }
 
     func cooldownRemaining(for candidateID: String, now: Date = Date()) -> Int {
         guard let until = states[candidateID]?.cooldownUntil else { return 0 }
@@ -46,6 +90,13 @@ final class FreeModelRouter {
 
     /// Health probe ringan untuk Provider Health Dashboard di Pengaturan v3.
     func probeCandidate(_ candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, note: String) {
+        // RONDE139_MODEL_RESTORE_GATE: probe kandidat dunia lama
+        // tidak keluar jaringan selama fence.
+        guard !Self.restoreBlocked139 else {
+            return (false, 0, Self.restoreHeldText139)
+        }
+        let epoch139 = restoreEpoch139
+        let generation139 = PersistenceStore.currentRestoreGeneration
         guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
             return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
         }
@@ -64,6 +115,12 @@ final class FreeModelRouter {
             // tunggal di CappedNetwork di bawah.
             let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            // RONDE139_MODEL_RESTORE_GATE: hasil probe yang
+            // menyeberang swap tidak menulis latency/cooldown
+            // dunia lama ke kandidat ber-ID sama di dunia baru.
+            if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                return (false, ms, Self.restoreHeldText139)
+            }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 var st = states[candidate.id] ?? CircuitState()
@@ -77,6 +134,11 @@ final class FreeModelRouter {
             }
         } catch {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            // RONDE139_MODEL_RESTORE_GATE: kegagalan probe basi
+            // tidak memasang cooldown di dunia hasil restore.
+            if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                return (false, ms, Self.restoreHeldText139)
+            }
             recordFailure(for: candidate, error: error)
             return (false, ms, error.localizedDescription)
         }
@@ -149,6 +211,10 @@ final class FreeModelRouter {
     }
 
     private func recordSuccess(for candidate: FreeModelCandidate, latencyMs: Int) {
+        // RONDE139_MODEL_RESTORE_GATE: pertahanan fence di pintu
+        // tulis; penyeberangan sesudah fence dibuka dicek pemanggil
+        // dengan epoch+generasi sebelum memanggil ini.
+        guard !Self.restoreBlocked139 else { return }
         var st = states[candidate.id] ?? CircuitState()
         st.cooldownUntil = nil
         st.consecutiveFailures = 0
@@ -165,6 +231,8 @@ final class FreeModelRouter {
     }
 
     private func recordFailure(for candidate: FreeModelCandidate, error: Error) {
+        // RONDE139_MODEL_RESTORE_GATE: sejajar recordSuccess.
+        guard !Self.restoreBlocked139 else { return }
         var st = states[candidate.id] ?? CircuitState()
         st.consecutiveFailures += 1
         st.lastError = error.localizedDescription
@@ -202,6 +270,16 @@ final class FreeModelRouter {
         onDebugPayload: @escaping (String) -> Void,
         onRawStreamLine: ((String) -> Void)?
     ) -> AsyncThrowingStream<StreamEvent, Error> {
+        // RONDE139_MODEL_RESTORE_GATE: pesan dunia lama tidak
+        // dikirim ke gateway gratis selama fence restore.
+        if Self.restoreBlocked139 {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LLMError(
+                    message: Self.restoreHeldText139))
+            }
+        }
+        let epoch139 = restoreEpoch139
+        let generation139 = PersistenceStore.currentRestoreGeneration
         // Ronde 22: gerbang keras di pintu router, bukan hanya pemanggil.
         if chatPrivacy == .secret {
             return AsyncThrowingStream { continuation in
@@ -236,12 +314,29 @@ final class FreeModelRouter {
                         continuation.finish(throwing: CancellationError())
                         return
                     }
+                    // RONDE139_MODEL_RESTORE_GATE: kandidat berikut
+                    // tidak dicoba sesudah swap; stream lama berhenti
+                    // terang, bukan fallback di dunia hasil restore.
+                    let crossed139 = await MainActor.run {
+                        self.restoreCrossed139(
+                            epoch: epoch139, generation: generation139)
+                    }
+                    if crossed139 {
+                        continuation.finish(throwing: LLMError(
+                            message: Self.restoreHeldText139))
+                        return
+                    }
                     if needsResetBeforeNextAttempt {
                         continuation.yield(.resetAttempt)
                         needsResetBeforeNextAttempt = false
                     }
                     let isFallback = index > 0
                     await MainActor.run {
+                        // RONDE139_MODEL_RESTORE_GATE: callback
+                        // kandidat lama tidak memutasi UI dunia baru.
+                        guard !self.restoreCrossed139(
+                            epoch: epoch139, generation: generation139)
+                        else { return }
                         self.didFallbackRecently = isFallback
                         onCandidateSelected(candidate, isFallback)
                     }
@@ -267,6 +362,16 @@ final class FreeModelRouter {
                             forceDisableTools: disableTools,
                             ttftTimeoutSeconds: 15,
                             onEvent: { ev in
+                                // RONDE139_MODEL_RESTORE_GATE: event
+                                // stream lama gugur sesudah fence/
+                                // generasi naik (cek nonisolated;
+                                // jendela purge-tanpa-bump berada di
+                                // dalam fence sehingga tertutup).
+                                if PersistenceStore.launchRecoveryPending51
+                                    || generation139
+                                        != PersistenceStore.currentRestoreGeneration {
+                                    return
+                                }
                                 continuation.yield(ev)
                             },
                             onDebugPayload: onDebugPayload,
@@ -279,6 +384,18 @@ final class FreeModelRouter {
                             continuation.finish(throwing: CancellationError())
                             return
                         }
+                        // RONDE139_MODEL_RESTORE_GATE: hasil attempt
+                        // yang menyeberang swap tidak dicatat
+                        // sukses/gagal dan tidak memicu fallback.
+                        let crossedAfter139 = await MainActor.run {
+                            self.restoreCrossed139(
+                                epoch: epoch139, generation: generation139)
+                        }
+                        if crossedAfter139 {
+                            continuation.finish(throwing: LLMError(
+                                message: Self.restoreHeldText139))
+                            return
+                        }
                         switch result {
                         case .completed:
                             // A6: recordSuccess HANYA sesudah output
@@ -288,6 +405,11 @@ final class FreeModelRouter {
                             // Jawaban pendek valid tetap sukses.
                             let ms = Int(Date().timeIntervalSince(startTime) * 1000)
                             await MainActor.run {
+                                // RONDE139_MODEL_RESTORE_GATE: cek
+                                // ulang di pintu tulis MainActor.
+                                guard !self.restoreCrossed139(
+                                    epoch: epoch139, generation: generation139)
+                                else { return }
                                 self.recordSuccess(for: candidate, latencyMs: ms)
                             }
                             continuation.finish()
@@ -308,12 +430,24 @@ final class FreeModelRouter {
                                let llmErr = err as? LLMError,
                                llmErr.statusCode == 400 {
                                 await MainActor.run {
+                                    // RONDE139_MODEL_RESTORE_GATE:
+                                    // log failover lama tidak masuk
+                                    // UI dunia hasil restore.
+                                    guard !self.restoreCrossed139(
+                                        epoch: epoch139, generation: generation139)
+                                    else { return }
                                     onFailoverLog("Model \(candidate.shortName) menolak skema tools (HTTP 400), mencoba ulang mode teks…")
                                 }
                                 tryNextToolMode = true
                                 break
                             }
                             await MainActor.run {
+                                // RONDE139_MODEL_RESTORE_GATE:
+                                // cooldown + log lama gugur di
+                                // pintu tulis MainActor.
+                                guard !self.restoreCrossed139(
+                                    epoch: epoch139, generation: generation139)
+                                else { return }
                                 self.recordFailure(for: candidate, error: err)
                                 onFailoverLog("Failover dari \(candidate.providerName) \(candidate.shortName): \(err.localizedDescription)")
                             }
@@ -490,6 +624,17 @@ final class FreeModelRouter {
     // MARK: - Refresh Katalog Model Gratis Dinamis
 
     func refreshCatalog(settings: inout AppSettings) async {
+        // RONDE139_MODEL_RESTORE_GATE: katalog tidak ditarik dan
+        // settings salinan tidak disentuh selama fence; merge di
+        // view juga digate generasi agar kandidat lama tidak
+        // menyusup ke settings hasil restore.
+        guard !Self.restoreBlocked139 else {
+            catalogStatus = Self.restoreHeldText139
+            return
+        }
+        let epoch139 = restoreEpoch139
+        let generation139 = PersistenceStore.currentRestoreGeneration
+        let originalFreeModels139 = settings.freeModels
         isRefreshingCatalog = true
         catalogStatus = nil
         defer { isRefreshingCatalog = false }
@@ -507,6 +652,13 @@ final class FreeModelRouter {
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
+                // RONDE139_MODEL_RESTORE_GATE: katalog yang tiba
+                // sesudah swap dibuang, salinan dikembalikan utuh.
+                if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                    settings.freeModels = originalFreeModels139
+                    catalogStatus = Self.restoreHeldText139
+                    return
+                }
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }
                     let lower = modelID.lowercased()
@@ -548,6 +700,12 @@ final class FreeModelRouter {
                (200...299).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
                let obj = try? CappedJSON.parseObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
+                // RONDE139_MODEL_RESTORE_GATE: sejajar Kilo di atas.
+                if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                    settings.freeModels = originalFreeModels139
+                    catalogStatus = Self.restoreHeldText139
+                    return
+                }
                 for item in arr {
                     guard let modelID = item["id"] as? String else { continue }
                     let lower = modelID.lowercased()
@@ -576,6 +734,13 @@ final class FreeModelRouter {
             }
         }
 
+        // RONDE139_MODEL_RESTORE_GATE: cek akhir menutup jalur
+        // fetch gagal sesudah swap (append parsial Kilo dibatalkan).
+        if restoreCrossed139(epoch: epoch139, generation: generation139) {
+            settings.freeModels = originalFreeModels139
+            catalogStatus = Self.restoreHeldText139
+            return
+        }
         settings.freeModels = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
         catalogStatus = added > 0
             ? "Berhasil memuat \(added) model gratis baru ke katalog."
@@ -585,6 +750,12 @@ final class FreeModelRouter {
     // MARK: - Health Probe untuk Dashboard Kesehatan Provider (v3)
 
     func probeProviderHealth(candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, detail: String) {
+        // RONDE139_MODEL_RESTORE_GATE: sejajar probeCandidate.
+        guard !Self.restoreBlocked139 else {
+            return (false, 0, Self.restoreHeldText139)
+        }
+        let epoch139 = restoreEpoch139
+        let generation139 = PersistenceStore.currentRestoreGeneration
         guard ModelEndpointPolicy.isValidFreeCandidate(candidate) else {
             return (false, 0, "FREE_CANDIDATE_ENDPOINT_BLOCKED")
         }
@@ -603,6 +774,11 @@ final class FreeModelRouter {
             // tunggal di CappedNetwork di bawah.
             let (_, resp) = try await CappedNetwork.truncatedData(for: req, maxBytes: CappedNetwork.probeMaxBytes, maxRedirectHops: 0, hostPolicy: .publicOnly)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            // RONDE139_MODEL_RESTORE_GATE: hasil probe kesehatan
+            // yang menyeberang swap tidak menulis state lama.
+            if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                return (false, ms, Self.restoreHeldText139)
+            }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 var st = states[candidate.id] ?? CircuitState()
@@ -615,6 +791,11 @@ final class FreeModelRouter {
             }
         } catch {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            // RONDE139_MODEL_RESTORE_GATE: kegagalan probe
+            // kesehatan basi tidak memasang cooldown dunia baru.
+            if restoreCrossed139(epoch: epoch139, generation: generation139) {
+                return (false, ms, Self.restoreHeldText139)
+            }
             recordFailure(for: candidate, error: error)
             return (false, ms, error.localizedDescription)
         }

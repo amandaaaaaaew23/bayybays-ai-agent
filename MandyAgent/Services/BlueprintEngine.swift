@@ -107,11 +107,22 @@ enum BenchmarkStore {
     /// RONDE39_CAP_TULIS_BACA: whitelist caseID core6+Apex12, source
     /// dicap, RMW terserialisasi, encode ke cap baca 8MB, Bool jujur.
     @discardableResult
-    static func record(_ s: BenchmarkScore) -> Bool {
+    static func record(_ s: BenchmarkScore,
+                       generation: Int = PersistenceStore.currentRestoreGeneration) -> Bool {
         let validIDs = Set(BenchmarkCase.core6.map(\.id))
             .union(ApexCase.all.map(\.id))
         guard validIDs.contains(s.caseID) else { return false }
+        // RONDE141_APEX_RESTORE_GATE: choke point Apex+core6.
+        // saveDataReporting hanya menolak fence; fase artefak
+        // dan generasi basi sesudah swap tetap tertulis ke
+        // benchmark_core6.json hasil restore tanpa gate ini.
+        guard !ApexBenchmarkSuite.restoreCrossed141(generation)
+        else { return false }
         lock.lock(); defer { lock.unlock() }
+        // RONDE141_APEX_RESTORE_GATE: cek ulang di dalam lock
+        // sebelum RMW (restore bisa mulai sesudah gate masuk).
+        guard !ApexBenchmarkSuite.restoreCrossed141(generation)
+        else { return false }
         var capped = s
         capped.source = PersistenceStore.capUTF8(capped.source, maxBytes: 64)
         capped.ms = min(max(capped.ms, 0), 3_600_000)

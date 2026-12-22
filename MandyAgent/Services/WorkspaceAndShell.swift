@@ -228,6 +228,44 @@ final class MiniShellEngine {
     var isRunning = false
     var isJSMode = false
 
+    // RONDE136_SHELL_RESTORE_GATE: mutasi file workspace sudah
+    // ter-fence+epoch ronde39/40 dan JS ronde133, tetapi pintu
+    // shell sendiri belum: terminal manual bisa jalan di tengah
+    // restore (curl/agent ask/ekspor env/baca setengah-swap),
+    // rantai segmen/pipeline berikutnya jalan sesudah fence
+    // mulai di tengah baris, hasil in-flight yang menyeberang
+    // swap ditulis ke entri+activity+Terminal Agent dunia baru,
+    // dan state in-memory (cwd/envVars berisi secret hasil
+    // export/history/entri output lama/mode JS) menyeberang
+    // swap. Gate = fence + jurnal bundle + artefak staging/
+    // rollback/jurnal Drive (gate recovery ronde51, sama
+    // ronde135); generasi diikat di pintu runUserCommand/
+    // executeForTool/executeLine.
+    static var restoreBlocked136: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static func restoreCrossed136(generation: Int) -> Bool {
+        restoreBlocked136
+            || PersistenceStore.currentRestoreGeneration != generation
+    }
+    static let restoreHeldText136 =
+        "RESTORE_IN_PROGRESS_RONDE136: restore berjalan; perintah shell ditahan, kirim ulang sesudah restore selesai."
+    /// RONDE136_SHELL_RESTORE_GATE: state sesi shell dunia lama
+    /// dibuang. isRunning SENGAJA dipertahankan: perintah
+    /// in-flight yang menyeberang tidak boleh membuka pintu
+    /// perintah paralel; penyelesaiannya ditahan ikatan
+    /// generasi dan ia sendiri yang mematikan isRunning.
+    func purgeForRestore136() {
+        cwd = ""
+        envVars = ["USER": "bayu", "HOME": "/", "SHELL": "bayybays-sh"]
+        history.removeAll()
+        isJSMode = false
+        entries = [TerminalEntry(
+            prompt: "system", command: "",
+            output: "\u{001B}[32mbays.Ai Local Terminal v3.0\u{001B}[0m — Sandbox: Files > bays > AgentWorkspace\nKetik \u{001B}[36mhelp\u{001B}[0m untuk daftar perintah, atau \u{001B}[33mjs\u{001B}[0m untuk masuk mode JavaScript REPL.",
+            isError: false, mode: "shell")]
+    }
+
     /// Handler untuk perintah `agent ask "..."` dari terminal
     var agentAskHandler: ((String) async -> String)?
     var blockPrivateHostsProvider: (() -> Bool)?
@@ -263,6 +301,23 @@ final class MiniShellEngine {
     func runUserCommand(_ rawLine: String) async {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // RONDE136_SHELL_RESTORE_GATE: ditolak sebelum history
+        // (perintah tertahan bisa berisi secret, tidak direkam)
+        // dan tanpa onCommandLogged/activity. clear + keluar
+        // mode JS adalah operasi lokal murni: tetap bebas.
+        let localOnly136 = trimmed == "clear"
+            || (isJSMode && (trimmed == ".exit"
+                             || trimmed == "exit"
+                             || trimmed == "shell"))
+        if Self.restoreBlocked136 && !localOnly136 {
+            appendEntry54(TerminalEntry(
+                prompt: isJSMode ? "js>" : promptLabel,
+                command: trimmed,
+                output: Self.restoreHeldText136,
+                isError: true, mode: isJSMode ? "js" : "shell"))
+            return
+        }
+        let generation136 = PersistenceStore.currentRestoreGeneration
         if history.last != trimmed {
             history.append(trimmed)
             if history.count > 100 { history.removeFirst(history.count - 100) }
@@ -297,6 +352,15 @@ final class MiniShellEngine {
             let blockPriv = blockPrivateHostsProvider?() ?? true
             let res = await JSRuntimeEngine.shared.evaluateREPL(code: trimmed, blockPrivateHosts: blockPriv)
             isRunning = false
+            // RONDE136_SHELL_RESTORE_GATE: hasil dunia lama yang
+            // menyeberang swap tidak ditampilkan/dicatat activity.
+            if Self.restoreCrossed136(generation: generation136) {
+                appendEntry54(TerminalEntry(
+                    prompt: "js>", command: trimmed,
+                    output: Self.restoreHeldText136,
+                    isError: true, mode: "js"))
+                return
+            }
             let entry = TerminalEntry(prompt: "js>", command: trimmed,
                                       output: res.output, isError: res.isError, mode: "js")
             appendEntry54(entry)
@@ -326,6 +390,15 @@ final class MiniShellEngine {
         isRunning = true
         let (out, isErr, didClear) = await executeLine(trimmed)
         isRunning = false
+        // RONDE136_SHELL_RESTORE_GATE: sejajar jalur REPL di atas.
+        if !didClear,
+           Self.restoreCrossed136(generation: generation136) {
+            appendEntry54(TerminalEntry(
+                prompt: currentPrompt, command: trimmed,
+                output: Self.restoreHeldText136,
+                isError: true, mode: "shell"))
+            return
+        }
         if didClear {
             clearScreen()
         } else {
@@ -409,12 +482,24 @@ final class MiniShellEngine {
 
     /// Dipakai oleh tool agent `shell_exec` maupun automation.
     func executeForTool(_ commandLine: String) async -> (String, Bool) {
+        // RONDE136_SHELL_RESTORE_GATE: pertahanan di pintu shell
+        // sendiri; gate hulu (125/129/131/135) bisa dilewati
+        // fence yang mulai sesudah cek hulu.
+        guard !Self.restoreBlocked136 else {
+            return (Self.restoreHeldText136, true)
+        }
+        let generation136 = PersistenceStore.currentRestoreGeneration
         if headlessIntentMode,
            let code = Self.headlessBlockedCode(in: commandLine) {
             onToolExecution?(commandLine, code, true)
             return (code, true)
         }
         let (out, isErr, _) = await executeLine(commandLine)
+        // RONDE136_SHELL_RESTORE_GATE: output menyeberang swap
+        // ditahan utuh, bukan diteruskan ke pemanggil/terminal.
+        guard !Self.restoreCrossed136(generation: generation136) else {
+            return (Self.restoreHeldText136, true)
+        }
         onToolExecution?(commandLine, out, isErr)
         return (Self.stripANSI(out), isErr)
     }
@@ -435,6 +520,7 @@ final class MiniShellEngine {
     }
 
     private func executeLine(_ line: String) async -> (String, Bool, Bool) {
+        let generation136 = PersistenceStore.currentRestoreGeneration
         let segments = Self.splitChains(line)
         var outputs: [String] = []
         var outputsBytes54 = 0
@@ -453,6 +539,14 @@ final class MiniShellEngine {
                 outputsBytes54 = 0
                 lastFailed = false
                 continue
+            }
+            // RONDE136_SHELL_RESTORE_GATE: fence bisa mulai saat
+            // segmen sebelumnya di-await (curl/agent); sisa rantai
+            // ditahan, bukan jalan di tengah swap.
+            if Self.restoreCrossed136(generation: generation136) {
+                outputs.append(Self.restoreHeldText136)
+                lastFailed = true
+                break
             }
             let (segOut, segErr) = await executePipelineAndRedirect(trimmed)
             if !segOut.isEmpty {
@@ -482,6 +576,7 @@ final class MiniShellEngine {
     }
 
     private func executePipelineAndRedirect(_ segment: String) async -> (String, Bool) {
+        let generation136 = PersistenceStore.currentRestoreGeneration
         let (pipelinePart, redirectTarget, appendRedirect) = Self.extractRedirect(segment)
         let pipeStages = Self.splitUnquoted(pipelinePart, separator: "|")
         var currentStdin = ""
@@ -491,6 +586,11 @@ final class MiniShellEngine {
             let expanded = expandEnvVars(stageRaw.trimmingCharacters(in: .whitespacesAndNewlines))
             let tokens = Self.tokenize(expanded)
             guard !tokens.isEmpty else { continue }
+            // RONDE136_SHELL_RESTORE_GATE: sejajar rantai segmen;
+            // stage berikutnya tidak mulai di fence/generasi basi.
+            if Self.restoreCrossed136(generation: generation136) {
+                return (Self.restoreHeldText136, true)
+            }
             let (out, err) = await runSingleCommand(tokens: tokens, stdin: idx == 0 ? nil : currentStdin)
             currentStdin = out
             if err {
@@ -1288,6 +1388,12 @@ final class MiniShellEngine {
                     guard let handler = agentAskHandler else {
                         return ("Handler agent belum terhubung.", true)
                     }
+                    // RONDE136_SHELL_RESTORE_GATE: agent ask tidak
+                    // mulai di fence (gate headless ronde125 tetap
+                    // pertahanan kedua di handler).
+                    guard !Self.restoreBlocked136 else {
+                        return (Self.restoreHeldText136, true)
+                    }
                     let reply = await handler(prompt)
                     return (reply, false)
                 }
@@ -1332,6 +1438,11 @@ final class MiniShellEngine {
 
     private func runCurl(args: [String]) async -> (String, Bool) {
         if let blocked = headlessSinkBlock(for: "curl") { return blocked }
+        // RONDE136_SHELL_RESTORE_GATE: request jaringan (bisa
+        // membawa env/header dunia lama) tidak mulai di fence.
+        guard !Self.restoreBlocked136 else {
+            return (Self.restoreHeldText136, true)
+        }
         var method = "GET"
         var headers: [String: String] = [:]
         var body: String? = nil

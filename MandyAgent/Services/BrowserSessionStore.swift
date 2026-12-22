@@ -939,6 +939,16 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func load(_ rawInput: String) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // RONDE134_BROWSER_RESTORE_GATE: navigasi non-blank
+        // ditolak terang selama restore; antrean
+        // pendingNavigation103 pra-restore tidak boleh
+        // mengeksekusi sesudah swap ke tab hasil restore.
+        // about:blank (safe-open) tetap jalan.
+        if trimmed.lowercased() != "about:blank",
+           BrowserSessionStore.restoreBlocked134 {
+            errorMessage = "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; navigasi ditahan, coba lagi sesudah restore selesai."
+            return
+        }
         // RONDE103_SAFE_OPEN: navigasi eksplisit sebelum
         // blank selesai/injeksi terpasang diantre, bukan
         // memaksa install+load bersamaan di jalur buka.
@@ -1095,6 +1105,13 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     }
 
     func evalJSString(_ script: String, timeoutSeconds: Double = 12) async -> String {
+        // RONDE134_BROWSER_RESTORE_GATE: eval halaman (DOM bisa
+        // memutasi form/sesi login) ditahan selama restore;
+        // hasil in-flight yang menyeberang swap tidak diserahkan.
+        guard !BrowserSessionStore.restoreBlocked134 else {
+            return "JS Error: RESTORE_IN_PROGRESS_RONDE134: restore berjalan; eksekusi skrip halaman ditahan."
+        }
+        let generation134 = PersistenceStore.currentRestoreGeneration
         guard let wv = webViewInstance else { return "" }
         return await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
             let box = OnceContinuationBox(cont)
@@ -1104,7 +1121,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
                 box.resumeOnce(with: "JS Error: Eksekusi skrip halaman melewati batas waktu (\(Int(clampedTimeout)) detik).")
             }
             wv.evaluateJavaScript(script) { result, error in
-                if let err = error {
+                if BrowserSessionStore.restoreCrossed134(
+                    generation: generation134) {
+                    box.resumeOnce(with: "JS Error: RESTORE_IN_PROGRESS_RONDE134: restore mulai di tengah eksekusi skrip halaman; hasil ditahan.")
+                } else if let err = error {
                     box.resumeOnce(with: "JS Error: \(PersistenceStore.capUTF8(err.localizedDescription, maxBytes: 512))") // RONDE72_JS_ERROR_JSON
                 } else if let str = result as? String {
                     // Ronde 16: hasil JS bridge cap 4MB; string JSON
@@ -1335,6 +1355,10 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
     func triggerGMMenuCommand(_ cmd: BrowserGMMenuCommand) {
         // Ronde 29 B1: revalidasi enabled + revision saat trigger;
         // menu revisi lama (script di-disable/di-update) tidak jalan.
+        // RONDE134_BROWSER_RESTORE_GATE: perintah menu GM
+        // pra-restore tidak mengeksekusi kode userscript
+        // di tengah/sesudah swap.
+        guard !BrowserSessionStore.restoreBlocked134 else { return }
         guard let owner, owner.isGMMenuCommandLive(tabID: id, cmd: cmd) else {
             gmMenuCommands.removeAll { $0.scriptID == cmd.scriptID }
             return
@@ -1450,6 +1474,21 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
             // .user.js; jalur instal tidak lagi melewati SSRF guard.
             let scheme = (url.scheme ?? "").lowercased()
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            // RONDE134_BROWSER_RESTORE_GATE: navigasi http/https
+            // (link/redirect/form/window.open/subframe) ditahan
+            // selama restore agar sesi login halaman tidak
+            // memutasi eksternal atas dunia lama dan history/
+            // snapshot tidak menyeberang swap. about/blob/data
+            // (safe-open/embed buram) tetap jalan; form yang
+            // dibatalkan tidak di-resubmit otomatis.
+            if (scheme == "http" || scheme == "https"),
+               BrowserSessionStore.restoreBlocked134 {
+                decisionHandler(.cancel, preferences)
+                if isMainFrame {
+                    errorMessage = "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; navigasi ditahan, coba lagi sesudah restore selesai."
+                }
+                return
+            }
             // RONDE94_USERINFO_GATE: sebelumnya https://bank@evil dan
             // https://user:pass@host lolos semua jalur: host menipu di
             // bilah alamat, kredensial masuk history/snapshot/log dan
@@ -1565,6 +1604,17 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
         url: URL, navigationAction: WKNavigationAction,
         preferences: WKWebpagePreferences,
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            // RONDE134_BROWSER_RESTORE_GATE: fence bisa mulai
+            // selama resolusi DNS async; cek ulang sebelum
+            // allow/download/instal .user.js diputuskan.
+            // Hanya http/https: about:blank safe-open tetap jalan.
+            let scheme134 = (url.scheme ?? "").lowercased()
+            if (scheme134 == "http" || scheme134 == "https"),
+               BrowserSessionStore.restoreBlocked134 {
+                decisionHandler(.cancel, preferences)
+                errorMessage = "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; navigasi ditahan, coba lagi sesudah restore selesai."
+                return
+            }
             // Auto-deteksi instalasi Userscript .user.js seperti Tampermonkey / Mises.
             // Hanya https publik tanpa userinfo; selain itu dibatalkan,
             // tidak jatuh ke navigasi/unduhan biasa.
@@ -1970,6 +2020,52 @@ final class BrowserTabController: NSObject, Identifiable, WKNavigationDelegate, 
 @Observable
 @MainActor
 final class BrowserSessionStore {
+    // RONDE134_BROWSER_RESTORE_GATE: browser live + bridge GM
+    // userscript adalah permukaan eksternal sejajar JS ronde133,
+    // tetapi sebelumnya tanpa fence restore: GM_xmlhttpRequest
+    // bisa POST keluar atas intent dunia lama, openInTab/
+    // setClipboard/notify/registerMenu jalan di tengah swap,
+    // navigasi/form halaman (sesi login) lanjut, antrean
+    // pendingNavigation103 pra-restore mengeksekusi sesudah
+    // swap ke tab hasil restore, dan recordHistoryVisit
+    // memutasi history in-memory yang save-nya di-drop fence
+    // lalu bisa menimpa history hasil restore pada save
+    // berikutnya. Unduhan sudah ter-fence ronde40/41, domain
+    // dimuat ulang ronde39, token GM dicabut saat reload;
+    // yang belum adalah aktivitas live selama fence berjalan.
+    // Gate = fence + jurnal bundle + artefak staging/rollback/
+    // jurnal Drive (gate recovery ronde51, sama ronde133);
+    // generasi diikat di pintu GM/eval untuk respons in-flight.
+    static var restoreBlocked134: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static func restoreCrossed134(generation: Int) -> Bool {
+        restoreBlocked134
+            || PersistenceStore.currentRestoreGeneration != generation
+    }
+    /// RONDE134_BROWSER_RESTORE_GATE: token/menu GM + antrean
+    /// navigasi pra-restore tidak menyeberang swap; muatan
+    /// halaman in-flight dihentikan (DOM/form tidak dihancurkan,
+    /// suspend penuh tetap urusan reload domain Drive).
+    func purgeForRestore134() {
+        gmRevokedTokens.formUnion(gmTokens.values)
+        if gmRevokedTokens.count > 512 { gmRevokedTokens.removeAll() }
+        gmTokens.removeAll()
+        gmMenuCommandIDs.removeAll()
+        gmClipboardHits.removeAll()
+        gmOpenTabHits.removeAll()
+        gmNotifyHits.removeAll()
+        pendingUserscriptInstall = nil
+        pendingUserscriptInstallSource = nil
+        for tab in tabs {
+            tab.gmMenuCommands = []
+            tab.pendingNavigation103 = nil
+            tab.webViewInstance?.stopLoading()
+            tab.webViewInstance?.pauseAllMediaPlayback(
+                completionHandler: nil)
+        }
+    }
+
     /// Ronde 28 B1: satu WKContentWorld per userscript, supaya token GM
     /// script A tidak terlihat/tercuri script B (sebelumnya satu world
     /// bersama). Nama world diverifikasi native pada tiap pesan baysGM.
@@ -2636,6 +2732,9 @@ final class BrowserSessionStore {
     }
 
     func persistTabsSnapshot() {
+        // RONDE134_BROWSER_RESTORE_GATE: snapshot tab pra-restore
+        // tidak ditulis/dianggap gagal disk selama fence.
+        guard !BrowserSessionStore.restoreBlocked134 else { return }
         let records = tabs.filter { !$0.isPrivate }.map {
             BrowserTabSnapshotRecord(
                 id: $0.id,
@@ -2657,6 +2756,10 @@ final class BrowserSessionStore {
     // MARK: - Riwayat, Bookmark & Preferensi Desktop Domain
 
     func recordHistoryVisit(title: String, urlString: String) {
+        // RONDE134_BROWSER_RESTORE_GATE: kunjungan selama fence
+        // tidak memutasi history in-memory (save di-drop fence,
+        // mutasi bisa menimpa history hasil restore sesudahnya).
+        guard !BrowserSessionStore.restoreBlocked134 else { return }
         // RONDE95_LEGACY_USERINFO_PURGE: pemanggil mana pun;
         // URL tak bisa dibersihkan tidak dicatat sama sekali.
         guard let cleanURL = Self.cleanedURLString95(
@@ -2690,6 +2793,10 @@ final class BrowserSessionStore {
     /// ada save history berikutnya), pemanggil wajib memberi tahu.
     @discardableResult
     func clearHistory() -> Bool {
+        // RONDE134_BROWSER_RESTORE_GATE: clear selama fence
+        // ditolak terang tanpa mutasi; reload domain akan
+        // membangkitkan history hasil restore apa adanya.
+        guard !BrowserSessionStore.restoreBlocked134 else { return false }
         history.removeAll()
         return PersistenceStore.saveBrowserHistory([])
     }
@@ -2704,6 +2811,9 @@ final class BrowserSessionStore {
 
     @discardableResult
     func toggleBookmark(title: String, urlString: String, folder: String = "Utama") -> Bool {
+        // RONDE134_BROWSER_RESTORE_GATE: mutasi bookmark selama
+        // fence ditolak terang sebelum state berubah.
+        guard !BrowserSessionStore.restoreBlocked134 else { return false }
         // RONDE95_LEGACY_USERINFO_PURGE: bookmark tidak pernah
         // menyimpan kredensial; tak bisa dibersihkan = tolak.
         guard let cleanBookmark95 = Self.cleanedURLString95(urlString)
@@ -2732,6 +2842,7 @@ final class BrowserSessionStore {
 
     @discardableResult
     func deleteBookmark(_ item: BrowserBookmarkItem) -> Bool {
+        guard !BrowserSessionStore.restoreBlocked134 else { return false } // RONDE134_BROWSER_RESTORE_GATE
         let before = bookmarks
         bookmarks.removeAll { $0.id == item.id }
         if !PersistenceStore.saveBrowserBookmarks(bookmarks) {
@@ -2747,6 +2858,7 @@ final class BrowserSessionStore {
 
     @discardableResult
     func setDesktopPreference(for host: String, enabled: Bool) -> Bool {
+        guard !BrowserSessionStore.restoreBlocked134 else { return false } // RONDE134_BROWSER_RESTORE_GATE
         let clean = host.lowercased()
         let before = desktopDomains
         if enabled { desktopDomains.insert(clean) } else { desktopDomains.remove(clean) }
@@ -3611,6 +3723,15 @@ final class BrowserSessionStore {
                                  reply: ScriptReplyBox) async {
         let scriptID = dict["scriptId"] as? String ?? ""
         let op = dict["op"] as? String ?? ""
+        // RONDE134_BROWSER_RESTORE_GATE: semua op GM (storage,
+        // clipboard, openInTab, notify, menu, xhr) ditolak
+        // terang selama restore; generasi diikat di pintu
+        // untuk penahanan respons xhr in-flight.
+        guard !BrowserSessionStore.restoreBlocked134 else {
+            reply.resolve(value: nil, error: "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; operasi userscript ditahan, coba lagi sesudah restore selesai.")
+            return
+        }
+        let generation134 = PersistenceStore.currentRestoreGeneration""
         // Ronde 29 B1/B2: token revisi lama yang sudah dicabut
         // (disable/delete/update) ditolak eksplisit; kode lama di
         // halaman yang belum reload tidak lagi punya akses GM.
@@ -3812,6 +3933,13 @@ final class BrowserSessionStore {
                     blockPrivateRedirects: true, maxRedirectHops: 0,
                     hostPolicy: .publicOnly, // RONDE33_C11_GM_USERSCRIPT_DNS_GATE
                     preSend: { [self] in
+                        // RONDE134_BROWSER_RESTORE_GATE: restore
+                        // mulai selama DNS = request tidak dikirim.
+                        guard !BrowserSessionStore.restoreCrossed134(
+                            generation: generation134) else {
+                            throw NSError(domain: "bays.gm", code: 134, userInfo: [
+                                NSLocalizedDescriptionKey: "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; GM_xmlhttpRequest tidak dikirim."])
+                        }
                         guard self.gmXHRStillAuthorized45(
                             scriptID: scriptID, gmKey: gmKey, token: token,
                             tab: tab, verifiedOrigin: verifiedOrigin, target: url)
@@ -3820,6 +3948,14 @@ final class BrowserSessionStore {
                                 NSLocalizedDescriptionKey: "GM_SCRIPT_REVOKED_NEEDS_RELOAD: userscript dicabut sebelum GM_xmlhttpRequest dikirim."])
                         }
                     })
+                // RONDE134_BROWSER_RESTORE_GATE: respons xhr yang
+                // menyeberang swap ditahan (request terlanjur
+                // jalan tidak bisa dibatalkan dari sini).
+                guard !BrowserSessionStore.restoreCrossed134(
+                    generation: generation134) else {
+                    reply.resolve(value: nil, error: "RESTORE_IN_PROGRESS_RONDE134: restore mulai selama GM_xmlhttpRequest berjalan; respons ditahan.")
+                    return
+                }
                 // RONDE45_GM_XHR_REVALIDATE: dicabut selama jaringan
                 // berjalan = respons tidak diserahkan ke kode lama.
                 guard gmXHRStillAuthorized45(
@@ -4276,6 +4412,14 @@ final class BrowserSessionStore {
     // MARK: - Userscript CRUD & Installer dari URL / File
 
     func fetchAndPromptInstallUserscript(from url: URL) async {
+        // RONDE134_BROWSER_RESTORE_GATE: unduh+prompt instal
+        // userscript tidak menyeberang restore (prompt pra-
+        // restore bisa dipasang ke koleksi hasil restore).
+        guard !BrowserSessionStore.restoreBlocked134 else {
+            jsAlertMessage = "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; instalasi userscript ditahan, coba lagi sesudah restore selesai."
+            return
+        }
+        let generation134 = PersistenceStore.currentRestoreGeneration
         // Ronde 28 B2: validasi URL awal sebelum request apa pun dibuat:
         // https publik saja (tolak file/http/LAN/loopback/userinfo).
         guard UserscriptSecurityPolicy.isPublicHTTPSURL(url) else {
@@ -4322,6 +4466,13 @@ final class BrowserSessionStore {
                 jsAlertMessage = "\(err): userscript dari URL ditolak."
                 return
             }
+            // RONDE134_BROWSER_RESTORE_GATE: unduhan menyeberang
+            // swap = prompt tidak ditampilkan sama sekali.
+            guard !BrowserSessionStore.restoreCrossed134(
+                generation: generation134) else {
+                jsAlertMessage = "RESTORE_IN_PROGRESS_RONDE134: restore mulai selama unduhan userscript; instalasi ditahan."
+                return
+            }
             // Ronde 29 B3: sumber menampilkan URL final; redirect
             // ditampilkan initial -> final agar konsen tidak buta.
             if let final = resp.url, final.absoluteString != url.absoluteString {
@@ -4353,6 +4504,14 @@ final class BrowserSessionStore {
     @discardableResult
     func installOrUpdateUserscript(_ script: BrowserUserscript,
                                    explicitEnableConsent: Bool = false) -> String? {
+        // RONDE134_BROWSER_RESTORE_GATE: konfirmasi instal dari
+        // prompt pra-restore tidak dipasang ke koleksi hasil
+        // restore; kandidat pending dibuang purge.
+        guard !BrowserSessionStore.restoreBlocked134 else {
+            let err134 = "RESTORE_IN_PROGRESS_RONDE134: restore berjalan; instalasi userscript ditahan, coba lagi sesudah restore selesai."
+            jsAlertMessage = err134
+            return err134
+        }
         var candidate = script
         candidate.isBuiltIn = false
         let existingIdx = userscripts.firstIndex {
@@ -4427,6 +4586,7 @@ final class BrowserSessionStore {
 
     @discardableResult
     func toggleUserscript(id: String) -> Bool {
+        guard !BrowserSessionStore.restoreBlocked134 else { return false } // RONDE134_BROWSER_RESTORE_GATE
         guard let idx = userscripts.firstIndex(where: { $0.id == id }) else { return false }
         let beforeScripts = userscripts
         userscripts[idx].enabled.toggle()
@@ -4454,6 +4614,7 @@ final class BrowserSessionStore {
 
     @discardableResult
     func deleteUserscript(id: String) -> Bool {
+        guard !BrowserSessionStore.restoreBlocked134 else { return false } // RONDE134_BROWSER_RESTORE_GATE
         // Ronde 29 B1: delete = revocation live sama seperti disable.
         revokeUserscriptLive(scriptID: id)
         let beforeScripts = userscripts

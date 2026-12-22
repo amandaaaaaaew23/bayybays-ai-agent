@@ -71,6 +71,10 @@ struct MandyAgentApp: App {
                     speechRef.speak(text, language: lang, rate: rate, messageID: msgID)
                 }
                 // RONDE36_C3_VOICECALL_PREEMPT
+                // RONDE128_SPEECH_RESTORE_GATE
+                store.onRestoreSpeechPurge128 = {
+                    speechRef.purgeForRestore128()
+                }
                 AudioSessionArbiter.shared.voiceCallPreemptHandler = {
                     speechRef.stopDictation()
                     speechRef.stopSpeaking()
@@ -108,6 +112,9 @@ struct MandyAgentApp: App {
                 consumePendingShortcutPrompt()
             }
             .onReceive(NotificationCenter.default.publisher(for: .mandyOpenBrowser)) { note in
+                // RONDE131_SHORTCUT_RESTORE_GATE: pintu eksternal
+                // tidak memuat URL ke sesi browser pra-restore.
+                guard !store.isRestoreActivityBlocked125 else { return }
                 let target = note.object as? String
                 store.openBrowser(url: target)
             }
@@ -222,6 +229,13 @@ struct MandyAgentApp: App {
     @State private var lastShortcutConsumeAt: Date?
 
     private func consumePendingShortcutPrompt() {
+        // RONDE131_SHORTCUT_RESTORE_GATE: jangan buat chat/draft/
+        // pindah tab di tengah restore; prompt antre pra-restore
+        // dibuang, bukan menyeberang swap.
+        if ShortcutPromptStore.restoreBlocked131 {
+            ShortcutPromptStore.purgeForRestore131()
+            return
+        }
         // Cooldown 1 dtk antar konsumsi Shortcut (ronde 20): dalam
         // cooldown kunci TIDAK diambil, prompt sah berikutnya tetap
         // antre untuk konsumsi berikutnya, bukan hilang.

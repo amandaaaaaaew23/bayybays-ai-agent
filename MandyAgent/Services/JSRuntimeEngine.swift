@@ -12,6 +12,36 @@ struct JSEvalResult {
 final class JSRuntimeEngine {
     static let shared = JSRuntimeEngine()
 
+    // RONDE133_JS_RESTORE_GATE: JS tool/plugin/REPL adalah
+    // permukaan eksternal sejajar MCP ronde129/Remote ronde130/
+    // Shortcut ronde131/PC ronde132, tetapi sebelumnya tanpa
+    // fence: evaluateIsolated/evaluateREPL jalan di tengah
+    // restore (termasuk jalur UI tes tool + Terminal REPL yang
+    // melewati gate tool agent), http.* bisa POST keluar atas
+    // intent dunia lama, dan generasi fs ditangkap SAAT operasi
+    // sehingga JS pra-restore yang memanggil fs.write sesudah
+    // bump generasi lolos mutate ke workspace hasil restore
+    // (fs.read hasil restore lalu http.post = eksfiltrasi).
+    // Konteks REPL persisten (variabel/secret) menyeberang swap.
+    // Gate = fence + jurnal bundle + artefak staging/rollback/
+    // jurnal Drive (gate recovery ronde51, sama ronde132);
+    // generasi diikat di pintu evaluate, bukan per operasi.
+    static var restoreBlocked133: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static func restoreCrossed133(generation: Int) -> Bool {
+        restoreBlocked133
+            || PersistenceStore.currentRestoreGeneration != generation
+    }
+    static func restoreHeldResult133() -> JSEvalResult {
+        JSEvalResult(
+            output: "Error: RESTORE_IN_PROGRESS_RONDE133: restore berjalan; eksekusi JS ditahan, kirim ulang sesudah restore selesai.",
+            logs: [], isError: true)
+    }
+    /// RONDE133_JS_RESTORE_GATE: konteks REPL pra-restore
+    /// (variabel/secret dunia lama) tidak menyeberang swap.
+    func purgeForRestore133() { resetREPL() }
+
     // Ronde 26: var agar antrean macet (infinite loop) bisa ditinggalkan
     // dan REPL lanjut di antrean+konteks baru.
     private var replQueue = DispatchQueue(label: "com.bayybays.mandyagent.jsrepl")
@@ -74,6 +104,13 @@ final class JSRuntimeEngine {
         readOnlyBridge: Bool = false,
         permissions: MarketplacePermissionManifest? = nil
     ) async -> JSEvalResult {
+        // RONDE133_JS_RESTORE_GATE: tolak terang sebelum slot
+        // worker dipakai; generasi diikat di sini untuk bridge
+        // fs/http + penahanan hasil in-flight.
+        guard !Self.restoreBlocked133 else {
+            return Self.restoreHeldResult133()
+        }
+        let generation133 = PersistenceStore.currentRestoreGeneration
         // RONDE44_JS_SLOT_RESERVATION: reservasi slot atomik sebelum
         // jalan; cap = konkuren+macet total 2, tidak bisa ditembus
         // panggilan konkuren yang belum timeout.
@@ -102,7 +139,8 @@ final class JSRuntimeEngine {
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<JSEvalResult, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = Self.runInFreshContext(
+                let rawRes133 = Self.runInFreshContext(
+                    generation133: generation133,
                     code: code,
                     argumentsJSON: argumentsJSON,
                     deadline: deadline,
@@ -113,6 +151,11 @@ final class JSRuntimeEngine {
                     readOnlyBridge: readOnlyBridge,
                     permissions: permissions
                 )
+                // RONDE133_JS_RESTORE_GATE: hasil/log yang
+                // menyeberang swap ditahan, bukan diterima
+                // sebagai dunia hasil restore.
+                let res = Self.restoreCrossed133(generation: generation133)
+                    ? Self.restoreHeldResult133() : rawRes133
                 var shouldResume = false
                 var wasStuck = false
                 box.lock.lock()
@@ -167,6 +210,13 @@ final class JSRuntimeEngine {
         outputLimit: Int = 32_000,
         blockPrivateHosts: Bool = true
     ) async -> JSEvalResult {
+        // RONDE133_JS_RESTORE_GATE: REPL Terminal sejajar
+        // evaluateIsolated; konteks lama sudah di-purge saat
+        // jurnal/reload, pintu ini menahan yang mulai di fence.
+        guard !Self.restoreBlocked133 else {
+            return Self.restoreHeldResult133()
+        }
+        let generation133 = PersistenceStore.currentRestoreGeneration
         let effectiveTimeout = min(max(timeoutSeconds, 1), 20)
         let deadline = Date().addingTimeInterval(effectiveTimeout)
         stuckLock.lock()
@@ -231,6 +281,7 @@ final class JSRuntimeEngine {
                         return
                     }
                     Self.installBridge(into: created, collector: logCollector,
+                                       generation133: generation133,
                                        blockPrivateHosts: blockPrivateHosts, maxFetchKB: 512)
                     // RONDE54_REPL_ACTIVE_ABANDONED: simpan hanya bila
                     // generasi belum diganti recover/reset.
@@ -243,6 +294,7 @@ final class JSRuntimeEngine {
                 }
                 // Perbarui bridge collector dengan deadline baru
                 Self.updateCollector(in: ctx, collector: logCollector,
+                                     generation133: generation133,
                                      blockPrivateHosts: blockPrivateHosts, maxFetchKB: 512)
 
                 var jsException: String?
@@ -250,9 +302,22 @@ final class JSRuntimeEngine {
                     jsException = Self.boundedExceptionText(exc)
                 }
 
-                let val = ctx.evaluateScript(code)
-                let res = Self.formatOutput(value: val, exception: jsException,
-                                            logs: logCollector.logs, limit: outputLimit)
+                // RONDE133_JS_RESTORE_GATE: antrean pra-restore
+                // yang baru jalan di tengah/sesudah swap tidak
+                // mengeksekusi kode sama sekali; yang menyeberang
+                // saat jalan hasilnya ditahan (bridge fs/http
+                // sudah digate generasi terikat).
+                let res: JSEvalResult
+                if Self.restoreCrossed133(generation: generation133) {
+                    res = Self.restoreHeldResult133()
+                } else {
+                    let val = ctx.evaluateScript(code)
+                    let formatted133 = Self.formatOutput(
+                        value: val, exception: jsException,
+                        logs: logCollector.logs, limit: outputLimit)
+                    res = Self.restoreCrossed133(generation: generation133)
+                        ? Self.restoreHeldResult133() : formatted133
+                }
 
                 box.lock.lock()
                 let shouldResume = !box.finished
@@ -335,6 +400,7 @@ final class JSRuntimeEngine {
     }
 
     private static func runInFreshContext(
+        generation133: Int, // RONDE133_JS_RESTORE_GATE
         code: String,
         argumentsJSON: String?,
         deadline: Date,
@@ -350,6 +416,7 @@ final class JSRuntimeEngine {
         }
         let collector = LogCollector(limit: outputLimit, deadline: deadline)
         installBridge(into: ctx, collector: collector,
+                      generation133: generation133,
                       blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
                       readOnlyBridge: readOnlyBridge, permissions: permissions)
 
@@ -683,10 +750,12 @@ final class JSRuntimeEngine {
     }
 
     private static func installBridge(into ctx: JSContext, collector: LogCollector,
+                                      generation133: Int, // RONDE133_JS_RESTORE_GATE
                                       blockPrivateHosts: Bool, maxFetchKB: Int,
                                       readOnlyBridge: Bool = false,
                                       permissions: MarketplacePermissionManifest? = nil) {
         updateCollector(in: ctx, collector: collector,
+                        generation133: generation133,
                         blockPrivateHosts: blockPrivateHosts, maxFetchKB: maxFetchKB,
                         readOnlyBridge: readOnlyBridge, permissions: permissions)
 
@@ -764,6 +833,7 @@ final class JSRuntimeEngine {
     }
 
     private static func updateCollector(in ctx: JSContext, collector: LogCollector,
+                                        generation133: Int, // RONDE133_JS_RESTORE_GATE
                                         blockPrivateHosts: Bool, maxFetchKB: Int,
                                         readOnlyBridge: Bool = false,
                                         permissions: MarketplacePermissionManifest? = nil) {
@@ -790,6 +860,13 @@ final class JSRuntimeEngine {
         ctx.setObject(logBlock, forKeyedSubscript: "__native_log" as NSString)
 
         let fsBlock: @convention(block) (String, String, String) -> String = { op, path, content in
+            // RONDE133_JS_RESTORE_GATE: semua op fs termasuk
+            // read/list/exists ditahan di fence/generasi basi;
+            // baca setengah-swap bisa dieksfiltrasi http.post.
+            if restoreCrossed133(generation: generation133) {
+                return jsonEncode(["ok": false, "error":
+                    "RESTORE_IN_PROGRESS_RONDE133: restore berjalan; fs.\(op) ditahan, kirim ulang sesudah restore selesai."])
+            }
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
             // RONDE62_GRANTED_PERMISSIONS: gate di native block, bukan
             // bootstrap saja (kode obfuscated memanggil __native_fs
@@ -826,7 +903,7 @@ final class JSRuntimeEngine {
                     guard DiskGuard.hasFree(neededBytes: Int64(content.utf8.count)) else {
                         return jsonEncode(["ok": false, "error": "DISK_GUARD: ruang bebas tidak cukup untuk fs.write."])
                     }
-                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
+                    let generation = generation133 // RONDE133_JS_RESTORE_GATE: generasi terikat pintu evaluate, bukan ditangkap ulang per operasi (RONDE40_WORKSPACE_EPOCH)
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try WorkspaceFS.mutate(generation: generation) {
                         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -838,7 +915,7 @@ final class JSRuntimeEngine {
                     // ulang seluruh file): ukuran existing dari stat,
                     // total existing+content wajib <= cap byte UTF-8.
                     // Penolakan tidak menyentuh file lama sama sekali.
-                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
+                    let generation = generation133 // RONDE133_JS_RESTORE_GATE: generasi terikat pintu evaluate, bukan ditangkap ulang per operasi (RONDE40_WORKSPACE_EPOCH)
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     // RONDE40_FS_APPEND_GATE: createDirectory+createFile
                     // TIDAK di sini (di luar gate = bisa menciptakan
@@ -872,14 +949,14 @@ final class JSRuntimeEngine {
                     let exists = FileManager.default.fileExists(atPath: url.path)
                     return jsonEncode(["ok": true, "exists": exists])
                 case "mkdir":
-                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
+                    let generation = generation133 // RONDE133_JS_RESTORE_GATE: generasi terikat pintu evaluate, bukan ditangkap ulang per operasi (RONDE40_WORKSPACE_EPOCH)
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     try WorkspaceFS.mutate(generation: generation) {
                         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
                     }
                     return jsonEncode(["ok": true])
                 case "remove":
-                    let generation = PersistenceStore.currentRestoreGeneration // RONDE40_WORKSPACE_EPOCH
+                    let generation = generation133 // RONDE133_JS_RESTORE_GATE: generasi terikat pintu evaluate, bukan ditangkap ulang per operasi (RONDE40_WORKSPACE_EPOCH)
                     let url = try WorkspaceFS.resolveSafeURL(path)
                     if url.path == WorkspaceFS.rootURL.path {
                         return jsonEncode(["ok": false, "error": "Tidak boleh menghapus root workspace."])
@@ -898,6 +975,13 @@ final class JSRuntimeEngine {
         ctx.setObject(fsBlock, forKeyedSubscript: "__native_fs" as NSString)
 
         let httpBlock: @convention(block) (String, String, String) -> String = { method, urlStr, payloadJSON in
+            // RONDE133_JS_RESTORE_GATE: http.* (termasuk POST
+            // mutasi eksternal) tidak mulai di fence/generasi
+            // basi atas intent dunia lama.
+            if restoreCrossed133(generation: generation133) {
+                return jsonEncode(["ok": false, "error":
+                    "RESTORE_IN_PROGRESS_RONDE133: restore berjalan; http ditahan, kirim ulang sesudah restore selesai."])
+            }
             guard checkDeadline() else { return #"{"ok":false,"error":"Timeout exceeded"}"# }
             // RONDE62_GRANTED_PERMISSIONS
             if let permissions, !permissions.networkHTTP {
@@ -993,6 +1077,14 @@ final class JSRuntimeEngine {
             if waitRes == .timedOut {
                 task.cancel()
                 return jsonEncode(["ok": false, "error": "HTTP request timeout."])
+            }
+            // RONDE133_JS_RESTORE_GATE: request yang sudah
+            // terlanjur jalan saat fence mulai tidak bisa
+            // dibatalkan dari sini; responsnya ditahan terang
+            // agar JS tidak bertindak atasnya di dunia baru.
+            if restoreCrossed133(generation: generation133) {
+                return jsonEncode(["ok": false, "error":
+                    "RESTORE_IN_PROGRESS_RONDE133: restore berjalan; respons http ditahan, periksa ulang sesudah restore selesai."])
             }
             if let reqErr {
                 return jsonEncode(["ok": false, "error": reqErr.localizedDescription])

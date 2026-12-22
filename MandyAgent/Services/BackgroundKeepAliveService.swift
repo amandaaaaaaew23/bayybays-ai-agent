@@ -60,7 +60,25 @@ final class BackgroundKeepAliveService {
     static let processingTaskID = "com.bays.ai.processing"
 
     var keepAliveEnabled: Bool = UserDefaults.standard.object(forKey: "bg_keepalive_enabled") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(keepAliveEnabled, forKey: "bg_keepalive_enabled"); refreshAudioState() }
+        didSet {
+            UserDefaults.standard.set(keepAliveEnabled, forKey: "bg_keepalive_enabled")
+            refreshAudioState()
+            // RONDE126_BG_MASTER_GATE: master mati membatalkan
+            // BGTask pending sekarang juga (dulu hanya audio senyap
+            // yang mati; refresh/processing tetap membangunkan app
+            // menjalankan automation+auto-backup), nyala lagi
+            // menjadwalkan ulang tanpa menunggu masuk latar.
+            if keepAliveEnabled {
+                Self.scheduleBackgroundTasks()
+            } else {
+                Self.cancelPendingBackgroundTasks126()
+            }
+        }
+    }
+    /// RONDE126_BG_MASTER_GATE: sumber kebenaran master untuk jalur
+    /// statis (launch/handleWake) yang tidak memegang instance.
+    static var masterEnabled126: Bool {
+        UserDefaults.standard.object(forKey: "bg_keepalive_enabled") as? Bool ?? true
     }
     var silentAudioEnabled: Bool = UserDefaults.standard.object(forKey: "bg_silent_audio_enabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(silentAudioEnabled, forKey: "bg_silent_audio_enabled"); refreshAudioState() }
@@ -82,6 +100,34 @@ final class BackgroundKeepAliveService {
         if overflowReasonCount > 0 { reasons.insert("__overflow__") }
         return reasons
     }
+    // RONDE138_BG_RESTORE_GATE: Terminal Agent sudah ter-gate
+    // ronde137, tetapi penjaga latar sendiri belum: alasan
+    // keepalive tugas pra-restore (purge RemoteTest ronde130 pun
+    // tidak melepas alasannya) membuat audio senyap + status
+    // "Aktif" dunia lama menyeberang swap, Live Activity terus
+    // menampilkan judul/status tugas lama (update/trailing/
+    // retry in-flight ikut menyeberang), finish lama sesudah
+    // swap memunculkan banner "Selesai" + notifikasi judul/
+    // detail dunia lama, dan release lama sesudah purge bisa
+    // mencuri hold tugas baru beralasan sama. Gate = fence +
+    // jurnal bundle + artefak staging/rollback/jurnal Drive
+    // (gate recovery ronde51, sama ronde137). Tantangan
+    // putaran-2: release/end/purge = pembersihan, selalu bebas;
+    // alasan "Remote Test" + idleOnly MCP/browser dipertahankan
+    // (pemiliknya berlanjut sesudah restore / timer terbatas,
+    // flag held mereka tidak boleh desync); jadwal BGTask +
+    // toggle perangkat tetap jalan (wake-nya sendiri ter-gate
+    // ronde126, kontinuitas wake dunia baru justru diinginkan).
+    static var restoreBlocked138: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static let restoreHeldText138 =
+        "RESTORE_IN_PROGRESS_RONDE138: restore berjalan; keepalive/Live Activity ditahan, periksa lagi sesudah restore selesai."
+    /// Utang release pra-restore: purge memindahkan hitungan ke
+    /// sini agar release lama membayar utangnya sendiri, bukan
+    /// mencuri hold baru beralasan sama / bucket overflow baru.
+    private var staleReleaseDebt138: [String: Int] = [:]
+    private var staleOverflowDebt138 = 0
     private(set) var isSilentAudioPlaying = false
     private(set) var lastBackgroundWake: Date?
     private(set) var lastWakeKind: BackgroundWakeKind?
@@ -99,6 +145,9 @@ final class BackgroundKeepAliveService {
     }
 
     var statusLabel: String {
+        // RONDE138_BG_RESTORE_GATE: alasan dunia lama tidak
+        // ditampilkan sebagai status dunia yang sedang di-swap.
+        if Self.restoreBlocked138 { return Self.restoreHeldText138 }
         if !keepAliveEnabled { return "Mati" }
         if activeReasons.isEmpty { return "Siaga (tidak ada tugas/Remote Test)" }
         let reasons60 = activeReasons.sorted().joined(separator: ", ")
@@ -122,7 +171,28 @@ final class BackgroundKeepAliveService {
         return capped.isEmpty ? "unspecified" : capped
     }
 
+    /// RONDE138_BG_RESTORE_GATE: hold pra-restore dibuang di
+    /// kedua situs purge (Drive+bundle), kecuali "Remote Test"
+    /// yang pemiliknya berlanjut sesudah restore (ronde130
+    /// hanya membatalkan prompt-nya). Audio senyap berhenti
+    /// kecuali alasan kontinuitas itu masih memegangnya.
+    func purgeForRestore138() {
+        for (key, count) in reasonCounts where key != "Remote Test" {
+            staleReleaseDebt138[key, default: 0] += count
+            reasonCounts[key] = nil
+        }
+        staleOverflowDebt138 += overflowReasonCount
+        overflowReasonCount = 0
+        lastBackgroundWake = nil
+        lastWakeKind = nil
+        refreshAudioState()
+    }
+
     func acquire(reason: String) {
+        // RONDE138_BG_RESTORE_GATE: acquire di tengah restore
+        // tidak mendaftar hold dunia setengah-swap (pintu kerja
+        // pemanggilnya sendiri sudah ter-gate ronde125/130).
+        guard !Self.restoreBlocked138 else { return }
         // RONDE46_KEEPALIVE_REFCOUNT
         let key = Self.normalizedReason(reason)
         if key != "__overflow__",
@@ -143,9 +213,20 @@ final class BackgroundKeepAliveService {
         // menyala permanen). Model refcount berbasis pasangan
         // acquire/release yang jujur, sama seperti nama terdaftar.
         let key = Self.normalizedReason(reason)
+        // RONDE138_BG_RESTORE_GATE: release selalu bebas
+        // (pembersihan), tetapi membayar utang pra-restore dulu
+        // agar tidak mencuri hold baru beralasan sama.
+        if let debt = staleReleaseDebt138[key], debt > 0 {
+            staleReleaseDebt138[key] = debt <= 1 ? nil : debt - 1
+            return
+        }
         if let count = reasonCounts[key] {
             if count <= 1 { reasonCounts[key] = nil }
             else { reasonCounts[key] = count - 1 }
+        } else if staleOverflowDebt138 > 0 {
+            // RONDE138_BG_RESTORE_GATE: utang overflow lama dulu.
+            staleOverflowDebt138 -= 1
+            return
         } else if overflowReasonCount > 0 {
             overflowReasonCount -= 1
         }
@@ -340,7 +421,24 @@ final class BackgroundKeepAliveService {
         }
     }
 
+    /// RONDE126_BG_MASTER_GATE: batalkan request refresh+processing
+    /// yang belum terkirim iOS; wake yang sudah terkirim ditahan di
+    /// performBackgroundWake dan tidak menjadwal ulang.
+    static func cancelPendingBackgroundTasks126() {
+        #if canImport(BackgroundTasks)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshTaskID)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: processingTaskID)
+        #endif
+    }
+
     static func scheduleBackgroundTasks() {
+        // RONDE126_BG_MASTER_GATE: master mati = tidak ada jadwal
+        // baru dari jalur mana pun (launch, masuk latar, handleWake,
+        // KeepAwakeCoordinator) dan sisa pending dibersihkan.
+        guard masterEnabled126 else {
+            cancelPendingBackgroundTasks126()
+            return
+        }
         #if canImport(BackgroundTasks)
         let refresh = BGAppRefreshTaskRequest(identifier: refreshTaskID)
         refresh.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
@@ -359,6 +457,9 @@ final class BackgroundKeepAliveService {
     }
 
     func noteBackgroundWake(kind: BackgroundWakeKind) {
+        // RONDE138_BG_RESTORE_GATE: wake yang ditunda fence
+        // (ronde126) tidak dicap sebagai wake dunia baru.
+        guard !Self.restoreBlocked138 else { return }
         lastBackgroundWake = Date()
         lastWakeKind = kind
     }
@@ -366,11 +467,21 @@ final class BackgroundKeepAliveService {
     // MARK: - Notifikasi lokal selesai/gagal
 
     func notifyTaskFinished(title: String, success: Bool, detail: String) {
+        // RONDE138_BG_RESTORE_GATE: notifikasi judul/detail
+        // tugas pra-restore tidak menyeberang swap, termasuk
+        // yang baru mendarat sesudah await otorisasi di bawah.
+        guard !Self.restoreBlocked138 else { return }
         guard notifyOnFinish else { return }
         guard UIApplication.shared.applicationState != .active else { return }
+        let generation138 = PersistenceStore.currentRestoreGeneration
         let center = UNUserNotificationCenter.current()
         Task {
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            guard !Self.restoreBlocked138,
+                  PersistenceStore.currentRestoreGeneration == generation138,
+                  self.notifyOnFinish,
+                  UIApplication.shared.applicationState != .active
+            else { return }
             let content = UNMutableNotificationContent()
             content.title = PersistenceStore.capUTF8(
                 success ? "bays.Ai selesai" : "bays.Ai gagal", maxBytes: 120)
@@ -408,6 +519,22 @@ final class LiveActivityManager {
     private var lastStep = 0
     private var lastTotalSteps = 0
     private var generation = 0 // RONDE47_LA_SERIAL
+    /// RONDE138_BG_RESTORE_GATE: generasi restore saat activity
+    /// dimulai; update/end generasi lama = senyap-immediate,
+    /// bukan banner status dunia pra-restore.
+    private var activityRestoreGen138 = PersistenceStore.currentRestoreGeneration
+    private var restoreCrossed138: Bool {
+        BackgroundKeepAliveService.restoreBlocked138
+            || PersistenceStore.currentRestoreGeneration != activityRestoreGen138
+    }
+    /// RONDE138_BG_RESTORE_GATE: activity dunia lama diakhiri
+    /// senyap sekarang di kedua situs purge; tidak ada banner
+    /// "Selesai", pending/trailing/retry gugur via generasi.
+    func purgeForRestore138() {
+        end(finishedStatus: nil, isError: false, immediate: true)
+        lastStep = 0
+        lastTotalSteps = 0
+    }
     private var opChain: Task<Void, Never>? // RONDE47_LA_SERIAL
     private var pendingUpdate: (status: String, step: Int, totalSteps: Int)?
     private var trailingTask: Task<Void, Never>?
@@ -459,6 +586,14 @@ final class LiveActivityManager {
 
     func start(taskTitle: String, modelLabel: String, enabled: Bool) {
         refreshAuthorization()
+        // RONDE138_BG_RESTORE_GATE: start di tengah restore
+        // tidak membuat activity tugas dunia setengah-swap;
+        // activity lama tetap dibersihkan senyap.
+        if BackgroundKeepAliveService.restoreBlocked138 {
+            end(finishedStatus: nil, isError: false, immediate: true)
+            return
+        }
+        activityRestoreGen138 = PersistenceStore.currentRestoreGeneration
         // RONDE47_LA_SERIAL: activity lama (berjalan maupun sedang
         // dismissal "Selesai") di-immediate-dismiss SEBELUM guard
         // izin/toggle, agar izin dicabut tidak meninggalkan yatim.
@@ -512,6 +647,7 @@ final class LiveActivityManager {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self, self.generation == gen,
+                      !self.restoreCrossed138,
                       self.activity == nil,
                       UserDefaults.standard.object(
                         forKey: "bg_live_activity_enabled") as? Bool ?? true,
@@ -534,6 +670,14 @@ final class LiveActivityManager {
     }
 
     func update(status: String, step: Int, totalSteps: Int) {
+        // RONDE138_BG_RESTORE_GATE: update tugas pra-restore
+        // (termasuk flush trailing) mengakhiri activity senyap,
+        // bukan memperbarui judul/status dunia lama di Lock
+        // Screen dunia baru.
+        if restoreCrossed138 {
+            end(finishedStatus: nil, isError: false, immediate: true)
+            return
+        }
         // RONDE44_LA_TOGGLE_OFF: toggle dimatikan di tengah tugas =
         // activity diakhiri sekarang, bukan terus ter-update.
         guard UserDefaults.standard.object(forKey: "bg_live_activity_enabled") as? Bool ?? true else {
@@ -596,10 +740,17 @@ final class LiveActivityManager {
             step: clampedStep, totalSteps: clampedTotal,
             startedAt: startedAt, isFinished: false, isError: false)
         let gen = generation
+        let restoreGen138 = activityRestoreGen138
         enqueue { [weak self] in
             // RONDE47_LA_SERIAL: update generasi lama (run sudah
             // end/start lagi) gugur saat gilirannya tiba.
-            guard self?.generation == gen else { return }
+            // RONDE138_BG_RESTORE_GATE: update antrean yang baru
+            // mendarat sesudah fence/swap juga gugur (end purge
+            // yang antre sesudahnya tetap mendarat: pembersihan).
+            guard self?.generation == gen,
+                  !BackgroundKeepAliveService.restoreBlocked138,
+                  PersistenceStore.currentRestoreGeneration == restoreGen138
+            else { return }
             await activity.update(ActivityContent(
                 state: state, staleDate: Date().addingTimeInterval(900)))
         }
@@ -607,6 +758,13 @@ final class LiveActivityManager {
     }
 
     func end(finishedStatus: String?, isError: Bool, immediate: Bool = false) {
+        // RONDE138_BG_RESTORE_GATE: end selalu bebas
+        // (pembersihan), tetapi finish yang menyeberang
+        // fence/swap menjadi senyap-immediate: tidak ada banner
+        // "Selesai/Gagal" tugas dunia lama di dunia baru.
+        let crossed138 = restoreCrossed138
+        let effStatus138: String? = crossed138 ? nil : finishedStatus
+        let effImmediate138 = crossed138 ? true : immediate
         generation += 1 // RONDE47_LA_SERIAL: update antrean lama gugur
         pendingUpdate = nil
         trailingTask?.cancel()
@@ -623,10 +781,10 @@ final class LiveActivityManager {
             // state selesai (dulu direset 0/0), handle disimpan
             // endingActivity sampai dismissal benar-benar mendarat.
             let state = BaysActivityAttributes.ContentState(
-                status: PersistenceStore.capUTF8(finishedStatus ?? "Selesai", maxBytes: 160),
+                status: PersistenceStore.capUTF8(effStatus138 ?? "Selesai", maxBytes: 160),
                 step: lastStep, totalSteps: lastTotalSteps,
                 startedAt: start, isFinished: true, isError: isError)
-            let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(Date().addingTimeInterval(20))
+            let policy: ActivityUIDismissalPolicy = effImmediate138 ? .immediate : .after(Date().addingTimeInterval(20))
             endingActivity = target
             enqueue { [weak self] in
                 await target.end(ActivityContent(state: state, staleDate: nil),
@@ -635,7 +793,7 @@ final class LiveActivityManager {
                     self?.endingActivity = nil
                 }
             }
-        } else if immediate, let ending {
+        } else if effImmediate138, let ending {
             // RONDE47_LA_SERIAL: "Selesai" yang masih dismissal 20 dtk
             // di-immediate-dismiss saat run berikutnya mulai.
             let state = BaysActivityAttributes.ContentState(

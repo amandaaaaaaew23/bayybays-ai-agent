@@ -997,7 +997,7 @@ struct DataSettingsView: View {
     private var restoreBlocked: Bool {
         // RONDE39_RESTORE_BLOCKED_FENCE: wipe/import/restore tidak
         // boleh jalan di tengah fence/jurnal (delete-nya di-drop).
-        store.isGenerating || store.pendingToolConfirmation != nil
+        store.isGenerating || store.hasPendingToolApprovals125
             || PersistenceStore.isRestoreFenced
             || PersistenceStore.bundleJournalPending
             || !store.historyLoaded // RONDE50_HISTORY_GATE
@@ -1101,6 +1101,10 @@ struct DataSettingsView: View {
                 }
                 store.chats.removeAll { deletedIDs.contains($0.id) }
                 store.removeDrafts(forChatIDs: deletedIDs)
+                // RONDE124: wipe juga membersihkan steering/
+                // outbox/checkpoint chat terhapus.
+                store.purgeDeletedChatState124(
+                    deletedIDs, purgeAllOutbox124: true)
                 if failed > 0 {
                     status = "WIPE_PARTIAL: \(failed) chat gagal dihapus dari disk dan dipertahankan."
                 } else {
@@ -1162,6 +1166,9 @@ extension DataSettingsView {
             } else { failedDeletes += 1 }
         }
         store.removeDrafts(forChatIDs: deletedIDs)
+        // RONDE124: chat lama yang tidak ada di cadangan ikut
+        // dibersihkan state per-chat-nya (outbox/checkpoint).
+        store.purgeDeletedChatState124(deletedIDs)
         store.settings = settings
         store.chats = newChats
         store.sortChats()

@@ -270,6 +270,14 @@ final class VoiceCallEngine: NSObject {
     /// BARU dan meninggalkan claim .voiceCall zombie (dikte/TTS/
     /// keepAlive terblokir). Cleanup hanya bila epoch ini masih
     /// terkini (sheet tutup/cancel tanpa start pengganti).
+    /// RONDE127_VOICE_RESTORE_GATE: sejajar
+    /// AppStore.isRestoreActivityBlocked125 (fence Drive +
+    /// jurnal bundle), bukan fence saja.
+    static var restoreBlocked127: Bool {
+        PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+    }
+
     private func pendingStartStillValid(epoch: Int) -> Bool {
         guard epoch == voiceSessionEpoch else { return false }
         let valid = voiceSheetPresented && !Task.isCancelled
@@ -310,6 +318,16 @@ final class VoiceCallEngine: NSObject {
             }
         }
         guard pendingStartStillValid(epoch: epoch) else { return }
+        // RONDE127_VOICE_RESTORE_GATE: panggilan tidak mulai di
+        // tengah restore fence/jurnal bundle; sesi akan terikat
+        // chat+settings+key pra-restore lalu menyeberang swap
+        // (cloud STT/TTS dari latestSettings snapshot, transkrip
+        // masuk chat hasil restore ber-ID sama).
+        guard !Self.restoreBlocked127 else {
+            statusText = "RESTORE_IN_PROGRESS_RONDE127: restore sedang berjalan; panggilan suara tidak dimulai, coba lagi sesudah restore selesai."
+            expression = .idle
+            return
+        }
         latestSettings = settings
         currentConfig = settings.voiceCallConfig
         // Ronde 27+28: kunci chat asal + level privasi + epoch sesi sejak
@@ -377,6 +395,13 @@ final class VoiceCallEngine: NSObject {
         // tanpa UI (endCall menaikkan voiceSessionEpoch + callGeneration).
         guard generation == callGeneration, !isCallActive,
               pendingStartStillValid(epoch: epoch) else { return }
+        // RONDE127_VOICE_RESTORE_GATE: fence bisa mulai selama
+        // dialog izin tampil; cek ulang sebelum claim/mic.
+        guard !Self.restoreBlocked127 else {
+            statusText = "RESTORE_IN_PROGRESS_RONDE127: restore mulai selama izin; panggilan suara dibatalkan."
+            expression = .idle
+            return
+        }
 
         callGeneration += 1
         // RONDE101_CLAIM_GATE: claim jujur ronde54 wajib dihormati;
@@ -888,6 +913,15 @@ final class VoiceCallEngine: NSObject {
 
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // RONDE127_VOICE_RESTORE_GATE: fence mulai di tengah
+            // ucapan = audio TIDAK dikirim ke cloud STT dan turn
+            // tidak diminta ke model/transkrip; dengarkan lagi.
+            // Sesi diakhiri purge restore sesudah swap.
+            if Self.restoreBlocked127 {
+                self.statusText = "Restore berjalan; giliran suara dilewati."
+                await self.beginListeningTurn()
+                return
+            }
             var finalUserText = fallbackOnDeviceText
             var sttLabel = "iOS On-Device"
 
@@ -987,6 +1021,15 @@ final class VoiceCallEngine: NSObject {
             self.thinkingWatchdogTask?.cancel()
             if Task.isCancelled || !self.isCallActive
                 || self.sessionEpoch != epoch { return }
+            // RONDE127_VOICE_RESTORE_GATE: balasan penanda restore
+            // (fence mulai di tengah stream) bukan transkrip dan
+            // tidak diucapkan cloud TTS, walau fence sudah lepas
+            // saat append tiba.
+            if reply.hasPrefix("RESTORE_IN_PROGRESS_RONDE") {
+                self.statusText = "Restore berjalan; giliran suara dilewati."
+                await self.beginListeningTurn()
+                return
+            }
             let cleanReply = String(reply.trimmingCharacters(in: .whitespacesAndNewlines)
                 .prefix(Self.maxAssistantChars53))
             self.assistantLiveText = cleanReply
@@ -1021,6 +1064,13 @@ final class VoiceCallEngine: NSObject {
 
     private func speakReplyAndResumeListening(_ text: String) async {
         guard isCallActive else { return }
+        // RONDE127_VOICE_RESTORE_GATE: fence mulai sebelum TTS =
+        // teks tidak dikirim ke cloud TTS ber-key pra-restore.
+        if Self.restoreBlocked127 {
+            statusText = "Restore berjalan; balasan suara dilewati."
+            await beginListeningTurn()
+            return
+        }
         let generation = callGeneration
         func stillCurrent() -> Bool {
             generation == callGeneration && isCallActive && !Task.isCancelled

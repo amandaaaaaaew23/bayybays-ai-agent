@@ -102,6 +102,10 @@ final class MCPServerService {
     private var listenerGeneration: UInt64 = 0
     private var relayGeneration: UInt64 = 0
     private var tokenEpoch: UInt64 = 0
+    // RONDE129_MCP_RESTORE_GATE: epoch purge restore; approval/
+    // eksekusi/reply relay yang lahir sebelum purge tidak sah
+    // sesudahnya walau fence sudah lepas saat ia resume.
+    private var restoreEpoch129: UInt64 = 0
     private var isPanicActive = false
     private var isBackgroundSuspended = false
     private var activeToolExecutions = 0
@@ -277,6 +281,41 @@ final class MCPServerService {
     }
 
     // MARK: - Lifecycle Server & Relay
+
+    /// RONDE129_MCP_RESTORE_GATE: fence Drive + jurnal bundle,
+    /// sejajar ronde125/127/128. Executor AppStore hanya gate di
+    /// pintu masuk: approval MCP, eksekusi in-flight, reply relay
+    /// tercache, dan currentConfig pra-restore dulu menyeberang
+    /// swap (restore yang menonaktifkan MCP/mengubah izin/port/
+    /// relay tidak pernah diterapkan ke server yang jalan).
+    static var restoreBlocked129: Bool {
+        PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+    }
+
+    /// RONDE129: batalkan approval (aktif+antre) dan eksekusi
+    /// in-flight, buang reply relay completed, batalkan flush
+    /// audit tertunda. Epoch naik membatalkan yang sudah resume
+    /// tetapi belum sempat dicek ulang.
+    func purgeForRestore129() {
+        restoreEpoch129 &+= 1
+        cancelAllApprovals()
+        cancelActiveExecutions { _, _ in true }
+        clearCompletedRelayDedupe64()
+        auditPersistTask64?.cancel()
+        auditPersistTask64 = nil
+        auditPersistDirty64 = false
+    }
+
+    /// RONDE129: sesudah restore, server wajib mengikuti config
+    /// hasil restore, bukan config pra-restore. Config sama =
+    /// tanpa restart listener/relay yang tidak perlu.
+    func reapplyConfigAfterRestore129(_ config: MCPServerConfig) {
+        purgeForRestore129()
+        if config != currentConfig {
+            applyConfig(config)
+        }
+    }
 
     func applyConfig(_ config: MCPServerConfig) {
         // RONDE64_DEDUPE_EPOCH: disable/permission berubah membatalkan
@@ -951,6 +990,16 @@ final class MCPServerService {
     // MARK: - HTTP & MCP Router (Dual-Era 2026-07-28 + Legacy 2025-11-25 + REST)
 
     private func routeRequest(_ req: ParsedHTTPRequest) async -> HTTPResponsePayload {
+        // RONDE129_MCP_RESTORE_GATE: semua endpoint selain
+        // /health (tanpa data) ditolak selama restore; daftar
+        // tool/izin pra-restore tidak diekspos ke klien eksternal.
+        // Tanpa recordAudit: entri selama fence akan ditimpa
+        // reload audit hasil restore.
+        if !(req.method == "GET" && req.path == "/health"),
+           Self.restoreBlocked129 {
+            return jsonHTTP(503, "Service Unavailable",
+                            ["error": "RESTORE_IN_PROGRESS_RONDE129: restore sedang berjalan; MCP ditahan, coba lagi sesudah restore selesai."])
+        }
         // 1. Origin & Host Check (mencegah DNS rebinding / CSRF dari browser)
         if let origin = req.headers["origin"], !origin.isEmpty {
             if !isOriginAllowed(origin) {
@@ -1338,6 +1387,12 @@ final class MCPServerService {
                                        connectionId: String = "") async -> (String, Bool, Int) {
         let start = Date()
         let epochAtStart = tokenEpoch
+        // RONDE129_MCP_RESTORE_GATE: gate dispatch sendiri
+        // (route bisa sudah lewat sebelum fence mulai).
+        let restoreEpochAtStart129 = restoreEpoch129
+        if Self.restoreBlocked129 {
+            return ("RESTORE_IN_PROGRESS_RONDE129: tool tidak dijalankan selama restore; coba lagi sesudah restore selesai.", true, 503)
+        }
         let allowedSpecs = allControllableMCPTools()
         guard allowedSpecs.contains(where: { $0.name == name }) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -1392,6 +1447,10 @@ final class MCPServerService {
         // putus/dimatikan tidak boleh tetap dieksekusi.
         guard currentConfig.enabled, !isPanicActive, !isBackgroundSuspended,
               !peerGone56(connectionId), // RONDE56_MCP_PEER_GONE_TOMBSTONE
+              // RONDE129: approval pra-restore tidak menyeberang
+              // swap walau fence sudah lepas saat dispatch resume.
+              !Self.restoreBlocked129,
+              restoreEpoch129 == restoreEpochAtStart129,
               tokenEpoch == epochAtStart, permission(for: name) != .deny,
               source != "RELAY" || (currentConfig.relayEnabled && relayConnected) else {
             recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
@@ -1484,6 +1543,15 @@ final class MCPServerService {
         activeExecutionTasks.removeValue(forKey: execID)
         cancelledExecIDs56.remove(execID) // RONDE56_MCP_EXEC_CANCEL_RESUME
         activeToolExecutions -= 1 // RONDE43_TIMEOUT_ORPHAN
+        // RONDE129: eksekusi yang menyeberang purge restore
+        // (executor non-kooperatif) tidak mengembalikan output
+        // dunia pra-restore ke klien eksternal.
+        if Self.restoreBlocked129
+            || restoreEpoch129 != restoreEpochAtStart129 {
+            recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
+                        decision: "restore_crossed_output_suppressed", durationMs: 0)
+            return ("RESTORE_IN_PROGRESS_RONDE129: hasil tool ditahan karena restore berjalan di tengah eksekusi; coba lagi sesudah restore selesai.", true, 503)
+        }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         recordAudit(source: source, toolName: name, argsPreview: argumentsJSON,
                     decision: perm == .confirm ? "user_approved" : "auto_allowed", durationMs: ms)
@@ -1493,6 +1561,11 @@ final class MCPServerService {
     private func requestUserApprovalWithTimeout(source: String, toolName: String,
                                                 argumentsJSON: String,
                                                 connectionId: String) async -> (Bool, String) {
+        // RONDE129_MCP_RESTORE_GATE: sheet approval baru tidak
+        // lahir di tengah restore dengan konteks pra-restore.
+        if Self.restoreBlocked129 {
+            return (false, "restore_in_progress")
+        }
         // Cap total pending 8 (1 aktif + 7 antre); antre maks 30 dtk.
         if (isApprovalBusy ? 1 : 0) + approvalWaiters.count >= 8 {
             return (false, "approval_queue_full")
@@ -1522,6 +1595,11 @@ final class MCPServerService {
             if !proceed { return (false, "approval_queue_timeout_or_aborted") }
             if !currentConfig.enabled || isPanicActive || isBackgroundSuspended {
                 return (false, "mcp_disabled") // RONDE43_BG_CLEANUP
+            }
+            // RONDE129: waiter yang dipromosikan sesudah fence
+            // mulai tidak menampilkan sheet approval.
+            if Self.restoreBlocked129 {
+                return (false, "restore_in_progress")
             }
         }
         isApprovalBusy = true
@@ -1575,7 +1653,9 @@ final class MCPServerService {
         pendingApproval = nil
         if let cont = approvalContinuation {
             approvalContinuation = nil
-            cont.resume(returning: approved)
+            // RONDE129: ketukan Setujui selama restore tidak
+            // mengotorisasi eksekusi sesudah swap.
+            cont.resume(returning: approved && !Self.restoreBlocked129)
         }
     }
 
@@ -1598,12 +1678,20 @@ final class MCPServerService {
     /// belum persisten, pemanggil wajib memberi tahu user.
     @discardableResult
     func clearAuditLogs() -> Bool {
+        // RONDE129: jangan kosongkan audit di tengah restore
+        // (memori/disk hasil restore divergen).
+        guard !Self.restoreBlocked129 else { return false }
         auditLogs.removeAll()
         return PersistenceStore.saveMCPAudit([])
     }
 
     /// RONDE39_RELOAD_ALL_RESTORE
     func reloadAuditAfterRestore() {
+        // RONDE129: flush tertunda daftar pra-restore tidak
+        // boleh menulis sesudah daftar hasil restore dimuat.
+        auditPersistTask64?.cancel()
+        auditPersistTask64 = nil
+        auditPersistDirty64 = false
         auditLogs = PersistenceStore.loadMCPAudit()
     }
 
@@ -1653,6 +1741,10 @@ final class MCPServerService {
     private func flushAuditPersist64() {
         auditPersistTask64?.cancel()
         auditPersistTask64 = nil
+        // RONDE129: flush audit ditahan selama restore (jurnal
+        // bundle tidak ditutup fence tulis PersistenceStore);
+        // dirty dipertahankan untuk flush sesudah restore.
+        if Self.restoreBlocked129 { return }
         guard auditPersistDirty64 else { return }
         auditPersistDirty64 = false
         lastAuditPersistAt64 = Date()
@@ -2130,6 +2222,9 @@ final class MCPServerService {
                                 message: "MCP_REQID_PAYLOAD_CONFLICT: reqId sama dengan payload berbeda.")
                         } else if let cachedReply = seen.reply,
                                   seen.tokenEpoch64 == tokenEpoch,
+                                  // RONDE129: reply tercache dunia
+                                  // pra-restore tidak di-replay.
+                                  !Self.restoreBlocked129,
                                   currentConfig.enabled, !isPanicActive,
                                   currentConfig.relayEnabled {
                             // RONDE64_DEDUPE_EPOCH: cache hit wajib
@@ -2171,6 +2266,7 @@ final class MCPServerService {
                     }
                     evictRelayDedupeOverByteCap()
                     let epochAtInsert64 = tokenEpoch
+                    let restoreEpochAtInsert129 = restoreEpoch129
                     relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
                         payloadHash: payloadHash, lastUsedAt: now, reply: nil,
                         tokenEpoch64: epochAtInsert64)
@@ -2195,17 +2291,38 @@ final class MCPServerService {
                         ]
                         if let replyData = try? SafeJSON103.data(withJSONObject: replyObj) {
                             let replyText = String(decoding: replyData, as: UTF8.self)
-                            if generation == self.relayGeneration {
+                            // RONDE129: dispatch yang menyeberang
+                            // purge restore tidak meng-cache dan
+                            // tidak mengirim reply dunia lama;
+                            // klien menerima error restore terang
+                            // dan reqId tidak terkunci in-flight.
+                            let crossedRestore129 = Self.restoreBlocked129
+                                || self.restoreEpoch129 != restoreEpochAtInsert129
+                            if generation == self.relayGeneration,
+                               !crossedRestore129 {
                                 self.relaySeenReqIds[dedupeKey] = RelayDedupeEntry(
                                     payloadHash: payloadHash, lastUsedAt: Date(),
                                     reply: replyText,
                                     tokenEpoch64: epochAtInsert64)
                                 self.evictRelayDedupeOverByteCap()
                                 try? await task.send(.string(replyText))
-                            } else if self.relaySeenReqIds[dedupeKey]?.reply == nil,
-                                      self.relaySeenReqIds[dedupeKey]?.lastUsedAt == insertedAt {
-                                // RONDE43_DEDUPE_GENERATION
-                                self.relaySeenReqIds.removeValue(forKey: dedupeKey)
+                            } else {
+                                if self.relaySeenReqIds[dedupeKey]?.reply == nil,
+                                   self.relaySeenReqIds[dedupeKey]?.lastUsedAt == insertedAt {
+                                    // RONDE43_DEDUPE_GENERATION
+                                    self.relaySeenReqIds.removeValue(forKey: dedupeKey)
+                                }
+                                if crossedRestore129,
+                                   generation == self.relayGeneration {
+                                    let errObj129: [String: Any] = [
+                                        "reqId": reqId, "status": 503,
+                                        "headers": ["Content-Type": "application/json"],
+                                        "body": "{\"error\":\"RESTORE_IN_PROGRESS_RONDE129: restore berjalan di tengah permintaan; kirim reqId baru sesudah restore selesai.\"}",
+                                    ]
+                                    if let d129 = try? SafeJSON103.data(withJSONObject: errObj129) {
+                                        try? await task.send(.string(String(decoding: d129, as: UTF8.self)))
+                                    }
+                                }
                             }
                         }
                     }

@@ -138,6 +138,19 @@ final class AppStore {
     /// nil = konteks UI/watchdog/job, bukan run agent.
     @TaskLocal static var runToken116: UUID? = nil
     private var staleMutateLogged116: Set<UUID> = []
+    /// RONDE124_DELETED_CHAT_TOMBSTONE: chat yang dihapus user
+    /// saat run-nya masih unwinding (await non-kooperatif sesudah
+    /// Stop dari deleteChatWithUndo). Token run itu ditombstone:
+    /// semua gate basi ronde116/121/122/123 memperlakukannya
+    /// seperti token dicabut watchdog (mutasi/persist/tool/
+    /// approval/checkpoint/iterasi berhenti), tetapi blok
+    /// terminal runAgentLoop tetap jalan karena token aktif
+    /// tidak dicabut, jadi isGenerating/background/live-activity
+    /// dibersihkan normal. Undo dalam jendela toast TIDAK
+    /// mencabut tombstone: run yang sudah dibatalkan user tidak
+    /// menulis jawaban/checkpoint ke chat hasil undo. Run baru
+    /// di chat yang sama memakai token baru, tidak terpengaruh.
+    private var deletedRunTombstones124: [UUID: UUID] = [:]
     /// RONDE117_ASTRA_WATCHDOG_HEARTBEAT: aktivitas terakhir
     /// run aktif. Watchdog hanya memutus run yang benar-benar
     /// diam >180 dtk (atau total >900 dtk), bukan tugas aktif
@@ -159,6 +172,48 @@ final class AppStore {
               let tok120 = Self.runToken116,
               tok120 == activeRunToken115b else { return }
         lastRunActivity117 = Date()
+    }
+    /// RONDE121_STALE_TOOL_GATE: konteks run yang tokennya sudah
+    /// dicabut watchdog (atau diganti run baru) tidak boleh lagi
+    /// mengeksekusi tool, meminta approval, atau lanjut iterasi
+    /// LLM. Sebelumnya guard token hanya menutup mutasi chat
+    /// (116), await (119), heartbeat/log (120); executor tool
+    /// hanya cek Task.isCancelled, jadi child non-kooperatif/
+    /// unstructured yang kehilangan cancellation tetapi mewarisi
+    /// TaskLocal masih bisa menjalankan tool (file/PC/browser/
+    /// kirim) sesudah watchdog menyatakan run berhenti, sheet
+    /// approval run mati bisa muncul di tengah run baru, dan
+    /// iterasi berikutnya bisa mencuri antrean steering chat
+    /// yang sama. Konteks token nil (MCP/automation/headless/UI)
+    /// bukan run agent: tetap jalan lewat gate asal masing-masing.
+    func isStaleRunContext121() -> Bool {
+        guard let tok121 = Self.runToken116 else { return false }
+        // RONDE124: token run chat yang dihapus user = basi,
+        // walau masih token aktif sampai terminal unwinding.
+        return tok121 != activeRunToken115b
+            || deletedRunTombstones124.values.contains(tok121)
+    }
+    /// RONDE125_RESTORE_ACTIVITY_GATE: restore Drive berjalan
+    /// async lama (unduh staging di dalam fence) dan jurnal
+    /// bundle yang belum terselesaikan berarti disk sedang/akan
+    /// diganti utuh. Gate UI restoreBlocked hanya dicek saat
+    /// tombol ditekan: user bisa pindah tab lalu kirim pesan,
+    /// MCP/automation bisa minta approval, voice/headless bisa
+    /// jalan dengan settings+privasi pra-restore, lalu terminal
+    /// run menulis ke chat hasil swap (persist selama fence
+    /// di-drop diam-diam). Semua pintu aktivitas agent menolak
+    /// selama fence/jurnal aktif; pekerjaan yang sudah jalan
+    /// sebelum fence ditahan di titik tool/approval berikutnya
+    /// dan swap Drive dicek ulang sebelum jurnal swapping.
+    var isRestoreActivityBlocked125: Bool {
+        PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+    }
+    /// RONDE125: antrean approval utuh, bukan hanya sheet aktif;
+    /// jeda pump 150 ms antar-entri dulu membuat restoreBlocked
+    /// false padahal approval berikutnya masih menunggu.
+    var hasPendingToolApprovals125: Bool {
+        !pendingToolApprovals.isEmpty
     }
     /// RONDE118_AWAIT_HEARTBEAT: await jaringan/tool yang sunyi
     /// (web_fetch lambat, stream model tanpa token) dulu tidak
@@ -242,6 +297,10 @@ final class AppStore {
 
     /// Dipanggil saat balasan final selesai dan autoSpeakReplies aktif: (teks, bahasa, rate, messageID)
     var onReplyFinished: ((String, String, Double, UUID) -> Void)?
+    /// RONDE128_SPEECH_RESTORE_GATE: SpeechService dimiliki App,
+    /// bukan AppStore; purge restore memanggil ini agar dikte/TTS
+    /// pra-restore berhenti sejajar voiceCall.endCall().
+    var onRestoreSpeechPurge128: (() -> Void)?
 
     // Konfirmasi tool mutasi — Ronde 29 (A8) antrean FIFO cap 16,
     // 1 sheet aktif; pendingToolConfirmation tetap sumber UI aktif.
@@ -251,14 +310,25 @@ final class AppStore {
         let requestID: UUID
         let call: ToolCallRecord
         let targetBanner: String?
+        /// RONDE125_APPROVAL_CHAT_BINDING: chat+token run asal
+        /// permintaan. Hapus chat saat sheet approval konteks
+        /// non-generating (sub-agen/headless) menunggu dulu tidak
+        /// membatalkan apa pun: user menyetujui sesudahnya dan
+        /// tool tetap jalan atas nama chat yang sudah dihapus.
+        let chatID125: UUID?
+        let runToken125: UUID?
         var continuation: CheckedContinuation<Bool, Never>?
         var timeoutTask: Task<Void, Never>?
         init(requestID: UUID, call: ToolCallRecord,
              targetBanner: String?,
+             chatID125: UUID? = nil,
+             runToken125: UUID? = nil,
              continuation: CheckedContinuation<Bool, Never>) {
             self.requestID = requestID
             self.call = call
             self.targetBanner = targetBanner
+            self.chatID125 = chatID125
+            self.runToken125 = runToken125
             self.continuation = continuation
         }
     }
@@ -301,7 +371,9 @@ final class AppStore {
     @TaskLocal static var toolExecutionContext: ToolExecutionContext? = nil
     /// Ronde32: epoch tombstone restore; hasil async load lama yang
     /// tiba sesudah restore dibuang, tidak menghidupkan data lama.
-    private var restoreEpoch = 0
+    /// RONDE128: dibaca ComposerView untuk memuat ulang draft
+    /// hasil restore (activeDraftKey bisa sama persis).
+    private(set) var restoreEpoch = 0
     /// RONDE50_HISTORY_GATE: chats/activityItems mulai [] dan merge
     /// async; sebelum flag ini true, flush activity/outbox/
     /// automation/import/export/wipe/backup dilarang jalan di atas
@@ -621,7 +693,14 @@ final class AppStore {
         }
         // RONDE50_HISTORY_GATE: automation tidak jalan di atas
         // riwayat kosong selama async load belum merge.
-        automation.launchGate = { [weak self] in self?.historyLoaded ?? false }
+        // RONDE126_BG_MASTER_GATE: tick automation (foreground
+        // ticker + BG wake) juga ditahan selama restore fence
+        // ronde125; wakeGate JS rule jalan sebelum executor yang
+        // sudah digate, dengan settings pra-restore.
+        automation.launchGate = { [weak self] in
+            guard let self else { return false }
+            return self.historyLoaded && !self.isRestoreActivityBlocked125
+        }
         automation.startForegroundScheduler()
 
         syncService.onAutoFlushOutbox = { [weak self] in
@@ -684,6 +763,11 @@ final class AppStore {
         }
         chats.removeAll { deletedIDs.contains($0.id) }
         removeDrafts(forChatIDs: deletedIDs)
+        // RONDE125: chat kosong yang dibersihkan otomatis juga
+        // chat terhapus; steering/outbox/checkpoint/approval
+        // miliknya tidak boleh tertinggal (dulu jalur ini
+        // melewati purge ronde124).
+        purgeDeletedChatState124(deletedIDs)
     }
 
     /// RONDE39_DRAFT_ORPHAN: draft chat terhapus ikut dibersihkan
@@ -770,6 +854,11 @@ final class AppStore {
     }
 
     func deleteChatWithUndo(_ chat: Chat) {
+        // RONDE124: tangkap token run chat ini sebelum Stop;
+        // sesudah file benar-benar terhapus token ditombstone
+        // + state per-chat dibersihkan (lihat purge di bawah).
+        let deletedRunToken124 = generatingChatID == chat.id
+            ? activeRunToken115b : nil
         if generatingChatID == chat.id { stopGeneration() }
         // RONDE39_SAVE_BOOL: toast sukses hanya bila file terhapus;
         // gagal (fence/disk) = chat dipertahankan + error terang.
@@ -781,11 +870,91 @@ final class AppStore {
         recentlyDeletedChat = chat
         chats.removeAll { $0.id == chat.id }
         removeDrafts(forChatIDs: [chat.id])
+        purgeDeletedChatState124(
+            [chat.id], generatingToken: deletedRunToken124)
         if selectedChatID == chat.id {
             selectedChatID = chats.first?.id
         }
         haptic()
         showToast("Chat '\(String(chat.title.prefix(24)))' dihapus", icon: "trash.fill", isError: false, canUndo: true)
+    }
+
+    /// RONDE124_DELETED_CHAT_PURGE: menghapus chat dulu hanya
+    /// menghapus file+daftar+draft. State per-chat lain tertinggal
+    /// dan menghidupkan isi chat terhapus: antrean steering chat
+    /// itu dijalankan terminal run lain, item outbox offline
+    /// dikirim ke chat BARU saat online (isi chat terhapus tetap
+    /// terkirim ke model), checkpoint menyimpan goal+ringkasan
+    /// tool chat terhapus di disk (resume hanya digate chat ada,
+    /// file-nya tidak pernah dibersihkan), kunci idempotency +
+    /// peringatan secret + activeAgentRun chat itu tertinggal.
+    /// Purge ini satu pintu untuk delete/wipe/import. Audit
+    /// activity/eval sengaja dipertahankan (bukti, bukan isi chat
+    /// yang bisa dieksekusi ulang). Gagal hapus outbox persisten
+    /// dilaporkan terang, bukan diklaim bersih.
+    func purgeDeletedChatState124(
+        _ ids: [UUID], generatingToken: UUID? = nil,
+        purgeAllOutbox124: Bool = false
+    ) {
+        guard !ids.isEmpty || purgeAllOutbox124 else { return }
+        let idSet124 = Set(ids)
+        if let generatingToken, let first124 = ids.first {
+            deletedRunTombstones124[first124] = generatingToken
+        }
+        let droppedSteering124 = queuedSteeringMessages.filter {
+            idSet124.contains($0.chatID) }.count
+        queuedSteeringMessages.removeAll { idSet124.contains($0.chatID) }
+        let outboxVictims124 = syncService.outbox.filter {
+            purgeAllOutbox124
+                || ($0.chatID.map { idSet124.contains($0) } ?? false)
+        }
+        var outboxFailed124 = 0
+        for item124 in outboxVictims124 {
+            if syncService.removeOutboxItem(id: item124.id) {
+                outboxPreparedTargetIDs[item124.id] = nil
+            } else {
+                outboxFailed124 += 1
+            }
+        }
+        if let cp124 = CheckpointStore.load(),
+           idSet124.contains(cp124.chatID) {
+            clearCheckpointReporting(context: "chat dihapus")
+        }
+        committedToolCallKeys = committedToolCallKeys.filter { key124 in
+            !ids.contains { key124.hasPrefix($0.uuidString + "|") }
+        }
+        if let warn124 = pendingSecretWarningChatID,
+           idSet124.contains(warn124) {
+            clearSecretWarningState()
+        }
+        if let run124 = activeAgentRun, idSet124.contains(run124.chatID) {
+            activeAgentRun = nil
+        }
+        // RONDE125_APPROVAL_CHAT_BINDING: approval menunggu milik
+        // chat terhapus dibatalkan fail-closed (resolve false),
+        // otorisasi diskusi browser chat itu dicabut. Approval
+        // tanpa chat (MCP/automation murni) tidak ikut dibatalkan
+        // oleh hapus chat; restore yang membatalkannya.
+        let approvalVictims125 = pendingToolApprovals.filter {
+            $0.chatID125.map { idSet124.contains($0) } ?? false
+        }
+        for victim125 in approvalVictims125 {
+            resolveToolConfirmation(
+                requestID: victim125.requestID, approved: false)
+        }
+        if let disc125 = authorizedDiscussionTarget,
+           let discChat125 = disc125.chatID,
+           idSet124.contains(discChat125) {
+            authorizedDiscussionTarget = nil
+        }
+        if generatingChatID == nil { teamProgress = [] }
+        if droppedSteering124 > 0 || !outboxVictims124.isEmpty {
+            logActivity("RONDE124 purge chat terhapus: \(droppedSteering124) steering + \(outboxVictims124.count - outboxFailed124) outbox dibuang")
+        }
+        if outboxFailed124 > 0 {
+            errorBanner = "OUTBOX_PURGE_FAILED_RONDE124: \(outboxFailed124) pesan antrean chat terhapus gagal dihapus persisten; periksa Outbox agar tidak terkirim."
+            logActivity(errorBanner ?? "")
+        }
     }
 
     func undoDeleteChat() {
@@ -842,6 +1011,11 @@ final class AppStore {
     }
 
     func showToast(_ message: String, icon: String = "checkmark.circle.fill", isError: Bool = false, canUndo: Bool = false) {
+        // RONDE124: toast baru menggantikan toast undo = jendela
+        // undo berakhir di UI; salinan chat terhapus tidak boleh
+        // tertahan di memori tanpa batas (dulu dismiss task toast
+        // pengganti tidak membersihkannya karena canUndo false).
+        if !canUndo { recentlyDeletedChat = nil }
         toastDismissTask?.cancel()
         let notice = ToastNotice(message: message, icon: icon, isError: isError, canUndo: canUndo)
         toast = notice
@@ -987,16 +1161,98 @@ final class AppStore {
         evalService.reloadAfterRestore()
         syncService.reloadOutboxAfterRestore()
         mcpServer.reloadAuditAfterRestore()
+        // RONDE129_MCP_RESTORE_GATE: settings di titik ini sudah
+        // hasil restore; server MCP mengikuti config itu (purge
+        // approval/eksekusi/dedupe + apply bila berubah), bukan
+        // config pra-restore yang masih jalan.
+        mcpServer.reapplyConfigAfterRestore129(settings.mcpServer)
         browser.reloadBrowserDomainsAfterRestore()
         outboxPreparedTargetIDs.removeAll()
         committedToolCallKeys.removeAll()
         recentlyDeletedChat = nil
+        // RONDE125_RESTORE_SESSION_PURGE: state sesi pra-restore
+        // tidak menyeberang swap. Steering lama bisa dijalankan
+        // terminal run berikutnya ke chat hasil restore ber-ID
+        // sama, peringatan secret lama bisa dikonfirmasi masuk
+        // chat hasil restore, approval/discussion lama mengikat
+        // settings+target pra-restore, activeAgentRun/team/
+        // streaming menampilkan tugas dunia lama. Bundle restore
+        // sudah membatalkan sebagian; Drive kini sejajar.
+        queuedSteeringMessages.removeAll()
+        suppressSteeringFollowUp = false
+        cancelAllToolApprovals()
+        authorizedDiscussionTarget = nil
+        clearSecretWarningState()
+        activeAgentRun = nil
+        teamProgress = []
+        streamingMessageID = nil
+        toolStatus = nil
+        secretEscalationAbortChatIDs.removeAll()
+        // RONDE127_VOICE_RESTORE_GATE: sesi panggilan terikat
+        // chat/privasi/latestSettings pra-restore (key+endpoint
+        // cloud STT/TTS snapshot); akhiri sekarang, flush
+        // transkripnya dibuang gate append selama fence.
+        voiceCall.endCall()
+        // RONDE128_SPEECH_RESTORE_GATE: dikte/TTS lokal sejajar.
+        onRestoreSpeechPurge128?()
+        // RONDE130_REMOTE_RESTORE_GATE: prompt/smoke remote +
+        // last_result pra-restore tidak menyeberang swap Drive.
+        remoteTest.purgeForRestore130()
+        // RONDE131_SHORTCUT_RESTORE_GATE: prompt Shortcut antre di
+        // UserDefaults tidak menyeberang swap Drive.
+        ShortcutPromptStore.purgeForRestore131()
+        // RONDE132_PC_RESTORE_GATE: PTY+cache PC pra-restore
+        // tidak menyeberang swap Drive.
+        pcService.purgeForRestore132()
+        // RONDE133_JS_RESTORE_GATE: konteks REPL JS pra-restore
+        // tidak menyeberang swap Drive.
+        JSRuntimeEngine.shared.purgeForRestore133()
+        // RONDE134_BROWSER_RESTORE_GATE: token/menu GM +
+        // antrean navigasi browser pra-restore tidak
+        // menyeberang swap Drive.
+        browser.purgeForRestore134()
+        // RONDE135_AUTOMATION_RESTORE_GATE: backoff/completed
+        // onLaunch pra-restore tidak menyeberang swap Drive.
+        automation.purgeForRestore135()
+        // RONDE136_SHELL_RESTORE_GATE: cwd/env/history/entri/mode
+        // JS shell pra-restore tidak menyeberang swap Drive.
+        shell.purgeForRestore136()
+        // RONDE137_TERMINAL_RESTORE_GATE: stream/buffer/operasi
+        // Terminal Agent pra-restore tidak menyeberang swap Drive.
+        agentTerminal.purgeForRestore137()
+        // RONDE138_BG_RESTORE_GATE: hold keepalive + Live
+        // Activity tugas pra-restore tidak menyeberang swap
+        // Drive (koordinator dulu agar release-nya seimbang,
+        // lalu layanan latar, lalu activity senyap).
+        KeepAwakeCoordinator.shared.purgeForRestore138()
+        background.purgeForRestore138()
+        liveActivity.purgeForRestore138()
+        // RONDE139_MODEL_RESTORE_GATE: cooldown router gratis +
+        // diagnostik usage pra-restore tidak menyeberang swap
+        // Drive (statistik perangkat dipertahankan).
+        freeRouter.purgeForRestore139()
+        ModelUsageStore.shared.purgeForRestore139()
+        // RONDE140_AUDIO_RESTORE_GATE: owner audio bocor
+        // pra-restore dibuang (keepAlive kontinuitas dipertahankan).
+        AudioSessionArbiter.shared.purgeForRestore140()
     }
 
     /// RONDE39_CHECKPOINT_BOOL: clear gagal = retry sekali + banner;
     /// checkpoint running basi tidak boleh bangkit menjalankan ulang
     /// tugas selesai tanpa sepengetahuan user.
-    func clearCheckpointReporting(context: String) {
+    // RONDE122_STALE_CHECKPOINT_GATE: checkpoint adalah state
+    // persisten satu-satunya untuk resume. Run basi (token dicabut
+    // watchdog/diganti run baru) yang akhirnya kembali dari await
+    // non-kooperatif menjalankan defer akhir agentLoop: save
+    // "suspended" sesudah stop-commit atau clear "akhir run" bisa
+    // menimpa/menghapus checkpoint run BARU yang sedang berjalan,
+    // dan save basi tanpa run baru menghidupkan lagi checkpoint
+    // tugas yang sudah dinyatakan mati. Konteks nil (UI/resume/
+    // watchdog) dan run aktif tetap jalan: stop user tidak
+    // mencabut token, jadi preserve-checkpoint ronde27 utuh.
+    // force hanya untuk terminal watchdog itu sendiri.
+    func clearCheckpointReporting(context: String, force: Bool = false) {
+        if !force && isStaleRunContext121() { return }
         if CheckpointStore.clear() { return }
         if CheckpointStore.clear() { return }
         errorBanner = "CHECKPOINT_CLEAR_FAILED: checkpoint \(context) gagal dihapus; tutup-buka aplikasi, tugas lama mungkin ditawarkan resume."
@@ -1004,6 +1260,7 @@ final class AppStore {
     }
 
     func saveCheckpointReporting(_ checkpoint: AgentCheckpoint, context: String) {
+        if isStaleRunContext121() { return }
         if !CheckpointStore.save(checkpoint) {
             logActivity("CHECKPOINT_SAVE_FAILED (\(context)): resume sesudah suspend tidak terjamin")
         }
@@ -1042,9 +1299,9 @@ final class AppStore {
         // tidak boleh lagi menulis chat: jawaban basi sesudah
         // error watchdog / di tengah run baru dibuang di sini.
         // Konteks UI/watchdog/job tokennya nil -> tetap jalan.
-        if let tok116 = Self.runToken116, tok116 != activeRunToken115b {
+        if isStaleRunContext121(), let tok116 = Self.runToken116 {
             if staleMutateLogged116.insert(tok116).inserted {
-                logActivity("RONDE116 mutasi chat run basi dibuang (token tidak aktif)")
+                logActivity("RONDE116 mutasi chat run basi dibuang (token tidak aktif/chat dihapus)")
             }
             return
         }
@@ -1060,6 +1317,8 @@ final class AppStore {
 
     @discardableResult
     private func persistChat(id: UUID) -> Bool {
+        // RONDE123_STALE_PERSIST_GATE: lihat catatan di atas.
+        if isStaleRunContext121() { return false }
         guard let idx = chats.firstIndex(where: { $0.id == id }) else { return false }
         var chat = chats[idx]
         if chat.messages.isEmpty {
@@ -1410,6 +1669,9 @@ final class AppStore {
     }
 
     private func appendRawStreamLine(_ line: String) {
+        // RONDE123_STALE_PERSIST_GATE: baris stream run basi tidak
+        // mengotori log mentah run yang sedang berjalan.
+        if isStaleRunContext121() { return }
         guard settings.showRawStreamLog else { return }
         let redacted = PrivacyGate.redactForDiagnosticExport(line)
         rawStreamLines.append(redacted)
@@ -1624,6 +1886,15 @@ final class AppStore {
     func send(text: String, attachments: [Attachment], bypassSecretWarning: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // RONDE125_RESTORE_ACTIVITY_GATE: kirim/steering selama
+        // restore fence ditolak terang, teks dipertahankan di
+        // composer; antrean tidak boleh menyeberang swap.
+        if isRestoreActivityBlocked125 {
+            composerDraft = trimmed
+            errorBanner = "RESTORE_IN_PROGRESS_RONDE125: restore sedang berjalan; pesan belum dikirim, tunggu restore selesai lalu kirim lagi."
+            logActivity(errorBanner ?? "")
+            return
+        }
         if isGenerating {
             // Multi-pesan seperti Muse: antre + steering. Pengecualian:
             // prompt stop/batalkan benchmark saat benchmark aktif langsung
@@ -1799,7 +2070,26 @@ final class AppStore {
         guard let text = pendingSecretWarningText else { return }
         let atts = pendingSecretWarningAttachments
         let action = pendingSecretWarningAction
+        let warningChatID125 = pendingSecretWarningChatID
         clearSecretWarningState()
+        // RONDE125: aksi send/steering melanjutkan ke chat yang
+        // sedang dipilih send(); bila chat asal peringatan sudah
+        // tidak ada (dihapus/restore melewati purge), teks secret
+        // tidak boleh jatuh ke chat lain yang kebetulan terbuka.
+        if let warningChatID125,
+           chat(for: warningChatID125) == nil,
+           draftChat.id != warningChatID125 {
+            switch action {
+            case .send, .steering:
+                composerDraft = text
+                showToast("Chat asal peringatan sudah tidak ada; pesan secret tidak dikirim ke chat lain.",
+                          icon: "exclamationmark.triangle.fill",
+                          isError: true)
+                return
+            case .regenerate, .edit, .outbox:
+                break
+            }
+        }
         // A4: konfirmasi melanjutkan aksi asal, bukan send duplikat.
         switch action {
         case .send, .steering:
@@ -1992,6 +2282,13 @@ final class AppStore {
     }
 
     private func runAgentLoop(targetChatID: UUID, promptOverride: String? = nil) {
+        // RONDE125_RESTORE_ACTIVITY_GATE: satu pintu semua run
+        // (send/regenerate/edit/drain steering/outbox/resume);
+        // run baru tidak mulai di tengah swap restore.
+        guard !isRestoreActivityBlocked125 else {
+            logActivity("RESTORE_IN_PROGRESS_RONDE125: run agent ditahan selama restore")
+            return
+        }
         // RONDE115_TAINT_PER_TURN: giliran user eksplisit baru =
         // principal tepercaya; taint dari sesi/giliran sebelumnya
         // dibersihkan di sini. Konten web di dalam run ini
@@ -2000,6 +2297,9 @@ final class AppStore {
         PhysicalAndSecurityGovernor.shared.clearTaint()
         let runToken115b = UUID()
         activeRunToken115b = runToken115b
+        // RONDE124: run baru token baru; tombstone lama chat ini
+        // (run terhapus sebelumnya) tidak lagi relevan.
+        deletedRunTombstones124[targetChatID] = nil
         // RONDE119: sisa await run lama tidak boleh bocor ke run ini.
         activeAwaits118.removeAll()
         runStarted117 = Date()
@@ -2064,8 +2364,17 @@ final class AppStore {
                       self.activeRunToken115b == runToken115b,
                       self.generatingChatID == targetChatID else { return }
                 if self.pendingToolConfirmation != nil {
+                    // RONDE121: menunggu approval user bukan diam,
+                    // tetapi cap total 900 dtk tetap mutlak.
+                    // Sebelumnya cabang ini continue tanpa cek
+                    // total, jadi antrean approval yang terus
+                    // terisi (sub-agen paralel) menahan watchdog
+                    // melewati 900 dtk tanpa batas.
                     self.lastRunActivity117 = Date()
-                    continue
+                    if Date().timeIntervalSince(self.runStarted117) <= 900 {
+                        continue
+                    }
+                    break
                 }
                 // RONDE118: await jaringan/tool in-flight yang
                 // belum melewati deadline-nya = aktivitas sah,
@@ -2107,6 +2416,7 @@ final class AppStore {
             self.pendingBenchmarkTool = nil
             self.streamingMessageID = nil
             self.toolStatus = nil
+            self.teamProgress = []
             self.browser.finishAgentTurnIfIdle()
             self.endBackgroundTask()
             self.liveActivity.end(finishedStatus: "Gagal", isError: true)
@@ -2119,6 +2429,12 @@ final class AppStore {
                 self.background.release(reason: "tugas agent")
             }
             self.persistChat(id: targetChatID)
+            // RONDE122: terminal watchdog = tugas mati, bukan
+            // terputus suspend. Checkpoint-nya dibersihkan di sini
+            // (sebelum run antrean berikutnya mulai) agar relaunch
+            // tidak auto-resume tugas yang sudah dihentikan paksa.
+            self.clearCheckpointReporting(
+                context: "watchdog terminal", force: true)
             // RONDE117: antrean chat lain tetap dijalankan.
             if let next117 = self.queuedSteeringMessages.first {
                 let group117 = self.queuedSteeringMessages.filter {
@@ -2382,7 +2698,13 @@ final class AppStore {
             routeCanHandleSecret: runRouteCanHandleSecret)
         defer {
             unregisterPrivacyRun(privacyRunID)
-            secretEscalationAbortChatIDs.remove(targetChatID)
+            // RONDE123: flag abort hanya dicabut bila tidak ada
+            // run privasi lain (run baru chat sama) yang masih
+            // terdaftar; defer run basi tidak melucuti abort-nya.
+            if !activePrivacyRuns.values.contains(
+                where: { $0.chatID == targetChatID }) {
+                secretEscalationAbortChatIDs.remove(targetChatID)
+            }
         }
 
         let lastUserText = promptOverride
@@ -2452,6 +2774,9 @@ final class AppStore {
         }
 
         while iteration < max(settings.maxToolIterations, 1) {
+            // RONDE121_STALE_TOOL_GATE: run basi berhenti di sini,
+            // sebelum mencuri steering / memanggil LLM lagi.
+            if isStaleRunContext121() { return }
             let activeElapsed = Date().timeIntervalSince(runStartedAt) - pausedConfirmationSeconds
             if iteration > 0 && activeElapsed >= maxActiveWallClockSeconds {
                 logActivity("Circuit breaker waktu aktif (\(Int(activeElapsed)) dtk) tercapai — merangkum jawaban")
@@ -2479,6 +2804,14 @@ final class AppStore {
             let history = await prepareHistory(for: existingChat, targetChatID: targetChatID,
                                                profile: profile, apiKey: apiKey)
             guard let refreshedChat = chat(for: targetChatID) else { return }
+            // RONDE123_POST_AWAIT_STALE: gate ronde121 hanya di
+            // awal iterasi; run yang dicabut watchdog saat await
+            // di tengah iterasi wajib berhenti di titik kembali
+            // pertama, bukan lanjut menimpa state run baru
+            // (steering/errorBanner/toolStatus/activeAgentRun/
+            // persist/skill prosedural). Stop user tidak
+            // mencabut token, jadi jalur stop utuh.
+            if isStaleRunContext121() { return }
             let (baseSysPrompt, injectedMemCount) = assembledSystemPromptWithStats(
                 for: refreshedChat,
                 isSendingToFreeGateway: useFree,
@@ -2552,14 +2885,16 @@ final class AppStore {
                         activeSkills: chatSkills,
                         onCandidateSelected: { [weak self] cand, isFallback in
                             assistant.modelUsed = "✦ Gratis · \(cand.shortName) (\(cand.providerName))"
-                            self?.toolStatus = isFallback ? "Beralih ke \(cand.shortName)…" : nil
+                            if self?.isStaleRunContext121() != true {
+                                self?.toolStatus = isFallback ? "Beralih ke \(cand.shortName)…" : nil
+                            }
                             self?.updateStreamingMessage(assistant, in: targetChatID)
                         },
                         onFailoverLog: { [weak self] msg in
                             self?.logActivity(msg)
                         },
                         onDebugPayload: { [weak self] payload in
-                            Task { @MainActor in self?.lastDebugPayload = payload }
+                            Task { @MainActor in if self?.isStaleRunContext121() != true { self?.lastDebugPayload = payload } }
                         },
                         onRawStreamLine: { [weak self] rawLine in
                             Task { @MainActor in self?.appendRawStreamLine(rawLine) }
@@ -2569,6 +2904,7 @@ final class AppStore {
                     var lastReasoningLog = Date.distantPast
                     var hasUnflushedText = false
                     for try await event in stream {
+                        if isStaleRunContext121() { return }
                         if toolStatus?.hasPrefix("Beralih ke") == true { toolStatus = nil }
                         switch event {
                         case .text(let chunk):
@@ -2668,7 +3004,7 @@ final class AppStore {
                             systemPrompt: sysPrompt, messages: history,
                             activeSkills: chatSkills,
                             onDebugPayload: { [weak self] payload in
-                                Task { @MainActor in self?.lastDebugPayload = payload }
+                                Task { @MainActor in if self?.isStaleRunContext121() != true { self?.lastDebugPayload = payload } }
                             },
                             onRawStreamLine: { [weak self] rawLine in
                                 Task { @MainActor in self?.appendRawStreamLine(rawLine) }
@@ -2677,6 +3013,7 @@ final class AppStore {
                         var lastReasoningLog = Date.distantPast
                         var hasUnflushedText = false
                         for try await event in stream {
+                            if isStaleRunContext121() { return }
                             switch event {
                             case .text(let chunk):
                                 assistant.content += LocalSentinel.censor(chunk)
@@ -2769,6 +3106,10 @@ final class AppStore {
                 }
             }
 
+            // RONDE123_POST_AWAIT_STALE: hasil stream run basi
+            // tidak menulis errorBanner (terminal run baru
+            // membacanya sebagai kegagalan), eval, atau persist.
+            if isStaleRunContext121() { return }
             if !succeeded {
                 let mapped = HumanErrorMapper.map(
                     lastError ?? LLMError(message: "Koneksi gagal"),
@@ -3040,12 +3381,15 @@ final class AppStore {
                                            toolCallID: cancelled.id, toolName: cancelled.name,
                                            isError: true, isCancelled: true))
                 }
-                PersistenceStore.saveActivityItems(activityItems)
-                toolStatus = nil
+                if !isStaleRunContext121() {
+                    PersistenceStore.saveActivityItems(activityItems)
+                    toolStatus = nil
+                }
                 appendToolResults(results, to: targetChatID)
             }
 
             for i in toolCalls.indices {
+                if isStaleRunContext121() { return }
                 if Task.isCancelled {
                     preserveCheckpointOnStop = true
                     cancelRemainingTools(from: i)
@@ -3167,6 +3511,7 @@ final class AppStore {
                         logActivity("APPROVAL_TARGET_CHANGED_RONDE32: target/origin berubah sesudah approval \(call.name); minta approval ulang")
                     }
                     pausedConfirmationSeconds += Date().timeIntervalSince(waitStart)
+                    if isStaleRunContext121() { return }
                     if Task.isCancelled {
                         preserveCheckpointOnStop = true
                         cancelRemainingTools(from: i)
@@ -3213,6 +3558,11 @@ final class AppStore {
                                 name: call.name, argumentsJSON: call.argumentsJSON)
                         }
                     }
+                // RONDE123_POST_AWAIT_STALE: tool yang kembali
+                // sesudah watchdog terminal tidak dicatat ke
+                // state run baru; watchdog sudah menulis error
+                // terminal + membersihkan checkpoint (ronde122).
+                if isStaleRunContext121() { return }
                 // Ronde32: otorisasi diskusi hanya sesudah chat_turn
                 // benar-benar sukses, bukan sebelum eksekusi.
                 if !isError { noteBrowserChatTurnAllowed(call) }
@@ -3329,6 +3679,9 @@ final class AppStore {
             }
         }
 
+        // RONDE123_POST_AWAIT_STALE: run basi tidak menambah
+        // skill prosedural persisten / menyintesis jawaban.
+        if isStaleRunContext121() { return }
         clearCheckpointReporting(context: "selesai run")
         // RONDE39_SKILL_CAP: jangan append di atas maxSkills.
         if let skill = ProceduralSkillBuilder.makeSkill(goal: lastUserText, toolTrace: checkpointTrace),
@@ -3803,9 +4156,24 @@ final class AppStore {
 
     /// Lanjutkan tugas dari checkpoint Kanban setelah app suspend/dibunuh iOS.
     func resumeCheckpointIfNeeded() {
+        // RONDE125: checkpoint bisa sedang diganti swap restore;
+        // jangan resume/clear di tengah fence, coba lagi nanti.
         guard !checkpointResumeAttempted, !isGenerating,
-              let cp = CheckpointStore.resumable(),
-              chats.contains(where: { $0.id == cp.chatID }) else { return }
+              !isRestoreActivityBlocked125 else { return }
+        // RONDE124: checkpoint chat yang sudah tidak ada (dihapus
+        // di sesi sebelumnya / wipe) dibersihkan, bukan disimpan
+        // selamanya berisi goal+ringkasan tool chat terhapus,
+        // termasuk yang sudah tidak resumable (trace kosong/>24j).
+        // Pemanggil hanya sesudah merge riwayat, jadi chat yang
+        // tidak ada di sini memang tidak ada di disk.
+        if let any124 = CheckpointStore.load(),
+           !chats.contains(where: { $0.id == any124.chatID }) {
+            checkpointResumeAttempted = true
+            clearCheckpointReporting(context: "checkpoint chat terhapus")
+            logActivity("RONDE124 checkpoint yatim chat terhapus dibersihkan")
+            return
+        }
+        guard let cp = CheckpointStore.resumable() else { return }
         checkpointResumeAttempted = true
         selectedChatID = cp.chatID
         selectedTab = .chat
@@ -4658,9 +5026,24 @@ final class AppStore {
     }
 
     private func runBenchmarkApex12Internal32() async -> (String, Bool) {
+        // RONDE141_APEX_RESTORE_GATE: jalur intent V3 sampai
+        // sini tanpa gate tool ronde125; tolak terang di
+        // tengah restore, generasi ditangkap di pintu run.
+        if ApexBenchmarkSuite.restoreBlocked141 {
+            return (ApexBenchmarkSuite.restoreHeldText141, true)
+        }
+        let generation141 = PersistenceStore.currentRestoreGeneration
         runningBenchmarkCount += 1
         defer { runningBenchmarkCount -= 1 }
-        let results = await ApexBenchmarkSuite.runLoopback()
+        let results = await ApexBenchmarkSuite.runLoopback(
+            generation: generation141)
+        // RONDE141_APEX_RESTORE_GATE: menyeberang swap di
+        // tengah loopback = hasil dunia lama tidak dibandingkan
+        // previousScore dunia baru dan tidak dicatat.
+        if ApexBenchmarkSuite.restoreCrossed141(generation141) {
+            return (ApexBenchmarkSuite.restoreHeldText141
+                + " Hasil parsial \(results.count)/\(ApexCase.all.count) kasus tidak dicatat.", true)
+        }
         let header = "Benchmark Apex12 (LOOPBACK lokal, bukan bukti agent live):"
         if Task.isCancelled {
             // Jujur dibatalkan: hasil parsial dilaporkan apa adanya, skor
@@ -4684,10 +5067,16 @@ final class AppStore {
         // sebelum recordRun menulis entri run ini, agar gate regresi
         // badge tidak membandingkan skor dengan dirinya sendiri.
         let previousScore97 = ApexBenchmarkSuite.previousScore(source: "loopback")
-        ApexBenchmarkSuite.recordRun(results, source: "loopback")
+        // RONDE141_APEX_RESTORE_GATE: generasi run diteruskan;
+        // gagal catat dilaporkan jujur, bukan badge diam-diam.
+        let recorded141 = ApexBenchmarkSuite.recordRun(
+            results, source: "loopback", generation: generation141)
         let body = ApexBenchmarkSuite.report(
             results, source: "loopback", previousScore: previousScore97)
-        return (header + "\n" + body, results.contains { !$0.passed })
+        return (header + "\n" + body
+            + (recorded141 ? ""
+               : "\nCatatan: hasil tidak tercatat ke riwayat (penyimpanan ditolak)."),
+            results.contains { !$0.passed })
     }
 
     func runBenchmarkCore6() async -> (String, Bool) {
@@ -4706,6 +5095,13 @@ final class AppStore {
     }
 
     private func runBenchmarkCore6Internal32() async -> (String, Bool) {
+        // RONDE141_APEX_RESTORE_GATE: sejajar Apex; kasus
+        // core6 menjalankan tool nyata (file/browser/memori)
+        // jadi tidak mulai di tengah restore.
+        if ApexBenchmarkSuite.restoreBlocked141 {
+            return (ApexBenchmarkSuite.restoreHeldText141, true)
+        }
+        let generation141 = PersistenceStore.currentRestoreGeneration
         runningBenchmarkCount += 1
         defer { runningBenchmarkCount -= 1 }
         // Ronde 26: namespace benchmark unik per run; file + memori
@@ -4732,6 +5128,12 @@ final class AppStore {
                 lines.append("DIBATALKAN \(name) (tidak dijalankan)")
                 return
             }
+            // RONDE141_APEX_RESTORE_GATE: kasus berikutnya
+            // tidak menjalankan tool sesudah menyeberang swap.
+            if ApexBenchmarkSuite.restoreCrossed141(generation141) {
+                lines.append("DITAHAN \(name) (restore berjalan, tidak dijalankan)")
+                return
+            }
             let start = Date(); let ok = await body()
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             // Ronde 26: ter-cancel di tengah tidak dicatat PASS/FAIL.
@@ -4739,9 +5141,17 @@ final class AppStore {
                 lines.append("DIBATALKAN \(name) (terhenti di tengah) \(ms)ms")
                 return
             }
+            // RONDE141_APEX_RESTORE_GATE: selesai sesudah
+            // menyeberang = tidak dicatat ke store hasil
+            // restore dan tidak dihitung skor final.
+            if ApexBenchmarkSuite.restoreCrossed141(generation141) {
+                lines.append("DITAHAN \(name) (restore berjalan, hasil tidak dicatat) \(ms)ms")
+                return
+            }
             completed += 1
             if ok { pass += 1 }
-            BenchmarkStore.record(.init(caseID: id, passed: ok, ms: ms))
+            BenchmarkStore.record(.init(caseID: id, passed: ok, ms: ms),
+                                  generation: generation141)
             lines.append("\(ok ? "PASS" : "FAIL") \(name) \(ms)ms")
         }
         await run("calc", "Hitung") { let r = await self.executeSingleToolDirect(name: "calculator", argumentsJSON: "{\"expression\":\"123*456\"}"); return !r.1 && r.0.contains("56088") }
@@ -4779,6 +5189,14 @@ final class AppStore {
             return !r.1 && r.0.lowercased().contains("biru")
         }
         cleanupBenchmarkArtifacts()
+        // RONDE141_APEX_RESTORE_GATE: menyeberang restore di
+        // tengah run = laporan ditahan jujur, tanpa skor
+        // final dari campuran dua dunia.
+        if ApexBenchmarkSuite.restoreCrossed141(generation141) {
+            lines.append(ApexBenchmarkSuite.restoreHeldText141
+                + " \(completed)/6 kasus tercatat sebelum restore; skor final tidak dihitung.")
+            return (lines.joined(separator: "\n"), true)
+        }
         if Task.isCancelled {
             lines.append("Benchmark Core6 DIBATALKAN oleh user: "
                 + "\(completed)/6 kasus selesai (\(pass) PASS), "
@@ -4794,6 +5212,17 @@ final class AppStore {
     /// Satu pintu semua tool agent. Wrapper ini yang membuat Terminal Agent
     /// realtime: perintah tampil sebelum jalan, output/status sesudahnya.
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // RONDE121_STALE_TOOL_GATE: tolak sebelum event terminal
+        // maupun eksekusi apa pun; hasil error jujur ke pemanggil.
+        if isStaleRunContext121() {
+            return ("STALE_RUN_TOOL_BLOCKED_RONDE121: tool \(name) tidak dijalankan karena run pemiliknya sudah dihentikan watchdog/diganti run baru.", true)
+        }
+        // RONDE125_RESTORE_ACTIVITY_GATE: tool konteks mana pun
+        // (chat/sub-agen/MCP/automation) tidak jalan di tengah
+        // swap restore dengan settings/connector pra-restore.
+        if isRestoreActivityBlocked125 {
+            return ("RESTORE_IN_PROGRESS_RONDE125: tool \(name) tidak dijalankan selama restore; coba lagi sesudah restore selesai.", true)
+        }
         let actor = Self.terminalActor
         let operationID = agentTerminal.toolStarted(
             name: name, argumentsJSON: argumentsJSON, actor: actor)
@@ -5016,6 +5445,11 @@ final class AppStore {
                                   chatID: UUID? = nil,
                                   privacyLevel: PrivacyLevel? = nil)
         async -> (output: String, isError: Bool) {
+        // RONDE125_RESTORE_ACTIVITY_GATE: headless/automation
+        // tidak memanggil model dengan settings pra-restore.
+        if isRestoreActivityBlocked125 {
+            return ("RESTORE_IN_PROGRESS_RONDE125: permintaan headless ditahan selama restore.", true)
+        }
         // Ronde 28 (A2): rute hanya dari konteks tertangkap saat
         // dijadwalkan; activeChat tidak dibaca untuk rute ini.
         let routeContext = capturedRouteContext(chatID: chatID, privacyLevel: privacyLevel)
@@ -5253,12 +5687,25 @@ final class AppStore {
             logActivity("Automation \(ruleIn.name) dilewati: rule sudah tidak ada/nonaktif (revalidasi ronde32)")
             return (output: "AUTOMATION_RULE_DISABLED_RONDE32: rule sudah dihapus/dinonaktifkan; tidak dijalankan.", isError: true, wakeGateSkip: false)
         }
+        // RONDE135_AUTOMATION_RESTORE_GATE: executor digate
+        // sebelum wakeGate JS maupun aksi apa pun; skip
+        // terstruktur (bukan gagal) agar retry deferral ronde44
+        // yang berlaku, bukan backoff kegagalan.
+        guard !AutomationService.restoreBlocked135 else {
+            return (output: "RESTORE_IN_PROGRESS_RONDE135: automation '\(rule.name)' ditahan selama restore; dijalankan lagi sesudah restore selesai.", isError: true, wakeGateSkip: true)
+        }
+        let generation135 = PersistenceStore.currentRestoreGeneration
         let automationCtx32 = ToolExecutionContext(
             boundPrivacy: .publicMode, routeRank: 0, origin: "automation")
         let gate = await WakeGate.shouldWake(gateJS: rule.wakeGateJS, blockPrivateHosts: settings.advanced.blockPrivateHosts)
         if !gate.wake {
             logActivity("Automation \(rule.name) dilewati: \(gate.detail)")
             return (output: "Dilewati wakeGate: kondisi belum terpenuhi, LLM tidak dibangunkan.", isError: true, wakeGateSkip: true) // RONDE44_WAKEGATE_STRUCTURED
+        }
+        // RONDE135_AUTOMATION_RESTORE_GATE: fence bisa mulai
+        // selama wakeGate JS async; cek ulang sebelum aksi.
+        guard !AutomationService.restoreCrossed135(generation: generation135) else {
+            return (output: "RESTORE_IN_PROGRESS_RONDE135: automation '\(rule.name)' ditahan karena restore mulai selama wakeGate; dijalankan lagi sesudah restore selesai.", isError: true, wakeGateSkip: true)
         }
         logActivity("Automation jalan: \(rule.name) (\(rule.actionKind)) — \(gate.detail)")
         let started = Date()
@@ -5325,7 +5772,12 @@ final class AppStore {
             // 200 pesan terakhir; tanpa cap chat job interval tumbuh
             // sampai persist gagal diam-diam di cap file 32MB.
             var automationPersistFailed54 = false
-            if let idx = chats.firstIndex(where: { $0.title == autoTitle }) {
+            // RONDE135_AUTOMATION_RESTORE_GATE: balasan headless
+            // in-flight yang menyeberang swap tidak ditulis ke
+            // chat automation dunia restore.
+            if AutomationService.restoreCrossed135(generation: generation135) {
+                automationPersistFailed54 = true
+            } else if let idx = chats.firstIndex(where: { $0.title == autoTitle }) {
                 chats[idx].messages.append(Message(role: .user, content: prompt))
                 chats[idx].messages.append(Message(role: .assistant, content: reply, modelUsed: activeModelPillTitle))
                 if chats[idx].messages.count > 200 {
@@ -5353,6 +5805,12 @@ final class AppStore {
                 : reply
         }
 
+        // RONDE135_AUTOMATION_RESTORE_GATE: aksi in-flight yang
+        // menyeberang swap tidak menulis activity job dunia lama
+        // ke dunia restore; hasil ditahan sebagai skip.
+        guard !AutomationService.restoreCrossed135(generation: generation135) else {
+            return (output: "RESTORE_IN_PROGRESS_RONDE135: hasil automation '\(rule.name)' ditahan karena restore berjalan di tengah eksekusi; periksa ulang sesudah restore selesai.", isError: true, wakeGateSkip: true)
+        }
         let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
         upsertActivityItem(
             AgentActivityItem(
@@ -5596,6 +6054,13 @@ final class AppStore {
             return false
         }
         if Task.isCancelled { return false }
+        // RONDE121_STALE_TOOL_GATE: approval run basi tidak boleh
+        // masuk antrean/sheet run yang sedang berjalan.
+        if isStaleRunContext121() { return false }
+        // RONDE125_RESTORE_ACTIVITY_GATE: approval baru tidak
+        // masuk antrean di tengah restore; yang sudah menunggu
+        // dibatalkan purge restore/hapus chat.
+        if isRestoreActivityBlocked125 { return false }
         guard pendingToolApprovals.count < 16 else {
             logActivity("APPROVAL_QUEUE_FULL: antrean konfirmasi penuh (16); tool \(call.name) ditolak fail-closed")
             return false
@@ -5609,7 +6074,11 @@ final class AppStore {
                 }
                 let entry = PendingToolApproval(
                     requestID: requestID, call: call,
-                    targetBanner: targetBanner, continuation: continuation)
+                    targetBanner: targetBanner,
+                    chatID125: Self.toolExecutionContext?.chatID
+                        ?? self.generatingChatID,
+                    runToken125: Self.runToken116,
+                    continuation: continuation)
                 pendingToolApprovals.append(entry)
                 entry.timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -5973,6 +6442,10 @@ final class AppStore {
             return collected
         }
 
+        // RONDE123_POST_AWAIT_STALE: terminal watchdog sudah
+        // mengosongkan teamProgress; run basi tidak menyentuh
+        // state tim run berikutnya.
+        if isStaleRunContext121() { return }
         if Task.isCancelled {
             assistant.isCancelled = true
             assistant.content = "_(Tim Agent dihentikan)_"
@@ -6260,6 +6733,11 @@ final class AppStore {
         userSpeech: String, chatID: UUID, privacyLevel: PrivacyLevel,
         onChunk: @escaping @MainActor (String) -> Void
     ) async -> String {
+        // RONDE125_RESTORE_ACTIVITY_GATE: giliran suara tidak
+        // jalan dengan settings/privasi pra-restore.
+        if isRestoreActivityBlocked125 {
+            return "RESTORE_IN_PROGRESS_RONDE125: restore sedang berjalan; giliran suara dibatalkan."
+        }
         guard let sessionChat = chat(for: chatID)
                 ?? (draftChat.id == chatID ? draftChat : nil) else {
             return "VOICE_SESSION_CHAT_UNAVAILABLE: chat sesi panggilan sudah tidak ada; giliran suara dibatalkan."
@@ -6324,6 +6802,13 @@ final class AppStore {
                     onChunk("")
                     return "VOICE_PRIVACY_ESCALATED_RONDE32: privasi chat naik di tengah stream suara; giliran dibatalkan fail-closed."
                 }
+                // RONDE127_VOICE_RESTORE_GATE: fence mulai di
+                // tengah stream = batal di chunk berikutnya,
+                // bukan selesai lalu append/TTS menyeberang swap.
+                if isRestoreActivityBlocked125 {
+                    onChunk("")
+                    return "RESTORE_IN_PROGRESS_RONDE127: restore mulai di tengah stream suara; giliran dibatalkan."
+                }
                 switch ev {
                 case .text(let chunk):
                     full += LocalSentinel.censor(chunk)
@@ -6347,6 +6832,16 @@ final class AppStore {
         userText: String, replyText: String,
         chatID: UUID, privacyLevel: PrivacyLevel
     ) {
+        // RONDE127_VOICE_RESTORE_GATE: transkrip (termasuk flush
+        // endCall) tidak menyeberang swap restore; dulu hanya
+        // stream yang digate ronde125, append memutasi
+        // chats/draft/selectedChatID pra-restore dan persist-nya
+        // di-drop fence diam-diam (memori/disk divergen, draft
+        // terpromosi di dunia lama).
+        if isRestoreActivityBlocked125 {
+            logActivity("Transkrip voice dibuang: restore sedang berjalan (RONDE127_VOICE_RESTORE_GATE)")
+            return
+        }
         let uMsg = Message(role: .user, content: "🎙️ \(userText)")
         let aMsg = Message(role: .assistant, content: replyText, modelUsed: "🎙️ Suara · \(activeModelPillTitle)")
         if let existing = chat(for: chatID) {
@@ -6387,6 +6882,24 @@ final class AppStore {
     /// Mengembalikan false jujur bila dibatalkan expiration handler.
     func performBackgroundWake(kind: BackgroundWakeKind) async -> Bool {
         background.noteBackgroundWake(kind: kind)
+        // RONDE126_BG_MASTER_GATE: wake sisa yang sudah terkirim
+        // iOS sebelum master dimatikan tidak menjalankan
+        // automation/auto-backup dan tidak menjadwal ulang
+        // (scheduleBackgroundTasks di handleWake sudah digate).
+        // Sukses true jujur: tidak ada kerja yang diminta user.
+        // Foreground ticker/cek backup saat scene active tetap
+        // jalan di bawah toggle automation/backup sendiri.
+        guard background.keepAliveEnabled else {
+            logActivity("BG wake dilewati: Tetap On di Latar Belakang mati (RONDE126_BG_MASTER_GATE)")
+            return true
+        }
+        // RONDE126: selama restore fence, tick+backup ditunda ke
+        // wake berikutnya (lastRunAt/backup tidak dicap), bukan
+        // jalan di atas keadaan pra-swap. False = belum selesai.
+        guard !isRestoreActivityBlocked125 else {
+            logActivity("BG wake ditunda: restore sedang berjalan (RONDE126_BG_MASTER_GATE)")
+            return false
+        }
         guard !Task.isCancelled else { return false }
         await automation.tickScheduledRules()
         guard !Task.isCancelled else { return false }
@@ -6409,6 +6922,7 @@ final class AppStore {
         // jatuh ke chat baru dan konteks asal hilang; retrigger
         // sesudah merge menutup celah tidak-jalan.
         guard historyLoaded, syncService.isOnline, !isGenerating,
+              !isRestoreActivityBlocked125,
               !outboxDrainInFlight, !syncService.outbox.isEmpty else {
             return
         }
@@ -6416,6 +6930,26 @@ final class AppStore {
         defer { outboxDrainInFlight = false }
         while syncService.isOnline && !isGenerating,
               let next = syncService.outbox.first {
+            // RONDE124: item outbox milik chat yang sudah dihapus
+            // (termasuk di sesi sebelumnya, sebelum purge ada)
+            // dibuang, TIDAK dialihkan ke chat baru: isi chat
+            // terhapus tidak boleh tetap terkirim ke model.
+            // Item chatID nil (draft belum jadi chat) tetap jalan.
+            let preparedGone124 = outboxPreparedTargetIDs[next.id].map {
+                chat(for: $0) == nil && draftChat.id != $0
+            } ?? false
+            if preparedGone124
+                || (next.chatID != nil
+                    && chat(for: next.chatID!) == nil
+                    && outboxPreparedTargetIDs[next.id] == nil) {
+                guard syncService.removeOutboxItem(id: next.id) else {
+                    logActivity("OUTBOX_ORPHAN_PURGE_FAILED_RONDE124: item chat terhapus gagal dibuang persisten; flush ditahan")
+                    return
+                }
+                outboxPreparedTargetIDs[next.id] = nil
+                logActivity("RONDE124 item outbox chat terhapus dibuang, tidak dikirim")
+                continue
+            }
             let targetID: UUID
             if let prepared = outboxPreparedTargetIDs[next.id],
                chat(for: prepared) != nil || draftChat.id == prepared {
@@ -6755,6 +7289,71 @@ final class AppStore {
         cancelAllToolApprovals()
         authorizedDiscussionTarget = nil
         queuedSteeringMessages.removeAll()
+        // RONDE125_RESTORE_SESSION_PURGE: sejajar reload Drive;
+        // peringatan secret/active run/team/streaming pra-restore
+        // tidak menyeberang ke data hasil restore.
+        suppressSteeringFollowUp = false
+        clearSecretWarningState()
+        activeAgentRun = nil
+        teamProgress = []
+        streamingMessageID = nil
+        toolStatus = nil
+        secretEscalationAbortChatIDs.removeAll()
+        // RONDE127_VOICE_RESTORE_GATE: sejajar purge Drive;
+        // jurnal bundle sudah tertulis jadi append gate aktif,
+        // flush endCall tidak menyeberang ke data restore.
+        voiceCall.endCall()
+        // RONDE128_SPEECH_RESTORE_GATE: dikte/TTS lokal sejajar.
+        onRestoreSpeechPurge128?()
+        // RONDE129_MCP_RESTORE_GATE: approval/eksekusi MCP
+        // pra-restore batal sejak jurnal tertulis; config baru
+        // diterapkan hanya sesudah commit penuh (rollback tetap
+        // memakai config lama yang benar).
+        mcpServer.purgeForRestore129()
+        // RONDE130_REMOTE_RESTORE_GATE: sejajar MCP; perintah
+        // remote digate jurnal, in-flight + last_result dibuang
+        // sejak jurnal tertulis (rollback tetap fail-closed).
+        remoteTest.purgeForRestore130()
+        // RONDE131_SHORTCUT_RESTORE_GATE: sejajar remote; prompt
+        // Shortcut antre dibuang sejak jurnal bundle tertulis.
+        ShortcutPromptStore.purgeForRestore131()
+        // RONDE132_PC_RESTORE_GATE: sejajar shortcut; PTY diputus
+        // + cache PC dibuang sejak jurnal bundle tertulis.
+        pcService.purgeForRestore132()
+        // RONDE133_JS_RESTORE_GATE: sejajar PC; konteks REPL JS
+        // dibuang sejak jurnal bundle tertulis (rollback tetap
+        // fail-closed, REPL mulai bersih).
+        JSRuntimeEngine.shared.purgeForRestore133()
+        // RONDE134_BROWSER_RESTORE_GATE: sejajar JS; token/menu
+        // GM + antrean navigasi dibuang sejak jurnal bundle
+        // tertulis (rollback tetap fail-closed).
+        browser.purgeForRestore134()
+        // RONDE135_AUTOMATION_RESTORE_GATE: sejajar browser;
+        // state automation dibuang sejak jurnal bundle tertulis
+        // (rollback tetap fail-closed, onLaunch sesi berikut).
+        automation.purgeForRestore135()
+        // RONDE136_SHELL_RESTORE_GATE: sejajar automation; state
+        // shell dibuang sejak jurnal bundle tertulis (rollback
+        // tetap fail-closed, shell mulai bersih).
+        shell.purgeForRestore136()
+        // RONDE137_TERMINAL_RESTORE_GATE: sejajar shell; stream
+        // Terminal Agent dibuang sejak jurnal bundle tertulis
+        // (rollback tetap fail-closed, terminal mulai bersih).
+        agentTerminal.purgeForRestore137()
+        // RONDE138_BG_RESTORE_GATE: sejajar terminal; hold
+        // keepalive + Live Activity dibuang sejak jurnal bundle
+        // tertulis (rollback tetap fail-closed, mulai bersih).
+        KeepAwakeCoordinator.shared.purgeForRestore138()
+        background.purgeForRestore138()
+        liveActivity.purgeForRestore138()
+        // RONDE139_MODEL_RESTORE_GATE: sejajar background; state
+        // router/usage dibuang sejak jurnal bundle tertulis
+        // (rollback tetap fail-closed, mulai bersih).
+        freeRouter.purgeForRestore139()
+        ModelUsageStore.shared.purgeForRestore139()
+        // RONDE140_AUDIO_RESTORE_GATE: owner audio bocor
+        // pra-restore dibuang (keepAlive kontinuitas dipertahankan).
+        AudioSessionArbiter.shared.purgeForRestore140()
 
         restoreEpoch += 1
         // RONDE40_RESTORE_GENERATION: pekerjaan async pra-restore
@@ -6865,6 +7464,9 @@ final class AppStore {
         for account in orphanTokenAccounts66 {
             _ = KeychainStore.delete(account: account)
         }
+        // RONDE129_MCP_RESTORE_GATE: commit penuh; server MCP
+        // mengikuti config hasil restore (settings=imported).
+        mcpServer.reapplyConfigAfterRestore129(settings.mcpServer)
         return restoredKeys
     }
 
@@ -6882,6 +7484,15 @@ final class AppStore {
         guard url.absoluteString.utf8.count <= 8_192,
               let scheme = url.scheme?.lowercased(),
               ["baysai", "mandyagent", "bayybays"].contains(scheme) else { return }
+        // RONDE131_SHORTCUT_RESTORE_GATE: deep link eksternal
+        // (new/chat?q=/browser/voice/memory/job) tidak membuat
+        // chat/draft/sheet/memuat browser di tengah restore;
+        // state pra-restore itu hilang tertimpa swap atau
+        // menyeberang ke dunia hasil restore. Tolak terang.
+        if isRestoreActivityBlocked125 {
+            errorBanner = "DEEP_LINK_RESTORE_BLOCKED_RONDE131: bays.Ai sedang memulihkan data; buka tautan lagi sesudah restore selesai."
+            return
+        }
         let host = url.host?.lowercased() ?? ""
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         guard items.count <= 16 else { return }
@@ -6975,6 +7586,11 @@ final class AppStore {
     }
 
     func upsertActivityItem(_ itemIn: AgentActivityItem, persistNow: Bool = false) {
+        // RONDE122_STALE_ACTIVITY_GATE: record reasoning/tool run
+        // basi (persistNow) tidak boleh menulis activityItems +
+        // file persisten di tengah run baru. Konteks nil (UI
+        // MarkdownView/MCP) dan run aktif/app_control tetap jalan.
+        if isStaleRunContext121() { return }
         // Ronde32: redaksi+cap sebelum masuk daftar/persisten.
         let item = sanitizedActivityItem32(itemIn)
         if let idx = activityItems.firstIndex(where: { $0.id == item.id }) {
@@ -7280,7 +7896,8 @@ final class AppStore {
         profile: ProviderProfile,
         apiKey: String
     ) async {
-        guard !Task.isCancelled, let currentChat = chat(for: targetChatID) else { return }
+        guard !Task.isCancelled, !isStaleRunContext121(),
+              let currentChat = chat(for: targetChatID) else { return }
         // Ronde 29 (A2): sintesis akhir tidak mengirim request bila
         // chat kini Secret dan rute awal tidak berizin Secret.
         if currentChat.privacyLevel == .secret

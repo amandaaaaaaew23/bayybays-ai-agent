@@ -225,8 +225,18 @@ struct ModelSelectorSheet: View {
                         // edit lain selama await tidak ditimpa copy basi.
                         guard !store.freeRouter.isRefreshingCatalog else { return }
                         Task {
+                            // RONDE139_MODEL_RESTORE_GATE: merge
+                            // katalog yang menyeberang restore
+                            // dibuang; kandidat lama tidak menyusup
+                            // ke settings hasil restore.
+                            let generation139 =
+                                PersistenceStore.currentRestoreGeneration
                             var copy = store.settings
                             await store.freeRouter.refreshCatalog(settings: &copy)
+                            guard !FreeModelRouter.restoreBlocked139,
+                                  generation139
+                                    == PersistenceStore.currentRestoreGeneration
+                            else { return }
                             let current = store.settings.freeModels
                             let currentIDs = Set(current.map(\.id))
                             let refreshedByID = Dictionary(

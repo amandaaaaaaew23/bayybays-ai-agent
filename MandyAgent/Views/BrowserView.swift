@@ -964,6 +964,15 @@ private struct SimpleRemoteWebView: UIViewRepresentable {
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let target = navigationAction.request.url,
                   isPinned(target) else { decisionHandler(.cancel); return }
+            // RONDE134_BROWSER_RESTORE_GATE: webview remote
+            // ter-pin (PC/cloud) sejajar browser utama;
+            // navigasi http/https ditahan selama restore.
+            let scheme134 = (target.scheme ?? "").lowercased()
+            if (scheme134 == "http" || scheme134 == "https"),
+               BrowserSessionStore.restoreBlocked134 {
+                decisionHandler(.cancel)
+                return
+            }
             decisionHandler(.allow)
         }
         func webView(_ webView: WKWebView,

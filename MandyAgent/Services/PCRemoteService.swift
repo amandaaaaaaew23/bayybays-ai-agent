@@ -31,6 +31,43 @@ final class PCRemoteService {
     var killSwitchEpoch: Int = 0
     private var activePTYSessions: [ObjectIdentifier: WeakPTYRef] = [:]
 
+    // RONDE132_PC_RESTORE_GATE: PC Remote adalah permukaan
+    // eksternal sejajar MCP ronde129/Remote ronde130/Shortcut
+    // ronde131, tetapi sebelumnya tanpa fence sama sekali:
+    // profil PC (host/allowAgentTools) ikut tree settings yang
+    // di-swap restore, sedangkan token Keychain + sesi PTY live
+    // + cache per-PC di memori tidak. Exec/file/VM/cron/sandbox
+    // yang dimulai pra-restore (agent maupun UI) menyeberang
+    // swap: mutasi di PC jalan atas intent/approval dunia lama
+    // dan outputnya mendarat di dunia hasil restore; PTY tetap
+    // tersambung dengan profil+token lama dan auto-reconnect
+    // menghidupkannya lagi di tengah fence. Gate = fence +
+    // jurnal bundle + artefak staging/rollback/jurnal Drive
+    // (gate recovery ronde51, sama dengan ronde131).
+    static var restoreBlocked132: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static func restoreError132() -> NSError {
+        NSError(domain: "pc", code: 409,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "RESTORE_IN_PROGRESS_RONDE132: restore berjalan; perintah PC ditahan, kirim ulang sesudah restore selesai."])
+    }
+    /// RONDE132_PC_RESTORE_GATE: putus semua PTY (token/profil
+    /// dicabut agar Reconnect tidak menghidupkan sesi pra-
+    /// restore) dan buang cache per-PC pra-restore. Kill-switch
+    /// darurat SENGAJA tidak digate (keselamatan menang).
+    func purgeForRestore132() {
+        for (_, ref) in activePTYSessions {
+            ref.session?.purgeForRestore132()
+        }
+        activePTYSessions = activePTYSessions.filter { $0.value.session != nil }
+        statusByPC.removeAll(); onlineByPC.removeAll()
+        latencyMsByPC.removeAll(); lastErrorByPC.removeAll()
+        vmInstancesByPC.removeAll(); cronJobsByPC.removeAll()
+        v3JobsByPC.removeAll(); ollamaStatusByPC.removeAll()
+        notifierByPC.removeAll()
+    }
+
     private struct WeakPTYRef {
         weak var session: PCPTYSession?
     }
@@ -120,6 +157,9 @@ final class PCRemoteService {
 
     /// RONDE39_KEYCHAIN_BOOL: hasil simpan dilaporkan ke pemanggil.
     func saveToken(_ value: String, for pc: PCProfile) -> Bool {
+        // RONDE132_PC_RESTORE_GATE: profil bisa tertukar swap;
+        // token jangan ditulis untuk dunia yang sedang diganti.
+        guard !Self.restoreBlocked132 else { return false }
         return KeychainStore.save(value.trimmingCharacters(in: .whitespacesAndNewlines), account: pc.keychainAccount)
     }
 
@@ -127,6 +167,11 @@ final class PCRemoteService {
 
     func makeRequest(pc: PCProfile, path: String, method: String = "GET",
                      body: [String: Any]? = nil, timeout: Double = 25) async throws -> URLRequest {
+        // RONDE132_PC_RESTORE_GATE: choke point semua HTTP PC
+        // (termasuk ekstensi V3 jobs/notifier/ollama/gmail/sync
+        // lewat sendJSON). Tolak terang sebelum token ditempel.
+        guard !Self.restoreBlocked132 else { throw Self.restoreError132() }
+        let generation132 = PersistenceStore.currentRestoreGeneration
         guard let url = URL(string: pc.baseHTTPURL + path) else {
             throw NSError(domain: "pc", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Alamat PC tidak valid: \(pc.baseHTTPURL)\(path)"])
@@ -151,6 +196,12 @@ final class PCRemoteService {
             throw NSError(domain: "pc", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "PC_RESOLVED_BUCKET_MISMATCH: resolusi DNS \(pc.host) tidak cocok dengan bucket transport yang dideklarasikan; request ditolak sebelum token dikirim."])
         }
+        // RONDE132_PC_RESTORE_GATE: fence mulai/generasi naik
+        // selama resolusi DNS = request pra-restore tidak jadi
+        // dikirim dengan profil+token dunia lama.
+        guard !Self.restoreBlocked132,
+              PersistenceStore.currentRestoreGeneration == generation132
+        else { throw Self.restoreError132() }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
@@ -167,12 +218,20 @@ final class PCRemoteService {
 
     func sendJSON(pc: PCProfile, path: String, method: String = "GET",
                   body: [String: Any]? = nil, timeout: Double = 25) async throws -> [String: Any] {
+        // RONDE132_PC_RESTORE_GATE: ikat generasi sebelum kirim;
+        // mutasi yang sudah terlanjur jalan di PC tidak bisa
+        // dibatalkan dari sini, tetapi hasilnya ditahan terang
+        // dan cache per-PC tidak dikotori dunia pra-restore.
+        let generation132 = PersistenceStore.currentRestoreGeneration
         let req = try await makeRequest(pc: pc, path: path, method: method, body: body, timeout: timeout)
         let start = Date()
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
+        guard !Self.restoreBlocked132,
+              PersistenceStore.currentRestoreGeneration == generation132
+        else { throw Self.restoreError132() }
 
         if !(200...299).contains(code) {
             let errText = (obj["error"] as? String) ?? String(decoding: data.prefix(500), as: UTF8.self)
@@ -191,6 +250,9 @@ final class PCRemoteService {
 
     @discardableResult
     func refreshStatus(for pc: PCProfile) async -> PCSystemStatus? {
+        // RONDE132_PC_RESTORE_GATE: status pra-restore tidak
+        // ditulis ke cache sesudah purge/swap.
+        let generation132 = PersistenceStore.currentRestoreGeneration
         do {
             let req = try await makeRequest(pc: pc, path: "/status", timeout: 10)
             let start = Date()
@@ -198,18 +260,29 @@ final class PCRemoteService {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
+                // RONDE132_PC_RESTORE_GATE: jalur error pun tidak
+                // menulis cache menyeberang purge/swap.
+                guard !Self.restoreBlocked132,
+                      PersistenceStore.currentRestoreGeneration == generation132
+                else { return nil }
                 let raw = String(decoding: data.prefix(300), as: UTF8.self)
                 onlineByPC[pc.id] = false
                 lastErrorByPC[pc.id] = "HTTP \(code): \(raw)"
                 return nil
             }
             let decoded = try CappedJSON.decode(PCSystemStatus.self, from: data)
+            guard !Self.restoreBlocked132,
+                  PersistenceStore.currentRestoreGeneration == generation132
+            else { return nil }
             statusByPC[pc.id] = decoded
             onlineByPC[pc.id] = true
             latencyMsByPC[pc.id] = ms
             lastErrorByPC[pc.id] = nil
             return decoded
         } catch {
+            guard !Self.restoreBlocked132,
+                  PersistenceStore.currentRestoreGeneration == generation132
+            else { return nil }
             onlineByPC[pc.id] = false
             lastErrorByPC[pc.id] = error.localizedDescription
             return nil
@@ -376,10 +449,16 @@ final class PCRemoteService {
     // MARK: - Screenshot
 
     func captureScreenshot(pc: PCProfile, maxWidth: Int = 1280) async throws -> PCScreenshotResponse {
+        let generation132 = PersistenceStore.currentRestoreGeneration
         let req = try await makeRequest(pc: pc, path: "/screenshot?maxWidth=\(maxWidth)", timeout: 20)
         let (data, resp) = try await CappedNetwork.data(for: req, maxBytes: CappedNetwork.pcJSONMaxBytes, maxRedirectHops: 0) // ronde32-pc-no-redirect
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? CappedJSON.parseObject(with: data) as? [String: Any]) ?? [:]
+        // RONDE132_PC_RESTORE_GATE: screenshot dunia pra-restore
+        // tidak diserahkan ke dunia hasil restore.
+        guard !Self.restoreBlocked132,
+              PersistenceStore.currentRestoreGeneration == generation132
+        else { throw Self.restoreError132() }
         if code == 401 || code == 403 {
             throw NSError(domain: "pc", code: code,
                           userInfo: [NSLocalizedDescriptionKey: obj["error"] as? String ?? "Akses screenshot ditolak."])
@@ -438,6 +517,10 @@ final class PCRemoteService {
             timeout: 120
         )
         _ = try? await refreshVMs(for: pc)
+        // RONDE132_PC_RESTORE_GATE: fence mulai saat refresh
+        // susulan = hasil ditahan terang, bukan pesan sukses
+        // dunia pra-restore.
+        guard !Self.restoreBlocked132 else { throw Self.restoreError132() }
         return obj["message"] as? String ?? "Instance dibuat."
     }
 
@@ -450,6 +533,8 @@ final class PCRemoteService {
             timeout: 60
         )
         _ = try? await refreshVMs(for: pc)
+        // RONDE132_PC_RESTORE_GATE: sejajar createVM.
+        guard !Self.restoreBlocked132 else { throw Self.restoreError132() }
         return obj["message"] as? String ?? "Aksi \(action) selesai."
     }
 
@@ -612,7 +697,26 @@ final class PCPTYSession {
         }
     }
 
+    /// RONDE132_PC_RESTORE_GATE: putus sesi + cabut profil/token
+    /// (sejajar kill-switch ronde56) agar Reconnect/auto-retry
+    /// tidak menghidupkan PTY pra-restore sesudah swap.
+    func purgeForRestore132() {
+        manualDisconnect = true
+        currentToken = ""
+        currentPC = nil
+        currentTarget = ""
+        stopActiveTasksAndSocket()
+        screenText = ""
+        statusMessage = "RESTORE_IN_PROGRESS_RONDE132: restore berjalan; sesi PTY diputus, sambung ulang sesudah restore selesai."
+    }
+
     func connect(pc: PCProfile, token: String, target: String = "", cols: Int = 82, rows: Int = 28, isAutoRetry: Bool = false) {
+        // RONDE132_PC_RESTORE_GATE: termasuk auto-reconnect dan
+        // tombol Sambung Ulang di tengah fence/jurnal.
+        guard !PCRemoteService.restoreBlocked132 else {
+            purgeForRestore132()
+            return
+        }
         stopActiveTasksAndSocket()
         manualDisconnect = false
         if !isAutoRetry {
@@ -652,6 +756,11 @@ final class PCPTYSession {
             }
             guard let self, gen53 == self.connectGeneration53,
                   !self.manualDisconnect else { return }
+            // RONDE132_PC_RESTORE_GATE: fence mulai selama DNS.
+            guard !PCRemoteService.restoreBlocked132 else {
+                self.purgeForRestore132()
+                return
+            }
             self.openPTY53(pc: pc, token: token, target: target,
                            cols: cols, rows: rows, isAutoRetry: isAutoRetry)
         }
@@ -809,6 +918,12 @@ final class PCPTYSession {
     }
 
     func sendText(_ str: String) {
+        // RONDE132_PC_RESTORE_GATE: ketikan tidak menyeberang
+        // ke shell PC atas sesi pra-restore.
+        guard !PCRemoteService.restoreBlocked132 else {
+            purgeForRestore132()
+            return
+        }
         guard let wsTask else { return }
         var toSend = str
         if ctrlArmed, let first = str.uppercased().first, let ascii = first.asciiValue {
@@ -880,6 +995,8 @@ final class PCPTYSession {
     }
 
     private func sendRaw(_ s: String) {
+        // RONDE132_PC_RESTORE_GATE: tombol khusus/resize sejajar.
+        guard !PCRemoteService.restoreBlocked132 else { return }
         wsTask?.send(.string(s)) { _ in }
     }
 
@@ -901,7 +1018,9 @@ final class PCPTYSession {
                 @unknown default:
                     chunk = ""
                 }
-                if !chunk.isEmpty {
+                // RONDE132_PC_RESTORE_GATE: frame in-flight yang
+                // tiba sesudah purge tidak menghidupkan layar lama.
+                if !chunk.isEmpty, !PCRemoteService.restoreBlocked132 {
                     enqueuePTYChunkForBatchedRender(chunk)
                 }
             } catch {
@@ -930,6 +1049,12 @@ final class PCPTYSession {
     }
 
     private func flushPendingPTYNow() {
+        // RONDE132_PC_RESTORE_GATE: batch pra-restore dibuang.
+        if PCRemoteService.restoreBlocked132 {
+            flushTask?.cancel(); flushTask = nil
+            pendingPTYBuffer = ""
+            return
+        }
         flushTask?.cancel()
         flushTask = nil
         guard !pendingPTYBuffer.isEmpty else { return }

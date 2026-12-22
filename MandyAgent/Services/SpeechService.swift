@@ -45,6 +45,16 @@ final class SpeechService: NSObject {
     // Ronde 9: generasi anti double-start + identitas utterance delegate.
     private var dictationGeneration = 0
     private var currentUtterance: AVSpeechUtterance?
+    /// RONDE128_SPEECH_RESTORE_GATE: sejajar ronde127 voice call.
+    /// Dikte terikat bahasa+privasi pra-restore dan transkripnya
+    /// masuk composer/draft chat ber-ID sama sesudah swap; TTS
+    /// membacakan pesan/persona pra-restore. Fence Drive + jurnal
+    /// bundle sama-sama memblokir. nonisolated agar tap audio
+    /// realtime bisa menolak buffer sebelum ke Apple cloud STT.
+    nonisolated static var restoreBlocked128: Bool {
+        PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+    }
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -135,6 +145,8 @@ final class SpeechService: NSObject {
             try? await Task.sleep(nanoseconds: UInt64(max(seconds, 1) * 1_000_000_000))
             guard let self, !Task.isCancelled,
                   self.currentUtterance === utterance else { return }
+            // RONDE128_SPEECH_RESTORE_GATE
+            if Self.restoreBlocked128 { self.stopSpeaking(); return }
             if self.synthesizer.isSpeaking {
                 self.armTTSWatchdog61(utterance: utterance, seconds: 30)
             } else {
@@ -144,6 +156,10 @@ final class SpeechService: NSObject {
     }
 
     func speak(_ text: String, language: String, rate: Double, messageID: UUID? = nil) {
+        // RONDE128_SPEECH_RESTORE_GATE: TTS tidak mulai selama
+        // restore; percobaan speak juga membungkam ucapan
+        // pra-restore yang masih jalan (purge callback AppStore).
+        guard !Self.restoreBlocked128 else { stopSpeaking(); return }
         // Ronde 9 (V5): TTS chat ditolak, bukan antre, selama panggilan
         // suara memegang sesi audio.
         // RONDE64_TTS_CLAIM_RELEASE: claim gagal karena apply kategori
@@ -216,6 +232,14 @@ final class SpeechService: NSObject {
     /// default .publicMode hanya untuk pemanggil lama di file lain yang
     /// belum meneruskan (lihat laporan ronde 27 klaster D).
     func startDictation(language: String, privacyLevel: PrivacyLevel = .publicMode) async -> Bool {
+        // RONDE128_SPEECH_RESTORE_GATE: dikte tidak mulai selama
+        // restore fence/jurnal bundle (privasi+bahasa pra-restore,
+        // transkrip menyeberang ke composer hasil restore).
+        guard !Self.restoreBlocked128 else {
+            purgeForRestore128()
+            dictationStatusText = "RESTORE_IN_PROGRESS_RONDE128: restore sedang berjalan; dikte tidak dimulai, coba lagi sesudah restore selesai."
+            return false
+        }
         // Ronde 9 (V5): dikte ditolak selama panggilan suara aktif.
         guard !AudioSessionArbiter.shared.isHeld(by: .voiceCall) else { return false }
         if isSpeaking { stopSpeaking() }
@@ -258,6 +282,12 @@ final class SpeechService: NSObject {
         // Panggilan kedua yang menang selama await izin: yang ini batal,
         // tidak menimpa task/engine pemenang (V3 double-start).
         guard micAuth, generation == dictationGeneration, !isRecording else { return false }
+        // RONDE128_SPEECH_RESTORE_GATE: fence bisa mulai selama
+        // dialog izin tampil; cek ulang sebelum mic/capture.
+        guard !Self.restoreBlocked128 else {
+            dictationStatusText = "RESTORE_IN_PROGRESS_RONDE128: restore mulai selama izin; dikte dibatalkan."
+            return false
+        }
 
         let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "id-ID" : language
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cleanLang)) ?? self.fallbackRecognizer
@@ -300,6 +330,12 @@ final class SpeechService: NSObject {
     }
 
     private func startCaptureSegment(with recognizer: SFSpeechRecognizer, recreateEngine: Bool) -> Bool {
+        // RONDE128_SPEECH_RESTORE_GATE: rotasi segmen/route-change
+        // tidak menyalakan capture baru selama restore.
+        guard !Self.restoreBlocked128 else {
+            dictationStatusText = "RESTORE_IN_PROGRESS_RONDE128: restore sedang berjalan; dikte dihentikan."
+            return false
+        }
         do {
             guard AudioSessionArbiter.shared.claim(.dictation) else { return false }
             // Task/request segmen lama dibatalkan sebelum ditimpa (V3).
@@ -358,6 +394,13 @@ final class SpeechService: NSObject {
             self.task = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 Task { @MainActor [weak self] in
                     guard let self, self.request === reqRef else { return }
+                    // RONDE128_SPEECH_RESTORE_GATE: hasil yang tiba
+                    // sesudah fence mulai tidak masuk transcript/
+                    // composer; sesi dibersihkan utuh.
+                    if Self.restoreBlocked128 {
+                        self.purgeForRestore128()
+                        return
+                    }
                     if let result {
                         let seg = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.currentSegmentText = seg
@@ -387,6 +430,10 @@ final class SpeechService: NSObject {
             while let self, !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 50_000_000_000)
                 guard !Task.isCancelled, self.isRecording else { break }
+                // RONDE128_SPEECH_RESTORE_GATE
+                if Self.restoreBlocked128 {
+                    self.purgeForRestore128(); break
+                }
                 self.rotateRecognitionSegment(recreateEngine: false)
             }
         }
@@ -442,6 +489,10 @@ final class SpeechService: NSObject {
         let hwFormat = input.outputFormat(forBus: 0)
         let validFormat: AVAudioFormat? = (hwFormat.sampleRate > 0 && hwFormat.channelCount > 0) ? hwFormat : nil
         input.installTap(onBus: 0, bufferSize: 1024, format: validFormat) { buffer, _ in
+            // RONDE128_SPEECH_RESTORE_GATE: buffer selama restore
+            // tidak diteruskan ke recognizer (termasuk cloud Apple
+            // untuk level non-Secret) walau sesi mulai sebelumnya.
+            guard !SpeechService.restoreBlocked128 else { return }
             request.append(buffer)
         }
     }
@@ -458,6 +509,20 @@ final class SpeechService: NSObject {
                 if box.claim() { cont.resume(returning: false) }
             }
         }
+    }
+
+    /// RONDE128_SPEECH_RESTORE_GATE: purge restore (Drive +
+    /// bundle, via callback AppStore) mengakhiri dikte+TTS dan
+    /// membersihkan transkrip semua level, bukan hanya Secret;
+    /// stopDictation menaikkan generasi sehingga start yang
+    /// menunggu izin ikut batal.
+    func purgeForRestore128() {
+        stopDictation()
+        transcript = ""
+        accumulatedPrefix = ""
+        currentSegmentText = ""
+        stopSpeaking()
+        dictationStatusText = "RESTORE_IN_PROGRESS_RONDE128: restore sedang berjalan; dikte dan suara dihentikan."
     }
 
     func stopDictation() {
@@ -492,6 +557,8 @@ extension SpeechService: AVSpeechSynthesizerDelegate {
     // status utterance baru.
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            // RONDE128_SPEECH_RESTORE_GATE
+            if Self.restoreBlocked128 { self.stopSpeaking(); return }
             guard self.currentUtterance === utterance else { return }
             self.stopSpeaking()
         }

@@ -37,6 +37,43 @@ final class RemoteTestService {
         return obj
     }()
     private var generation = 0
+    // RONDE130_REMOTE_RESTORE_GATE: Remote Test adalah permukaan
+    // eksternal (MQTT broker publik) sejajar MCP ronde129, tetapi
+    // sebelumnya tanpa fence restore sama sekali: ping/state
+    // membocorkan state setengah-swap, prompt membuat chat baru
+    // sebelum gate send ronde125, smoke menjalankan JS, prompt
+    // in-flight menerbitkan jawaban dunia pra-restore sesudah
+    // swap, dan last_result (memori + UserDefaults, di luar tree
+    // yang di-swap) menyeberang restore utuh.
+    private var restoreEpoch130 = 0
+    static var restoreBlocked130: Bool {
+        PersistenceStore.isRestoreFenced
+            || PersistenceStore.bundleJournalPending
+    }
+    /// RONDE130: batalkan prompt/smoke in-flight dan buang hasil
+    /// + log pra-restore. seenRemoteNonces SENGAJA dipertahankan
+    /// (anti-replay tidak boleh reset oleh restore). Kode pairing
+    /// tidak diekspor/dipulihkan vault (KeychainStore
+    /// restoreFixedAccounts), jadi tidak ada config yang perlu
+    /// diterapkan ulang; yang dibekukan hanya permukaan perintah.
+    func purgeForRestore130() {
+        let runningID130 = runningPromptID
+        restoreEpoch130 &+= 1
+        promptTask?.cancel(); promptTask = nil
+        runningPromptID = nil; runningPromptStartedAt = nil
+        lastResultObject = nil
+        UserDefaults.standard.removeObject(
+            forKey: "remote_test_last_result")
+        commandLog.removeAll()
+        if let runningID130 {
+            publishResult(["id": runningID130,
+                           "requestId": runningID130, "ok": false,
+                           "type": "prompt",
+                           "error": "RESTORE_IN_PROGRESS_RONDE130: restore berjalan; prompt remote dibatalkan, kirim ulang sesudah restore selesai."],
+                          recordLast: false)
+        }
+        log("Restore: prompt remote dibatalkan, last_result dibuang (RONDE130_REMOTE_RESTORE_GATE)")
+    }
     // RONDE61_REMOTE_INGRESS: throttle log MAC gagal.
     private var lastMACFailLog61: Date?
     // RONDE86_REMOTE_MQTT_INGEST_BOUND: throttle log payload
@@ -102,12 +139,24 @@ final class RemoteTestService {
 
     func attach(store: AppStore) {
         self.store = store
+        // RONDE130_REMOTE_RESTORE_GATE: attach di tengah fence/
+        // jurnal recovery = last_result termuat dari UserDefaults
+        // adalah milik dunia pra-restore; buang sebelum melayani.
+        if Self.restoreBlocked130 { purgeForRestore130() }
         let usable = refreshPairingCode()
         if isEnabled && usable { connect(); store.background.acquire(reason: "Remote Test") }
         else if isEnabled { statusLabel = pairingUnavailableLabel }
     }
 
     func setEnabled(_ on: Bool) {
+        // RONDE130_REMOTE_RESTORE_GATE: menyalakan permukaan
+        // eksternal di tengah restore ditolak terang; mematikan
+        // selalu boleh (aksi keselamatan user).
+        if on, Self.restoreBlocked130 {
+            statusLabel = "RESTORE_IN_PROGRESS_RONDE130: restore berjalan; Remote Test tidak dinyalakan, coba lagi sesudah restore selesai"
+            log("Nyalakan Remote Test ditolak: restore berjalan (RONDE130)")
+            return
+        }
         isEnabled = on
         UserDefaults.standard.set(on, forKey: "remote_test_enabled")
         if on {
@@ -119,6 +168,14 @@ final class RemoteTestService {
     }
 
     func regenerateCode() {
+        // RONDE130_REMOTE_RESTORE_GATE: rotasi kode = permukaan
+        // eksternal baru (topik/MAC/kunci AES berganti) di tengah
+        // restore; bekukan sampai restore selesai.
+        if Self.restoreBlocked130 {
+            statusLabel = "RESTORE_IN_PROGRESS_RONDE130: restore berjalan; kode pairing tidak diganti, coba lagi sesudah restore selesai"
+            log("Ganti kode ditolak: restore berjalan (RONDE130)")
+            return
+        }
         // Ronde 27: rotate eksplisit boleh bila kode terbaca/belum ada,
         // tetapi terkunci sementara = jangan buat/simpan kode baru.
         if KeychainStore.loadStatus(account: "remote-test-pairing-code")
@@ -661,7 +718,30 @@ final class RemoteTestService {
     // ulang dengan requestId = id query, sehingga hasil
     // prompt asli tertimpa dan tidak pernah cocok requestId.
     private func publishResult(_ obj: [String: Any],
-                               recordLast: Bool = true) {
+                               recordLast: Bool = true,
+                               epoch130: Int? = nil) {
+        // RONDE130_REMOTE_RESTORE_GATE: hasil yang menyeberang
+        // fence/purge tidak pernah keluar apa adanya (jawaban
+        // dunia pra-restore ke penguji eksternal + last_result
+        // UserDefaults menyeberang swap). Penguji menerima error
+        // terang terenkripsi berisi id saja, tanpa state/jawaban,
+        // dan tidak dicatat sebagai last_result.
+        if Self.restoreBlocked130
+            || (epoch130 != nil && epoch130 != restoreEpoch130) {
+            let err130: [String: Any] = [
+                "id": obj["id"] as? String ?? "",
+                "requestId": obj["requestId"] as? String
+                    ?? (obj["id"] as? String ?? ""),
+                "ok": false,
+                "type": obj["type"] as? String ?? "result",
+                "error": "RESTORE_IN_PROGRESS_RONDE130: restore berjalan; hasil ditahan, kirim ulang sesudah restore selesai.",
+            ]
+            if let data = encryptedResultEnvelope(err130) {
+                sendRaw(Self.publishPacket(topic: resultTopic,
+                                           payload: data))
+            }
+            return
+        }
         if recordLast,
            obj["answer"] != nil || (obj["durationMs"] != nil && obj["ok"] != nil) {
             lastResultObject = obj
@@ -707,6 +787,18 @@ final class RemoteTestService {
             return
         }
         log("Perintah masuk: \(type)")
+        // RONDE130_REMOTE_RESTORE_GATE: semua perintah (termasuk
+        // ping/state/stop/last_result) ditahan selama restore.
+        // Gate SESUDAH MAC agar flood tanpa kode tetap tidak
+        // dibalas (anti amplifikasi ronde61); penguji sah menerima
+        // error terang terenkripsi, nonce-nya terkonsumsi sehingga
+        // wajib kirim perintah baru sesudah restore.
+        if Self.restoreBlocked130 {
+            publishResult(["id": id, "ok": false, "type": type,
+                           "error": "RESTORE_IN_PROGRESS_RONDE130: restore berjalan; perintah ditahan, kirim ulang sesudah restore selesai."],
+                          recordLast: false)
+            return
+        }
         switch type {
         case "ping":
             var pong: [String: Any] = ["id": id, "ok": true, "type": "pong",
@@ -740,6 +832,9 @@ final class RemoteTestService {
             }
         case "smoke":
             promptTask?.cancel()
+            // RONDE130_REMOTE_RESTORE_GATE: smoke in-flight yang
+            // menyeberang purge hasilnya ditahan publishResult.
+            let epoch130 = restoreEpoch130
             promptTask = Task { [weak self] in
                 let started = Date()
                 let checks = await SmokeHarness.run()
@@ -750,7 +845,7 @@ final class RemoteTestService {
                     "toolCount": checks.count,
                     "durationMs": Int(Date().timeIntervalSince(started) * 1000),
                     "error": passed == checks.count ? "" : "\(checks.count - passed) smoke check gagal",
-                ])
+                ], epoch130: epoch130)
             }
         case "prompt":
             let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -804,6 +899,11 @@ final class RemoteTestService {
         }
         runningPromptID = id
         runningPromptStartedAt = Date()
+        // RONDE130_REMOTE_RESTORE_GATE: epoch run ini; purge
+        // restore menaikkan epoch + membatalkan task, dan
+        // publishTerminal di bawah tidak boleh menerbitkan
+        // jawaban pra-restore sesudah swap.
+        let epoch130 = restoreEpoch130
         defer {
             if runningPromptID == id { runningPromptID = nil; runningPromptStartedAt = nil }
         }
@@ -817,7 +917,7 @@ final class RemoteTestService {
                            "answer": String(answer.prefix(6000)),
                            "toolCount": toolCount,
                            "durationMs": Int(Date().timeIntervalSince(start) * 1000),
-                           "error": error])
+                           "error": error], epoch130: epoch130)
         }
         if newChat { store.newChat() }
         store.selectedTab = .chat

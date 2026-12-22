@@ -318,7 +318,10 @@ struct ComposerView: View {
             if case .success(let urls) = result { loadFiles(urls) }
         }
         .onChange(of: speech.transcript) { _, newValue in
-            if speech.isRecording && !newValue.isEmpty {
+            // RONDE128_SPEECH_RESTORE_GATE: transkrip pra-restore
+            // tidak ditulis ke composer/draft selama restore.
+            if speech.isRecording && !newValue.isEmpty
+                && !SpeechService.restoreBlocked128 {
                 let needsSpace = !dictationBaseText.isEmpty
                     && !dictationBaseText.hasSuffix(" ")
                     && !dictationBaseText.hasSuffix("\n")
@@ -336,6 +339,19 @@ struct ComposerView: View {
                     send()
                 }
             }
+        }
+        // RONDE128_SPEECH_RESTORE_GATE: restore bisa mempertahankan
+        // selectedChatID yang sama sehingga activeDraftKey tidak
+        // berubah; tanpa ini teks composer + lampiran pra-restore
+        // menyeberang dan ketikan berikutnya menimpa draft hasil
+        // restore. Epoch naik di kedua jalur (Drive + bundle,
+        // termasuk rollback bundle: draft lama dimuat ulang).
+        .onChange(of: store.restoreEpoch) { _, _ in
+            dictationBaseText = ""
+            attachments = []
+            photoItems = []
+            attachmentsChatKey = nil
+            loadPersistedDraftForActiveChat()
         }
         .onChange(of: store.activeDraftKey) { _, newKey in
             if attachmentsChatKey != nil && attachmentsChatKey != newKey {

@@ -38,6 +38,47 @@ private final class AutomationOnceBox: @unchecked Sendable {
 @Observable
 @MainActor
 final class AutomationService {
+    // RONDE135_AUTOMATION_RESTORE_GATE: automation adalah
+    // permukaan eksekusi terjadwal/manual sejajar MCP ronde129/
+    // JS ronde133/browser ronde134, tetapi sebelumnya hanya
+    // tick/onLaunch yang digate launchGate ronde126 di pintu
+    // masuk: runNow manual tanpa gate sama sekali (pintu tool/
+    // headless ronde125 menolak isError sehingga run manual di
+    // tengah restore dihitung GAGAL + backoff 60/300/1800
+    // meracuni rule), loop tick/onLaunch mengecek gate sekali
+    // lalu rule berikutnya jalan sesudah fence mulai di tengah
+    // loop dengan racun backoff yang sama, handler in-flight
+    // yang menyeberang swap mencap lastRunAt/summary ke
+    // settings hasil restore (daily/interval dunia baru
+    // tertekan) + notifikasi dunia lama, dan state in-memory
+    // (failureCounts/nextRetryAt/completedLaunchRuleIDs/
+    // didRunOnLaunchThisSession) menyeberang swap. Gate =
+    // fence + jurnal bundle + artefak staging/rollback/jurnal
+    // Drive (gate recovery ronde51, sama ronde134); generasi
+    // diikat di pintu runRule.
+    static var restoreBlocked135: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    static func restoreCrossed135(generation: Int) -> Bool {
+        restoreBlocked135
+            || PersistenceStore.currentRestoreGeneration != generation
+    }
+    /// RONDE135_AUTOMATION_RESTORE_GATE: state in-memory dunia
+    /// lama dibuang; onLaunch ditekan fail-closed sampai launch
+    /// app berikut agar rule shell/js dari backup tidak meledak
+    /// otomatis sesudah restore (interval/daily tetap tick
+    /// menurut lastRunAt hasil restore, perilaku lama).
+    /// runningRuleIDs SENGAJA dipertahankan anti double-run
+    /// zombie; penyelesaiannya ditahan ikatan generasi runRule.
+    func purgeForRestore135() {
+        completedLaunchRuleIDs.removeAll()
+        didRunOnLaunchThisSession = true
+        lastAttemptAt.removeAll()
+        nextRetryAt.removeAll()
+        failureCounts.removeAll()
+        launchRecheckPending55 = false
+    }
+
     var runningRuleIDs: Set<UUID> = []
     /// RONDE36_B1_AUTOMATION_DEADLINE: di atas cap timeout LLM 600 dtk.
     static let ruleDeadlineSeconds: UInt64 = 660
@@ -150,6 +191,10 @@ final class AutomationService {
         }
         var allSucceeded = true
         for rule in rules {
+            // RONDE135_AUTOMATION_RESTORE_GATE: fence bisa mulai
+            // saat rule sebelumnya di-await; sisa loop ditunda
+            // tanpa racun backoff, bukan jalan di tengah swap.
+            if Self.restoreBlocked135 { allSucceeded = false; break }
             if runningRuleIDs.contains(rule.id) { allSucceeded = false; continue }
             let outcome = await runRule(rule, respectBackoff: true, now: Date())
             if outcome.succeeded {
@@ -194,6 +239,9 @@ final class AutomationService {
 
         for rule in rules {
             if Task.isCancelled { break }
+            // RONDE135_AUTOMATION_RESTORE_GATE: sejajar loop
+            // onLaunch; sisa rule tick ditunda ke tick berikut.
+            if Self.restoreBlocked135 { break }
             if runningRuleIDs.contains(rule.id) { continue }
             switch rule.triggerKind {
             case "interval":
@@ -223,7 +271,13 @@ final class AutomationService {
     /// Jalan manual dari UI: bypass backoff (keputusan eksplisit user).
     @discardableResult
     func runNow(_ rule: AutomationRule) async -> String {
-        await runRule(rule, respectBackoff: false, now: Date()).text
+        // RONDE135_AUTOMATION_RESTORE_GATE: run manual eksplisit
+        // pun tidak jalan di tengah swap dan tidak dihitung
+        // gagal/backoff; user mengulang sesudah restore selesai.
+        guard !Self.restoreBlocked135 else {
+            return "RESTORE_IN_PROGRESS_RONDE135: automation '\(rule.name)' tidak dijalankan selama restore; coba lagi sesudah restore selesai."
+        }
+        return await runRule(rule, respectBackoff: false, now: Date()).text
     }
 
     /// Ronde 29 (A5): `lastRunAt` HANYA dicap sesudah sukses.
@@ -236,6 +290,13 @@ final class AutomationService {
     /// onLaunch sesi berikut); manual runNow tetap bypass.
     private func runRule(_ rule: AutomationRule, respectBackoff: Bool,
                          now: Date) async -> (text: String, succeeded: Bool) {
+        // RONDE135_AUTOMATION_RESTORE_GATE: satu pintu semua
+        // pemanggil (tick/onLaunch/manual); ditahan sebelum
+        // state apa pun berubah, bukan kegagalan rule.
+        guard !Self.restoreBlocked135 else {
+            return ("RESTORE_IN_PROGRESS_RONDE135: automation '\(rule.name)' ditahan selama restore; dijalankan lagi sesudah restore selesai.", false)
+        }
+        let generation135 = PersistenceStore.currentRestoreGeneration
         guard !runningRuleIDs.contains(rule.id) else {
             return ("Automation '\(rule.name)' sedang berjalan.", false)
         }
@@ -270,7 +331,10 @@ final class AutomationService {
                     // RONDE44_ZOMBIE_SUCCESS_STAMP: handler zombie yang
                     // akhirnya sukses tetap dicap lastRunAt agar rule
                     // tidak jalan dobel (side-effect dua kali).
-                    if !r.isError && !r.wakeGateSkip {
+                    // RONDE135_AUTOMATION_RESTORE_GATE: zombie
+                    // dunia lama tidak mencap rule dunia restore.
+                    if !r.isError && !r.wakeGateSkip
+                        && !Self.restoreCrossed135(generation: generation135) {
                         self?.failureCounts[rule.id] = nil
                         self?.nextRetryAt[rule.id] = nil
                         self?.updateRuleStateHandler?(rule.id, Date(),
@@ -308,6 +372,14 @@ final class AutomationService {
         } else {
             resultText = "Handler automation belum siap."
             isError = true
+        }
+        // RONDE135_AUTOMATION_RESTORE_GATE: handler menyeberang
+        // swap (termasuk deadline/cancel di tengah fence) =
+        // hasil ditahan utuh: tanpa cap lastRunAt, notifikasi,
+        // hitungan gagal, maupun jadwal retry dunia lama.
+        // runningRuleIDs tetap dilepas defer/zombie seperti biasa.
+        if Self.restoreCrossed135(generation: generation135) {
+            return ("RESTORE_IN_PROGRESS_RONDE135: hasil automation '\(rule.name)' ditahan karena restore berjalan di tengah eksekusi; periksa ulang sesudah restore selesai.", false)
         }
         let summary = String(resultText.replacingOccurrences(of: "\n", with: " ").prefix(220))
 

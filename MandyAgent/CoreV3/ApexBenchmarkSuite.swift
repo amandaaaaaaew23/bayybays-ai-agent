@@ -59,6 +59,31 @@ struct ApexHistoryEntry: Codable {
 
 enum ApexBenchmarkSuite {
     static let ronde31Marker = "ronde31-apex-exact-12-set"
+
+    // RONDE141_APEX_RESTORE_GATE: gate tool ronde125 hanya
+    // fence+jurnal bundle dan jalur intent V3 memanggil
+    // runBenchmark langsung; loopback/recordRun/record bisa
+    // jalan di fase artefak staging/rollback, history hanya
+    // ter-gate fence, dan BenchmarkStore tanpa generasi,
+    // sehingga skor dunia lama tertulis ke store hasil
+    // restore dan badge membandingkan dua dunia. Gate =
+    // fence + jurnal bundle + artefak staging/rollback/
+    // jurnal Drive (gate recovery ronde51, sama
+    // ronde138-140) + generasi run. Tantangan putaran-2:
+    // score/dedupe/penalty/grade/badge/report/loadHistory/
+    // previousScore/summary murni baca/hitung dan bebas;
+    // suite stateless (hanya lock) jadi tidak ada purge.
+    nonisolated static var restoreBlocked141: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static let restoreHeldText141 =
+        "RESTORE_IN_PROGRESS_RONDE141: restore berjalan; benchmark ditahan dan tidak dicatat, coba lagi sesudah restore selesai."
+    nonisolated static func restoreCrossed141(
+        _ generation: Int) -> Bool {
+        restoreBlocked141
+            || generation
+                != PersistenceStore.currentRestoreGeneration
+    }
     // MARK: Skor & penalti
 
     static let duplicatePenalty = 5.0
@@ -157,6 +182,10 @@ enum ApexBenchmarkSuite {
         // RONDE111_APEX_SUMMARY_SOURCE: source Apex hanya
         // agent|loopback; label bebas tidak masuk store/SQLite.
         guard source == "agent" || source == "loopback" else { return }
+        // RONDE141_APEX_RESTORE_GATE: hasil generasi basi /
+        // tengah restore tidak dicatat ke store mana pun
+        // (SQLite sudah generasi-gated ronde40; JSON belum).
+        guard !restoreCrossed141(generation) else { return }
         // RONDE40_FIRE_FORGET_EPOCH: generation ditangkap sinkron
         // (parameter/default di pintu masuk), bukan di dalam Task.
         Task {
@@ -165,20 +194,32 @@ enum ApexBenchmarkSuite {
                     + "penalti \(String(format: "%.1f", penalty(for: result)))", generation: generation)
         }
         BenchmarkStore.record(.init(caseID: result.caseID, passed: result.passed,
-                                    ms: result.ms, source: source))
+                                    ms: result.ms, source: source),
+                              generation: generation) // RONDE141_APEX_RESTORE_GATE
     }
 
     private static let historyLock = NSLock() // RONDE39_RMW_LOCK
     @discardableResult
-    static func recordRun(_ results: [ApexResult], source: String) -> Bool {
+    static func recordRun(_ results: [ApexResult], source: String,
+                          generation: Int = PersistenceStore.currentRestoreGeneration) -> Bool {
         // RONDE111_APEX_SUMMARY_SOURCE: run berlabel asing ditolak
         // utuh sebelum history/store tercemar kategori karangan.
         guard source == "agent" || source == "loopback" else { return false }
-        // RONDE40_FIRE_FORGET_EPOCH: satu generasi untuk seluruh run.
-        let generation = PersistenceStore.currentRestoreGeneration
+        // RONDE141_APEX_RESTORE_GATE: generasi ditangkap
+        // pemanggil di pintu run (default: pintu ini); run
+        // yang menyeberang swap ditolak utuh, bukan dicatat
+        // ke history/store dunia hasil restore.
+        guard !restoreCrossed141(generation) else { return false }
         let deduped = dedupe(results)
         let cappedSource = PersistenceStore.capUTF8(source, maxBytes: 64)
         historyLock.lock()
+        // RONDE141_APEX_RESTORE_GATE: cek ulang di dalam lock
+        // sebelum RMW history (fence/artefak bisa muncul
+        // sesudah gate masuk).
+        if restoreCrossed141(generation) {
+            historyLock.unlock()
+            return false
+        }
         var history = loadHistory()
         history.append(ApexHistoryEntry( at: Date(), score: score(results),
             passedCount: deduped.filter { $0.passed && ApexCase.byID($0.caseID) != nil }.count,
@@ -193,7 +234,12 @@ enum ApexBenchmarkSuite {
                 $0, to: historyURL, maxBytes: CappedFile.smallJSONMaxBytes) // RONDE37_DIRECT_WRITERS_FENCE
         } ?? false
         historyLock.unlock()
-        for result in deduped { record(result, source: cappedSource, generation: generation) }
+        // RONDE141_APEX_RESTORE_GATE: per-kasus hanya bila
+        // belum menyeberang restore; simpan history gagal
+        // non-restore tetap mencatat per-kasus (perilaku lama).
+        if !restoreCrossed141(generation) {
+            for result in deduped { record(result, source: cappedSource, generation: generation) }
+        }
         return saved
     }
 
@@ -269,12 +315,19 @@ enum ApexBenchmarkSuite {
 
     // MARK: Loopback lokal (tanpa jaringan / LLM)
 
-    static func runLoopback() async -> [ApexResult] {
+    static func runLoopback(
+        generation: Int = PersistenceStore.currentRestoreGeneration
+    ) async -> [ApexResult] {
         var results: [ApexResult] = []
         for testCase in ApexCase.all {
             // Cancel kooperatif antar-kasus: hasil parsial dikembalikan
             // apa adanya; pemanggil melaporkan DIBATALKAN tanpa skor.
             if Task.isCancelled { break }
+            // RONDE141_APEX_RESTORE_GATE: restore mulai di
+            // tengah loopback = berhenti antar-kasus seperti
+            // cancel; pemanggil melaporkan ditahan tanpa
+            // mencatat hasil parsial dunia lama.
+            if restoreCrossed141(generation) { break }
             let start = Date()
             let outcome = await loopbackCheck(testCase.id)
             let ms = Int(Date().timeIntervalSince(start) * 1000)

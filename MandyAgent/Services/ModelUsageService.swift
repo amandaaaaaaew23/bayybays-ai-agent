@@ -91,6 +91,48 @@ final class ModelUsageStore {
     private(set) var records: [ModelUsageRecord] = []
     private let defaultsKey = "model_usage_records_v1"
 
+    // RONDE139_MODEL_RESTORE_GATE: request LLM pra-restore yang
+    // selesai sesudah swap dulu menulis hitungan/token/header
+    // limit/pesan error dunia lama ke records terpersist yang
+    // tampil di dunia hasil restore (termasuk badge limit 429
+    // untuk provider+model ber-nama sama), dan menghidupkan lagi
+    // records sesudah user reset di tengah fence. LLMClient
+    // menangkap generasi restore di pintu stream dan meneruskannya
+    // ke recordSuccess/recordError; tulisan generasi basi atau
+    // selama fence gugur. Tantangan putaran-2: hitungan/token
+    // adalah statistik perangkat (tidak ada di bundle backup),
+    // dipertahankan; purge hanya membuang diagnostik transien
+    // dunia lama (error/status/limit) yang bisa menyesatkan di
+    // dunia baru. resetAll/reset = pembersihan, selalu bebas;
+    // summaryLine/pillBadge murni baca statistik perangkat.
+    nonisolated static var restoreBlocked139: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static let restoreHeldText139 =
+        "RESTORE_IN_PROGRESS_RONDE139: restore berjalan; pencatatan usage ditahan, periksa lagi sesudah restore selesai."
+    private func restoreCrossed139(generation: Int?) -> Bool {
+        if Self.restoreBlocked139 { return true }
+        if let generation,
+           generation != PersistenceStore.currentRestoreGeneration {
+            return true
+        }
+        return false
+    }
+    /// RONDE139_MODEL_RESTORE_GATE: diagnostik transien dunia
+    /// lama dibuang di kedua situs purge; hitungan/token
+    /// statistik perangkat dipertahankan.
+    func purgeForRestore139() {
+        for idx in records.indices {
+            records[idx].lastError = nil
+            records[idx].lastErrorAt = nil
+            records[idx].lastStatusCode = nil
+            records[idx].lastRetryAfterSeconds = nil
+            records[idx].limitResetAt = nil
+            records[idx].limitHeaderInfo = nil
+        }
+        persist()
+    }
+
     private init() {
         // RONDE39_CAP_TULIS_BACA: load ikut cap tulis 128/128KB.
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
@@ -165,7 +207,11 @@ final class ModelUsageStore {
     }
 
     func recordSuccess(provider: String, model: String, usage: TokenUsage?,
-                       limitHeaderInfo: String?, limitResetAt: Date?) {
+                       limitHeaderInfo: String?, limitResetAt: Date?,
+                       generation139: Int? = nil) {
+        // RONDE139_MODEL_RESTORE_GATE: sukses request generasi
+        // basi tidak dicatat ke dunia hasil restore.
+        guard !restoreCrossed139(generation: generation139) else { return }
         mutate(provider: provider, model: model) { rec in
             rec.requests += 1
             rec.successes += 1
@@ -192,7 +238,11 @@ final class ModelUsageStore {
 
     func recordError(provider: String, model: String, statusCode: Int?,
                      message: String, retryAfterSeconds: Int?,
-                     limitHeaderInfo: String?, limitResetAt: Date?) {
+                     limitHeaderInfo: String?, limitResetAt: Date?,
+                     generation139: Int? = nil) {
+        // RONDE139_MODEL_RESTORE_GATE: error/limit request
+        // generasi basi tidak dicatat ke dunia hasil restore.
+        guard !restoreCrossed139(generation: generation139) else { return }
         mutate(provider: provider, model: model) { rec in
             rec.requests += 1
             rec.errors += 1

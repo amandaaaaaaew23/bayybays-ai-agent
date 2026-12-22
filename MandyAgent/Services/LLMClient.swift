@@ -904,7 +904,11 @@ enum LLMClient {
                        forceDisableTools: Bool = false,
                        onDebugPayload: @escaping (String) -> Void,
                        onRawStreamLine: ((String) -> Void)? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
-        AsyncThrowingStream { continuation in
+        // RONDE139_MODEL_RESTORE_GATE: generasi ditangkap di pintu
+        // stream (sebelum task jalan) agar pencatatan usage request
+        // pra-restore gugur sesudah swap, bukan masuk dunia baru.
+        let generation139 = PersistenceStore.currentRestoreGeneration
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let (req, debug) = try PayloadBuilder.buildRequest(
@@ -923,10 +927,12 @@ enum LLMClient {
                         try await streamRequest(req: req, profile: profile,
                                                 isFreeGateway: isFreeGateway,
                                                 idleTimeout99: settings.timeoutSeconds,
+                                                generation139: generation139,
                                                 continuation: continuation, onRawLine: rawLogger)
                     } else {
                         try await singleRequest(req: req, profile: profile,
                                                 isFreeGateway: isFreeGateway,
+                                                generation139: generation139,
                                                 continuation: continuation, onRawLine: rawLogger)
                     }
                     continuation.finish()
@@ -1055,6 +1061,7 @@ enum LLMClient {
     private static func streamRequest(req: URLRequest, profile: ProviderProfile,
                                       isFreeGateway: Bool = false,
                                       idleTimeout99: Double = 120,
+                                      generation139: Int,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
@@ -1087,7 +1094,8 @@ enum LLMClient {
             await ModelUsageStore.shared.recordError(
                 provider: profile.name, model: profile.model, statusCode: status,
                 message: msg, retryAfterSeconds: limitHeaders.retryAfter,
-                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt,
+                generation139: generation139)
             throw LLMError(message: msg, statusCode: status,
                            retryAfterSeconds: limitHeaders.retryAfter,
                            limitHeaderInfo: limitHeaders.info,
@@ -1545,7 +1553,8 @@ enum LLMClient {
         }
         await ModelUsageStore.shared.recordSuccess(
             provider: profile.name, model: profile.model, usage: collectedUsage,
-            limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+            limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt,
+            generation139: generation139)
     }
 
     private static func parseUsage(obj: [String: Any], kind: ProviderKind) -> TokenUsage? {
@@ -1579,6 +1588,7 @@ enum LLMClient {
 
     private static func singleRequest(req: URLRequest, profile: ProviderProfile,
                                       isFreeGateway: Bool = false,
+                                      generation139: Int,
                                       continuation: AsyncThrowingStream<StreamEvent, Error>.Continuation,
                                       onRawLine: ((String) -> Void)?) async throws {
         let kind = profile.kind
@@ -1599,7 +1609,8 @@ enum LLMClient {
             await ModelUsageStore.shared.recordError(
                 provider: profile.name, model: profile.model, statusCode: status,
                 message: msg, retryAfterSeconds: limitHeaders.retryAfter,
-                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt,
+                generation139: generation139)
             throw LLMError(message: msg, statusCode: status,
                            retryAfterSeconds: limitHeaders.retryAfter,
                            limitHeaderInfo: limitHeaders.info,
@@ -1799,11 +1810,13 @@ enum LLMClient {
             continuation.yield(.usage(usage))
             await ModelUsageStore.shared.recordSuccess(
                 provider: profile.name, model: profile.model, usage: usage,
-                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt,
+                generation139: generation139)
         } else {
             await ModelUsageStore.shared.recordSuccess(
                 provider: profile.name, model: profile.model, usage: nil,
-                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt)
+                limitHeaderInfo: limitHeaders.info, limitResetAt: limitHeaders.resetAt,
+                generation139: generation139)
         }
     }
 
