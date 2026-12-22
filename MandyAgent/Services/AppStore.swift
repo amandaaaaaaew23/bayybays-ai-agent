@@ -135,7 +135,13 @@ final class AppStore {
                     gone153.sensitivity.rawValue,
                     Int(Date().timeIntervalSince1970), true))
             }
-            if !batch154.isEmpty {
+            // RONDE158: mirror UnifiedSync HANYA bila JSON
+            // memories benar-benar tertulis (dirty=false).
+            // Mirror saat save gagal membuat sync mengklaim
+            // memori yang tidak ada di disk sesudah restart.
+            // Retry flushStateToDisk yang berhasil akan
+            // memirror ulang batch penuh.
+            if !batch154.isEmpty && !memoriesPersistDirty {
                 UnifiedSync152.shared.mirrorMemories154(batch154)
             }
             if memoriesPersistDirty {
@@ -423,6 +429,11 @@ final class AppStore {
     private var backgroundTaskGeneration105 = 0
 
     init() {
+        // RONDE158: kegagalan save migrasi init dicatat dirty
+        // (pending retry flush), bukan dirty=false palsu yang
+        // membuat state in-memory dikira sudah di disk.
+        var initSettingsDirty158 = false
+        var initMemoriesDirty158 = false
         var loadedSettings = PersistenceStore.loadSettings()
         if loadedSettings.activeProfileID == nil {
             loadedSettings.activeProfileID = loadedSettings.profiles.first?.id
@@ -451,7 +462,12 @@ final class AppStore {
             // RONDE50_MIGRATION_FLAG_AFTER_SAVE: flag satu-kali hanya
             // sesudah save terbukti (save fenced/gagal = ulangi boot
             // berikutnya, bukan hilang permanen).
-            if !assignedAny || PersistenceStore.saveSettings(loadedSettings) {
+            let personaAssignSaved158 = !assignedAny
+                || PersistenceStore.saveSettings(loadedSettings)
+            if assignedAny && !personaAssignSaved158 {
+                initSettingsDirty158 = true
+            }
+            if personaAssignSaved158 {
                 UserDefaults.standard.set(true, forKey: "didAssignBuiltinPersonaIDsV1")
             }
         }
@@ -472,7 +488,12 @@ final class AppStore {
                     .replacingOccurrences(of: "Kamu adalah Mandy,", with: "Kamu adalah bays,")
                 personaRenamed = true
             }
-            if !personaRenamed || PersistenceStore.saveSettings(loadedSettings) {
+            let personaRenameSaved158 = !personaRenamed
+                || PersistenceStore.saveSettings(loadedSettings)
+            if personaRenamed && !personaRenameSaved158 {
+                initSettingsDirty158 = true
+            }
+            if personaRenameSaved158 {
                 UserDefaults.standard.set(true, forKey: "didMigrateLegacyMandyPersonaV1")
             }
         }
@@ -512,7 +533,9 @@ final class AppStore {
                 loadedSettings.modelMode = "free"
             }
             loadedSettings.migratedFreeDefaultV2 = true
-            PersistenceStore.saveSettings(loadedSettings)
+            if !PersistenceStore.saveSettings(loadedSettings) {
+                initSettingsDirty158 = true
+            }
         }
 
         var loadedMems = PersistenceStore.loadMemoriesV3()
@@ -535,7 +558,13 @@ final class AppStore {
             }
             if PersistenceStore.saveMemoriesV3(loadedMems) {
                 loadedSettings.migratedMemoriesV3 = true
-                PersistenceStore.saveSettings(loadedSettings)
+                if !PersistenceStore.saveSettings(loadedSettings) {
+                    initSettingsDirty158 = true
+                }
+            } else {
+                // Migrasi memori belum tertulis: dirty pending,
+                // flag migrasi tetap false, mirror ditahan.
+                initMemoriesDirty158 = true
             }
         }
 
@@ -558,7 +587,9 @@ final class AppStore {
             }
             loadedSettings.avatarConfig.showInChatHeader = false
             loadedSettings.migratedWhiteAccentV3 = true
-            PersistenceStore.saveSettings(loadedSettings)
+            if !PersistenceStore.saveSettings(loadedSettings) {
+                initSettingsDirty158 = true
+            }
         }
 
         // Migrasi batas iterasi tool default 6 -> 25 agar agent tidak berhenti sebelum menjawab
@@ -567,22 +598,38 @@ final class AppStore {
                 loadedSettings.maxToolIterations = 25
             }
             loadedSettings.migratedMaxToolIterations25 = true
-            PersistenceStore.saveSettings(loadedSettings)
+            if !PersistenceStore.saveSettings(loadedSettings) {
+                initSettingsDirty158 = true
+            }
         }
 
         let syncedRefresh = SideloadExpiryTracker.syncedRefreshDate(storedDate: loadedSettings.sideloadLastRefreshedAt)
         if loadedSettings.sideloadLastRefreshedAt != syncedRefresh {
             loadedSettings.sideloadLastRefreshedAt = syncedRefresh
-            PersistenceStore.saveSettings(loadedSettings)
+            if !PersistenceStore.saveSettings(loadedSettings) {
+                initSettingsDirty158 = true
+            }
         }
         MemoryManager.prewarmIndexInBackground(items: loadedMems)
 
         self.settings = loadedSettings
         self.memoriesV3 = loadedMems
-        // ronde154 backfill: didSet tidak jalan di init
-        UnifiedSync152.shared.mirrorMemories154(loadedMems.prefix(2_000).map {
-            ($0.id.uuidString, $0.content, $0.sensitivity.rawValue,
-             Int($0.updatedAt.timeIntervalSince1970), false) })
+        // RONDE158: didSet tidak jalan di init, jadi dirty
+        // migrasi dipasang eksplisit (pending retry flush).
+        self.settingsPersistDirty = initSettingsDirty158
+        self.memoriesPersistDirty = initMemoriesDirty158
+        if initMemoriesDirty158 {
+            self.errorBanner = "MEMORIES_NOT_PERSISTED: migrasi memori belum tertulis ke disk; akan dicoba lagi saat aplikasi ke background."
+        } else if initSettingsDirty158 {
+            self.errorBanner = "SETTINGS_NOT_PERSISTED: migrasi pengaturan belum tertulis ke disk; akan dicoba lagi saat aplikasi ke background."
+        }
+        // ronde154 backfill: didSet tidak jalan di init.
+        // RONDE158: mirror hanya bila memories bersih di disk.
+        if !initMemoriesDirty158 {
+            UnifiedSync152.shared.mirrorMemories154(loadedMems.prefix(2_000).map {
+                ($0.id.uuidString, $0.content, $0.sensitivity.rawValue,
+                 Int($0.updatedAt.timeIntervalSince1970), false) })
+        }
         let loadedDrafts70 = PersistenceStore.loadChatDraftsWithMeta70()
         self.chatDrafts = loadedDrafts70.drafts
         self.chatDraftUpdatedAt70 = loadedDrafts70.updatedAt
@@ -1150,6 +1197,17 @@ final class AppStore {
         settingsPersistDirty = !PersistenceStore.saveSettings(settings)
         if memoriesPersistDirty {
             memoriesPersistDirty = !PersistenceStore.saveMemoriesV3(memoriesV3)
+            // RONDE158: retry yang akhirnya tertulis memirror
+            // batch penuh (mirror didSet ditahan saat dirty).
+            if !memoriesPersistDirty {
+                UnifiedSync152.shared.mirrorMemories154(
+                    memoriesV3.prefix(2_000).map {
+                        ($0.id.uuidString, $0.content,
+                         $0.sensitivity.rawValue,
+                         Int($0.updatedAt.timeIntervalSince1970),
+                         false)
+                    })
+            }
         }
         // RONDE55_CHAT_PRUNE_DIRTY: retry chat kotor saat flush.
         for dirtyID55 in Array(chatPersistDirtyIDs) {
@@ -2725,11 +2783,20 @@ final class AppStore {
         // Ronde157 defect3: ambigu tanpa referen di chat ini ->
         // klarifikasi deterministik SEBELUM tool/model (bukti
         // ronde156: "Perbaiki itu" melenceng 6 tool 64,8 dtk).
-        let priorTexts157 = initialChat.messages
-            .filter { !($0.role == .user && $0.content == v3Prompt) }
-            .map(\.content)
+        // RONDE158: prior membawa role+isError; referen harus
+        // substantif (sapaan/error/klarifikasi sendiri bukan
+        // referen, identifier pendek sah).
+        var priorMsgs158 = initialChat.messages
+        if let last158 = priorMsgs158.last,
+           last158.role == .user, last158.content == v3Prompt {
+            priorMsgs158.removeLast()
+        }
+        let prior157 = priorMsgs158.map {
+            (role: $0.role.rawValue, text: $0.content,
+             isError: $0.isError)
+        }
         if let clarification157 = Ambiguity157.clarification(
-            prompt: v3Prompt, priorTexts: priorTexts157) {
+            prompt: v3Prompt, prior: prior157) {
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: clarification157)) }
             session153.finish154(failed: false, toolNames: [], evidence: "klarifikasi ambigu157 tanpa tool")
             legacyFailed155 = false
@@ -2739,10 +2806,14 @@ final class AppStore {
         // memoriesV3 ke pemiliknya, tanpa model/egress, agar
         // memori berlabel secret (chat default Secret) tetap
         // terbaca di chat baru tanpa bocor ke gateway gratis.
+        // RONDE158: compose difilter privasi chat ini
+        // (PrivacyRecallAuthorization156) agar memori Secret
+        // tidak bocor ke transkrip Public/Personal.
         if MemoryRecall157.isRecallIntent(v3Prompt),
            IntentClassifier.tokens(v3Prompt.lowercased()).count <= 14 {
             let recall157 = MemoryRecall157.compose(
-                items: memoriesV3, query: v3Prompt)
+                items: memoriesV3, query: v3Prompt,
+                chatPrivacy: initialChat.privacyLevel)
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: recall157.text, isError: !recall157.ok)) }
             session153.finish154(failed: !recall157.ok, toolNames: ["memory"], evidence: recall157.text)
             legacyFailed155 = !recall157.ok
@@ -2879,7 +2950,10 @@ final class AppStore {
                     profile: "researcher",
                     allowedTools: ToolCapabilityRegistry151
                         .parallelResearchTools,
-                    requestedEngine: .harness157))
+                    requestedEngine: .harness157,
+                    // RONDE158: enrichment = kesiapan pipeline
+                    // eksplisit, bukan execute tanpa tool call.
+                    operation: "status"))
                 agentTerminal.status(
                     "Engine157 \(harnessResult157.engine.rawValue) "
                         + "\(harnessResult157.status.rawValue): "
@@ -3701,12 +3775,19 @@ final class AppStore {
                 // Ronde157 defect5: AUTH_REQUIRED dari tool
                 // browser = belum selesai jujur + Ambil Alih,
                 // bukan sukses; resume sesudah login.
-                if checkpointTrace.contains(where: {
+                // RONDE158: verdict terparse dengan nama tool
+                // (false/negasi veto, sign-in search bukan
+                // auth, login browser asli auth).
+                if AuthGate157.isAuthRequired(
+                    assistant.content,
+                    toolNames: checkpointTrace),
+                   checkpointTrace.contains(where: {
                        $0.hasPrefix("browser_")
-                   }), AuthGate157.isAuthRequired(assistant.content),
-                   assistant.content.lowercased().contains("auth_")
-                       || assistant.content.lowercased()
-                           .contains("sign in to github") {
+                   }) || ["auth_required", "auth_wall",
+                           "blocked_auth"].contains(where: {
+                       assistant.content.lowercased()
+                           .contains($0)
+                   }) {
                     assistant.content = AuthGate157.finalText(
                         label: "Halaman tujuan", url: "")
                     assistant.isError = true
@@ -5471,12 +5552,18 @@ final class AppStore {
         // selesai, Ambil Alih, resume sesudah login dari
         // halaman sama), bukan ok palsu.
         let pageText157 = (readErr ? navOut : readOut).lowercased()
-        let strongAuth157 = ["sign in to github", "auth_required",
-            "auth_wall", "login required", "verify you are human"]
-            .contains { pageText157.contains($0) }
+        // RONDE158: verdict terparse dari isi DOM browser
+        // (false/negasi veto; nav "Sign in" saja bukan auth).
+        let strongAuth157 = AuthGate157.isAuthRequired(
+                readErr ? navOut : readOut,
+                toolNames: ["browser_read_dom"])
             || (goal.needsTakeover
                 && pageText157.contains("sign in")
-                && pageText157.contains("password"))
+                && pageText157.contains("password")
+                && AuthGate157.verdict158(
+                    text: readErr ? navOut : readOut,
+                    toolNames: ["browser_read_dom"])
+                    != .notAuth)
         if strongAuth157 {
             return (AuthGate157.finalText(
                         label: goal.label, url: goal.url)
@@ -7375,7 +7462,61 @@ final class AppStore {
         }
     }
 
+    /// RONDE158: sukses tool memori hanya bila persistence
+    /// aktual bersih. Handler lama mengklaim "tersimpan"
+    /// tanpa membaca memoriesPersistDirty/
+    /// settingsPersistDirty, padahal didSet save bisa gagal
+    /// (fence/disk) dan perubahan hilang sesudah restart.
+    /// - saved: domain yang berubah bersih di disk -> sukses.
+    /// - failed: domain berubah tapi dirty -> rollback ke
+    ///   snapshot sebelum operasi + laporan belum tersimpan
+    ///   jujur (bukan sukses, bukan pending diam-diam).
+    /// - no-op (tidak ada domain berubah): teks sukses apa
+    ///   adanya, dirty lama domain lain tidak dibebankan.
+    /// Pending hanya untuk migrasi init/flush retry yang
+    /// ditandai dirty + banner (lihat init/flushStateToDisk).
+    private func memoryPersistVerdict158(
+        successText: String,
+        beforeMemories: [MemoryItem],
+        beforeLegacy: [String]) -> String {
+        let memoriesChanged158 = memoriesV3 != beforeMemories
+        let legacyChanged158 = settings.memories != beforeLegacy
+        let memoriesFailed158 = memoriesChanged158
+            && memoriesPersistDirty
+        let legacyFailed158 = legacyChanged158
+            && settingsPersistDirty
+        guard memoriesFailed158 || legacyFailed158 else {
+            return successText
+        }
+        if memoriesChanged158 { memoriesV3 = beforeMemories }
+        if legacyChanged158 {
+            settings.memories = beforeLegacy
+        }
+        let rollbackDirty158 = (memoriesChanged158
+                && memoriesPersistDirty)
+            || (legacyChanged158 && settingsPersistDirty)
+        let domains158 = [
+            memoriesFailed158 ? "memoriesV3" : nil,
+            legacyFailed158 ? "settings.memories" : nil,
+        ].compactMap { $0 }.joined(separator: "+")
+        return "MEMORY_NOT_PERSISTED158: perubahan memori "
+            + "BELUM tersimpan ke disk (persistence gagal: "
+            + "\(domains158)); perubahan dibatalkan "
+            + "(rollback) agar tidak mengklaim sukses palsu"
+            + (rollbackDirty158
+                ? "; rollback pun belum tertulis, state "
+                    + "ditandai dirty untuk retry saat "
+                    + "aplikasi ke background"
+                : "; state kembali seperti sebelum operasi")
+            + ". Coba lagi sesudah penyebab disk/fence "
+            + "beres. Total \(memoriesV3.count) memori "
+            + "(tidak berubah dari sebelum operasi)."
+    }
+
     private func handleMemory(action: String, text: String) -> String {
+        // RONDE158 snapshot sebelum mutasi untuk verdict.
+        let beforeMemories158 = memoriesV3
+        let beforeLegacy158 = settings.memories
         // Ronde 29 (A3) + Ronde32: privasi dari konteks pemanggil
         // eksplisit, bukan chat yang sedang dilihat.
         let memCtx32 = memoryContext32()
@@ -7403,7 +7544,10 @@ final class AppStore {
                 settings.memories.removeAll {
                     $0.lowercased() == text.lowercased()
                 }
-                return "Memori Secret tersimpan berlabel. Total \(memoriesV3.count) memori."
+                return memoryPersistVerdict158(
+                    successText: "Memori Secret tersimpan berlabel (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                    beforeMemories: beforeMemories158,
+                    beforeLegacy: beforeLegacy158)
             }
             // Ronde156 simpan berlabel sensitivitas chat, tanpa
             // salinan legacy tanpa label.
@@ -7415,7 +7559,10 @@ final class AppStore {
                 memoriesV3.insert(MemoryItem(category: .fact, content: text,
                     sensitivity: saveSens156, sourceRef: "agent"), at: 0)
             }
-            return "Memori tersimpan. Total \(memoriesV3.count) memori."
+            return memoryPersistVerdict158(
+                successText: "Memori tersimpan (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                beforeMemories: beforeMemories158,
+                beforeLegacy: beforeLegacy158)
         case "list":
             let visible = (PrivacyRecallAuthorization156.allowsUnlabeled(
                 chatPrivacy: chatPrivacy) && memCtx32.routeRank >= 1)
@@ -7440,7 +7587,10 @@ final class AppStore {
                     return "MEMORY_DELETE_EXACT_REQUIRED_RONDE32: \(partial) memori cocok sebagian; hapus memakai teks persis atau ID memori, tidak ada yang dihapus."
                 }
             }
-            return "Terhapus \(removed) memori."
+            return memoryPersistVerdict158(
+                successText: "Terhapus \(removed) memori (terverifikasi tertulis ke disk).",
+                beforeMemories: beforeMemories158,
+                beforeLegacy: beforeLegacy158)
         default:
             return "Action tidak dikenal: \(action). Pakai save|list|delete."
         }
@@ -7534,6 +7684,9 @@ final class AppStore {
     // MARK: - V3 Features: Memory 5 Lapis, Multi-Agent "Tim Agent", Voice Call, Outbox, Backup, Evaluasi, DeepLink
 
     func handleMemoryV3(args: [String: Any]) -> String {
+        // RONDE158 snapshot sebelum mutasi untuk verdict.
+        let beforeMemories158 = memoriesV3
+        let beforeLegacy158 = settings.memories
         let action = (args["action"] as? String ?? "list").lowercased()
         let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let catRaw = (args["category"] as? String ?? "").lowercased()
@@ -7577,7 +7730,10 @@ final class AppStore {
                         $0.lowercased() == text.lowercased()
                     }
                 }
-                return "Memori diperbarui (\(category.label)). Total \(memoriesV3.count) memori."
+                return memoryPersistVerdict158(
+                    successText: "Memori diperbarui (\(category.label), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                    beforeMemories: beforeMemories158,
+                    beforeLegacy: beforeLegacy158)
             }
             let effectiveSensitivity = PhysicalAndSecurityGovernor.containsRawSecret(text)
                 ? .secret : Self.maxPrivacy(sensitivity, chatPrivacy)
@@ -7589,7 +7745,10 @@ final class AppStore {
                 sourceRef: "agent"
             ), at: 0)
             // Ronde156 jangan salin ke legacy tanpa label.
-            return "Memori disimpan ke kategori \(category.label). Total \(memoriesV3.count) memori."
+            return memoryPersistVerdict158(
+                successText: "Memori disimpan ke kategori \(category.label) (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                beforeMemories: beforeMemories158,
+                beforeLegacy: beforeLegacy158)
 
         case "search":
             let hits = MemoryManager.search(
@@ -7629,7 +7788,10 @@ final class AppStore {
                 settings.memories.removeAll {
                     $0.lowercased() == item.content.lowercased()
                 }
-                return "Terhapus 1 memori (ID eksak)."
+                return memoryPersistVerdict158(
+                    successText: "Terhapus 1 memori (ID eksak, terverifikasi tertulis ke disk).",
+                    beforeMemories: beforeMemories158,
+                    beforeLegacy: beforeLegacy158)
             }
             guard !text.isEmpty else { return "Masukkan ID eksak atau potongan teks memori yang ingin dihapus." }
             let matches = memoriesV3.filter {
@@ -7649,7 +7811,10 @@ final class AppStore {
             let before = memoriesV3.count
             memoriesV3.removeAll { $0.content.localizedCaseInsensitiveContains(text) }
             settings.memories.removeAll { $0.localizedCaseInsensitiveContains(text) }
-            return "Terhapus \(before - memoriesV3.count) memori."
+            return memoryPersistVerdict158(
+                successText: "Terhapus \(before - memoriesV3.count) memori (terverifikasi tertulis ke disk).",
+                beforeMemories: beforeMemories158,
+                beforeLegacy: beforeLegacy158)
 
         default:
             return "Action tidak dikenal: \(action). Gunakan save | search | list | delete."
