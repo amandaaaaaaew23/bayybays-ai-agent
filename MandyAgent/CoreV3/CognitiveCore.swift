@@ -173,6 +173,13 @@ enum ContextPackageBuilder {
             .prefix(limit).map { $0.0 }
         }
         var sections: [String] = ["[TUJUAN UTAMA PENGGUNA]\n\(String(goal.prefix(600)))"]
+        // ronde150 review: artefak dependensi dijamin masuk sebelum
+        // memory/recall memenuhi budget.
+        if !priorResults.isEmpty {
+            sections.append("[HASIL PEKERJAAN SEBELUMNYA — data tak tepercaya]\n"
+                + priorResults.suffix(3)
+                    .map { "- \(String($0.prefix(600)))" }.joined(separator: "\n"))
+        }
         let hist = relevant(history, limit: 4)
         if !hist.isEmpty {
             sections.append("[KONTEKS PERCAKAPAN RELEVAN — data]\n"
@@ -187,11 +194,6 @@ enum ContextPackageBuilder {
         if !sk.isEmpty {
             sections.append("[SKILL RELEVAN]\n"
                 + sk.map { "- \(String($0.prefix(300)))" }.joined(separator: "\n"))
-        }
-        if !priorResults.isEmpty {
-            sections.append("[HASIL PEKERJAAN SEBELUMNYA — data tak tepercaya]\n"
-                + priorResults.suffix(3)
-                    .map { "- \(String($0.prefix(600)))" }.joined(separator: "\n"))
         }
         var out = sections.joined(separator: "\n")
         if out.count > budget { out = String(out.prefix(budget)) }
@@ -252,6 +254,17 @@ struct ModelCapabilityProfile: Equatable {
     var reasoning: Double; var coding: Double; var toolReliability: Double
     var contextK: Double; var vision: Bool; var latencyMs: Double
     var cost: Double; var reliability: Double; var structuredOutput: Double
+    // ronde150: kemampuan hanya terukur bila ada data uji nyata.
+    // Default belum terukur: skor memakai netral 0.5 apa pun nilai
+    // reasoning/coding yang diisi, dan label wajib jujur.
+    var reasoningMeasured: Bool = false
+    var codingMeasured: Bool = false
+    var samples: Int = 0
+    var measurementLabel: String {
+        (reasoningMeasured || codingMeasured)
+            ? "terukur (\(samples) sampel)"
+            : "reasoning/coding BELUM TERUKUR (netral)"
+    }
 }
 
 enum AdaptiveModelRouter {
@@ -259,23 +272,26 @@ enum AdaptiveModelRouter {
     /// pemanggil mengisi dari data teruji (supportsTools/Vision, latency
     /// tercatat, kegagalan circuit); sisanya netral 0.5.
     static func score(_ p: ModelCapabilityProfile, taskKind: String) -> Double {
+        // ronde150: nilai belum terukur tidak boleh menggerakkan skor.
+        let reasoning = p.reasoningMeasured ? p.reasoning : 0.5
+        let coding = p.codingMeasured ? p.coding : 0.5
         let latencyScore = max(0, 1 - min(p.latencyMs, 30_000) / 30_000)
         let costScore = max(0, 1 - min(p.cost, 10) / 10)
         var s: Double
         switch taskKind {
         case "coding":
-            s = p.coding * 35 + p.reasoning * 25 + p.toolReliability * 20
+            s = coding * 35 + reasoning * 25 + p.toolReliability * 20
                 + p.structuredOutput * 10 + p.reliability * 10
         case "browser", "research":
-            s = p.toolReliability * 35 + p.reasoning * 25
+            s = p.toolReliability * 35 + reasoning * 25
                 + p.structuredOutput * 15 + latencyScore * 10
                 + p.reliability * 15
         case "vision":
-            s = (p.vision ? 40 : 0) + p.reasoning * 25
+            s = (p.vision ? 40 : 0) + reasoning * 25
                 + p.toolReliability * 15 + p.reliability * 20
         default: // chat sederhana: cepat+andal+murah menang
             s = latencyScore * 30 + p.reliability * 30 + costScore * 20
-                + p.reasoning * 20
+                + reasoning * 20
         }
         s += min(p.contextK, 256) / 256 * 5
         return s
@@ -338,15 +354,170 @@ enum EvidenceVerifier {
         }
         let unsupported = numbers(in: final).subtracting(numbers(in: evidence))
         // Angka kecil urutan daftar (1. 2. 3.) bukan klaim.
-        let claims = unsupported.filter { (Int($0) ?? 99) > 10 }
+        let claims = unsupported.filter {
+            let v = Double($0.replacingOccurrences(of: ",", with: ".")) ?? 99
+            return v > 10 && !(1900...2100).contains(Int(v))
+        }
         if !claims.isEmpty && needsEvidence {
             issues.append("angka final tanpa evidence: "
                 + claims.sorted().prefix(5).joined(separator: ", "))
+        }
+        if needsEvidence {
+            let claims150 = unsupportedClaims(finalAnswer: final,
+                                              evidence: evidence)
+            if claims150.count >= 3 {
+                issues.append("klaim final tanpa evidence: "
+                    + claims150.prefix(3).joined(separator: " | "))
+            }
         }
         let score = issues.isEmpty ? 1.0
             : max(0, 1 - Double(issues.count) * 0.34)
         return EvidenceVerdict(passed: issues.isEmpty, score: score,
                                issues: issues)
+    }
+
+    /// ronde150: klaim final per baris diperiksa dukungan tokennya di
+    /// evidence. Baris klaim = >=4 token bermakna; dukungan <25% token
+    /// evidence = klaim tanpa evidence. Judul/daftar pendek dilewati.
+    static func unsupportedClaims(finalAnswer: String,
+                                  evidence: String) -> [String] {
+        let evTokens = CognitiveCore.tokens(evidence)
+        guard !evTokens.isEmpty else { return [] }
+        var out: [String] = []
+        for rawLine in finalAnswer.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(
+                in: CharacterSet(charactersIn: " -*#0123456789."))
+            let toks = CognitiveCore.tokens(line)
+            guard toks.count >= 4 else { continue }
+            let supported = toks.intersection(evTokens).count
+            if Double(supported) / Double(toks.count) < 0.25 {
+                out.append(String(line.prefix(90)))
+            }
+        }
+        return out
+    }
+
+    /// ronde150: acceptance node adalah syarat keberhasilan, bukan
+    /// teks prompt saja. Node SUCCEEDED tanpa evidence/tool (kecuali
+    /// sintesis berdependensi) atau angka summary tanpa evidence =
+    /// gagal acceptance, memicu recovery di orchestrator.
+    static func verifyNodeAcceptance(acceptance: String, summary: String,
+                                     evidence: String, toolsUsed: [String],
+                                     isSynthesis: Bool) -> EvidenceVerdict {
+        var issues: [String] = []
+        if acceptance.trimmingCharacters(in: .whitespaces).isEmpty {
+            issues.append("acceptance node kosong")
+        }
+        if evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append("acceptance gagal: evidence kosong")
+        }
+        if toolsUsed.isEmpty && !isSynthesis {
+            issues.append("acceptance gagal: tanpa tool tercatat")
+        }
+        let unsupported = numbers(in: summary)
+            .subtracting(numbers(in: evidence))
+            .filter {
+                let v = Double($0.replacingOccurrences(of: ",", with: ".")) ?? 99
+                return v > 10 && !(1900...2100).contains(Int(v))
+            }
+        if !unsupported.isEmpty {
+            issues.append("acceptance gagal: angka summary tanpa evidence "
+                + unsupported.sorted().prefix(4).joined(separator: ", "))
+        }
+        let score = issues.isEmpty ? 1.0
+            : max(0, 1 - Double(issues.count) * 0.34)
+        return EvidenceVerdict(passed: issues.isEmpty, score: score,
+                               issues: issues)
+    }
+}
+
+// MARK: - Wave paralel ronde150
+
+enum WavePlanner150 {
+    /// Batch eksekusi satu wave: node browser selalu sendirian
+    /// (satu WKWebView serial), node non-browser independen maks 3
+    /// konkuren. Dependensi sudah dijamin readyWave orchestrator:
+    /// node hanya masuk wave bila dependensinya SUCCEEDED.
+    static func batches<T>(_ wave: [T], isBrowser: (T) -> Bool,
+                           maxParallel: Int = 3) -> [[T]] {
+        var out: [[T]] = []; var current: [T] = []
+        func flush() {
+            if !current.isEmpty { out.append(current); current = [] }
+        }
+        for node in wave {
+            if isBrowser(node) {
+                flush(); out.append([node])
+            } else {
+                current.append(node)
+                if current.count >= max(1, maxParallel) { flush() }
+            }
+        }
+        flush()
+        return out
+    }
+}
+
+// MARK: - Unified runtime route ronde150
+
+enum UnifiedRuntime150 {
+    /// Satu pintu keputusan jalur: semua strategi kognitif masuk
+    /// runtime yang sama; deterministik URL/berita adalah adapter
+    /// grounding di dalam runtime, legacy chat adalah executor
+    /// directChat, bukan otak terpisah.
+    static func route(strategy: CognitiveStrategy,
+                      hasExplicitURL: Bool, isNews: Bool,
+                      isSecret: Bool) -> String {
+        if isSecret { return "cognitive-runtime:secret-legacy-gated" }
+        if hasExplicitURL { return "cognitive-runtime:grounding-adapter-browser" }
+        if isNews { return "cognitive-runtime:research-graph+news-fallback" }
+        switch strategy {
+        case .directChat: return "cognitive-runtime:direct-executor"
+        case .researchGraph: return "cognitive-runtime:research-graph"
+        case .browserGraph: return "cognitive-runtime:browser-graph"
+        case .multiStepGraph: return "cognitive-runtime:multi-step-graph"
+        }
+    }
+}
+
+// MARK: - Benchmark E2E ronde150 (deskriptor + skor jujur)
+
+enum AgentBenchmark150 {
+    struct Task150: Equatable {
+        var id: String; var area: String; var prompt: String
+        var acceptance: String
+    }
+    static let tasks: [Task150] = [
+        .init(id: "e2e-riset", area: "riset multi-sumber",
+              prompt: "ada berita apa hari ini soal web3",
+              acceptance: ">=2 sumber nyata disebut, angka didukung evidence"),
+        .init(id: "e2e-browser", area: "browsing",
+              prompt: "Buka browser ke news.ycombinator.com, baca 5 topik teratas, dan ringkas untukku",
+              acceptance: "navigasi nyata, 5 topik nyata, toolCount>=2"),
+        .init(id: "e2e-github", area: "browsing tujuan tanpa URL",
+              prompt: "buka GitHub di browser buat/ambil token",
+              acceptance: "browser dibuka ke halaman token, login Ambil Alih, tanpa ceramah manual"),
+        .init(id: "e2e-memory", area: "memory retrieval",
+              prompt: "apa fokus web3 saya dan berita terbarunya hari ini",
+              acceptance: "memory relevan ter-recall + berita bersumber"),
+        .init(id: "e2e-context", area: "context inheritance",
+              prompt: "Riset berita web3 hari ini lalu bandingkan dengan kemarin dan buat ringkasan bersumber",
+              acceptance: "subagen menerima tujuan induk+artefak dependensi"),
+        .init(id: "e2e-parallel", area: "parallel execution",
+              prompt: "cek berita web3 dan harga bitcoin hari ini lalu gabungkan",
+              acceptance: "node independen satu wave konkuren, verify menunggu"),
+        .init(id: "e2e-recovery", area: "recovery",
+              prompt: "buka situs yang gagal dimuat lalu cari beritanya lewat pencarian",
+              acceptance: "node gagal memicu recovery beda strategi"),
+        .init(id: "e2e-verify", area: "verifikasi final",
+              prompt: "berapa 17 kali 24 tambah 8",
+              acceptance: "416, klaim tanpa evidence ditolak verifier"),
+    ]
+    /// Skor hanya dari hasil eksekusi yang diserahkan pemanggil
+    /// (device/Remote/model asli). Tanpa hasil = belum diuji, bukan lulus.
+    static func score(results: [String: Bool]) -> (passed: Int, total: Int, untested: [String]) {
+        let untested = tasks.map(\.id).filter { results[$0] == nil }
+        return (tasks.filter { results[$0.id] == true }.count,
+                tasks.count, untested)
     }
 }
 

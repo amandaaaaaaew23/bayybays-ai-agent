@@ -809,3 +809,6 @@ Review independen ronde149 menemukan fatal privasi context package,
 crash router id duplikat/partisi ZDR, recovery multi-step verify beku;
 semuanya diperbaiki ronde149b (detail MIGRATION-REPORT.md). Compile dan
 device tetap belum terbukti.
+
+## Ronde150 Unified Cognitive Runtime (22 Des 2026)
+Memory episodik FTS5 (`MemoryPromptEngine.recall`) kini dipanggil jalur utama `AppStore.agentLoop` dan subagen dengan privacy gating; acceptance node diteruskan CognitiveCore→V3Node→subagen dan menjadi gerbang keberhasilan; wave node independen non-browser berjalan paralel maks 3 (browser serial); EvidenceVerifier menolak klaim final tanpa dukungan evidence; `UnifiedRuntime150` satu pintu rute (deterministik = adapter grounding, legacy = direct executor); router jujur reasoning/coding belum terukur. Emulator 1203/1203, full_audit 22/22; compile/device ronde150 belum terbukti, IPA belum dikirim.

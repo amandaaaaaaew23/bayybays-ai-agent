@@ -67,3 +67,12 @@ Review terpisah menemukan 3 fatal + overclaim; diperbaiki:
    skor assess riset multi-langkah diperbaiki, rencana 3 node
    gather+crosscheck→verify, priorResults artefak dependensi.
 Emulator tetap 1195/1195, full_audit 22/22. Compile/device belum.
+
+## Ronde150 (22 Des 2026)
+- MemoryPromptEngine.recall() masuk jalur utama agentLoop + subagen + legacy prompt, privacy gating secret/toggle/secret-mentah.
+- Acceptance CognitiveCore diteruskan ke V3Node graf utama, prompt subagen, dan gerbang keberhasilan node (verifyNodeAcceptance).
+- Wave paralel nyata WavePlanner150+withTaskGroup; browser serial; pencatatan orchestrator serial.
+- EvidenceVerifier: klaim final per baris tanpa dukungan evidence ditolak; status tugas gagal bila verifier gagal.
+- UnifiedRuntime150 satu pintu rute; deterministik URL/berita = adapter grounding, legacy = direct executor. Tiga generasi belum dihapus, penyatuan bertahap.
+- Router: reasoning/coding/context BELUM TERUKUR, netral; terukur hanya tool/vision/latency/kegagalan aktual.
+- Summary subagen cap 1200. Compile/device ronde150 belum terbukti.

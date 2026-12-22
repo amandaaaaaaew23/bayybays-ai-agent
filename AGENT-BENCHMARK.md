@@ -33,3 +33,9 @@ Ukur selesai pekerjaan, bukan kualitas teks. Dua lapis:
   multi-node, recovery nyata, browser click/type subagen.
 - Model gratis asli: sintesis multi-node + verifier di jalur baru.
 Acceptance IPA belum terpenuhi; minta izin Bayu untuk compile-check dulu.
+
+## Ronde150 Unified Cognitive Runtime (22 Des 2026)
+- Unit/integration (emulator mirror+wiring): 1203/1203 PASS, full_audit 22/22, Apex12 simulasi 12/12. Bukan device.
+- E2E model gratis asli VM (Kilo Nemotron 3.5 VL, bukan device): sintesis evidence web3 lulus 4,9 dtk (8,21% + sumber utuh), hitungan 416 lulus 2,1 dtk, perintah GitHub memanggil browser_navigate 14,2 dtk.
+- AgentBenchmark150: 8 tugas E2E terdefinisi (riset, browsing, GitHub tanpa URL, memory, context, parallel, recovery, verifikasi). Skor hanya dari hasil eksekusi nyata; device belum diuji ronde150, jadi belum ada skor device.
+- Wave paralel: node non-browser maks 3 konkuren, browser serial. Belum terbukti device/compile.

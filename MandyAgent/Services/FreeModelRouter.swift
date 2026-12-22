@@ -202,8 +202,11 @@ final class FreeModelRouter {
             base.insert(pinned, at: 0)
         }
 
-        // ronde149 AdaptiveModelRouter: urutan dasar dari kemampuan
-        // teruji (tool/vision/latency tercatat/kegagalan), bukan statis.
+        // ronde149 AdaptiveModelRouter + ronde150 kejujuran ukur:
+        // yang terukur hanya tool/vision/latency tercatat/kegagalan
+        // aktual (states). reasoning/coding/context BELUM TERUKUR:
+        // reasoningMeasured/codingMeasured false, skor netral 0.5,
+        // tidak diklaim sebagai kemampuan teruji.
         // Pinned/privacy di atas dan cooldown di bawah tetap menang.
         if settings.pinnedFreeModelID.isEmpty {
             let kind149 = needsVision ? "vision"
