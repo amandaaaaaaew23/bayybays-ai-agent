@@ -436,6 +436,7 @@ enum ScopedSubagentRunner {
     @MainActor
 
     static func run(node: V3Node, dependencyArtifacts: [String], maxRepairAttempts: Int = 1,
+                    sensitivity: PrivacyLevel = .secret,
                     executor: (SpecialistProfile, String, [String]) async -> (String, [String], Bool) ) async -> V3SubagentResult {
         // RONDE40_SUBAGENT_EPOCH: tangkap sinkron sebelum await
         // pertama (setara parameter dari AppStore: run yang mulai
@@ -533,16 +534,20 @@ enum ScopedSubagentRunner {
             // ter-recall sebagai pengetahuan); artefak tetap
             // dicatat untuk audit. Tag status dikecualikan dari
             // recall lewat penanda failed151 di bawah.
-            if result.status == "SUCCEEDED" {
-                await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, generation: generation)
-            } else {
-                await MemoryPromptEngine.learn(
-                    domain: MemoryPromptEngine.domain(forGoal: node.task),
-                    lesson: "Node \(node.profile) gagal: \(String(result.summary.prefix(160)))")
+            // Ronde156 turunan node berlabel asal; Secret tidak persist konten.
+            if sensitivity != .secret {
+                if result.status == "SUCCEEDED" {
+                    await MemoryPromptEngine.remember(title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, sensitivity: sensitivity)
+                } else {
+                    await MemoryPromptEngine.learn(
+                        domain: MemoryPromptEngine.domain(forGoal: node.task),
+                        lesson: "Node \(node.profile) gagal: \(String(result.summary.prefix(160)))",
+                        sensitivity: sensitivity)
+                }
+                await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
+                        + result.toolsUsed.joined(separator: ",")
+                        + " evidence=" + result.evidence, generation: generation)
             }
-            await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
-                    + result.toolsUsed.joined(separator: ",")
-                    + " evidence=" + result.evidence, generation: generation)
         }
         return result
     }

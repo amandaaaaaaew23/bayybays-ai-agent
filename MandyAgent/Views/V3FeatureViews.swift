@@ -223,6 +223,9 @@ struct MemoryView: View {
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 store.memoriesV3.removeAll { $0.id == item.id }
+                                store.settings.memories.removeAll {
+                                    $0.lowercased() == item.content.lowercased()
+                                }
                             } label: { Label("Hapus", systemImage: "trash") }
 
                             Button {
@@ -409,9 +412,17 @@ struct MemoryItemEditorSheet: View {
                            let idx = store.memoriesV3.firstIndex(where: { $0.id == ex.id }) {
                             store.memoriesV3[idx].category = category
                             store.memoriesV3[idx].content = clean
-                            store.memoriesV3[idx].sensitivity = sensitivity
+                            // Ronde156 sensitivitas tidak turun di editor.
+                            store.memoriesV3[idx].sensitivity =
+                                MemoryManager.sensitivityRank(sensitivity) > MemoryManager.sensitivityRank(store.memoriesV3[idx].sensitivity)
+                                ? sensitivity : store.memoriesV3[idx].sensitivity
                             store.memoriesV3[idx].pinned = pinned
                             store.memoriesV3[idx].updatedAt = Date()
+                            if store.memoriesV3[idx].sensitivity == .secret {
+                                store.settings.memories.removeAll {
+                                    $0.lowercased() == clean.lowercased()
+                                }
+                            }
                         } else {
                             store.memoriesV3.insert(MemoryItem(
                                 category: category,

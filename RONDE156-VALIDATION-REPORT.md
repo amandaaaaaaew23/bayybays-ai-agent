@@ -1,0 +1,4 @@
+# RONDE156 Validation Report
+Source+main-path integration: agentLoop→build/recall sync berprivasi→graph/subagent authorized flag→legacy assembled prompt. Unit/integration emulator 1259/1259 PASS, full_audit 22/22. Compile/simulator/device/model asli belum dilakukan, tidak diklaim.
+Review mayor turunan graf/skill/import/legacy-list diperbaiki sesudah review. Sisa defect: checkpoint/artefak lama tanpa label, downgrade privasi chat riwayat, legacy pra-156 diperlakukan Personal, FTS/playbook lama tanpa label diperlakukan Personal (Public kehilangan recall lama sampai berlabel), restore bundle/.bak bisa membangkitkan item terhapus kanonik, versi mirror detik+replay masa depan, seenKeys pangkas, item >2000 mirror cap, ekspor manual berisi Secret berlabel atas aksi user, secret chat terotorisasi recall sync belum device-proven.
+Commit hash diisi main sesudah push.

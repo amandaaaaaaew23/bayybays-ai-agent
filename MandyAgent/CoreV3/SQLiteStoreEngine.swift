@@ -389,7 +389,7 @@ actor SQLiteStoreEngine {
         let tokens = raw.lowercased() .split(whereSeparator: { !$0.isLetter && !$0.isNumber }) .map(String.init) .filter { $0.count >= 2 } .prefix(12)
         return tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
     }
-    func searchMemory(_ queryText: String, limit: Int = 8) -> [String] {
+    func searchMemory(_ queryText: String, limit: Int = 8) -> [(text: String, sensitivity: PrivacyLevel)] {
         let fts = Self.ftsQuery(from: queryText)
         guard !fts.isEmpty else { return [] }
         // ronde151: baris bertag failed151 tidak ter-recall
@@ -397,7 +397,14 @@ actor SQLiteStoreEngine {
         // (double-FTS diperbaiki di MemoryPromptEngine.recall).
         return query("SELECT title, body, tags FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?", [.text(fts), .int(max(1, min(limit, 50)))])
             .filter { $0.count < 3 || !$0[2].contains("failed151") }
-            .map { "\($0[0]): \($0[1])" }
+            .map { row in
+                // Ronde156: label di tags; tanpa label = Personal.
+                let tags156 = row.count >= 3 ? row[2] : ""
+                let sens156: PrivacyLevel = tags156.contains("privacy156:secret") ? .secret
+                    : tags156.contains("privacy156:personal") ? .personal
+                    : tags156.contains("privacy156:public") ? .publicMode : .personal
+                return (text: "\(row[0]): \(row[1])", sensitivity: sens156)
+            }
     }
     func memoryCount() -> Int { scalarInt("SELECT COUNT(*) FROM memory_fts") }
 

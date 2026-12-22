@@ -863,3 +863,6 @@ Konsolidasi ronde153 native-first satu otak/memory/task/decision: lifecycle canc
 ## Ronde155 Execution & Memory Integrity (22 Des 2026)
 
 Execution ID unik, defer lifecycle terminal, recall personal terotorisasi secret tidak pernah, legacy tanpa raw secret, tombstone anti-resurrect, ParallelScheduler153.run155 terintegrasi graf nyata. Emulator 1247/1247, full_audit 22/22. Compile/device belum terbukti. Detail RONDE155-*.md.
+
+## Ronde156 Privacy Boundary Integrity (22 Des 2026)
+Satu otorisasi recall `PrivacyRecallAuthorization156`: Public→Public, Personal→Public+Personal, Secret→tanpa recall gateway umum. FTS/playbook berlabel (lama tanpa label=Personal), legacy hanya Personal+, argumen tool recalled/playbook tidak dipercaya subagent/graph, cache recall terikat privasi, PC sync tanpa Secret, editor/migrasi/ekspor-impor tidak menurunkan label. Canary emulator ronde156_01-12 PASS, total 1259/1259, full_audit 22/22. Compile/device belum terbukti. Detail RONDE156-*.md.

@@ -803,7 +803,17 @@ enum PersistenceStore {
         var byID: [UUID: MemoryItem] = [:]; var order: [UUID] = []
         for item in items {
             if let prev = byID[item.id] {
-                if item.updatedAt > prev.updatedAt { byID[item.id] = item }
+                if item.updatedAt > prev.updatedAt {
+                    var kept156 = item
+                    // Ronde156 dedupe tidak menurunkan sensitivitas.
+                    let rank156: (PrivacyLevel) -> Int = {
+                        $0 == .secret ? 2 : $0 == .personal ? 1 : 0
+                    }
+                    if rank156(prev.sensitivity) > rank156(item.sensitivity) {
+                        kept156.sensitivity = prev.sensitivity
+                    }
+                    byID[item.id] = kept156
+                }
             } else { byID[item.id] = item; order.append(item.id) }
         }
         return order.compactMap { byID[$0] }
@@ -1109,7 +1119,7 @@ enum PersistenceStore {
         // Fallback kompatibilitas file backup v1/v2 lama
         if let (legacySettings, legacyChats) = importAll(data: data) {
             let migratedMems = legacySettings.memories.map {
-                MemoryItem(category: .fact, content: $0, sensitivity: .personal, sourceRef: "import-v1")
+                MemoryItem(category: .fact, content: $0, sensitivity: PhysicalAndSecurityGovernor.containsRawSecret($0) ? .secret : .personal, sourceRef: "import-v1")
             }
             // RONDE59_MEMORY_INGRESS_CAPS
             guard memoryIngressValid59(migratedMems) else { return nil }

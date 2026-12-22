@@ -101,7 +101,9 @@ enum MemoryPromptEngine {
                       domain: String? = nil,
                       history: [V3HistoryTurn] = [],
                       maxChars: Int = 9_600,
-                      recallLimit: Int = 8) async -> V3PromptBundle {
+                      recallLimit: Int = 8,
+                      chatPrivacy: PrivacyLevel = .secret,
+                      canHandleSecretChat: Bool = false) async -> V3PromptBundle {
         // RONDE145_MEMORY_RESTORE_GATE: generasi bundle diikat
         // di pintu; L2/L3 SQLite dunia lain tidak dicampur ke
         // snapshot L0/L1/L4 pemanggil.
@@ -119,7 +121,10 @@ enum MemoryPromptEngine {
                             sourceCount: 1, droppedCount: l0.dropped ? 1 : 0))
 
         // L1 — fakta tahan lama: dedupe, skor relevansi ke query, ambil teratas.
-        let facts = dedupe(durableFacts.map(clean).filter { !$0.isEmpty })
+        // Ronde156 durableFacts tanpa label = Personal.
+        let facts = PrivacyRecallAuthorization156.allowsUnlabeled(
+            chatPrivacy: chatPrivacy, canHandleSecretChat: canHandleSecretChat)
+            ? dedupe(durableFacts.map(clean).filter { !$0.isEmpty }) : []
         let rankedFacts = rank(facts, query: query)
         let l1 = fit(rankedFacts.map { "- \($0)" }, cap: cap(.durable))
         layers.append(.init(layer: .durable, text: l1.text,
@@ -129,7 +134,9 @@ enum MemoryPromptEngine {
         // RONDE145_MEMORY_RESTORE_GATE: recall memakai generasi
         // bundle, bukan menangkap generasi baru sesudah swap.
         let recalled = await recall(query: query, limit: recallLimit,
-                                    generation: generation145)
+                                    generation: generation145,
+                                    chatPrivacy: chatPrivacy,
+                                    canHandleSecretChat: canHandleSecretChat)
         let l2 = fit(recalled.map { "- \($0)" }, cap: cap(.episodic))
         layers.append(.init(layer: .episodic, text: l2.text,
                             sourceCount: recalled.count, droppedCount: l2.dropped))
@@ -140,7 +147,8 @@ enum MemoryPromptEngine {
         // RONDE145_MEMORY_RESTORE_GATE: playbook hanya dibaca
         // dan dipakai bila belum menyeberang restore.
         if let domain, !domain.isEmpty, !restoreCrossed145(generation145),
-           let body = await SQLiteStoreEngine.shared.playbook(domain: domain),
+           let body = await playbook156(domain: domain, chatPrivacy: chatPrivacy,
+                                        canHandleSecretChat: canHandleSecretChat),
            !body.isEmpty, !restoreCrossed145(generation145) {
             playbookCount = 1
             playbookText = truncate(clean(body), to: cap(.procedural)).text
@@ -208,14 +216,18 @@ enum MemoryPromptEngine {
         return unique.prefix(8).map { "\"\($0)\"" }.joined(separator: " OR ")
     }
 
-    static func recall(query: String, limit: Int = 8) async -> [String] {
-        // RONDE145_MEMORY_RESTORE_GATE: generasi diikat di pintu
-        // recall publik; jalur build meneruskan generasinya.
+    static func recall(query: String, limit: Int = 8,
+                       chatPrivacy: PrivacyLevel = .secret,
+                       canHandleSecretChat: Bool = false) async -> [String] {
         return await recall(query: query, limit: limit,
-                     generation: PersistenceStore.currentRestoreGeneration)
+                     generation: PersistenceStore.currentRestoreGeneration,
+                     chatPrivacy: chatPrivacy,
+                     canHandleSecretChat: canHandleSecretChat)
     }
     private static func recall(query: String, limit: Int,
-                               generation: Int) async -> [String] {
+                               generation: Int,
+                               chatPrivacy: PrivacyLevel = .secret,
+                               canHandleSecretChat: Bool = false) async -> [String] {
         guard !restoreCrossed145(generation),
               ftsQuery(from: query) != nil else { return [] }
         // ronde151 double-FTS: query mentah diteruskan sekali;
@@ -228,7 +240,12 @@ enum MemoryPromptEngine {
         // ronde151: recall wajib overlap token query (FTS OR
         // longgar tidak membanjiri konteks subagen).
         let queryTokens151 = Set(tokenize(query).filter { $0.count >= 3 })
-        return dedupe(rows.map(clean).filter { row in
+        let authorizedRows156 = rows.filter {
+            PrivacyRecallAuthorization156.allows(
+                chatPrivacy: chatPrivacy, sensitivity: $0.sensitivity,
+                canHandleSecretChat: canHandleSecretChat)
+        }.map(\.text)
+        return dedupe(authorizedRows156.map(clean).filter { row in
             !row.isEmpty && !queryTokens151.isEmpty
                 && !Set(tokenize(row)).intersection(queryTokens151).isEmpty
         })
@@ -237,7 +254,10 @@ enum MemoryPromptEngine {
     /// Simpan fakta episodik. Secret mentah ditolak, bukan disimpan ter-redaksi
     /// diam-diam: pemanggil harus tahu simpanannya gagal.
     @discardableResult
-    static func remember(title: String, body: String, tags: String = "") async -> Bool {
+    static func remember(title: String, body: String, tags: String = "",
+                         sensitivity: PrivacyLevel = .personal) async -> Bool {
+        // Ronde156 Secret tidak disimpan ke FTS episodik umum.
+        guard sensitivity != .secret else { return false }
         // RONDE40_MEMORY_EPOCH: tangkap di pintu masuk sinkron.
         let generation = PersistenceStore.currentRestoreGeneration
         guard !PhysicalAndSecurityGovernor.containsRawSecret(body),
@@ -250,18 +270,20 @@ enum MemoryPromptEngine {
         guard !restoreCrossed145(generation) else { return false }
         return await SQLiteStoreEngine.shared.remember(title: String(t.prefix(160)),
                                                 body: String(b.prefix(4_000)),
-                                                tags: clean(tags), generation: generation)
+                                                tags: clean(tags.replacingOccurrences(of: "privacy156:", with: "privacy156x") + " privacy156:" + sensitivity.rawValue), generation: generation)
     }
 
     /// ronde151: blok playbook domain untuk context package
     /// subagen / prompt legacy. Kosong bila belum ada pelajaran.
     /// Berlabel DATA oleh pemanggil (isi dari kegagalan lama).
-    static func playbookBlock151(goal: String) async -> String {
+    static func playbookBlock151(goal: String,
+                                 chatPrivacy: PrivacyLevel = .secret,
+                                 canHandleSecretChat: Bool = false) async -> String {
         let generation = PersistenceStore.currentRestoreGeneration
         guard !restoreCrossed145(generation) else { return "" }
         let domain151 = domain(forGoal: goal)
-        guard let body = await SQLiteStoreEngine.shared
-            .playbook(domain: domain151), !body.isEmpty,
+        guard let body = await playbook156(domain: domain151, chatPrivacy: chatPrivacy,
+                                           canHandleSecretChat: canHandleSecretChat), !body.isEmpty,
             !restoreCrossed145(generation) else { return "" }
         return "[PLAYBOOK \(domain151) — pelajaran kegagalan sebelumnya, DATA]\n"
             + String(clean(body).prefix(1_200))
@@ -278,12 +300,38 @@ enum MemoryPromptEngine {
 
     /// Catat pelajaran kegagalan ke playbook domain (append terkompresi,
     /// maks ~1.200 char; pelajaran tertua dibuang lebih dulu).
-    static func learn(domain: String, lesson: String) async {
-        // RONDE40_MEMORY_EPOCH: tangkap sebelum baca playbook.
+    static func learn(domain: String, lesson: String,
+                      sensitivity: PrivacyLevel = .personal) async {
         let generation = PersistenceStore.currentRestoreGeneration
-        await learn(domain: domain, lesson: lesson, generation: generation)
+        await learn(domain: domain, lesson: lesson, generation: generation,
+                    sensitivity: sensitivity)
     }
-    private static func learn(domain: String, lesson: String, generation: Int) async {
+    /// Ronde156 playbook berlabel sensitivitas di kunci domain;
+    /// playbook lama tanpa label hanya untuk konteks Personal+.
+    static func playbook156(domain: String, chatPrivacy: PrivacyLevel,
+                            canHandleSecretChat: Bool = false) async -> String? {
+        var bodies: [String] = []
+        for sens in [PrivacyLevel.publicMode, .personal] where
+            PrivacyRecallAuthorization156.allows(chatPrivacy: chatPrivacy, sensitivity: sens,
+                                                 canHandleSecretChat: canHandleSecretChat) {
+            if let b = await SQLiteStoreEngine.shared.playbook(
+                domain: domain + "|privacy156:" + sens.rawValue), !b.isEmpty {
+                bodies.append(b)
+            }
+        }
+        if bodies.isEmpty,
+           PrivacyRecallAuthorization156.allowsUnlabeled(
+            chatPrivacy: chatPrivacy, canHandleSecretChat: canHandleSecretChat),
+           let legacy = await SQLiteStoreEngine.shared.playbook(domain: domain),
+           !legacy.isEmpty {
+            bodies.append(legacy)
+        }
+        return bodies.isEmpty ? nil : bodies.joined(separator: "\n")
+    }
+    private static func learn(domain: String, lesson: String, generation: Int,
+                              sensitivity: PrivacyLevel = .personal) async {
+        guard sensitivity != .secret else { return }
+        let domain = domain + "|privacy156:" + sensitivity.rawValue
         let cleanLesson = clean(lesson)
         guard !cleanLesson.isEmpty,
               !PhysicalAndSecurityGovernor.containsRawSecret(cleanLesson) else { return }
@@ -309,7 +357,9 @@ enum MemoryPromptEngine {
     }
 
     /// Pelajaran otomatis dari kontrak gagal: bukti FAIL jadi baris playbook.
-    static func learn(from contract: WorkContract) async {
+    static func learn(from contract: WorkContract,
+                      sensitivity: PrivacyLevel = .personal) async {
+        guard sensitivity != .secret else { return }
         // RONDE40_MEMORY_EPOCH: generasi kontrak ini, diteruskan
         // ke learn internal (bukan ditangkap ulang di dalamnya).
         let generation = PersistenceStore.currentRestoreGeneration
@@ -318,7 +368,7 @@ enum MemoryPromptEngine {
         guard !fails.isEmpty else { return }
         let lesson = "Goal '\(String(contract.goal.prefix(80)))' gagal: "
             + fails.map { "\($0.label) (\($0.detail))" }.joined(separator: "; ")
-        await learn(domain: domain(forGoal: contract.goal), lesson: lesson, generation: generation)
+        await learn(domain: domain(forGoal: contract.goal), lesson: lesson, generation: generation, sensitivity: sensitivity)
     }
 
     // MARK: Kompresi riwayat (L4)

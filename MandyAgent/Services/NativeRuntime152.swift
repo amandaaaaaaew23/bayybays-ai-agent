@@ -461,7 +461,7 @@ extension UnifiedSync152 {
     }
     func mirrorMemories154(_ items: [(id: String, content: String, sensitivity: String, version: Int, deleted: Bool)]) {
         applyBatch154(items.map { it in
-            let payload = it.sensitivity == "secret" ? it.sensitivity + "|redacted-" + StableHash153.sha256(it.content) : it.sensitivity + "|" + it.content
+            let payload = !["public", "personal"].contains(it.sensitivity) ? "secret|redacted-" + StableHash153.sha256(it.content) : it.sensitivity + "|" + it.content
             return SyncRecord152(id: "memory-\(it.id)", domain: "memory",
                 version: it.version, origin: "native",
                 updatedAtMs: Int(Date().timeIntervalSince1970 * 1000),
@@ -473,14 +473,17 @@ extension UnifiedSync152 {
     /// Ronde154 recall gabungan satu logical memory: record sync
     /// hidup, secret/tombstone dikecualikan, relevansi token,
     /// dedupe terhadap episodik yang sudah ada.
-    func recallMemory154(query: String, excluding: [String], authorizedRank: Int = 1, limit: Int = 5) -> [String] {
+    func recallMemory154(query: String, excluding: [String], chatPrivacy: PrivacyLevel = .secret, canHandleSecretChat: Bool = false, limit: Int = 5) -> [String] {
         let q = CognitiveCore.tokens(query)
         guard !q.isEmpty else { return [] }
         let seen = Set(excluding.map { $0.lowercased() })
         return live(domain: "memory").compactMap { r -> (String, Int)? in
             let parts = r.payload.split(separator: "|", maxSplits: 1).map(String.init)
-            let rank155 = parts.first == "public" ? 0 : parts.first == "personal" ? 1 : 99
-            guard parts.count == 2, rank155 <= authorizedRank, parts[0] != "secret" else { return nil }
+            guard parts.count == 2,
+                  let sensitivity156 = PrivacyLevel(rawValue: parts[0]),
+                  PrivacyRecallAuthorization156.allows(
+                    chatPrivacy: chatPrivacy, sensitivity: sensitivity156,
+                    canHandleSecretChat: canHandleSecretChat) else { return nil }
             let content = parts[1]
             if seen.contains(content.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")) { return nil }
             if PhysicalAndSecurityGovernor.containsRawSecret(content) { return nil }
@@ -495,7 +498,7 @@ extension UnifiedSync152 {
     func mirrorMemory153(id: String, content: String,
                          sensitivity: String, version: Int,
                          deleted: Bool = false) {
-        let payload = sensitivity == "secret" ? sensitivity + "|redacted-" + StableHash153.sha256(content) : sensitivity + "|" + content
+        let payload = !["public", "personal"].contains(sensitivity) ? "secret|redacted-" + StableHash153.sha256(content) : sensitivity + "|" + content
         apply(SyncRecord152(
             id: "memory-\(id)", domain: "memory", version: version,
             origin: "native",

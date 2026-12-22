@@ -523,6 +523,35 @@ enum PrivacyGate {
 
 // MARK: - Memory Manager (5 Lapis, Relevansi, Impor/Ekspor Markdown & JSON)
 
+/// Ronde156: satu otorisasi recall untuk semua jalur.
+/// Public->Public, Personal->Public+Personal, Secret->tanpa
+/// recall gateway umum (hanya rute secret terotorisasi lokal/API).
+/// Data tanpa label = Personal fail-closed, bukan Public.
+enum PrivacyRecallAuthorization156 {
+    static func allows(chatPrivacy: PrivacyLevel,
+                       sensitivity: PrivacyLevel,
+                       canHandleSecretChat: Bool = false) -> Bool {
+        switch chatPrivacy {
+        case .publicMode: return sensitivity == .publicMode
+        case .personal: return sensitivity == .publicMode || sensitivity == .personal
+        case .secret: return canHandleSecretChat
+        }
+    }
+    static func allowsUnlabeled(chatPrivacy: PrivacyLevel,
+                                canHandleSecretChat: Bool = false) -> Bool {
+        allows(chatPrivacy: chatPrivacy, sensitivity: .personal,
+               canHandleSecretChat: canHandleSecretChat)
+    }
+    static func maxRank(chatPrivacy: PrivacyLevel,
+                        canHandleSecretChat: Bool = false) -> Int {
+        switch chatPrivacy {
+        case .publicMode: return 0
+        case .personal: return 1
+        case .secret: return canHandleSecretChat ? 2 : -1
+        }
+    }
+}
+
 enum MemoryManager {
     private static let stopWords: Set<String> = [
         "yang", "dan", "di", "ke", "dari", "untuk", "pada", "dengan", "adalah", "ini", "itu",
@@ -559,7 +588,7 @@ enum MemoryManager {
     nonisolated static func prewarmIndexInBackground(items: [MemoryItem]) {
         guard !items.isEmpty else { return }
         Task.detached(priority: .utility) {
-            for item in items {
+            for item in items where item.sensitivity != .secret {
                 _ = cachedTokens(for: item)
             }
         }
@@ -578,7 +607,9 @@ enum MemoryManager {
     /// Secret pada rute canHandleSecretChat; rute lain maks Personal.
     static func routePermissionRank(chatPrivacy: PrivacyLevel,
                                     canHandleSecretChat: Bool) -> Int {
-        (chatPrivacy == .secret && canHandleSecretChat) ? 2 : 1
+        PrivacyRecallAuthorization156.maxRank(
+            chatPrivacy: chatPrivacy,
+            canHandleSecretChat: canHandleSecretChat)
     }
 
     /// Ronde 29 (A3): label sensitivitas dari tag mentah — tanpa
@@ -644,22 +675,15 @@ enum MemoryManager {
 
         // Gate privasi keras pada injeksi memori:
         // Memori berlabel .secret TIDAK PERNAH dikirim ke gateway gratis!
-        let permittedRank = routePermissionRank(
-            chatPrivacy: chatPrivacy,
-            canHandleSecretChat: canHandleSecretChat)
         let eligible = items.filter { mem in
-            // Ronde 29 (A3): rank memori <= rank izin rute.
-            if sensitivityRank(mem.sensitivity) > permittedRank {
-                return false
-            }
+            // Ronde156 otorisasi terpusat; label tidak diturunkan.
+            guard PrivacyRecallAuthorization156.allows(
+                chatPrivacy: chatPrivacy, sensitivity: mem.sensitivity,
+                canHandleSecretChat: canHandleSecretChat) else { return false }
             if mem.sensitivity == .secret && isSendingToFreeGateway {
                 return false
             }
-            if mem.sensitivity == .personal && isSendingToFreeGateway && chatPrivacy == .publicMode && !isZeroRetentionFree {
-                // Tetap izinkan preferensi umum, tapi tahan data personal sensitif bila mode publik murni ke gateway non-ZDR?
-                // Agar memori user tetap terasa berguna di chat biasa tanpa membocorkan Secret, kita izinkan personal kecuali user menandainya Secret!
-                return true
-            }
+            _ = isZeroRetentionFree
             return true
         }
         guard !eligible.isEmpty else { return ("", 0) }
@@ -777,6 +801,22 @@ enum MemoryManager {
             let detected = PrivacyGate.detectSecrets(in: content)
             var sensitivity: PrivacyLevel =
                 isMultilineSecret ? .secret : .personal
+            // Ronde156 label ekspor dipertahankan round-trip.
+            if content.hasPrefix("[PIN] ") {
+                content = String(content.dropFirst(6))
+            }
+            for (tag156, level156) in [("[PUBLIC] ", PrivacyLevel.publicMode),
+                                       ("[PERSONAL] ", .personal),
+                                       ("[SECRET] ", .secret)] {
+                if content.hasPrefix(tag156) {
+                    // Label impor tidak menurunkan deteksi secret.
+                    if sensitivityRank(level156) > sensitivityRank(sensitivity) {
+                        sensitivity = level156
+                    }
+                    content = String(content.dropFirst(tag156.count))
+                    break
+                }
+            }
             if !detected.isEmpty {
                 secretHits += 1
                 if redactSecrets {
@@ -825,7 +865,7 @@ enum MemoryManager {
             out += "## \(cat.label)\n"
             for m in group {
                 let pin = m.pinned ? "[PIN] " : ""
-                let sens = m.sensitivity == .secret ? "[SECRET] " : ""
+                let sens = "[\(m.sensitivity.rawValue.uppercased())] "
                 out += "- \(pin)\(sens)\(m.content)\n"
             }
             out += "\n"

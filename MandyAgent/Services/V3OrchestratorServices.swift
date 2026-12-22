@@ -717,7 +717,8 @@ extension PCRemoteService {
     func syncMemories(pc: PCProfile, localItems: [MemoryItem], origin: String = "user") async throws -> [MemoryItem] {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(localItems)
+        // Ronde156 Secret tidak masuk payload sync PC.
+        let data = try encoder.encode(localItems.filter { $0.sensitivity != .secret })
         let rawArray = (try CappedJSON.parseObject(with: data) as? [[String: Any]]) ?? []
         let obj = try await sendJSON(
             pc: pc,
@@ -749,7 +750,7 @@ extension PCRemoteService {
                     case .secret: return 2
                     }
                 }
-                return deduped59.map { item in
+                let merged156 = deduped59.map { item in
                     guard let local = localByID59[item.id] else { return item }
                     var merged59 = item
                     if rank59(local.sensitivity) > rank59(item.sensitivity) {
@@ -757,6 +758,11 @@ extension PCRemoteService {
                     }
                     merged59.pinned = item.pinned || local.pinned
                     return merged59
+                }
+                // Secret lokal dipertahankan, tidak dikirim/ditimpa.
+                let mergedIDs156 = Set(merged156.map(\.id))
+                return merged156 + localItems.filter {
+                    $0.sensitivity == .secret && !mergedIDs156.contains($0.id)
                 }
             }
         }
