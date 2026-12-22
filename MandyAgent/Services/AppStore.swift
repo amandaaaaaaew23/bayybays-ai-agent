@@ -121,20 +121,22 @@ final class AppStore {
             memoriesPersistDirty = !PersistenceStore.saveMemoriesV3(memoriesV3)
             // ronde153 satu logical memory: cerminkan ke unified
             // sync SHA-256, sistem lama tetap source truth UI.
+            // ronde154 batch mirror satu save (bukan per item).
+            var batch154: [(id: String, content: String, sensitivity: String, version: Int, deleted: Bool)] = []
             for item153 in memoriesV3.prefix(2_000)
             where !oldValue.contains(item153) {
-                UnifiedSync152.shared.mirrorMemory153(
-                    id: item153.id.uuidString, content: item153.content,
-                    sensitivity: item153.sensitivity.rawValue,
-                    version: Int(item153.updatedAt.timeIntervalSince1970))
+                batch154.append((item153.id.uuidString, item153.content,
+                    item153.sensitivity.rawValue,
+                    Int(item153.updatedAt.timeIntervalSince1970), false))
             }
             for gone153 in oldValue
             where !memoriesV3.contains(where: { $0.id == gone153.id }) {
-                UnifiedSync152.shared.mirrorMemory153(
-                    id: gone153.id.uuidString, content: "",
-                    sensitivity: gone153.sensitivity.rawValue,
-                    version: Int(Date().timeIntervalSince1970),
-                    deleted: true)
+                batch154.append((gone153.id.uuidString, "",
+                    gone153.sensitivity.rawValue,
+                    Int(Date().timeIntervalSince1970), true))
+            }
+            if !batch154.isEmpty {
+                UnifiedSync152.shared.mirrorMemories154(batch154)
             }
             if memoriesPersistDirty {
                 errorBanner = "MEMORIES_NOT_PERSISTED: perubahan memori belum tertulis ke disk; akan dicoba lagi saat aplikasi ke background."
@@ -572,6 +574,10 @@ final class AppStore {
 
         self.settings = loadedSettings
         self.memoriesV3 = loadedMems
+        // ronde154 backfill: didSet tidak jalan di init
+        UnifiedSync152.shared.mirrorMemories154(loadedMems.prefix(2_000).map {
+            ($0.id.uuidString, $0.content, $0.sensitivity.rawValue,
+             Int($0.updatedAt.timeIntervalSince1970), false) })
         let loadedDrafts70 = PersistenceStore.loadChatDraftsWithMeta70()
         self.chatDrafts = loadedDrafts70.drafts
         self.chatDraftUpdatedAt70 = loadedDrafts70.updatedAt
@@ -2718,7 +2724,13 @@ final class AppStore {
                         > CognitiveCore.tokens($1).intersection(queryTokens150).count
                 }
                 .prefix(5).map { String($0.prefix(300)) }
+            // ronde154 recall gabungan satu logical memory:
+            // episodik + sync record hidup, dedupe, secret keluar.
+            let syncRecall154 = UnifiedSync152.shared.recallMemory154(
+                query: v3Prompt, excluding: recalled151)
+            recalled151 = Array((recalled151 + syncRecall154).prefix(5))
             recalled150 = recalled151
+            session153.updateRecall154(recalled151.count)
             if !recalled151.isEmpty || !playbook151.isEmpty {
                 agentTerminal.status(
                     "Memory151: \(recalled151.count) episodik relevan, playbook \(playbook151.isEmpty ? "kosong" : "masuk")",
@@ -2757,6 +2769,7 @@ final class AppStore {
             // RONDE112: tool deterministik tercatat di pesan
             // agar toolCount Remote = navigate+read = 2, bukan 0.
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: toolRecords112, isError: failed, isCancelled: Task.isCancelled)) }
+            session153.finish154(failed: failed, cancelled: Task.isCancelled, toolNames: toolRecords112.map(\.name), evidence: answer)
             return
         }
         // RONDE113_FINAL_EVIDENCE: berita/terkini tanpa URL
@@ -2787,9 +2800,11 @@ final class AppStore {
                     await runDeterministicNews113(
                         topic: newsTopic115, prompt: v3Prompt)
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: fbAnswer, toolCalls: fbRecords, isError: fbFailed, isCancelled: Task.isCancelled)) }
+                session153.finish154(failed: fbFailed, cancelled: Task.isCancelled, toolNames: fbRecords.map(\.name), evidence: fbAnswer)
                 return
             }
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: cleaned115, toolCalls: graphRecords147, isError: failed, isCancelled: Task.isCancelled)) }
+            session153.finish154(failed: failed, cancelled: Task.isCancelled, toolNames: graphRecords147.map(\.name), evidence: cleaned115)
             return
         }
         case .multiStepGraph:
@@ -2800,6 +2815,7 @@ final class AppStore {
                 args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"),
                        "goal": v3Prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: records149, isError: failed, isCancelled: Task.isCancelled)) }
+            session153.finish154(failed: failed, cancelled: Task.isCancelled, toolNames: records149.map(\.name), evidence: answer)
             return
         }
         case .benchmarkApex, .benchmarkCore6, .appControl,
@@ -2807,15 +2823,19 @@ final class AppStore {
         do {
             let prompt = v3Prompt
             agentTerminal.status("Intent: \(String(describing: v3Intent))", actor: "bays")
+            var blockFailed154 = false
             switch v3Intent {
             case .benchmarkApex:
                 let (answer, failed) = await runBenchmarkApex12()
+                blockFailed154 = failed
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
             case .benchmarkCore6:
                 let (answer, failed) = await runBenchmarkCore6()
+                blockFailed154 = failed
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, isError: failed, isCancelled: Task.isCancelled)) }
             case .appControl(let action, let value):
                 let (answer, failed) = handleAppControl(args: ["action": action, "value": value, "preset": value])
+                blockFailed154 = failed
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
             case .browser:
                 // RONDE148_BROWSER_GOAL_GROUNDING: tujuan
@@ -2828,23 +2848,28 @@ final class AppStore {
                         await runBrowserGoal148(goal: goal148,
                                                 prompt: prompt)
                     mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: records148, isError: failed, isCancelled: Task.isCancelled)) }
+                    session153.finish154(failed: failed, cancelled: Task.isCancelled, toolNames: records148.map(\.name), evidence: answer)
                     return
                 }
                 let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "browser"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
+                blockFailed154 = failed
             case .research:
                 let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
+                blockFailed154 = failed
             case .chat:
                 // Ronde 26: tidak tercapai (kondisi di atas); .chat = legacy.
                 break
             }
+            session153.finish154(failed: blockFailed154, cancelled: Task.isCancelled)
             return
         }
 
         case .team:
         // Mode Multi-Agent Ringan ("Tim Agent" paralel maks 3 peran)
             await runTeamAgentTurn(targetChatID: targetChatID)
+            session153.finish154(failed: chat(for: targetChatID)?.messages.last?.isError ?? true, cancelled: Task.isCancelled)
             return
         case .legacyDirect, .secretLegacyGated:
             // Executor legacy di bawah; secret tetap privacy
@@ -2862,6 +2887,7 @@ final class AppStore {
                 $0.messages.append(Message(role: .assistant, content: "🔒 \(reason)", isError: true))
             }
             errorBanner = reason
+            session153.finish154(failed: true)
             return
         }
 

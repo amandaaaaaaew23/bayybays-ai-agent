@@ -377,7 +377,7 @@ enum WorkerDiscovery152 {
 
 enum TaskLifecycle153: String, Codable {
     case queued, running, checkpointed, interrupted, resumed
-    case succeeded, failed
+    case succeeded, failed, cancelled
     func canTransition(to next: TaskLifecycle153) -> Bool {
         switch (self, next) {
         case (.queued, .running), (.queued, .failed),
@@ -388,7 +388,9 @@ enum TaskLifecycle153: String, Codable {
              (.checkpointed, .failed), (.interrupted, .resumed),
              (.interrupted, .failed), (.resumed, .running),
              (.resumed, .checkpointed), (.resumed, .succeeded),
-             (.resumed, .failed):
+             (.resumed, .failed), (.queued, .cancelled),
+             (.running, .cancelled), (.checkpointed, .cancelled),
+             (.interrupted, .cancelled), (.resumed, .cancelled):
             return true
         default: return false
         }
@@ -431,6 +433,56 @@ extension UnifiedSync152 {
               let data = r.payload.data(using: .utf8) else { return nil }
         return try? CappedJSON.decode(TaskCheckpoint153.self, from: data)
     }
+    /// Ronde154: batch mirror satu save, bukan save per item.
+    @discardableResult func applyBatch154(_ rs: [SyncRecord152]) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var applied = 0
+        for r in rs {
+            let boundKey = StableHash153.sha256(
+                r.idempotencyKey + "|" + r.id + "|" + r.domain
+                + "|" + r.payload + "|" + String(r.deleted))
+            if r.idempotencyKey.isEmpty || seenKeys.contains(boundKey) { continue }
+            if records.values.filter({ $0.domain == r.domain }).count >= 2_000, records[r.id] == nil { continue }
+            var rec = r
+            if let old = records[r.id] {
+                // versi monoton: restore sesudah tombstone tidak terkunci
+                if rec.version <= old.version { rec.version = old.version + 1 }
+                if !Self.wins(rec, over: old) { continue }
+            }
+            seenKeys.insert(boundKey)
+            records[r.id] = rec; applied += 1
+        }
+        if seenKeys.count > 5_000 { seenKeys = Set(seenKeys.prefix(5_000)) }
+        saveLocked(); return applied
+    }
+    func mirrorMemories154(_ items: [(id: String, content: String, sensitivity: String, version: Int, deleted: Bool)]) {
+        applyBatch154(items.map { it in
+            let payload = it.sensitivity == "secret" ? it.sensitivity + "|redacted-" + StableHash153.sha256(it.content) : it.sensitivity + "|" + it.content
+            return SyncRecord152(id: "memory-\(it.id)", domain: "memory",
+                version: it.version, origin: "native",
+                updatedAtMs: Int(Date().timeIntervalSince1970 * 1000),
+                payload: PhysicalAndSecurityGovernor.redact(String(payload.prefix(4_000))),
+                deleted: it.deleted,
+                idempotencyKey: "memory-\(it.id)-v\(it.version)-" + StableHash153.sha256(payload).prefix(16))
+        })
+    }
+    /// Ronde154 recall gabungan satu logical memory: record sync
+    /// hidup, secret/tombstone dikecualikan, relevansi token,
+    /// dedupe terhadap episodik yang sudah ada.
+    func recallMemory154(query: String, excluding: [String], limit: Int = 5) -> [String] {
+        let q = CognitiveCore.tokens(query)
+        guard !q.isEmpty else { return [] }
+        let seen = Set(excluding.map { $0.lowercased() })
+        return live(domain: "memory").compactMap { r -> (String, Int)? in
+            let parts = r.payload.split(separator: "|", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[0] == "public" else { return nil }
+            let content = parts[1]
+            if seen.contains(content.lowercased()) { return nil }
+            if PhysicalAndSecurityGovernor.containsRawSecret(content) { return nil }
+            let overlap = CognitiveCore.tokens(content).intersection(q).count
+            return overlap > 0 ? (PhysicalAndSecurityGovernor.redact(String(content.prefix(300))), overlap) : nil
+        }.sorted { $0.1 > $1.1 }.prefix(limit).map(\.0)
+    }
     /// Satu logical memory: memoriesV3 (source truth UI/recall
     /// lama) dicerminkan ke sync record domain memory dengan
     /// id stabil + SHA-256; tombstone untuk hapus. Sistem lama
@@ -469,6 +521,31 @@ struct NativeTaskSession153 {
     }
 }
 
+extension NativeTaskSession153 {
+    /// Ronde154: recalledCount nyata sesudah recall, checkpoint ulang.
+    mutating func updateRecall154(_ count: Int) {
+        checkpoint.recalledCount = count
+        checkpoint.version += 1
+        checkpoint.updatedAtMs = Int(Date().timeIntervalSince1970 * 1000)
+        UnifiedSync152.shared.saveLifecycle153(checkpoint)
+    }
+    /// Ronde154 terminal lifecycle semua jalur keluar agentLoop:
+    /// sukses/gagal/cancel + tool/evidence/completed terisi.
+    mutating func finish154(failed: Bool, cancelled: Bool = false,
+                            toolNames: [String] = [],
+                            evidence: String = "") {
+        if !toolNames.isEmpty { checkpoint.toolNames = Array(Set(checkpoint.toolNames + toolNames)).sorted() }
+        if !evidence.isEmpty {
+            checkpoint.evidenceDigests = Array(Set(checkpoint.evidenceDigests + [String(StableHash153.sha256(evidence).prefix(16))])).sorted()
+        }
+        let target: TaskLifecycle153 = cancelled ? .cancelled : failed ? .failed : .succeeded
+        if checkpoint.lifecycle == .queued { _ = transition(.running) }
+        if [.succeeded, .failed, .cancelled].contains(checkpoint.lifecycle) { return }
+        _ = transition(target)
+    }
+    var wasResumed154: Bool { checkpoint.lifecycle == .resumed || checkpoint.version > 2 }
+}
+
 enum NativeExecutionRuntime153 {
     static func begin(taskID: String, chatID: String, goal: String,
                       criteria: [String], route: String,
@@ -480,9 +557,9 @@ enum NativeExecutionRuntime153 {
             goal: String(PhysicalAndSecurityGovernor.redact(goal).prefix(600)),
             criteria: criteria, route: route, complexity: complexity,
             planNodeIDs: planNodeIDs,
-            completedNodeIDs: prior?.completedNodeIDs ?? [],
-            evidenceDigests: prior?.evidenceDigests ?? [],
-            toolNames: prior?.toolNames ?? [],
+            completedNodeIDs: (prior.map { [.interrupted, .checkpointed].contains($0.lifecycle) } ?? false) ? (prior?.completedNodeIDs ?? []) : [],
+            evidenceDigests: (prior.map { [.interrupted, .checkpointed].contains($0.lifecycle) } ?? false) ? (prior?.evidenceDigests ?? []) : [],
+            toolNames: (prior.map { [.interrupted, .checkpointed].contains($0.lifecycle) } ?? false) ? (prior?.toolNames ?? []) : [],
             recalledCount: recalledCount, lifecycle: .queued,
             version: (prior?.version ?? 0) + 1,
             updatedAtMs: Int(Date().timeIntervalSince1970 * 1000))
