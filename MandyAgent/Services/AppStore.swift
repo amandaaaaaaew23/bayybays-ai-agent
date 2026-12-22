@@ -3146,7 +3146,7 @@ final class AppStore {
                             Task { @MainActor in self?.appendRawStreamLine(rawLine) }
                         },
                         taskKind151: AdaptiveModelRouter.taskKind(
-                            strategy: cognitive149.strategy))
+                            strategy: cognitive149.strategy)
                     )
                     var lastTextFlush = Date.distantPast
                     var lastReasoningLog = Date.distantPast
