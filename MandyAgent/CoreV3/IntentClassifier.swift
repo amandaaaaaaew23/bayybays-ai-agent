@@ -435,6 +435,14 @@ enum NewsIntent113 {
         // web3 teratas") tidak mengotori topik/query.
         "about", "regarding", "what", "is", "are", "show",
         "me", "give", "get", "teratas", "top", "sebanyak", "buat",
+        // RONDE159 filler perintah jumlah: "berikan 3 berita
+        // web3" topiknya web3, bukan "berikan web3".
+        "berikan", "tampilkan", "kasihkan", "daftar", "list",
+        "minta", "ingin", "mau", "butuh", "sajikan",
+        "sebutkan", "judul", "item", "artikel", "postingan",
+        "headline", "headlines", "satu", "dua", "tiga",
+        "empat", "lima", "enam", "tujuh", "delapan",
+        "sembilan", "sepuluh",
     ]
     /// RONDE114_NO_HIJACK: kata yang membuat prompt BUKAN
     /// sekadar minta daftar berita hari ini: kreatif/transformasi

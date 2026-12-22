@@ -2746,10 +2746,18 @@ final class AppStore {
              .legacyDirect, .secretLegacyGated:
             engineTask157 = .chat
         }
+        // RONDE159: engine eksplisit di prompt chat tidak
+        // dibuang; Muse masuk policy route.
+        let explicitEngine159 = EngineCommand159
+            .explicitEngine159(prompt: v3Prompt)
         let requestedEngine157: EngineKind157? =
-            decision152.runtime == .hermes ? .hermesMobile157
-            : decision152.runtime == .deepseek ? .harness157
-            : nil
+            explicitEngine159
+            ?? (decision152.runtime == .hermes
+                ? .hermesMobile157
+                : decision152.runtime == .deepseek
+                    ? .harness157
+                    : decision152.runtime == .muse
+                        ? .museCoordination157 : nil)
         let packet157 = EnginePacket157(
             taskKind: engineTask157, goal: v3Prompt,
             criteria: cognitive149.criteria,
@@ -2786,6 +2794,88 @@ final class AppStore {
         // RONDE158: prior membawa role+isError; referen harus
         // substantif (sapaan/error/klarifikasi sendiri bukan
         // referen, identifier pendek sah).
+        // RONDE159: status/health/toggle engine deterministik
+        // lokal 0 model dari health store + alasan skip.
+        // Di chat Secret status lokal boleh; execute engine
+        // non-native ditolak eksplisit (bukan diam native).
+        switch EngineCommand159.parse(prompt: v3Prompt) {
+        case .status(let onlyEngine159):
+            let nowMs159 = Int(
+                Date().timeIntervalSince1970 * 1_000)
+            var status159 = "Status multi-engine native iOS "
+                + "(lokal, tanpa model; upstream DeepSeek/"
+                + "Hermes/Muse tidak terpasang):\n"
+                + EngineHealthStore157.shared
+                    .statusText157(nowMs: nowMs159)
+            if let onlyEngine159 {
+                let skip159 = EngineHealthStore157.shared
+                    .skipReason159(onlyEngine159,
+                                   nowMs: nowMs159)
+                status159 += "\nEngine diminta "
+                    + "\(onlyEngine159.rawValue): "
+                    + (skip159.map { "dilewati (\($0))" }
+                        ?? "aktif, boleh jalan")
+                    + "."
+            }
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: status159)) }
+            session153.finish154(failed: false, toolNames: [], evidence: "status engine159 lokal 0 model")
+            legacyFailed155 = false
+            return
+        case .toggle(let engine159, let enabled159):
+            if engine159 == .nativeCore {
+                let denied159 = "ENGINE157_TOGGLE_DENIED: "
+                    + "NativeCore pemegang otoritas + "
+                    + "fallback, tidak bisa dimatikan. "
+                    + "Status lokal:\n"
+                    + EngineHealthStore157.shared
+                        .statusText157(nowMs: Int(
+                            Date().timeIntervalSince1970
+                                * 1_000))
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: denied159, isError: true)) }
+                session153.finish154(failed: true, toolNames: [], evidence: "toggle native ditolak159")
+                legacyFailed155 = true
+                return
+            }
+            EngineHealthStore157.shared.setEnabled(
+                engine159, enabled159)
+            // Readback terverifikasi dari store.
+            let readback159 = EngineHealthStore157.shared
+                .isEnabled(engine159)
+            let toggleText159 = "[engine159 toggle lokal] "
+                + "\(engine159.rawValue) "
+                + (readback159 ? "aktif" : "nonaktif")
+                + " (readback health store terverifikasi); "
+                + "engine lain tidak terpengaruh."
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: toggleText159, isError: readback159 != enabled159)) }
+            session153.finish154(failed: readback159 != enabled159, toolNames: [], evidence: toggleText159)
+            legacyFailed155 = readback159 != enabled159
+            return
+        case .toggleAmbiguous(let engine159):
+            let amb159 = "Toggle \(engine159.rawValue) "
+                + "ambigu: sebutkan aktifkan atau matikan "
+                + "secara eksplisit. Tidak ada perubahan "
+                + "dilakukan."
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: amb159, isError: true)) }
+            session153.finish154(failed: true, toolNames: [], evidence: "toggle ambigu159 tanpa perubahan")
+            legacyFailed155 = true
+            return
+        case .none:
+            break
+        }
+        if initialChat.privacyLevel == .secret,
+           let explicitEngine159,
+           explicitEngine159 != .nativeCore {
+            let refused159 = "BLOCKED_SECRET_ENGINE159: "
+                + "chat Secret hanya NativeCore lokal; "
+                + "execute \(explicitEngine159.rawValue) "
+                + "ditolak eksplisit, 0 eksekusi engine "
+                + "tersebut. Status/health engine lokal "
+                + "tetap boleh ditanyakan."
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: refused159, isError: true)) }
+            session153.finish154(failed: true, toolNames: [], evidence: "secret engine execute ditolak159")
+            legacyFailed155 = true
+            return
+        }
         var priorMsgs158 = initialChat.messages
         if let last158 = priorMsgs158.last,
            last158.role == .user, last158.content == v3Prompt {
@@ -2794,6 +2884,22 @@ final class AppStore {
         let prior157 = priorMsgs158.map {
             (role: $0.role.rawValue, text: $0.content,
              isError: $0.isError)
+        }
+        // RONDE159: referen jawaban terakhir diikat blok
+        // eksplisit; tanpa referen/dua referen klarifikasi
+        // deterministik sebelum tool/model.
+        var referentBlock159 = ""
+        switch Referent159.resolve(prompt: v3Prompt,
+                                   prior: prior157) {
+        case .none:
+            break
+        case .bound(let block159):
+            referentBlock159 = block159
+        case .clarify(let text159):
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: text159)) }
+            session153.finish154(failed: false, toolNames: [], evidence: "klarifikasi referen159 tanpa tool")
+            legacyFailed155 = false
+            return
         }
         if let clarification157 = Ambiguity157.clarification(
             prompt: v3Prompt, prior: prior157) {
@@ -2961,6 +3067,93 @@ final class AppStore {
                     actor: "cognitive", isError: !harnessResult157.ok)
             }
         }
+        // RONDE159: engine eksplisit chat benar-benar
+        // dieksekusi sesuai fungsi nyatanya (hermes
+        // skill/recall, muse orkestrasi, harness status
+        // pipeline, native assess), hasilnya jadi konteks
+        // jalur utama + label atribusi sistem di final.
+        var attribution159 = ""
+        var engineContext159 = ""
+        if let explicitEngine159 {
+            let alreadyEnriched159 = engineTask157 != .chat
+                && (explicitEngine159 == .hermesMobile157
+                    || explicitEngine159
+                        == .museCoordination157)
+            if !alreadyEnriched159 {
+                let explicitPacket159: EnginePacket157
+                switch explicitEngine159 {
+                case .hermesMobile157:
+                    explicitPacket159 = EnginePacket157(
+                        taskKind: .memory, goal: v3Prompt,
+                        criteria: cognitive149.criteria,
+                        privacy: initialChat.privacyLevel,
+                        requestedEngine: explicitEngine159,
+                        operation: "memory")
+                case .museCoordination157:
+                    explicitPacket159 = EnginePacket157(
+                        taskKind: .orchestration,
+                        goal: v3Prompt,
+                        criteria: cognitive149.criteria,
+                        privacy: initialChat.privacyLevel,
+                        requestedEngine: explicitEngine159,
+                        operation: "orchestrate")
+                case .harness157:
+                    explicitPacket159 = EnginePacket157(
+                        taskKind: .toolPipeline,
+                        goal: v3Prompt,
+                        criteria: cognitive149.criteria,
+                        privacy: initialChat.privacyLevel,
+                        profile: "researcher",
+                        allowedTools:
+                            ToolCapabilityRegistry151
+                                .parallelResearchTools,
+                        requestedEngine: explicitEngine159,
+                        operation: "status")
+                case .nativeCore:
+                    explicitPacket159 = EnginePacket157(
+                        taskKind: .chat, goal: v3Prompt,
+                        criteria: cognitive149.criteria,
+                        privacy: initialChat.privacyLevel,
+                        requestedEngine: explicitEngine159,
+                        operation: "assess")
+                }
+                let explicitResult159 = await runEngine157(
+                    explicitPacket159)
+                engineContext159 =
+                    "[ENGINE159 \(explicitResult159.engine.rawValue) "
+                    + "\(explicitResult159.status.rawValue)]\n"
+                    + String(explicitResult159.text
+                        .prefix(1_200))
+                attribution159 = "[atribusi sistem159: engine "
+                    + "diminta \(explicitEngine159.rawValue), "
+                    + "dieksekusi \(explicitResult159.engine.rawValue) "
+                    + "status \(explicitResult159.status.rawValue)"
+                    + (explicitResult159.fellBackFrom.isEmpty
+                        ? ""
+                        : ", fallback dari "
+                            + explicitResult159.fellBackFrom
+                                .map(\.rawValue)
+                                .joined(separator: ","))
+                    + "; jawaban akhir disusun jalur utama "
+                    + "dengan konteks engine itu]"
+                agentTerminal.status(
+                    attribution159, actor: "cognitive",
+                    isError: !explicitResult159.ok)
+                if !engineContext159.isEmpty {
+                    playbook151 += (playbook151.isEmpty
+                        ? "" : "\n") + engineContext159
+                }
+            } else {
+                attribution159 = "[atribusi sistem159: engine "
+                    + "diminta \(explicitEngine159.rawValue) "
+                    + "dieksekusi sebagai enrichment jalur "
+                    + "graf; jawaban akhir dari graf]"
+            }
+        }
+        if !referentBlock159.isEmpty {
+            playbook151 += (playbook151.isEmpty ? "" : "\n")
+                + referentBlock159
+        }
         func cognitiveNodes149(fallbackProfile: String) -> [[String: Any]] {
             let nodes = cognitive149.plan.isEmpty
                 ? [CognitivePlanNode(id: "main", title: "Tugas",
@@ -2987,9 +3180,12 @@ final class AppStore {
         // menavigasi + membaca + menyintesis langsung.
         // Chat Secret tetap jalur lama (privacy gate utuh).
         if let directURL110 = BrowserReadIntent110.extractURL(v3Prompt) {
-            let (answer, failed, toolRecords112) =
+            let (rawAnswer159, rawFailed159, toolRecords112) =
                 await runDeterministicBrowserRead110(
                     url: directURL110, prompt: v3Prompt)
+            let (answer, failed) = constraintCheckedFinal159(
+                prompt: v3Prompt, answer: rawAnswer159,
+                failed: rawFailed159)
             // RONDE112: tool deterministik tercatat di pesan
             // agar toolCount Remote = navigate+read = 2, bukan 0.
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: toolRecords112, isError: failed, isCancelled: Task.isCancelled)) }
@@ -3022,19 +3218,29 @@ final class AppStore {
             // item bersumber atau parsial/gagal jujur.
             let wantedNews157 = NewsCount157.explicitCount(
                 prompt: v3Prompt)
+            // RONDE159: jumlah = item VALID relevan topik,
+            // bukan baris bernomor junk; graf failed juga
+            // memicu fallback (sebelumnya failed ber-final
+            // junk tidak terpicu).
             let countShort157 = wantedNews157.map {
                 !NewsCount157.satisfiesCount(
-                    final: cleaned115, wanted: $0)
+                    final: cleaned115, wanted: $0,
+                    topic: newsTopic115)
             } ?? false
             if !Task.isCancelled,
-               cleaned115.trimmingCharacters(
-                   in: .whitespacesAndNewlines).isEmpty
+               failed
+                   || cleaned115.trimmingCharacters(
+                       in: .whitespacesAndNewlines).isEmpty
                    || SubagentReport106.isJunkFinal114(cleaned115)
                    || countShort157 {
-                logActivity("RONDE157: graf berita kosong/junk/kurang item (\(NewsCount157.countNumberedItems(cleaned115))/\(wantedNews157 ?? 0)), fallback web_search deterministik Harness157")
-                let (fbAnswer, fbFailed, fbRecords) =
+                logActivity("RONDE159: graf berita failed/kosong/junk/kurang item valid (\(NewsCount157.validCount159(final: cleaned115, topic: newsTopic115))/\(wantedNews157 ?? 0)), fallback web_search deterministik Harness157")
+                let (rawFb159, rawFbFailed159, fbRecords) =
                     await runDeterministicNews113(
                         topic: newsTopic115, prompt: v3Prompt)
+                let (fbAnswer, fbFailed) =
+                    constraintCheckedFinal159(
+                        prompt: v3Prompt, answer: rawFb159,
+                        failed: rawFbFailed159)
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: fbAnswer, toolCalls: fbRecords, isError: fbFailed, isCancelled: Task.isCancelled)) }
                 session153.finish154(failed: fbFailed, cancelled: Task.isCancelled, toolNames: fbRecords.map(\.name), evidence: fbAnswer)
                 return
@@ -3191,7 +3397,10 @@ final class AppStore {
         if intent.isActionTask {
             logActivity("Tugas aksi terdeteksi: \(intent.domainsList.joined(separator: ", "))")
         }
-        var correctionDirective = ""
+        var correctionDirective = [referentBlock159,
+                                   engineContext159]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
         var iteration = 0
         let runStartedAt = Date()
         var pausedConfirmationSeconds: TimeInterval = 0
@@ -3210,6 +3419,7 @@ final class AppStore {
         // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
         var emptyResponseRetryCount = 0
         var synthesisRetry114 = 0
+        var constraintRetry159 = 0
         var checkpointTrace: [String] = []
         // Ronde 27: tool sukses yang sudah commit di run ini + bendera
         // keluar karena Stop. Checkpoint hanya dipertahankan bila Stop
@@ -3791,6 +4001,44 @@ final class AppStore {
                     assistant.content = AuthGate157.finalText(
                         label: "Halaman tujuan", url: "")
                     assistant.isError = true
+                }
+                // RONDE159 ConstraintGate final legacy:
+                // jumlah item + istilah terlarang jangan/
+                // tanpa; retry koreksi maks 2, lalu gagal
+                // jujur (jawaban melanggar bukan sukses).
+                if !assistant.isError {
+                    let violations159 = ConstraintGate159
+                        .violations159(prompt: lastUserText,
+                                       final: assistant.content)
+                    if !violations159.isEmpty {
+                        if constraintRetry159 < 2 {
+                            constraintRetry159 += 1
+                            correctionDirective =
+                                ConstraintGate159
+                                    .correctionPrompt159(
+                                        prompt: lastUserText,
+                                        violations: violations159,
+                                        attempt: constraintRetry159)
+                            logActivity("ConstraintGate159: final melanggar batasan, retry koreksi \(constraintRetry159)/2")
+                            mutateChat(id: targetChatID) { chat in
+                                chat.messages.removeAll {
+                                    $0.id == assistant.id
+                                }
+                            }
+                            activeAgentRun = runState
+                            continue
+                        }
+                        assistant.content = ConstraintGate159
+                            .honestFailure159(
+                                violations: violations159)
+                        assistant.isError = true
+                    }
+                }
+                // RONDE159 label atribusi sistem engine
+                // eksplisit di final chat.
+                if !attribution159.isEmpty,
+                   !assistant.content.contains(attribution159) {
+                    assistant.content += "\n\n" + attribution159
                 }
                 updateStreamingMessage(assistant, in: targetChatID)
                 let criteria = runState.todos.map(\.title) + checkpointTrace.map { "tool \($0) berhasil" }
@@ -5625,6 +5873,22 @@ final class AppStore {
     /// lebih luas, lalu error jujur + sebab. Tidak pernah
     /// menjawab generik. Ronde157: akumulasi sampai jumlah
     /// item diminta, pipeline Harness157, ok jujur.
+    /// RONDE159 ConstraintGate jalur final deterministik:
+    /// pelanggaran batasan = gagal jujur, bukan sukses.
+    func constraintCheckedFinal159(prompt: String,
+                                   answer: String,
+                                   failed: Bool)
+        -> (String, Bool) {
+        guard !failed else { return (answer, failed) }
+        let violations159 = ConstraintGate159
+            .violations159(prompt: prompt, final: answer)
+        guard !violations159.isEmpty else {
+            return (answer, failed)
+        }
+        return (ConstraintGate159.honestFailure159(
+                    violations: violations159), true)
+    }
+
     func runDeterministicNews113(topic: String, prompt: String)
         async -> (String, Bool, [ToolCallRecord]) {
         agentTerminal.status(
@@ -5643,10 +5907,13 @@ final class AppStore {
         var lastCause = "hasil pencarian kosong"
         var searchOutputs157: [String] = []
         var items157: [String] = []
+        // RONDE159 query dari topik benar, tanpa hardcode
+        // web3 untuk topik lain.
         for query in [NewsIntent113.query(topic),
                       "\(topic) news today",
                       "\(topic) berita terbaru",
-                      "\(topic) web3 crypto news"] {
+                      "\(topic) kabar terkini",
+                      "\(topic) latest headlines"] {
             if items157.count >= wanted { break }
             if Task.isCancelled {
                 return ("Dibatalkan sebelum berita selesai dicari.",
@@ -5670,14 +5937,19 @@ final class AppStore {
             // memuat hasil terbaca bukan kegagalan pencarian;
             // tanpa item terbaca = error apa adanya.
             let found157 = NewsCount157.itemsFromSearchOutputs(
-                [LocalSentinel.censor(out)], wanted: wanted)
-            let err = !harness157.ok && found157.isEmpty
+                [LocalSentinel.censor(out)], wanted: wanted,
+                topic: topic)
+            // RONDE159 legacy junk = isError: pencarian
+            // tanpa item valid adalah error query ini,
+            // walau HTTP/tool ok.
+            let err = found157.isEmpty
             record113("web_search", args,
                       harness157.text + "\n" + out, err)
             if !found157.isEmpty {
                 searchOutputs157.append(LocalSentinel.censor(out))
                 items157 = NewsCount157.itemsFromSearchOutputs(
-                    searchOutputs157, wanted: wanted)
+                    searchOutputs157, wanted: wanted,
+                    topic: topic)
                 continue
             }
             lastCause = err
@@ -6116,24 +6388,91 @@ final class AppStore {
         if let wanted157 = NewsCount157.explicitCount(
             prompt: goalGraph151),
            !NewsCount157.satisfiesCount(
-               final: joined115, wanted: wanted157) {
+               final: joined115, wanted: wanted157,
+               topic: NewsIntent113.topic(goalGraph151)
+                   ?? goalGraph151) {
             countFailed157 = true
             agentTerminal.status(
-                "Verifier157 jumlah item kurang: "
-                    + "\(NewsCount157.countNumberedItems(joined115))"
+                "Verifier159 jumlah item valid kurang: "
+                    + "\(NewsCount157.validCount159(final: joined115, topic: NewsIntent113.topic(goalGraph151) ?? goalGraph151))"
                     + "/\(wanted157)",
                 actor: "verifier", isError: true)
         }
         // Ronde157 defect5: BLOCKED_AUTH terminal jujur +
         // Ambil Alih, tidak pernah ok palsu; resume sesudah
         // login dari halaman browser yang sama.
+        // RONDE159: BLOCKED_AUTH ber-evidence false/negasi
+        // turun FAILED (graphFailed tetap true dari node),
+        // bukan final auth palsu.
+        let authEvidence159 = (joined115 + "\n"
+            + evidenceByNode147.values
+                .joined(separator: "\n")).lowercased()
         let authBlocked157 = statusByNode151.values
             .contains("BLOCKED_AUTH")
+            && !(AuthGate157.hasVeto159(authEvidence159)
+                 && !AuthGate157
+                     .hasBooleanTrue159(authEvidence159))
         if authBlocked157 {
             joined115 = AuthGate157.finalText(
                 label: "Halaman tujuan", url: "")
                 + "\n\nBukti halaman: "
                 + String(succeededEvidence151.prefix(400))
+        }
+        // RONDE159 ConstraintGate final graf: retry
+        // koreksi writer maks 2, lalu gagal jujur.
+        var constraintFailed159 = false
+        if !authBlocked157, !Task.isCancelled {
+            var violations159 = ConstraintGate159
+                .violations159(prompt: goalGraph151,
+                               final: joined115)
+            var attempt159 = 0
+            while !violations159.isEmpty, attempt159 < 2 {
+                attempt159 += 1
+                let repair159 =
+                    await runSpecialistSubagentDetailed(
+                        args: ["profile": "writer",
+                               "task": ConstraintGate159
+                                   .correctionPrompt159(
+                                       prompt: goalGraph151,
+                                       violations: violations159,
+                                       attempt: attempt159)
+                                   + "\nJawaban sebelumnya:\n"
+                                   + String(joined115
+                                       .prefix(2_000)),
+                               "tools_disabled": true,
+                               "acceptance": criteria151
+                                   .joined(separator: "; "),
+                               "recalled_memories":
+                                   recalledGraph151],
+                        chatID: routeContext.chatID,
+                        privacyLevel: routeContext.privacyLevel,
+                        authorizedRecall156:
+                            authorizedRecall156)
+                var repairText159 = repair159.text
+                if let data159 = repairText159
+                    .data(using: .utf8),
+                   let obj159 = (try? CappedJSON
+                       .parseObject(with: data159))
+                       as? [String: Any],
+                   let summary159 = obj159["summary"]
+                       as? String {
+                    repairText159 = summary159
+                }
+                repairText159 = IntentClassifier
+                    .cleanFinalAnswer(repairText159)
+                if !repairText159.isEmpty {
+                    joined115 = repairText159
+                }
+                violations159 = ConstraintGate159
+                    .violations159(prompt: goalGraph151,
+                                   final: joined115)
+            }
+            if !violations159.isEmpty {
+                constraintFailed159 = true
+                joined115 = ConstraintGate159
+                    .honestFailure159(
+                        violations: violations159)
+            }
         }
         agentTerminal.status(
             verdict149.passed
@@ -6142,6 +6481,7 @@ final class AppStore {
             actor: "verifier", isError: !verdict149.passed)
         let graphFailed151 = failed || !verdict149.passed
             || countFailed157 || authBlocked157
+            || constraintFailed159
         // ronde151 skill lifecycle + playbook learn di titik
         // akhir graf: sukses+verdict -> forge; gagal -> learn.
         if graphFailed151 {
@@ -6365,6 +6705,19 @@ final class AppStore {
     /// Satu pintu semua tool agent. Wrapper ini yang membuat Terminal Agent
     /// realtime: perintah tampil sebelum jalan, output/status sesudahnya.
     func executeSingleToolDirect(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // RONDE159 P0: gate secret-egress universal SEBELUM
+        // event terminal/cabang tool apa pun. Audit hanya
+        // hash argumen, tanpa isi/nama mentah.
+        if let blocked159 = SecretEgressGate159
+            .blockedText159(name: name,
+                            argumentsJSON: argumentsJSON) {
+            logActivity("BLOCKED_SECRET_POLICY159 "
+                + "argsHash="
+                + Self.ronde32ArgsHash(
+                    name: name, argumentsJSON: argumentsJSON)
+                + " 0 eksekusi")
+            return (blocked159, true)
+        }
         // RONDE121_STALE_TOOL_GATE: tolak sebelum event terminal
         // maupun eksekusi apa pun; hasil error jujur ke pemanggil.
         if isStaleRunContext121() {
@@ -6396,6 +6749,13 @@ final class AppStore {
     }
 
     private func executeSingleToolDirectInternal(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // RONDE159 pertahanan berlapis: gate yang sama di
+        // pintu internal sebelum validator/cabang tool.
+        if let blocked159 = SecretEgressGate159
+            .blockedText159(name: name,
+                            argumentsJSON: argumentsJSON) {
+            return (blocked159, true)
+        }
         // ronde151 ToolRegistryValidator dipanggil eksekusi
         // sebelum dispatch: tool tak dikenal / argumen rusak
         // ditolak 0 eksekusi. Known = spec tersedia (built-in
@@ -6679,13 +7039,25 @@ final class AppStore {
                     + "pemegang otoritas + fallback, tidak bisa "
                     + "dimatikan.", true)
             }
-            let enabled157 = (args["enabled"] as? Bool)
-                ?? !prompt.lowercased().contains("off")
+            // RONDE159 toggle parse ID/EN + ambigu ditolak
+            // tanpa perubahan + readback terverifikasi.
+            guard let enabled157 = EngineCommand159
+                .parseEnabled159(args: args, prompt: prompt)
+            else {
+                return ("ENGINE159_TOGGLE_AMBIGUOUS: "
+                    + "enabled harus boolean atau "
+                    + "on/off/aktif/nonaktif eksplisit; "
+                    + "tidak ada perubahan dilakukan.", true)
+            }
             EngineHealthStore157.shared.setEnabled(
                 engine157, enabled157)
-            return ("[engine157 toggle] \(engine157.rawValue) "
-                + (enabled157 ? "aktif" : "nonaktif")
-                + "; engine lain tidak terpengaruh.", false)
+            let readback159 = EngineHealthStore157.shared
+                .isEnabled(engine157)
+            return ("[engine159 toggle] \(engine157.rawValue) "
+                + (readback159 ? "aktif" : "nonaktif")
+                + " (readback health store terverifikasi); "
+                + "engine lain tidak terpengaruh.",
+                readback159 != enabled157)
         }
         // Secret hanya native: konteks nil/secret/raw-secret
         // memaksa NativeCore; personal boleh engine pola
@@ -6694,11 +7066,49 @@ final class AppStore {
         let secret152 = bound152 == nil || bound152 == .secret
             || PhysicalAndSecurityGovernor.containsRawSecret(prompt)
         if let engine157 {
+            // RONDE159 status/health lokal dari health
+            // store + alasan skip, 0 eksekusi engine/model;
+            // boleh di chat Secret.
+            if ["status", "health", "discover"]
+                .contains(operation152) {
+                let nowMs159 = Int(
+                    Date().timeIntervalSince1970 * 1_000)
+                let skip159 = EngineHealthStore157.shared
+                    .skipReason159(engine157, nowMs: nowMs159)
+                return ("[engine159 status lokal] "
+                    + "\(engine157.rawValue): "
+                    + (skip159.map { "dilewati (\($0))" }
+                        ?? "aktif, boleh jalan")
+                    + "\n" + EngineHealthStore157.shared
+                        .statusText157(nowMs: nowMs159),
+                    false)
+            }
+            // RONDE159 secret execute non-native ditolak
+            // eksplisit, bukan diam fallback native.
+            if secret152, engine157 != .nativeCore {
+                return ("BLOCKED_SECRET_ENGINE159: konteks "
+                    + "Secret hanya NativeCore lokal; "
+                    + "execute \(engine157.rawValue) "
+                    + "ditolak eksplisit, 0 eksekusi. "
+                    + "Status/health lokal tetap boleh.",
+                    true)
+            }
+            // RONDE159 taskKind dari operation nyata:
+            // execute generik hermes/muse = chat ->
+            // unavailable jujur di engine-nya.
             let taskKind157: EngineTaskKind157 =
-                engine157 == .hermesMobile157 ? .memory
+                engine157 == .hermesMobile157
+                    ? (["memory", "skill", "recall", "task"]
+                        .contains(operation152)
+                        ? .memory : .chat)
                 : engine157 == .harness157 ? .toolPipeline
                 : engine157 == .museCoordination157
-                    ? .orchestration : .chat
+                    ? (["orchestrate", "orkestrasi",
+                        "delegate", "delegasi", "evaluate",
+                        "evaluasi", "plan"]
+                        .contains(operation152)
+                        ? .orchestration : .chat)
+                    : .chat
             let result157 = await runEngine157(EnginePacket157(
                 taskKind: taskKind157, goal: prompt,
                 privacy: secret152 ? .secret
@@ -6782,15 +7192,28 @@ final class AppStore {
             let detail = record.error.map {
                 "\($0.code): \($0.message) (retryable=\($0.retryable))"
             } ?? "tanpa detail error"
-            return ("INTEGRATION_\(record.status.uppercased()) "
+            // RONDE159: 404/429 remote tanpa eksekusi
+            // nyata = UNAVAILABLE jujur.
+            let unavailable159 = detail.contains("404")
+                || detail.contains("429")
+                ? "UNAVAILABLE159: " : ""
+            return (unavailable159
+                + "INTEGRATION_\(record.status.uppercased()) "
                 + "task=\(record.taskID) "
                 + "execution=\(record.executionID) "
                 + "trace=\(record.context.traceID): \(detail)", true)
         } catch let error as IntegrationClientError {
-            return (error.message, true)
+            let unavailable159 = error.message.contains("404")
+                || error.message.contains("429")
+                ? "UNAVAILABLE159: " : ""
+            return (unavailable159 + error.message, true)
         } catch {
-            return ("INTEGRATION_TRANSPORT: "
-                + error.localizedDescription, true)
+            let detail159 = error.localizedDescription
+            let unavailable159 = detail159.contains("404")
+                || detail159.contains("429")
+                ? "UNAVAILABLE159: " : ""
+            return (unavailable159 + "INTEGRATION_TRANSPORT: "
+                + detail159, true)
         }
     }
 
@@ -7199,9 +7622,28 @@ final class AppStore {
 
     private func prepareHistory(for chat: Chat, targetChatID: UUID,
                                 profile: ProviderProfile, apiKey: String) async -> [Message] {
-        let usable = chat.messages.filter { msg in
-            if msg.role == .assistant && msg.isError && msg.toolCalls.isEmpty { return false }
-            return true
+        // RONDE159: assistant error ber-isi TIDAK dibuang
+        // dari history (referen "jawaban terakhirmu" bisa
+        // menunjuknya); diberi label status error agar
+        // model tidak menganggapnya sukses. Error kosong
+        // tetap dibuang.
+        let usable = chat.messages.compactMap { msg -> Message? in
+            if msg.role == .assistant && msg.isError
+                && msg.toolCalls.isEmpty {
+                let trimmed159 = msg.content
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                if trimmed159.isEmpty { return nil }
+                var marked159 = msg
+                if !marked159.content.hasPrefix(
+                    "[jawaban sebelumnya berstatus error") {
+                    marked159.content =
+                        "[jawaban sebelumnya berstatus "
+                        + "error/gagal] " + marked159.content
+                }
+                return marked159
+            }
+            return msg
         }
         guard !usable.isEmpty else { return [] }
 
@@ -7534,9 +7976,13 @@ final class AppStore {
                 return "MEMORY_LIMIT_RONDE54: batas 2000 memori tercapai; hapus memori lama dulu, tidak ada yang disimpan."
             }
             if chatPrivacy == .secret {
-                if !memoriesV3.contains(where: {
+                if let idx159 = memoriesV3.firstIndex(where: {
                     $0.content.lowercased() == text.lowercased()
                 }) {
+                    // RONDE159: simpan ulang di chat Secret
+                    // menaikkan label item lama (ratchet).
+                    memoriesV3[idx159].sensitivity = .secret
+                } else {
                     memoriesV3.insert(MemoryItem(
                         category: .fact, content: text,
                         sensitivity: .secret, sourceRef: "agent"), at: 0)
@@ -7545,7 +7991,7 @@ final class AppStore {
                     $0.lowercased() == text.lowercased()
                 }
                 return memoryPersistVerdict158(
-                    successText: "Memori Secret tersimpan berlabel (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                    successText: "Memori tersimpan (\(MemoryManager.recallScope159(.secret)), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
                     beforeMemories: beforeMemories158,
                     beforeLegacy: beforeLegacy158)
             }
@@ -7560,7 +8006,7 @@ final class AppStore {
                     sensitivity: saveSens156, sourceRef: "agent"), at: 0)
             }
             return memoryPersistVerdict158(
-                successText: "Memori tersimpan (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                successText: "Memori tersimpan (\(MemoryManager.recallScope159(saveSens156)), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
                 beforeMemories: beforeMemories158,
                 beforeLegacy: beforeLegacy158)
         case "list":
@@ -7691,9 +8137,13 @@ final class AppStore {
         let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let catRaw = (args["category"] as? String ?? "").lowercased()
         let category = MemoryCategory(rawValue: catRaw) ?? .fact
-        // Ronde 29 (A3): tanpa label = .personal, tag korup = .secret.
-        let sensitivity = MemoryManager.sensitivity(
-            fromRawTag: args["sensitivity"] as? String)
+        // RONDE159: absen -> label chatPrivacy, eksplisit ->
+        // max(eksplisit, chatPrivacy), secret mentah ->
+        // secret. Default .personal lama mengunci recall
+        // chat Public.
+        let explicitSensitivity159 = MemoryManager
+            .explicitSensitivity159(
+                fromRawTag: args["sensitivity"] as? String)
         // Ronde32: konteks pemanggil eksplisit (chat/privasi/rank).
         let memCtx32 = memoryContext32()
         let chatPrivacy = memCtx32.privacy
@@ -7714,12 +8164,19 @@ final class AppStore {
                 return "MEMORY_LIMIT_RONDE54: batas 2000 memori tercapai; hapus memori lama dulu, tidak ada yang disimpan."
             }
             if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) {
-                // Ronde 29 (A3): ratchet max(existing, baru, privasi
-                // chat) — sensitivitas tidak pernah turun.
+                // RONDE159 ratchet item lama tidak downgrade:
+                // max(existing, efektif159). Absen di chat
+                // Public tidak menaikkan ke personal.
+                let effective159 = MemoryManager
+                    .effectiveSensitivity159(
+                        explicit: explicitSensitivity159,
+                        chatPrivacy: chatPrivacy,
+                        containsRawSecret:
+                            PhysicalAndSecurityGovernor
+                                .containsRawSecret(text))
                 let ratcheted = Self.maxPrivacy(
-                    Self.maxPrivacy(memoriesV3[existingIdx].sensitivity,
-                                    sensitivity),
-                    chatPrivacy)
+                    memoriesV3[existingIdx].sensitivity,
+                    effective159)
                 memoriesV3[existingIdx].category = category
                 memoriesV3[existingIdx].sensitivity = ratcheted
                 memoriesV3[existingIdx].pinned =
@@ -7731,12 +8188,17 @@ final class AppStore {
                     }
                 }
                 return memoryPersistVerdict158(
-                    successText: "Memori diperbarui (\(category.label), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                    successText: "Memori diperbarui (\(category.label), \(MemoryManager.recallScope159(ratcheted)), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
                     beforeMemories: beforeMemories158,
                     beforeLegacy: beforeLegacy158)
             }
-            let effectiveSensitivity = PhysicalAndSecurityGovernor.containsRawSecret(text)
-                ? .secret : Self.maxPrivacy(sensitivity, chatPrivacy)
+            let effectiveSensitivity = MemoryManager
+                .effectiveSensitivity159(
+                    explicit: explicitSensitivity159,
+                    chatPrivacy: chatPrivacy,
+                    containsRawSecret:
+                        PhysicalAndSecurityGovernor
+                            .containsRawSecret(text))
             memoriesV3.insert(MemoryItem(
                 category: category,
                 content: text,
@@ -7746,7 +8208,7 @@ final class AppStore {
             ), at: 0)
             // Ronde156 jangan salin ke legacy tanpa label.
             return memoryPersistVerdict158(
-                successText: "Memori disimpan ke kategori \(category.label) (terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
+                successText: "Memori disimpan ke kategori \(category.label) (\(MemoryManager.recallScope159(effectiveSensitivity)), terverifikasi tertulis ke disk). Total \(memoriesV3.count) memori.",
                 beforeMemories: beforeMemories158,
                 beforeLegacy: beforeLegacy158)
 
@@ -7971,6 +8433,12 @@ final class AppStore {
         if SubagentReport106.isGenericReport(assistant.content) {
             assistant.content = breakdownLog
         }
+        // RONDE159 ConstraintGate final tim.
+        let checked159 = constraintCheckedFinal159(
+            prompt: userPrompt, answer: assistant.content,
+            failed: assistant.isError)
+        assistant.content = checked159.0
+        assistant.isError = checked159.1
         updateStreamingMessage(assistant, in: targetChatID)
         persistChat(id: targetChatID)
         let totalMs = Int(Date().timeIntervalSince(turnStart) * 1000)
@@ -9393,8 +9861,15 @@ final class AppStore {
             for msg in currentChat.messages[..<lastUserIdx].suffix(12) {
                 if msg.role == .user && !msg.content.isEmpty {
                     cleanPriorMessages.append(Message(role: .user, content: msg.content))
-                } else if msg.role == .assistant && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !msg.isError {
-                    cleanPriorMessages.append(Message(role: .assistant, content: msg.content))
+                } else if msg.role == .assistant && !msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // RONDE159 error assistant dipertahankan
+                    // berlabel, bukan dibuang dari konteks.
+                    cleanPriorMessages.append(Message(
+                        role: .assistant,
+                        content: msg.isError
+                            ? "[jawaban sebelumnya berstatus error/gagal] "
+                                + msg.content
+                            : msg.content))
                 }
             }
         }

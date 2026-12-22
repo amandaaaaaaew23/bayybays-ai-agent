@@ -247,6 +247,13 @@ final class EngineHealthStore157 {
             h.consecutiveFailures = 0
             h.circuitOpenedMs = 0
             h.lastOkMs = nowMs
+        } else if result.status == .unavailable {
+            // RONDE159: unavailable konfigurasi/kapasitas
+            // (executor tidak disediakan, tanpa tool call,
+            // execute generik) bukan kegagalan health dan
+            // tidak menghitung circuit.
+            h.lastError = EnginePacket157.redact158(
+                result.text, cap: 200)
         } else if !result.isTerminalHonest157 {
             h.failures += 1
             h.consecutiveFailures += 1
@@ -261,15 +268,38 @@ final class EngineHealthStore157 {
             UserDefaults.standard.set(data, forKey: defaultsKey)
         }
     }
+    /// RONDE159: alasan engine dilewati router, nil bila
+    /// boleh jalan. Status/atribusi wajib menyebutnya.
+    func skipReason159(_ kind: EngineKind157,
+                       nowMs: Int) -> String? {
+        if kind == .nativeCore { return nil }
+        if !isEnabled(kind) {
+            return "toggle nonaktif"
+        }
+        if circuitOpen(kind, nowMs: nowMs) {
+            let opened = snapshot(kind).circuitOpenedMs
+            let remain = max(0, Self.circuitCooldownMs157
+                - (nowMs - opened)) / 1_000
+            return "circuit terbuka, half-open dalam "
+                + "\(remain) dtk"
+        }
+        return nil
+    }
     func statusText157(nowMs: Int) -> String {
         EngineKind157.allCases.map { kind in
             let h = snapshot(kind)
-            let state = !isEnabled(kind) ? "nonaktif(toggle)"
-                : circuitOpen(kind, nowMs: nowMs)
-                    ? "circuit-terbuka" : "aktif"
-            return "\(kind.rawValue): \(state) "
-                + "sukses=\(h.successes) gagal=\(h.failures) "
+            let skip = skipReason159(kind, nowMs: nowMs)
+            let state = skip.map { "dilewati (\($0))" }
+                ?? "aktif"
+            return "\(kind.rawValue) [\(kind.label157)]: "
+                + "\(state) sukses=\(h.successes) "
+                + "gagal=\(h.failures) "
                 + "beruntun=\(h.consecutiveFailures)"
+                + (h.lastOkMs > 0
+                    ? " suksesTerakhirMs=\(h.lastOkMs)" : "")
+                + (h.circuitOpenedMs > 0
+                    ? " circuitDibukaMs=\(h.circuitOpenedMs)"
+                    : "")
                 + (h.lastError.isEmpty ? ""
                     : " errorTerakhir=\(h.lastError)")
         }.joined(separator: "\n")
@@ -363,6 +393,20 @@ enum EngineRouter157 {
         }
         let nowMs = Int(Date().timeIntervalSince1970 * 1_000)
         let chain = chain(packet: clean, store: store, nowMs: nowMs)
+        // RONDE159: engine diminta/preferensi yang dilewati
+        // (toggle/circuit/secret) disebut alasannya di hasil,
+        // bukan hilang diam-diam dari rantai.
+        var skipped159: [String] = []
+        if let requested = packet.requestedEngine,
+           !chain.contains(requested) {
+            let reason = clean.privacy == .secret
+                && requested != .nativeCore
+                ? "privasi secret hanya native"
+                : store.skipReason159(requested, nowMs: nowMs)
+                    ?? "tidak masuk rantai tugas ini"
+            skipped159.append(
+                "\(requested.rawValue) dilewati: \(reason)")
+        }
         var fellBack: [EngineKind157] = []
         var last: EngineResult157?
         for kind in chain {
@@ -376,7 +420,10 @@ enum EngineRouter157 {
                 let missing = EngineResult157(
                     engine: kind, status: .unavailable,
                     text: "ENGINE_UNAVAILABLE157: executor \(kind.rawValue) tidak disediakan pemanggil.")
-                store.record(kind, result: missing, nowMs: nowMs)
+                // RONDE159 timestamp hasil, bukan awal rantai.
+                store.record(kind, result: missing,
+                    nowMs: Int(Date().timeIntervalSince1970
+                        * 1_000))
                 fellBack.append(kind)
                 last = missing
                 continue
@@ -395,6 +442,18 @@ enum EngineRouter157 {
             result.toolNames = result.toolNames.map {
                 EnginePacket157.redact158($0, cap: 128)
             }
+            // RONDE159: HTTP 404/429 tanpa eksekusi nyata
+            // (tanpa tool tercatat) bukan sukses: turun
+            // UNAVAILABLE jujur.
+            if result.ok, result.toolNames.isEmpty,
+               result.text.range(of:
+                   #"(?i)\bHTTP\s+(404|429)\b"#,
+                   options: .regularExpression) != nil {
+                result.status = .unavailable
+                result.text += "\n[UNAVAILABLE159: respons "
+                    + "HTTP 404/429 tanpa eksekusi nyata; "
+                    + "bukan sukses]"
+            }
             // RONDE158: fallback gagal terlihat di teks hasil,
             // bukan hanya metadata fellBackFrom.
             if !fellBack.isEmpty {
@@ -405,7 +464,18 @@ enum EngineRouter157 {
                     + "; hasil akhir dari \(kind.rawValue) "
                     + "status \(result.status.rawValue)]"
             }
-            store.record(kind, result: result, nowMs: nowMs)
+            if !skipped159.isEmpty {
+                result.text += "\n[engine-skip159: "
+                    + skipped159.joined(separator: "; ")
+                    + "; hasil akhir dari \(kind.rawValue) "
+                    + "status \(result.status.rawValue)]"
+            }
+            // RONDE159: circuit/health memakai timestamp
+            // hasil selesai, bukan timestamp awal rantai
+            // (executor lama tidak membuka circuit basi).
+            store.record(kind, result: result,
+                nowMs: Int(Date().timeIntervalSince1970
+                    * 1_000))
             if result.ok || result.isTerminalHonest157 {
                 return result
             }
@@ -687,6 +757,26 @@ enum HermesMobile157 {
     static func execute(packet: EnginePacket157,
                         activeSkills: [AgentSkill]) async
         -> EngineResult157 {
+        // RONDE159: execute generik di luar fungsi nyata
+        // Hermes (skill/memory/task) bukan eksekusi tugas:
+        // unavailable jujur, bukan succeeded skill/recall
+        // berkedok jawaban. Status/health tetap boleh.
+        let op159 = packet.operation.lowercased()
+        if ["execute", "run", "chat", "task", ""]
+            .contains(op159),
+           ![.memory, .skill, .taskLifecycle]
+            .contains(packet.taskKind) {
+            return EngineResult157(
+                engine: .hermesMobile157, status: .unavailable,
+                text: "HERMES159_NO_EXECUTION: HermesMobile157 "
+                    + "mengeksekusi skill/memory/task, bukan "
+                    + "tugas generik \(packet.taskKind.rawValue) "
+                    + "sendiri. Pakai operation=memory/skill/"
+                    + "status eksplisit, atau fallback engine/"
+                    + "executor lain.",
+                evidence: "execute generik tanpa fungsi nyata "
+                    + "ronde159")
+        }
         // RONDE158: operation tak dikenal = failed jujur.
         guard ["execute", "status", "health", "discover",
                "memory", "skill", "task", "recall", ""]
@@ -771,9 +861,30 @@ enum MuseCoordination157 {
                             .joined(separator: "; "))
                     + ". Keputusan akhir tetap Native Core.",
                 evidence: packet.context)
-        case "execute", "orchestrate", "orkestrasi",
+        case "execute", "run", "chat", "task", "":
+            // RONDE159: execute generik bukan orkestrasi.
+            // MuseCoordination hanya delegasi/evaluasi/
+            // orkestrasi/status; tugas chat generik =
+            // unavailable jujur agar fallback terlihat.
+            guard [.delegation, .evaluation, .orchestration]
+                .contains(packet.taskKind) else {
+                return EngineResult157(
+                    engine: .museCoordination157,
+                    status: .unavailable,
+                    text: "MUSE159_NO_EXECUTION: "
+                        + "MuseCoordination157 mengoordinasi "
+                        + "delegasi/evaluasi/orkestrasi, bukan "
+                        + "mengeksekusi tugas generik "
+                        + "\(packet.taskKind.rawValue) sendiri. "
+                        + "Pakai operation=orchestrate/"
+                        + "evaluate/status eksplisit, atau "
+                        + "fallback executor lain.",
+                    evidence: "execute generik ronde159")
+            }
+            fallthrough
+        case "orchestrate", "orkestrasi",
              "delegate", "delegasi", "plan", "status",
-             "health", "discover", "":
+             "health", "discover":
             let assessment = CognitiveCore.assess(goal: packet.goal)
             let nodes = assessment.plan.isEmpty
                 ? [CognitivePlanNode(
@@ -985,34 +1096,36 @@ enum FinalGate157 {
 enum NewsCount157 {
     /// Jumlah eksplisit di prompt ("3 berita"), nil bila tidak
     /// disebut (default lama 5 hanya untuk jalur deterministik).
+    /// RONDE159 wanted eksplisit lebih luas: "berita 3",
+    /// "top 3", "sebanyak tiga", kata bilangan + nomina.
     static func explicitCount(prompt: String) -> Int? {
         let toks = IntentClassifier.tokens(prompt.lowercased())
-        for (i, tok) in toks.enumerated() {
-            if let n = Int(tok), (1...10).contains(n),
-               i + 1 < toks.count,
-               ["topik", "berita", "judul", "item", "artikel",
-                "postingan", "teratas", "kabar"].contains(toks[i + 1]) {
-                return n
-            }
-            if let n = Int(tok), (1...10).contains(n),
-               i > 0, ["sebanyak", "beri", "kasih", "tampilkan"]
-                   .contains(toks[i - 1]) {
-                return n
-            }
-        }
+        let nouns: Set<String> = [
+            "topik", "berita", "judul", "item", "artikel",
+            "postingan", "teratas", "kabar", "headline",
+            "headlines", "news",
+        ]
         let words: [String: Int] = [
-            "satu": 1, "dua": 2, "tiga": 3, "empat": 4, "lima": 5,
+            "satu": 1, "dua": 2, "tiga": 3, "empat": 4,
+            "lima": 5, "enam": 6, "tujuh": 7, "delapan": 8,
+            "sembilan": 9, "sepuluh": 10,
         ]
         for (i, tok) in toks.enumerated() {
-            if let n = words[tok], i + 1 < toks.count,
-               ["berita", "topik", "judul", "item", "kabar"]
-                   .contains(toks[i + 1]) {
+            let n = Int(tok) ?? words[tok]
+            guard let n, (1...10).contains(n) else { continue }
+            if i + 1 < toks.count, nouns.contains(toks[i + 1]) {
+                return n
+            }
+            if i > 0, ["sebanyak", "beri", "kasih",
+                       "tampilkan", "top", "berita", "kabar",
+                       "judul", "item"].contains(toks[i - 1]) {
                 return n
             }
         }
         return nil
     }
-    /// Hitung item bernomor "1. ..." di final.
+    /// Hitung item bernomor "1. ..." di final (mentah, untuk
+    /// log saja; syarat sukses = validCount159).
     static func countNumberedItems(_ text: String) -> Int {
         var count = 0
         for raw in text.split(separator: "\n") {
@@ -1026,44 +1139,199 @@ enum NewsCount157 {
         }
         return count
     }
-    static func satisfiesCount(final: String, wanted: Int) -> Bool {
-        countNumberedItems(final) >= wanted
+    // RONDE159 predikat validity item berita. Akar: baris
+    // bernomor junk (login Google/Vercel, UI search, judul
+    // duplikat, tak relevan topik) terhitung memenuhi jumlah.
+    /// URL pertama di baris (skema atau cite tanpa skema
+    /// domain/path), dinormalisasi https.
+    static func urlInLine159(_ line: String) -> String? {
+        for raw in line.split(whereSeparator: {
+            $0.isWhitespace || $0 == "(" || $0 == ")"
+                || $0 == "[" || $0 == "]" || $0 == "<"
+                || $0 == ">" || $0 == "\"" || $0 == "'"
+        }) {
+            var tok = String(raw).trimmingCharacters(
+                in: CharacterSet(charactersIn: ".,;:"))
+            if tok.hasPrefix("https://")
+                || tok.hasPrefix("http://") {
+                return SubagentReport106.decodeDDG159(tok)
+            }
+            // Cite tanpa skema: domain.tld/path
+            if tok.contains("."), tok.contains("/"),
+               !tok.contains("@"),
+               tok.range(of:
+                   #"^[a-z0-9-]+(\.[a-z0-9-]+)+(/[^\s]*)?$"#,
+                   options: [.regularExpression,
+                             .caseInsensitive]) != nil {
+                tok = "https://" + tok
+                return SubagentReport106.decodeDDG159(tok)
+            }
+        }
+        return nil
     }
-    /// Item nyata dari beberapa output web_search, dedupe judul.
+    /// Judul item: teks sebelum pemisah sumber/URL.
+    static func titleInLine159(_ line: String) -> String {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        // Buang penomoran/bullet.
+        if let dot = t.firstIndex(where: {
+            $0 == "." || $0 == ")"
+        }), !t[..<dot].isEmpty,
+           t[..<dot].allSatisfy({ $0.isNumber }) {
+            t = String(t[t.index(after: dot)...])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        t = t.trimmingCharacters(
+            in: CharacterSet(charactersIn: "-*• "))
+        // Markdown link [judul](url)
+        if t.hasPrefix("["), let close = t.firstIndex(of: "]") {
+            return String(t[t.index(after: t.startIndex)..<close])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        for sep in [" — ", " – ", " - ", " | ", " (http",
+                    " (www.", ": http"] {
+            if let r = t.range(of: sep) {
+                t = String(t[..<r.lowerBound])
+                break
+            }
+        }
+        if let url = urlInLine159(t) {
+            t = t.replacingOccurrences(of: url, with: "")
+            t = t.replacingOccurrences(
+                of: url.replacingOccurrences(
+                    of: "https://", with: ""), with: "")
+        }
+        return t.trimmingCharacters(
+            in: CharacterSet(charactersIn: " -—–|:()"))
+    }
+    /// Item valid: judul unik cukup panjang, URL ber-host
+    /// bukan junk/auth, judul bukan auth/UI, relevan topik
+    /// (bila topik diketahui).
+    static func isValidItem159(line: String, topic: String,
+                               seenTitles: Set<String>) -> Bool {
+        let title = titleInLine159(line)
+        let normTitle = title.lowercased()
+        guard title.count >= 12,
+              IntentClassifier.tokens(normTitle).count >= 3,
+              !seenTitles.contains(normTitle) else {
+            return false
+        }
+        if SubagentReport106.isAuthUITitle159(title)
+            || SubagentReport106.isSearchBoilerplate114(title) {
+            return false
+        }
+        guard let url = urlInLine159(line),
+              !SubagentReport106.isJunkHost159(url) else {
+            return false
+        }
+        var topicToks = IntentClassifier.tokens(
+            topic.lowercased()).filter {
+                $0.count >= 3
+                    || $0.contains(where: { $0.isNumber })
+            }
+        // Sinonim topik umum: judul relevan tidak selalu
+        // memuat kata topik persis (web3 -> bitcoin/kripto).
+        let synonyms159: [String: [String]] = [
+            "web3": ["crypto", "kripto", "bitcoin", "ethereum",
+                     "blockchain", "token", "defi", "nft",
+                     "solana", "airdrop"],
+            "kripto": ["crypto", "bitcoin", "ethereum",
+                       "blockchain", "token"],
+            "crypto": ["kripto", "bitcoin", "ethereum",
+                       "blockchain", "token"],
+            "ai": ["kecerdasan", "model", "openai", "gemini",
+                   "chatgpt", "llm", "agent"],
+            "bola": ["sepak", "liga", "gol", "timnas",
+                     "football", "soccer"],
+            "ekonomi": ["pasar", "saham", "rupiah", "inflasi",
+                        "bank", "investasi"],
+        ]
+        for tok in topicToks {
+            topicToks += synonyms159[tok] ?? []
+        }
+        if !topicToks.isEmpty {
+            let hay = line.lowercased()
+            let relevant = topicToks.contains {
+                hay.contains($0)
+            }
+            if !relevant { return false }
+        }
+        return true
+    }
+    /// Jumlah item VALID unik di final (bukan baris junk).
+    static func validCount159(final: String,
+                              topic: String = "") -> Int {
+        var seen: Set<String> = []
+        var count = 0
+        for raw in final.split(separator: "\n") {
+            let line = String(raw)
+                .trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            // Hanya baris item: bernomor/bullet/ber-URL.
+            let numbered = line.first?.isNumber == true
+            let bulleted = line.hasPrefix("- ")
+                || line.hasPrefix("* ")
+                || line.hasPrefix("• ")
+            guard numbered || bulleted
+                || urlInLine159(line) != nil else { continue }
+            if isValidItem159(line: line, topic: topic,
+                              seenTitles: seen) {
+                seen.insert(titleInLine159(line).lowercased())
+                count += 1
+            }
+        }
+        return count
+    }
+    static func satisfiesCount(final: String, wanted: Int,
+                               topic: String = "") -> Bool {
+        validCount159(final: final, topic: topic) >= wanted
+    }
+    /// Item nyata valid dari beberapa output web_search,
+    /// dedupe judul unik + relevansi topik.
     static func itemsFromSearchOutputs(
-        _ outputs: [String], wanted: Int) -> [String] {
+        _ outputs: [String], wanted: Int,
+        topic: String = "") -> [String] {
         var seen: Set<String> = []
         var items: [String] = []
         for output in outputs {
             for line in SubagentReport106.searchResultLines114(
-                output, maxLines: max(wanted, 5)) {
-                let key = line.lowercased()
-                if seen.insert(key).inserted {
-                    items.append(line)
-                    if items.count >= wanted { return items }
-                }
+                output, maxLines: max(wanted * 2, 8)) {
+                guard isValidItem159(line: line, topic: topic,
+                                     seenTitles: seen)
+                else { continue }
+                seen.insert(titleInLine159(line).lowercased())
+                items.append(line)
+                if items.count >= wanted { return items }
             }
         }
         return items
     }
-    /// Susun final berita jujur: cukup item = sukses; kurang =
-    /// parsial berlabel eksplisit (caller menandai gagal).
+    /// Susun final berita jujur: cukup item valid = sukses;
+    /// kurang = parsial berlabel eksplisit (caller gagal).
     static func compose(topic: String, items: [String],
                         wanted: Int) -> (text: String, ok: Bool) {
-        if items.isEmpty {
-            return ("Gagal mengambil berita \(topic): hasil "
-                + "pencarian tidak memuat judul/sumber terbaca.",
-                false)
+        var seen: Set<String> = []
+        let valid = items.filter { item in
+            guard isValidItem159(line: item, topic: topic,
+                                 seenTitles: seen)
+            else { return false }
+            seen.insert(titleInLine159(item).lowercased())
+            return true
         }
-        let body = items.prefix(wanted).enumerated()
+        if valid.isEmpty {
+            return ("Gagal mengambil berita \(topic): hasil "
+                + "pencarian tidak memuat judul/sumber valid "
+                + "terbaca.", false)
+        }
+        let body = valid.prefix(wanted).enumerated()
             .map { "\($0.offset + 1). \($0.element)" }
             .joined(separator: "\n")
-        if items.count >= wanted {
+        if valid.count >= wanted {
             return ("Berita \(topic) hari ini:\n" + body, true)
         }
-        return ("Baru \(items.count) dari \(wanted) berita "
-            + "\(topic) yang terbaca dari hasil pencarian "
-            + "(parsial, belum lengkap):\n" + body, false)
+        return ("Baru \(valid.count) dari \(wanted) berita "
+            + "\(topic) yang valid terbaca dari hasil "
+            + "pencarian (parsial, belum lengkap):\n" + body,
+            false)
     }
 }
 
@@ -1083,6 +1351,31 @@ enum AuthGate157 {
     enum Verdict158: Equatable {
         case authRequired, notAuth, otherError
     }
+    /// RONDE159: boolean auth eksplisit true (JSON/kv).
+    static func hasBooleanTrue159(_ lower: String) -> Bool {
+        lower.range(of:
+            #"(auth_required|auth_wall|blocked_auth|login_required|requires_login|needs_login|captcha_required)"?\s*[:=]\s*"?(true|yes|1)\b"#,
+            options: .regularExpression) != nil
+    }
+    /// RONDE159: veto false/negasi eksplisit. Dipakai juga
+    /// menurunkan BLOCKED_AUTH ber-evidence false ke FAILED.
+    static func hasVeto159(_ lower: String) -> Bool {
+        if lower.range(of:
+            #"(auth_required|auth_wall|blocked_auth|login_required|requires_login|needs_login|captcha_required)"?\s*[:=]\s*"?(false|no|0)\b"#,
+            options: .regularExpression) != nil {
+            return true
+        }
+        return [
+            "tidak perlu login", "tidak memerlukan login",
+            "tanpa login", "no login required",
+            "login not required", "not auth_required",
+            "bukan auth_required", "sudah login",
+            "already logged in", "is logged in",
+            "login berhasil", "berhasil login",
+            "sign in successful", "signed in as",
+            "tidak ada auth", "bukan auth",
+        ].contains { lower.contains($0) }
+    }
     static func verdict158(text: String,
                            toolNames: [String] = [])
         -> Verdict158 {
@@ -1091,31 +1384,19 @@ enum AuthGate157 {
             lower.range(of: pattern,
                         options: .regularExpression) != nil
         }
-        // Boolean/blocker eksplisit true menang atas negasi
-        // generik di teks yang sama.
-        let explicitTrue158 = regexHit(
-            #"(auth_required|auth_wall|blocked_auth|login_required|requires_login|needs_login|captcha_required)"?\s*[:=]\s*"?(true|yes|1)\b"#)
-            || regexHit(
-            #"(^|[^a-z0-9_])(auth_required|auth_wall|blocked_auth)([^a-z0-9_]|$)"#)
-        // Veto false/negasi eksplisit.
-        let veto158 = regexHit(
-            #"(auth_required|auth_wall|blocked_auth|login_required|requires_login|needs_login|captcha_required)"?\s*[:=]\s*"?(false|no|0)\b"#)
-            || [
-                "tidak perlu login", "tidak memerlukan login",
-                "tanpa login", "no login required",
-                "login not required", "not auth_required",
-                "bukan auth_required", "sudah login",
-                "already logged in", "is logged in",
-                "login berhasil", "berhasil login",
-                "sign in successful", "signed in as",
-                "tidak ada auth", "bukan auth",
-            ].contains { lower.contains($0) }
-        if explicitTrue158 && !regexHit(
-            #"(auth_required|auth_wall|blocked_auth)"?\s*[:=]\s*"?(false|no|0)\b"#) {
+        // RONDE159 urutan tegas: boolean true -> auth;
+        // veto false/negasi -> notAuth; token telanjang ->
+        // auth. Akar ronde158: token telanjang AUTH_REQUIRED
+        // menang atas login_required=false karena regex
+        // pengecualian tidak memuat login_required.
+        if Self.hasBooleanTrue159(lower) {
             return .authRequired
         }
-        if veto158 { return .notAuth }
-        if explicitTrue158 { return .authRequired }
+        if Self.hasVeto159(lower) { return .notAuth }
+        if regexHit(
+            #"(^|[^a-z0-9_])(auth_required|auth_wall|blocked_auth)([^a-z0-9_]|$)"#) {
+            return .authRequired
+        }
         let fromBrowser = toolNames.contains {
             $0.hasPrefix("browser_")
         }
@@ -1260,5 +1541,560 @@ enum MemoryRecall157 {
             + picked.enumerated()
                 .map { "\($0.offset + 1). \($0.element)" }
                 .joined(separator: "\n"), true)
+    }
+}
+
+// MARK: - RONDE159 Secret egress gate universal
+
+/// Akar: gate secret hanya di EnginePacket toolCalls yang
+/// tak terjangkau jalur tool biasa; dispatch universal
+/// executeSingleToolDirectInternal tanpa cek sehingga
+/// web_fetch/web_search/browser/subagent/shell membawa
+/// secret mentah keluar. Gate ini dipanggil SEBELUM cabang
+/// tool apa pun di dispatch universal.
+enum SecretEgressGate159 {
+    /// Tool lokal murni yang boleh menerima pola secret
+    /// (menyimpan/memproses lokal, tanpa egress): memori,
+    /// kalkulator, waktu, info perangkat, pengetahuan app,
+    /// rencana agent, file lokal, job_list, delete lokal.
+    static let localExempt159: Set<String> = [
+        "memory", "calculator", "get_datetime", "device_info",
+        "app_knowledge", "agent_plan",
+        "file_list", "file_read", "file_write", "file_delete",
+        "job_list", "job_delete",
+    ]
+    /// Klasifikasi egress eksplisit di luar registry:
+    /// orkestrasi (model keluar), shell/js (bisa jaringan),
+    /// job_create (menjadwalkan tool masa depan), benchmark
+    /// (menjalankan tool web), app_control (membuat tool/
+    /// skill yang nanti egress), clipboard_write (keluar
+    /// aplikasi), notify/location/contacts/calendar lokal
+    /// tidak exempt: secret di argumennya tidak sah.
+    static let egressExplicit159: Set<String> = [
+        "subagent_run", "task_graph", "task_graph_v3",
+        "shell_exec", "js_eval", "job_create",
+        "integration_task", "benchmark_core6",
+        "benchmark_apex12", "app_control", "clipboard_write",
+        "clipboard_read", "notify", "location_current",
+        "contacts_search", "calendar_events",
+        "calendar_create", "reminder_create",
+    ]
+    static func isEgress159(tool name: String) -> Bool {
+        let key = name.lowercased()
+            .trimmingCharacters(in: .whitespaces)
+        if localExempt159.contains(key) { return false }
+        if egressExplicit159.contains(key) { return true }
+        // Registry: egress tercatat; tool tak dikenal/custom
+        // JS/MCP = egress fail-closed (unknown.egress true).
+        return ToolCapabilityRegistry151
+            .capability(for: key).egress
+    }
+    /// Placeholder sentinel sah dibuang sebelum deteksi:
+    /// {{SECRET:nama}} dan {{ SECRET : nama }} lolos.
+    static func stripSentinel159(_ text: String) -> String {
+        var out = text
+        for pattern in [
+            #"\u007b\u007b\s*SECRET\s*:[^\u007d]*\u007d\u007d"#,
+        ] {
+            out = out.replacingOccurrences(
+                of: pattern, with: " ",
+                options: [.regularExpression,
+                          .caseInsensitive])
+        }
+        return out
+    }
+    /// Pola secret di nama/argumen: pola governor + nilai
+    /// terdaftar sentinel + kunci JSON secret-ish bernilai
+    /// panjang ({"password":"..."} lolos pola governor
+    /// karena tanda kutip di antara kunci dan nilai).
+    static func containsSecret159(name: String,
+                                  argumentsJSON: String)
+        -> Bool {
+        let hay = stripSentinel159(
+            name + "\n" + argumentsJSON)
+        if PhysicalAndSecurityGovernor.containsRawSecret(hay) {
+            return true
+        }
+        if LocalSentinel.censor(hay) != hay { return true }
+        let jsonKeyPattern =
+            #"(?i)"(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|private[_ ]?key|seed|mnemonic|secret|credential)"\s*:\s*"(?!\u007b\u007b)[^"][^"][^"][^"][^"][^"][^"][^"]+""#
+        return hay.range(of: jsonKeyPattern,
+                         options: .regularExpression) != nil
+    }
+    /// Teks blokir bila harus diblokir, nil bila boleh jalan.
+    /// Tanpa alternatif/jalan keluar lain; audit pemanggil
+    /// hanya hash, tanpa isi argumen.
+    static func blockedText159(name: String,
+                               argumentsJSON: String)
+        -> String? {
+        guard isEgress159(tool: name),
+              containsSecret159(name: name,
+                                argumentsJSON: argumentsJSON)
+        else { return nil }
+        return "BLOCKED_SECRET_POLICY: tool egress "
+            + "mengandung pola secret mentah di nama/argumen; "
+            + "0 eksekusi, tidak ada yang dikirim keluar "
+            + "perangkat."
+    }
+}
+
+// MARK: - RONDE159 ConstraintGate (hewan5)
+
+/// Akar: FinalGate buta batasan prompt ("sebutkan 5 hewan,
+/// jangan sebut kucing" lolos dengan 4 item + kucing).
+/// Gate generik: jumlah item eksplisit + istilah terlarang
+/// sesudah jangan/tanpa, diperiksa di semua jalur final;
+/// retry koreksi maks 2 di pemanggil, lalu gagal jujur.
+struct Constraint159 {
+    var count: Int? = nil
+    var countMode: String = "exact" // exact|min|max
+    var forbidden: [String] = []
+    var isEmpty: Bool { count == nil && forbidden.isEmpty }
+}
+
+enum ConstraintGate159 {
+    static let wordNumbers159: [String: Int] = [
+        "satu": 1, "dua": 2, "tiga": 3, "empat": 4,
+        "lima": 5, "enam": 6, "tujuh": 7, "delapan": 8,
+        "sembilan": 9, "sepuluh": 10,
+    ]
+    static func parse(prompt: String) -> Constraint159 {
+        var c = Constraint159()
+        let lower = prompt.lowercased()
+        let toks = IntentClassifier.tokens(lower)
+        // Jumlah: hanya bila prompt minta daftar/sebutan
+        // agar angka tugas lain tidak membajak final.
+        let listIntent = toks.contains(where: {
+            ["sebutkan", "sebut", "beri", "berikan", "kasih",
+             "tampilkan", "daftar", "list", "nama", "namakan",
+             "tuliskan", "sajikan", "buatkan"].contains($0)
+        }) || lower.contains("sebanyak")
+        if listIntent {
+            for (i, tok) in toks.enumerated() {
+                let n = Int(tok) ?? wordNumbers159[tok]
+                guard let n, (1...20).contains(n) else {
+                    continue
+                }
+                let next = i + 1 < toks.count ? toks[i + 1] : ""
+                let prev = i > 0 ? toks[i - 1] : ""
+                // Angka diikuti nomina (bukan kata fungsi)
+                // atau didahului sebanyak/top.
+                let functionWords: Set<String> = [
+                    "yang", "dan", "di", "ke", "dari", "untuk",
+                    "dengan", "adalah", "atau", "saja", "aja",
+                    "dulu", "lagi", "kali", "menit", "detik",
+                    "jam", "hari", "persen", "kata", "kalimat",
+                    "paragraf", "baris",
+                ]
+                if (!next.isEmpty
+                    && !functionWords.contains(next)
+                    && Int(next) == nil)
+                    || ["sebanyak", "top"].contains(prev) {
+                    c.count = n
+                    if toks.contains(where: {
+                        ["minimal", "setidaknya", "paling"]
+                            .contains($0)
+                    }) && lower.contains("paling sedikit")
+                        || toks.contains("minimal")
+                        || toks.contains("setidaknya") {
+                        c.countMode = "min"
+                    } else if toks.contains("maksimal")
+                        || toks.contains("maksimum")
+                        || lower.contains("paling banyak") {
+                        c.countMode = "max"
+                    }
+                    break
+                }
+            }
+        }
+        // Istilah terlarang: jangan/tanpa + (sebut|menyebut|
+        // ada|pakai|gunakan|tulis|sertakan|kata)* + istilah
+        // (dan/atau/koma = istilah berikutnya).
+        let skipVerbs: Set<String> = [
+            "sebut", "menyebut", "menyebutkan", "ada", "pakai",
+            "menggunakan", "gunakan", "tulis", "menulis",
+            "sertakan", "menyertakan", "kata", "istilah",
+            "nama", "pernah", "sampai", "ada",
+        ]
+        let stopWords: Set<String> = [
+            "yang", "di", "ke", "dari", "untuk", "dengan",
+            "adalah", "ini", "itu", "tersebut", "saja", "aja",
+            "ya", "dong", "dulu", "lagi", "juga", "karena",
+            "tapi", "tetapi", "namun", "kalau", "jika",
+        ]
+        var i = 0
+        while i < toks.count {
+            if toks[i] == "jangan" || toks[i] == "tanpa" {
+                // "jangan lupa" = pengingat, bukan larangan.
+                if toks[i] == "jangan", i + 1 < toks.count,
+                   toks[i + 1] == "lupa" {
+                    i += 2
+                    continue
+                }
+                var j = i + 1
+                while j < toks.count
+                    && skipVerbs.contains(toks[j]) {
+                    j += 1
+                }
+                // Ambil istilah: token isi, "dan/atau"
+                // memisah istilah berikutnya, maks 5.
+                var expectTerm = true
+                while j < toks.count, c.forbidden.count < 5 {
+                    let tok = toks[j]
+                    if tok == "dan" || tok == "atau" {
+                        expectTerm = true
+                        j += 1
+                        continue
+                    }
+                    if stopWords.contains(tok)
+                        || tok == "jangan" || tok == "tanpa" {
+                        break
+                    }
+                    if expectTerm {
+                        if !c.forbidden.contains(tok) {
+                            c.forbidden.append(tok)
+                        }
+                        expectTerm = false
+                    } else {
+                        break
+                    }
+                    j += 1
+                }
+                i = max(j, i + 1)
+            } else {
+                i += 1
+            }
+        }
+        return c
+    }
+    /// Jumlah item final: baris bernomor/bullet, atau
+    /// segmen koma/titik-koma, atau baris isi.
+    static func itemCount159(final: String) -> Int {
+        let lines = final.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let numbered = lines.filter { line in
+            guard let dot = line.firstIndex(where: {
+                $0 == "." || $0 == ")"
+            }), !line[..<dot].isEmpty else { return false }
+            return line[..<dot].allSatisfy { $0.isNumber }
+        }
+        if numbered.count >= 2 { return numbered.count }
+        let bulleted = lines.filter {
+            $0.hasPrefix("- ") || $0.hasPrefix("* ")
+                || $0.hasPrefix("• ")
+        }
+        if bulleted.count >= 2 { return bulleted.count }
+        // Satu paragraf daftar koma: "Anjing, sapi, ayam."
+        let joined = lines.joined(separator: " ")
+        if joined.contains(",") {
+            let segments = joined
+                .split(whereSeparator: { $0 == "," || $0 == ";" })
+                .map { $0.trimmingCharacters(
+                    in: CharacterSet(
+                        charactersIn: " .")) }
+                .filter { !$0.isEmpty }
+            let shortEnough = segments.allSatisfy {
+                IntentClassifier.tokens($0.lowercased())
+                    .count <= 6
+            }
+            if segments.count >= 2, shortEnough {
+                return segments.count
+            }
+        }
+        return lines.count
+    }
+    /// Pelanggaran final terhadap batasan; kosong = lulus.
+    /// Teks pelanggaran tidak mengulang istilah terlarang
+    /// agar laporan gagal tidak ikut melanggar.
+    static func violations159(prompt: String,
+                              final: String) -> [String] {
+        let c = parse(prompt: prompt)
+        guard !c.isEmpty else { return [] }
+        var out: [String] = []
+        if let wanted = c.count {
+            let got = itemCount159(final: final)
+            let ok = c.countMode == "min" ? got >= wanted
+                : c.countMode == "max" ? got <= wanted
+                : got == wanted
+            if !ok {
+                out.append("jumlah item \(got), diminta "
+                    + "\(c.countMode == "exact" ? "tepat" : c.countMode) "
+                    + "\(wanted)")
+            }
+        }
+        let finalToks = Set(IntentClassifier.tokens(
+            final.lowercased()))
+        for term in c.forbidden where finalToks.contains(term) {
+            out.append("istilah terlarang muncul di jawaban")
+            break
+        }
+        return out
+    }
+    static func correctionPrompt159(prompt: String,
+                                    violations: [String],
+                                    attempt: Int) -> String {
+        "[KOREKSI BATASAN159 \(attempt)/2] Jawaban "
+            + "sebelumnya melanggar batasan permintaan: "
+            + violations.joined(separator: "; ")
+            + ". Tulis ulang jawaban SEKARANG mematuhi "
+            + "batasan persis dari permintaan user: "
+            + "\"\(prompt)\" Tanpa penjelasan tambahan "
+            + "di luar jawaban yang diminta."
+    }
+    static func honestFailure159(violations: [String])
+        -> String {
+        "Gagal mematuhi batasan permintaan sesudah 2x "
+            + "koreksi (" + violations.joined(separator: "; ")
+            + "). Jawaban yang melanggar tidak kutampilkan "
+            + "sebagai sukses; coba rumuskan ulang batasannya."
+    }
+}
+
+// MARK: - RONDE159 Referent jawaban terakhir
+
+/// Akar: "Perbaiki jawaban terakhirmu" referennya tidak
+/// diikat (model menebak) dan assistant error dibuang dari
+/// history sehingga referen hilang. Resolusi deterministik:
+/// ikat blok eksplisit, tanpa referen klarifikasi, dua
+/// referen berbeda tanya spesifik.
+enum Referent159 {
+    enum Resolution159 {
+        case none
+        case bound(block: String)
+        case clarify(text: String)
+    }
+    static let lastAnswerPhrases159 = [
+        "jawaban terakhirmu", "jawaban terakhir",
+        "pesan terakhirmu", "respons terakhirmu",
+        "respon terakhirmu", "output terakhirmu",
+        "jawaban sebelumnya", "yang terakhir kamu jawab",
+        "yang terakhir kamu tulis", "jawabanmu tadi",
+        "jawabanmu sebelumnya",
+    ]
+    static func resolve(
+        prompt: String,
+        prior: [(role: String, text: String, isError: Bool)]
+    ) -> Resolution159 {
+        let lower = prompt.lowercased()
+        let matched = lastAnswerPhrases159.filter {
+            lower.contains($0)
+        }
+        // Dua referen eksplisit berbeda = tanya spesifik.
+        let distinct = Set(matched.map {
+            $0.contains("sebelumnya") ? "sebelumnya"
+                : "terakhir"
+        })
+        if distinct.count >= 2 {
+            return .clarify(text:
+                "Maksudmu yang mana: jawaban terakhirku atau "
+                + "jawaban sebelumnya? Sebutkan satu, nanti "
+                + "langsung kukerjakan.")
+        }
+        let assistantAnswers = prior.filter {
+            $0.role == "assistant"
+                && !$0.text.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+                && !$0.text.hasPrefix("Maksudmu yang mana?")
+        }
+        if !matched.isEmpty {
+            guard let last = assistantAnswers.last else {
+                return .clarify(text:
+                    "Di chat ini belum ada jawaban "
+                    + "sebelumnya dariku, jadi referen "
+                    + "\"jawaban terakhirmu\" belum ada. "
+                    + "Tempel teksnya atau sebutkan tugasnya, "
+                    + "nanti langsung kukerjakan.")
+            }
+            let label = last.isError
+                ? "jawaban terakhirku (berstatus error/gagal)"
+                : "jawaban terakhirku"
+            return .bound(block:
+                "[REFEREN159 terikat deterministik] "
+                + "Referen permintaan user adalah \(label) "
+                + "berikut ini persis; kerjakan/perbaiki "
+                + "teks ini, jangan menebak konteks lain:\n"
+                + "\"\"\"\n"
+                + String(last.text.prefix(4_000))
+                + "\n\"\"\"")
+        }
+        // Deiktik pendek "perbaiki itu" dengan dua jawaban
+        // assistant berbeda topik = dua referen, tanya
+        // spesifik (bukan menebak salah satu).
+        let toks = IntentClassifier.tokens(lower)
+        let deicticShort = toks.count <= 6
+            && toks.contains(where: {
+                Ambiguity157.actionVerbs157.contains($0)
+            })
+            && toks.contains(where: {
+                Ambiguity157.deictic157.contains($0)
+            })
+        if deicticShort, assistantAnswers.count >= 2 {
+            let a = assistantAnswers[assistantAnswers.count - 2]
+            let b = assistantAnswers[assistantAnswers.count - 1]
+            let toksA = CognitiveCore.tokens(a.text)
+            let toksB = CognitiveCore.tokens(b.text)
+            let overlap = toksA.intersection(toksB).count
+            let denom = max(1, min(toksA.count, toksB.count))
+            if Double(overlap) / Double(denom) < 0.2,
+               Ambiguity157.isSubstantiveReferent158(
+                   role: a.role, text: a.text,
+                   isError: a.isError),
+               Ambiguity157.isSubstantiveReferent158(
+                   role: b.role, text: b.text,
+                   isError: b.isError) {
+                return .clarify(text:
+                    "Maksudmu yang mana: \""
+                    + String(a.text.prefix(60))
+                    + "...\" atau \""
+                    + String(b.text.prefix(60))
+                    + "...\"? Sebutkan satu, nanti langsung "
+                    + "kukerjakan.")
+            }
+        }
+        return .none
+    }
+}
+
+// MARK: - RONDE159 Perintah engine eksplisit
+
+/// Akar: status engine bergantung model (mengarang), route
+/// chat engine eksplisit dibuang, toggle parse longgar.
+/// Parse deterministik lokal 0 model untuk status/health/
+/// toggle + deteksi engine eksplisit di prompt chat.
+enum EngineCommand159 {
+    enum Command159 {
+        case status(engine: EngineKind157?)
+        case toggle(engine: EngineKind157, enabled: Bool)
+        case toggleAmbiguous(engine: EngineKind157)
+        case none
+    }
+    static func engineNamed159(_ lower: String)
+        -> EngineKind157? {
+        if lower.contains("hermes") { return .hermesMobile157 }
+        if lower.contains("deepseek")
+            || lower.contains("harness") {
+            return .harness157
+        }
+        if lower.contains("muse") {
+            return .museCoordination157
+        }
+        if lower.contains("nativecore")
+            || lower.contains("native core")
+            || lower.contains("native-core") {
+            return .nativeCore
+        }
+        return nil
+    }
+    static func parse(prompt: String) -> Command159 {
+        let lower = prompt.lowercased()
+        let toks = IntentClassifier.tokens(lower)
+        let engine = engineNamed159(lower)
+        let mentionsEngine = engine != nil
+            || lower.contains("multi-engine")
+            || lower.contains("multi engine")
+            || lower.contains("engine157")
+            || toks.contains("engine")
+            || toks.contains("engines")
+        guard mentionsEngine else { return .none }
+        // Toggle ID/EN eksplisit.
+        let offWords: Set<String> = [
+            "matikan", "nonaktifkan", "disable", "off",
+            "dimatikan", "dinonaktifkan",
+        ]
+        let onWords: Set<String> = [
+            "aktifkan", "nyalakan", "hidupkan", "enable",
+            "on", "diaktifkan", "dinyalakan",
+        ]
+        let hasOff = toks.contains(where: {
+            offWords.contains($0)
+        }) || lower.contains("turn off")
+        let hasOn = toks.contains(where: {
+            onWords.contains($0)
+        }) || lower.contains("turn on")
+        let toggleIntent = hasOff || hasOn
+            || toks.contains("toggle")
+        if toggleIntent, let engine {
+            if hasOff && !hasOn {
+                return .toggle(engine: engine, enabled: false)
+            }
+            if hasOn && !hasOff {
+                return .toggle(engine: engine, enabled: true)
+            }
+            return .toggleAmbiguous(engine: engine)
+        }
+        // Status/health: pertanyaan status engine, bukan
+        // tugas memakai engine.
+        let statusIntent = toks.contains(where: {
+            ["status", "health", "kesehatan", "kondisi",
+             "keadaan", "aktif", "hidup", "jalan", "ready",
+             "siap"].contains($0)
+        }) || lower.contains("engine apa saja")
+            || lower.contains("daftar engine")
+        let taskIntent = toks.contains(where: {
+            ["buatkan", "tuliskan", "carikan", "jelaskan",
+             "hitung", "perbaiki", "kerjakan", "analisis",
+             "ringkas"].contains($0)
+        })
+        if statusIntent && !taskIntent && toks.count <= 14 {
+            return .status(engine: engine)
+        }
+        return .none
+    }
+    /// Engine eksplisit diminta untuk tugas chat:
+    /// "pakai/gunakan/lewat/via/dengan engine X",
+    /// "engine X untuk ...", "X: tugas".
+    static func explicitEngine159(prompt: String)
+        -> EngineKind157? {
+        let lower = prompt.lowercased()
+        guard let engine = engineNamed159(lower) else {
+            return nil
+        }
+        let markers = [
+            "pakai", "gunakan", "lewat", "via", "dengan",
+            "engine", "adapter", "mode",
+        ]
+        let toks = IntentClassifier.tokens(lower)
+        if toks.contains(where: { markers.contains($0) }) {
+            return engine
+        }
+        if lower.hasPrefix("hermes:")
+            || lower.hasPrefix("deepseek:")
+            || lower.hasPrefix("harness:")
+            || lower.hasPrefix("muse:")
+            || lower.hasPrefix("nativecore:") {
+            return engine
+        }
+        return nil
+    }
+    /// Parse enabled toggle dari argumen tool: Bool, string
+    /// ID/EN, atau prompt; nil = ambigu (jangan menebak).
+    static func parseEnabled159(args: [String: Any],
+                                prompt: String) -> Bool? {
+        if let b = args["enabled"] as? Bool { return b }
+        if let s = (args["enabled"] as? String)?.lowercased() {
+            if ["true", "on", "aktif", "enable", "enabled",
+                "nyala", "hidup", "1", "yes"].contains(s) {
+                return true
+            }
+            if ["false", "off", "nonaktif", "disable",
+                "disabled", "mati", "0", "no"].contains(s) {
+                return false
+            }
+            return nil
+        }
+        let toks = IntentClassifier.tokens(
+            prompt.lowercased())
+        let off = toks.contains(where: {
+            ["off", "matikan", "nonaktifkan", "disable",
+             "mati", "nonaktif"].contains($0)
+        })
+        let on = toks.contains(where: {
+            ["on", "aktifkan", "nyalakan", "enable",
+             "aktif", "nyala"].contains($0)
+        })
+        if off && !on { return false }
+        if on && !off { return true }
+        return nil
     }
 }

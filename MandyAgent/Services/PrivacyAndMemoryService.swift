@@ -621,6 +621,53 @@ enum MemoryManager {
         return PrivacyLevel(rawValue: tag) ?? .secret
     }
 
+    /// RONDE159: sensitivitas EKSPLISIT saja; absen/kosong =
+    /// nil agar pemanggil memakai label chatPrivacy (akar:
+    /// default .personal lalu max(chatPrivacy) mengunci
+    /// memori chat Public dari recall Public). Tag korup
+    /// tetap .secret fail-closed.
+    static func explicitSensitivity159(
+        fromRawTag raw: String?) -> PrivacyLevel? {
+        let tag = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if tag.isEmpty { return nil }
+        return PrivacyLevel(rawValue: tag) ?? .secret
+    }
+
+    /// RONDE159: label efektif simpan memori. Absen ->
+    /// chatPrivacy; eksplisit -> max(eksplisit, chatPrivacy)
+    /// (tidak turun di bawah privasi chat); secret mentah
+    /// -> .secret. Item lama tidak di-downgrade massal:
+    /// ratchet existing tetap di pemanggil.
+    static func effectiveSensitivity159(
+        explicit: PrivacyLevel?, chatPrivacy: PrivacyLevel,
+        containsRawSecret: Bool) -> PrivacyLevel {
+        if containsRawSecret { return .secret }
+        guard let explicit else { return chatPrivacy }
+        return sensitivityRank(explicit)
+            >= sensitivityRank(chatPrivacy)
+            ? explicit : chatPrivacy
+    }
+
+    /// RONDE159: ruang recall per label untuk teks sukses,
+    /// agar user tahu memori bisa dibaca di chat mana.
+    static func recallScope159(_ label: PrivacyLevel)
+        -> String {
+        switch label {
+        case .publicMode:
+            return "label public, bisa di-recall di chat "
+                + "public/personal/secret"
+        case .personal:
+            return "label personal, bisa di-recall di chat "
+                + "personal/secret (tidak di public)"
+        case .secret:
+            return "label secret, hanya dibaca lokal di "
+                + "chat secret (tidak dikirim ke model/"
+                + "gateway)"
+        }
+    }
+
     static func search(items: [MemoryItem], query: String,
                        category: MemoryCategory? = nil,
                        maxSensitivityRank: Int = 2) -> [MemoryItem] {

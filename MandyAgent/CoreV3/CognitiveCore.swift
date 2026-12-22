@@ -673,7 +673,28 @@ enum EvidenceVerifier {
     /// pendek dilewati.
     static func unsupportedClaims(finalAnswer: String,
                                   evidence: String) -> [String] {
-        let evTokens = CognitiveCore.tokens(evidence)
+        // RONDE159 anti self-overlap: baris final yang
+        // disalin persis ke evidence tanpa sitasi URL tidak
+        // mendukung dirinya sendiri; baris ber-URL adalah
+        // sitasi sumber sah dan tetap didukung.
+        let finalLines159 = Set(finalAnswer
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces)
+                .lowercased() })
+        let evidence159 = evidence.split(separator: "\n")
+            .map(String.init)
+            .filter { line in
+                let norm = line.trimmingCharacters(
+                    in: .whitespaces).lowercased()
+                if finalLines159.contains(norm),
+                   !norm.contains("http://"),
+                   !norm.contains("https://") {
+                    return false
+                }
+                return true
+            }
+            .joined(separator: "\n")
+        let evTokens = CognitiveCore.tokens(evidence159)
         guard !evTokens.isEmpty else { return [] }
         var out: [String] = []
         for rawLine in finalAnswer.split(separator: "\n") {
@@ -721,7 +742,10 @@ enum EvidenceVerifier {
         let specific = CognitiveCore.tokens(acceptance)
             .subtracting(generic151)
         if specific.count >= 3 {
-            let hay = CognitiveCore.tokens(summary + " " + evidence)
+            // RONDE159: overlap acceptance dinilai dari
+            // evidence saja; summary yang menggemakan
+            // acceptance tidak mendukung dirinya sendiri.
+            let hay = CognitiveCore.tokens(evidence)
             if specific.intersection(hay).isEmpty {
                 issues.append("acceptance gagal: nol overlap token acceptance")
             }

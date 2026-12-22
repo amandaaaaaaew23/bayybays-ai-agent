@@ -322,6 +322,19 @@ enum ScopedSubagentRunner {
         var status = normalizeStatus(decoded?.status)
             ?? (blocked ? "BLOCKED_AUTH" : "FAILED")
         if blocked && status == "SUCCEEDED" { status = "BLOCKED_AUTH" }
+        // RONDE159: BLOCKED_AUTH yang evidence/summary-nya
+        // sendiri memveto auth (login_required=false/negasi)
+        // turun FAILED, bukan terminal auth palsu. Boolean
+        // true eksplisit tetap auth.
+        if status == "BLOCKED_AUTH" {
+            let authHay159 = ((decoded?.evidence ?? "")
+                + "\n" + (decoded?.summary ?? ""))
+                .lowercased()
+            if AuthGate157.hasVeto159(authHay159),
+               !AuthGate157.hasBooleanTrue159(authHay159) {
+                status = "FAILED"
+            }
+        }
         if noReport && status == "SUCCEEDED" { status = "FAILED" }
         var summary = decoded?.summary ?? ""
         if summary.isEmpty && status != "SUCCEEDED" {
@@ -901,6 +914,76 @@ enum SubagentReport106 {
         return false
     }
 
+
+    // RONDE159: host junk/auth bukan sumber berita:
+    // halaman search/login Google, DDG/Bing/Brave search,
+    // login Vercel/GitHub, accounts.*. Akar ekstraktor lama
+    // menerima google/vercel login sebagai item berita.
+    static func isJunkHost159(_ urlString: String) -> Bool {
+        let lower = urlString.lowercased()
+        guard let host = URL(string: lower)?.host
+            ?? lower.split(separator: "/").first
+                .map(String.init) else { return true }
+        let junkHosts = [
+            "google.com", "www.google.com", "accounts.google.com",
+            "duckduckgo.com", "html.duckduckgo.com",
+            "lite.duckduckgo.com", "bing.com", "www.bing.com",
+            "search.brave.com", "vercel.com", "www.vercel.com",
+            "github.com/login", "login.microsoftonline.com",
+            "appleid.apple.com",
+        ]
+        if junkHosts.contains(host) { return true }
+        if host.hasPrefix("accounts.") { return true }
+        if host.hasPrefix("login.") { return true }
+        // Path login/auth di host mana pun bukan artikel.
+        let path = URL(string: lower)?.path ?? ""
+        if ["/login", "/signin", "/sign-in", "/auth",
+            "/oauth", "/search"].contains(where: {
+                path == $0 || path.hasPrefix($0 + "/")
+            }) { return true }
+        if lower.contains("google.com/search")
+            || lower.contains("duckduckgo.com/l/")
+            || lower.contains("bing.com/search") {
+            return true
+        }
+        return false
+    }
+    /// RONDE159: judul auth/UI bukan judul berita.
+    static func isAuthUITitle159(_ title: String) -> Bool {
+        let l = title.lowercased()
+            .trimmingCharacters(in: .whitespaces)
+        let markers = [
+            "sign in", "log in", "login", "masuk ke akun",
+            "verify you are human", "captcha",
+            "terjadi error", "akses ditolak", "access denied",
+            "page not found", "404 not found",
+            "just a moment", "checking your browser",
+            "enable javascript", "cookies", "privacy policy",
+            "terms of service", "kebijakan privasi",
+        ]
+        // Judul berita sah bisa menyebut login di tengah
+        // kalimat panjang; auth/UI biasanya pendek/dominan.
+        if l.count < 60,
+           markers.contains(where: { l.contains($0) }) {
+            return true
+        }
+        return l.hasPrefix("sign in")
+            || l.hasPrefix("log in")
+            || l.hasPrefix("login")
+    }
+    /// RONDE159: decode redirect DDG uddg= ke URL asli.
+    static func decodeDDG159(_ urlString: String) -> String {
+        guard urlString.lowercased()
+            .contains("duckduckgo.com/l/"),
+              let comps = URLComponents(string: urlString),
+              let uddg = comps.queryItems?
+                .first(where: { $0.name == "uddg" })?.value,
+              uddg.hasPrefix("http") else {
+            return urlString
+        }
+        return uddg
+    }
+
     static func searchResultLines114(_ output: String,
                                      maxLines: Int = 5) -> [String] {
         let lines = output.split(separator: "\n")
@@ -910,13 +993,92 @@ enum SubagentReport106 {
         }
         var out: [String] = []
         var seen: Set<String> = []
+        func accept159(title: String, item: String) {
+            guard title.count >= 12,
+                  !isAuthUITitle159(title),
+                  !isSearchBoilerplate114(title),
+                  seen.insert(title.lowercased()).inserted
+            else { return }
+            out.append(String(item.prefix(300)))
+        }
         var i = 0
         while i < lines.count, out.count < maxLines {
-            guard isURL(lines[i]),
-                  !lines[i].contains("google.com/search") else {
+            let line159 = lines[i]
+            // RONDE159 kandidat markdown [judul](url).
+            if line159.hasPrefix("["),
+               let close = line159.firstIndex(of: "]"),
+               line159[line159.index(after: close)...]
+                   .hasPrefix("(") {
+                let title = String(
+                    line159[line159.index(
+                        after: line159.startIndex)..<close])
+                let rest = String(
+                    line159[line159.index(after: close)...])
+                    .trimmingCharacters(
+                        in: CharacterSet(charactersIn: "() "))
+                let url = decodeDDG159(rest)
+                if isURL(url), !isJunkHost159(url) {
+                    accept159(title: title,
+                              item: "\(title) (\(url))")
+                }
+                i += 1
+                continue
+            }
+            // RONDE159 kandidat satu baris terkomposisi
+            // "Judul — Sumber (url)".
+            if line159.contains(" (http"),
+               let paren = line159.range(of: " (http") {
+                let head = String(
+                    line159[..<paren.lowerBound])
+                let title = head
+                    .components(separatedBy: " — ").first
+                    ?? head
+                let urlRaw = String(
+                    line159[paren.lowerBound...])
+                    .trimmingCharacters(
+                        in: CharacterSet(
+                            charactersIn: " ()"))
+                let url = decodeDDG159(urlRaw)
+                if isURL(url), !isJunkHost159(url) {
+                    accept159(title: title, item: line159)
+                }
+                i += 1
+                continue
+            }
+            // RONDE159 kandidat DDG/strip: judul, baris
+            // cite tanpa skema domain/path, cuplikan.
+            if i + 1 < lines.count,
+               line159.count >= 12,
+               !isURL(line159),
+               !isSearchBoilerplate114(line159),
+               lines[i + 1].range(of:
+                   #"^[a-z0-9-]+(\.[a-z0-9-]+)+(/[^\s]*)?$"#,
+                   options: [.regularExpression,
+                             .caseInsensitive]) != nil,
+               lines[i + 1].contains(".") {
+                let url = "https://" + lines[i + 1]
+                if !isJunkHost159(url) {
+                    var item = "\(line159) (\(url))"
+                    if i + 2 < lines.count,
+                       lines[i + 2].count >= 24,
+                       !isURL(lines[i + 2]),
+                       !isSearchBoilerplate114(lines[i + 2]) {
+                        item = "\(line159): "
+                            + "\(String(lines[i + 2].prefix(160)))"
+                            + " (\(url))"
+                    }
+                    accept159(title: line159, item: item)
+                }
+                i += 2
+                continue
+            }
+            guard isURL(lines[i]) else {
                 i += 1; continue
             }
-            let url = lines[i]
+            let url = decodeDDG159(lines[i])
+            if isJunkHost159(url) {
+                i += 1; continue
+            }
             // Sumber: baris bermakna terdekat sebelumnya.
             var source = ""
             var j = i - 1
@@ -947,7 +1109,8 @@ enum SubagentReport106 {
             }
             i = max(k, i + 1)
             guard let title = body.first, title.count >= 12,
-                  title.lowercased() != source.lowercased()
+                  title.lowercased() != source.lowercased(),
+                  !isAuthUITitle159(title)
             else { continue }
             var item = title
             if !source.isEmpty { item += " — \(source)" }

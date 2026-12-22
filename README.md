@@ -15,7 +15,7 @@
 | Entitlement berbayar | **Nol** — dirancang bisa di-sideload akun Apple gratis via AltStore/SideStore |
 | Target internal / folder kode | `MandyAgent` (nama historis; nama produk tetap bays.Ai) |
 | Repositori | `amandaaaaaaew23/bayybays-ai-agent` (publik sejak 20 Des 2026 atas keputusan Bayu agar GitHub Actions gratis jalan) |
-| Terakhir diperbarui | 22 Desember 2026 — Ronde158 source-only (emulator 1297/1297, full_audit 22/22; compile/IPA/push belum, main yang melakukan). Sebelumnya Final Pass Compile IPA sukses run #82 (51021838089, macos-26, commit b3de5af): artifact MandyAgent-unsigned-ipa 7,39 MB, IPA 7.811.441 byte SHA-256 6f78dbe4…8872, bundle com.bays.ai, MinOS17, Mach-O arm64, unsigned/ad-hoc AltStore; device belum dites. Detail FINAL-IPA-BUILD-REPORT.md |
+| Terakhir diperbarui | 22 Desember 2026 — Ronde159 source-only (emulator 1319/1319, full_audit 22/22; compile/IPA/push belum, parent yang melakukan). Sebelumnya Ronde158 source-only (emulator 1297/1297). Sebelumnya Final Pass Compile IPA sukses run #82 (51021838089, macos-26, commit b3de5af): artifact MandyAgent-unsigned-ipa 7,39 MB, IPA 7.811.441 byte SHA-256 6f78dbe4…8872, bundle com.bays.ai, MinOS17, Mach-O arm64, unsigned/ad-hoc AltStore; device belum dites. Detail FINAL-IPA-BUILD-REPORT.md |
 
 ---
 
@@ -909,3 +909,19 @@ Akar: `handleMemory`/`handleMemoryV3` mengklaim "tersimpan" tanpa membaca `memor
 
 ### Bukti uji ronde158 (VM, bukan device)
 Emulator **1297/1297 PASS** (22 tes ronde158; baseline 1275/1275; 2 tes lama ronde50/157 diselaraskan), full_audit **22/22**, 105 file Swift. Model gratis asli VM Kilo `nvidia/nemotron-3.5-super-vl:free`: ibu kota "Tokyo" 2,4 dtk; sintesis search "Sign in to GitHub" model masih menjawab "Terblokir" 3,8 dtk — klasifikasi auth diputuskan gate deterministik verdict158, bukan model. **Belum terbukti: compile Swift ronde158 (dilarang compile/IPA/push ronde ini, main yang melakukan), semua perilaku iPhone fisik, upstream apa pun.** Manifest `/tmp/ronde158-paths.bin`.
+
+## Ronde159 Memory, Secret Egress, Web Validity, Engine Honesty (22 Des 2026)
+
+Multi-engine native dipertahankan (NativeCore otak/kendali, Harness157 pola DeepSeek, HermesMobile157 pola Hermes, MuseCoordination157 pola Muse; **upstream tidak terpasang, kode pihak ketiga tidak dijalankan**, tanpa VM/PC). Secret hanya native. Detail `RONDE159-MEMORY-SECRET-WEB-ENGINE.md`.
+
+### P0 memori label + secret egress universal
+Memori sensitivitas absen kini berlabel privasi chat (bukan default personal yang mengunci recall chat Public); eksplisit = max(eksplisit, chat), secret mentah = secret, item lama ratchet tanpa downgrade massal, teks sukses menyebut label + ruang recall. Gate secret-egress universal `SecretEgressGate159` sebelum cabang tool apa pun di dispatch `executeSingleToolDirect`: tool egress (web/browser/subagent/task_graph/shell/js/job_create/connector/MCP/custom dll) + pola secret di nama/argumen = `BLOCKED_SECRET_POLICY` 0 eksekusi tanpa alternatif, placeholder sentinel lolos, pengecualian lokal memory/calculator/get_datetime/device_info/app_knowledge/agent_plan/file lokal/job_list/delete, audit hanya hash tanpa isi.
+
+### P1 web/auth/engine jujur
+Berita dihitung dari item **valid** saja (judul unik, URL host bukan junk login/search Google/DDG/Bing/Vercel, judul bukan auth/UI, relevan topik+sinonim), fallback terpicu graf failed/kosong/junk/kurang valid, query deterministik tanpa item valid = error, ekstraktor kandidat markdown/cite tanpa skema/DDG `uddg=` + anchor hasil DDG dipertahankan stripHTML, query dari topik benar tanpa hardcode web3, wanted eksplisit variasi, verifier anti self-overlap. Auth urutan tegas boolean true -> auth, veto false/negasi -> bukan auth, token telanjang -> auth; BLOCKED_AUTH ber-evidence false turun FAILED; sign-in search bukan auth, login browser asli auth. Status/health/toggle engine deterministik lokal 0 model dari health store + alasan skip, toggle ID/EN + readback (ambigu ditolak tanpa perubahan), Muse masuk policy, engine eksplisit chat dieksekusi sesuai fungsi nyata + label atribusi sistem, chat Secret execute non-native ditolak eksplisit (status lokal boleh), hermes/muse execute generik = unavailable jujur, circuit timestamp hasil + unavailable konfigurasi tidak menghitung, atribusi skip/fallback terlihat, HTTP 404/429 tanpa eksekusi nyata = UNAVAILABLE.
+
+### P2 referen + ConstraintGate hewan5
+"Perbaiki jawaban terakhirmu" diikat blok referen eksplisit berisi jawaban assistant terakhir persis (termasuk error berlabel, yang kini tidak dibuang dari history); tanpa referen klarifikasi, dua referen tanya spesifik. `ConstraintGate159` generik memeriksa jumlah item eksplisit + istilah terlarang jangan/tanpa di semua jalur final: legacy/graf retry koreksi maks 2 lalu gagal jujur, deterministik/tim gagal jujur.
+
+### Bukti uji ronde159 (VM, bukan device)
+Emulator **1319/1319 PASS** (22 tes ronde159 mirror+wiring; baseline 1297/1297), full_audit **22/22**, 105 file Swift. Model gratis asli VM Kilo `nvidia/nemotron-3.5-super-vl:free`: Tokyo benar 3,4 dtk; hewan5 model 5 bernomor tetapi header memuat istilah terlarang sehingga ConstraintGate menangkap pelanggaran; kalkulasi reasoning benar 56088 tetapi content null/length sesudah 429; web model mengaku tanpa internet realtime (jalur deterministik search yang wajib menjawab). **Belum terbukti: compile Swift ronde159 (dilarang compile/IPA/push ronde ini, parent melakukan), semua perilaku iPhone fisik, upstream apa pun.** Manifest `/tmp/ronde159-paths.bin`.

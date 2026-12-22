@@ -13,7 +13,7 @@ import CryptoKit
 // logical memory (UnifiedSync152), beberapa execution runtime.
 
 enum RuntimeKind152: String, Codable, CaseIterable {
-    case native, hermes, deepseek, remote
+    case native, hermes, deepseek, muse, remote
 }
 
 enum RuntimeMode152: String, Codable {
@@ -176,12 +176,17 @@ enum ExecutionPolicy152 {
                 stayLocalPrivacy: true, resumeAfterDisconnect: true,
                 reason: "privasi secret: tetap lokal native")
         }
+        // RONDE159: Muse masuk policy (sebelumnya hanya
+        // hermes/deepseek; permintaan muse jatuh remote).
         let wantsExternal = requested != nil && requested != .native
             || lower.contains("hermes") || lower.contains("deepseek")
+            || lower.contains("muse") || lower.contains("harness")
             || lower.contains("vm remote") || lower.contains("remote worker")
         let wanted: RuntimeKind152 = requested
-            ?? (lower.contains("deepseek") ? .deepseek
-                : lower.contains("hermes") ? .hermes : .remote)
+            ?? (lower.contains("deepseek")
+                    || lower.contains("harness") ? .deepseek
+                : lower.contains("hermes") ? .hermes
+                : lower.contains("muse") ? .muse : .remote)
         // Ronde157: hermes/deepseek adalah engine native iOS
         // (pola upstream) sehingga mode native-only tetap boleh
         // memilihnya; hanya remote upstream yang butuh mode
@@ -244,6 +249,9 @@ enum ExecutionPolicy152 {
             engineCap157(.deepseek, .harness157,
                          ["tool-pipeline", "dag", "checkpoint",
                           "session-log"]),
+            engineCap157(.muse, .museCoordination157,
+                         ["delegation", "evaluation",
+                          "orchestration"]),
             OptionalRuntimeAdapter152(
                 kind: .remote,
                 enabled: d.bool(forKey: "bays_adapter_remote_enabled"))

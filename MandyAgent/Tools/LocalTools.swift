@@ -290,7 +290,7 @@ enum LocalTools {
                  description: "Akses Gmail lewat IMAP/SMTP di PC Ubuntu Daemon (App Password). op: recent | search | send.",
                  parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
         ToolSpec(name: "integration_task", label: "Multi-engine157 native",
-                 description: "Multi-engine157 native iOS tanpa VM/PC: adapter native (NativeCore otak/kendali)|hermes (HermesMobile157 skill-memory-task pola Hermes)|deepseek (Harness157 tool pipeline pola DeepSeek)|muse (MuseCoordination157 delegasi-evaluasi pola Muse); upstream TIDAK terpasang, kode pihak ketiga tidak dijalankan. remote upstream belum terpasang = unavailable jujur fallback native. operation status|health|toggle|assess|execute|evaluate|checkpoint|echo; assess eksplisit = penilaian NativeCore, execute generik native/deepseek tanpa tool call = unavailable jujur (bukan assess/pipeline-ready berkedok sukses), operation tak dikenal = failed. toggle pakai enabled boolean (native tidak bisa dimatikan). Secret hanya native, secret mentah di tool call = BLOCKED 0 eksekusi. Wajib konfirmasi user.",
+                 description: "Multi-engine157 native iOS tanpa VM/PC: adapter native (NativeCore otak/kendali)|hermes (HermesMobile157 skill-memory-task pola Hermes)|deepseek (Harness157 tool pipeline pola DeepSeek)|muse (MuseCoordination157 delegasi-evaluasi pola Muse); upstream TIDAK terpasang, kode pihak ketiga tidak dijalankan. remote upstream belum terpasang = unavailable jujur fallback native. operation status|health|toggle|assess|execute|evaluate|checkpoint|echo; assess eksplisit = penilaian NativeCore, execute generik native/deepseek tanpa tool call = unavailable jujur (bukan assess/pipeline-ready berkedok sukses), operation tak dikenal = failed. toggle pakai enabled boolean/string on-off-aktif-nonaktif + readback terverifikasi (native tidak bisa dimatikan, ambigu ditolak tanpa perubahan). operation memory/skill/recall hermes dan orchestrate/evaluate muse eksplisit; execute generik hermes/muse di luar fungsi nyatanya = unavailable jujur. status/health lokal dari health store + alasan skip. Secret hanya native, secret mentah di tool call = BLOCKED 0 eksekusi. Wajib konfirmasi user.",
                  parametersJSON: #"{"type":"object","properties":{"adapter":{"type":"string"},"operation":{"type":"string"},"prompt":{"type":"string"},"enabled":{"type":"boolean"},"timeout_ms":{"type":"number"},"max_attempts":{"type":"number"}},"required":[]}"#, isMutating: true),
     ]
 
@@ -1229,6 +1229,41 @@ enum LocalTools {
 
     private static func stripHTML(_ html: String) -> String {
         var s = html
+        // RONDE159 format DDG: anchor hasil (result__a /
+        // uddg) dipertahankan sebagai baris judul + URL
+        // agar ekstraktor search punya kandidat bersitasi;
+        // strip lama membuang href sehingga DDG sempit.
+        if let regex = try? NSRegularExpression(
+            pattern: #"<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>"#,
+            options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            let ns = s as NSString
+            var rebuilt = ""
+            var last = 0
+            for m in regex.matches(
+                in: s, range: NSRange(location: 0,
+                                      length: ns.length)) {
+                let href = ns.substring(with: m.range(at: 1))
+                let inner = ns.substring(with: m.range(at: 2))
+                let isResult = href.contains("uddg=")
+                    || ns.substring(with: m.range)
+                        .contains("result__a")
+                rebuilt += ns.substring(
+                    with: NSRange(location: last,
+                                  length: m.range.location - last))
+                if isResult {
+                    let decoded = href
+                        .replacingOccurrences(of: "&amp;",
+                                              with: "&")
+                    rebuilt += "\n" + inner + "\n"
+                        + decoded + "\n"
+                } else {
+                    rebuilt += inner
+                }
+                last = m.range.location + m.range.length
+            }
+            rebuilt += ns.substring(from: last)
+            s = rebuilt
+        }
         for tag in ["script", "style", "noscript", "svg", "head"] {
             s = s.replacingOccurrences(of: "(?is)<\(tag)[^>]*>.*?</\(tag)>", with: " ", options: .regularExpression)
         }
