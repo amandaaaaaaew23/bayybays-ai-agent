@@ -18,20 +18,22 @@ struct V3Node: Identifiable, Codable, Equatable {
     var artifactSummary: String = ""
     // Kolom tambahan CoreV3 (semua ber-default; init lama tetap sah).
     var acceptance: String = ""; var parentID: String = ""; var depth: Int = 0
+    // ronde151: override tool node (riset paralel tanpa browser_*).
+    var toolOverride: [String] = []
     var priority: Int = 0; var attempts: Int = 0; var heartbeatAt: Double = 0
     var createdAt: Double = 0
     init(id: String, title: String, profile: String, task: String, dependsOn: [String] = [], browser: Bool = false,
          status: String = "PENDING", deltaE: Double = 0, zeroCycles: Int = 0, artifactSummary: String = "",
-         acceptance: String = "", parentID: String = "", depth: Int = 0, priority: Int = 0, attempts: Int = 0, heartbeatAt: Double = 0, createdAt: Double = 0) {
+         acceptance: String = "", parentID: String = "", depth: Int = 0, priority: Int = 0, attempts: Int = 0, heartbeatAt: Double = 0, createdAt: Double = 0, toolOverride: [String] = []) {
         self.id = id; self.title = title; self.profile = profile; self.task = task; self.dependsOn = dependsOn; self.browser = browser
         self.status = status; self.deltaE = deltaE; self.zeroCycles = zeroCycles
         self.artifactSummary = artifactSummary; self.acceptance = acceptance; self.parentID = parentID
-        self.depth = depth; self.priority = priority; self.attempts = attempts; self.heartbeatAt = heartbeatAt; self.createdAt = createdAt
+        self.depth = depth; self.priority = priority; self.attempts = attempts; self.heartbeatAt = heartbeatAt; self.createdAt = createdAt; self.toolOverride = toolOverride
     }
     private enum CodingKeys: String, CodingKey {
         case id, title, profile, task, dependsOn, browser, status, deltaE
         case zeroCycles, artifactSummary, acceptance, parentID, depth
-        case priority, attempts, heartbeatAt, createdAt
+        case priority, attempts, heartbeatAt, createdAt, toolOverride
     }
     /// Decode toleran: snapshot lama tanpa kolom baru tetap terbaca.
     init(from decoder: Decoder) throws {
@@ -45,6 +47,7 @@ struct V3Node: Identifiable, Codable, Equatable {
         depth = try c.decodeIfPresent(Int.self, forKey: .depth) ?? 0; priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 0
         attempts = try c.decodeIfPresent(Int.self, forKey: .attempts) ?? 0; heartbeatAt = try c.decodeIfPresent(Double.self, forKey: .heartbeatAt) ?? 0
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        toolOverride = try c.decodeIfPresent([String].self, forKey: .toolOverride) ?? []
     }
     var goalHash: String { "\(profile)|\(task.lowercased().prefix(120))" }
     var isTerminal: Bool { ["SUCCEEDED", "FAILED", "FROZEN", "BLOCKED_AUTH"].contains(status) }

@@ -1,6 +1,33 @@
 import Foundation
 import Observation
 
+/// ronde151: tangkap TTFT (event bermakna pertama) + ada
+/// tool call, thread-safe untuk closure stream.
+final class StreamCapture151: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ttftMs: Int? = nil
+    private var _sawToolCall = false
+    var ttftMs: Int? { lock.lock(); defer { lock.unlock() }; return _ttftMs }
+    var sawToolCall: Bool {
+        lock.lock(); defer { lock.unlock() }; return _sawToolCall
+    }
+    func note(_ ev: StreamEvent, since start: Date) {
+        lock.lock(); defer { lock.unlock() }
+        switch ev {
+        case .text(let chunk) where !chunk.isEmpty:
+            if _ttftMs == nil {
+                _ttftMs = Int(Date().timeIntervalSince(start) * 1000)
+            }
+        case .toolCall:
+            _sawToolCall = true
+            if _ttftMs == nil {
+                _ttftMs = Int(Date().timeIntervalSince(start) * 1000)
+            }
+        default: break
+        }
+    }
+}
+
 /// Router model gratis keyless dengan circuit breaker, TTFT watchdog 15 detik, dan fallback otomatis.
 @Observable
 @MainActor
@@ -9,7 +36,12 @@ final class FreeModelRouter {
         var cooldownUntil: Date? = nil
         var consecutiveFailures: Int = 0
         var lastError: String? = nil
-        var lastLatencyMs: Int? = nil
+        // ronde151: latency dipisah probe/TTFT/total, tidak
+        // dicampur satu angka (audit ronde150).
+        var lastProbeMs: Int? = nil
+        var lastTTFTMs: Int? = nil
+        var lastTotalMs: Int? = nil
+        var lastLatencyMs: Int? { lastTTFTMs ?? lastTotalMs ?? lastProbeMs }
     }
 
     var states: [String: CircuitState] = [:]
@@ -124,12 +156,17 @@ final class FreeModelRouter {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 var st = states[candidate.id] ?? CircuitState()
-                st.lastLatencyMs = ms
+                st.lastProbeMs = ms
                 st.lastError = nil
                 states[candidate.id] = st
+                ModelUsageStore.shared.recordOutcome151(
+                    provider: candidate.providerName,
+                    model: candidate.model, taskKind: "probe",
+                    success: true, probeMs: ms,
+                    generation139: generation139)
                 return (true, ms, "HTTP \(code) OK")
             } else {
-                recordFailure(for: candidate, error: LLMError(message: "Probe HTTP \(code)", statusCode: code))
+                recordFailure(for: candidate, error: LLMError(message: "Probe HTTP \(code)", statusCode: code), taskKind151: "probe", probeMs: ms, generation139: generation139)
                 return (false, ms, "HTTP \(code)")
             }
         } catch {
@@ -139,7 +176,9 @@ final class FreeModelRouter {
             if restoreCrossed139(epoch: epoch139, generation: generation139) {
                 return (false, ms, Self.restoreHeldText139)
             }
-            recordFailure(for: candidate, error: error)
+            recordFailure(for: candidate, error: error,
+                          taskKind151: "probe", probeMs: ms,
+                          generation139: generation139)
             return (false, ms, error.localizedDescription)
         }
     }
@@ -165,7 +204,8 @@ final class FreeModelRouter {
             ?? FreeModelCandidate.defaults[0]
     }
 
-    func orderedCandidates(settings: AppSettings, needsVision: Bool, needsTools: Bool = false) -> [FreeModelCandidate] {
+    func orderedCandidates(settings: AppSettings, needsVision: Bool, needsTools: Bool = false,
+                           taskKind151: String? = nil) -> [FreeModelCandidate] {
         // Ronde 22: kandidat tidak valid (http/privat/userinfo) dibuang
         // di sini juga, bukan hanya saat load/import.
         var base = ModelEndpointPolicy.sanitizedFreeCandidates(settings.freeModels)
@@ -209,17 +249,44 @@ final class FreeModelRouter {
         // tidak diklaim sebagai kemampuan teruji.
         // Pinned/privacy di atas dan cooldown di bawah tetap menang.
         if settings.pinnedFreeModelID.isEmpty {
-            let kind149 = needsVision ? "vision"
-                : (needsTools || settings.toolsEnabled ? "research" : "chat")
-            let profiles149 = base.map { c in
-                ModelCapabilityProfile(
+            // ronde151: taskKind dari strategi/profil pemanggil;
+            // fallback lama hanya bila pemanggil tidak tahu.
+            let kind149 = taskKind151 ?? (needsVision ? "vision"
+                : (needsTools || settings.toolsEnabled ? "research" : "chat"))
+            let profiles149 = base.map { c -> ModelCapabilityProfile in
+                // Outcome persisten per kandidat+taskKind:
+                // reliability/tool rate terukur bila sampel cukup,
+                // selain itu prior jujur BELUM TERUKUR.
+                let outcome151 = ModelUsageStore.shared.outcome151(
+                    provider: c.providerName, model: c.model,
+                    taskKind: kind149)
+                let toolMeasured151 = (outcome151?.toolSamples ?? 0) >= 3
+                let toolRate151 = toolMeasured151
+                    ? (outcome151?.toolRate ?? 0.5)
+                    : (c.supportsTools ? 0.8 : 0.1)
+                let reliability151: Double
+                if let rate = outcome151?.successRate,
+                   (outcome151?.samples ?? 0) >= 3 {
+                    reliability151 = max(0.05, rate)
+                } else {
+                    reliability151 = max(0.1, 1 - Double(
+                        states[c.id]?.consecutiveFailures ?? 0) * 0.25)
+                }
+                let latency151 = outcome151?.rankingLatencyMs
+                    ?? states[c.id]?.lastLatencyMs.map(Double.init)
+                    ?? 3000
+                var profile151 = ModelCapabilityProfile(
                     id: c.id, reasoning: 0.5, coding: 0.5,
-                    toolReliability: c.supportsTools ? 0.8 : 0.1,
+                    toolReliability: toolRate151,
                     contextK: 64, vision: c.supportsVision,
-                    latencyMs: Double(states[c.id]?.lastLatencyMs ?? 3000),
+                    latencyMs: latency151,
                     cost: 0,
-                    reliability: max(0.1, 1 - Double(states[c.id]?.consecutiveFailures ?? 0) * 0.25),
+                    reliability: reliability151,
                     structuredOutput: c.supportsTools ? 0.7 : 0.3)
+                profile151.toolMeasured = toolMeasured151
+                profile151.toolSamples = outcome151?.toolSamples ?? 0
+                profile151.samples = outcome151?.samples ?? 0
+                return profile151
             }
             let ranked149 = AdaptiveModelRouter.rank(profiles149, taskKind: kind149)
             let order149 = Dictionary(
@@ -248,7 +315,10 @@ final class FreeModelRouter {
         return healthy + cooling
     }
 
-    private func recordSuccess(for candidate: FreeModelCandidate, latencyMs: Int) {
+    private func recordSuccess(for candidate: FreeModelCandidate, latencyMs: Int,
+                               ttftMs: Int? = nil, taskKind151: String = "chat",
+                               toolSuccess151: Bool? = nil,
+                               generation139: Int? = nil) {
         // RONDE139_MODEL_RESTORE_GATE: pertahanan fence di pintu
         // tulis; penyeberangan sesudah fence dibuka dicek pemanggil
         // dengan epoch+generasi sebelum memanggil ini.
@@ -257,8 +327,14 @@ final class FreeModelRouter {
         st.cooldownUntil = nil
         st.consecutiveFailures = 0
         st.lastError = nil
-        st.lastLatencyMs = latencyMs
+        st.lastTotalMs = latencyMs
+        if let ttftMs { st.lastTTFTMs = ttftMs }
         states[candidate.id] = st
+        ModelUsageStore.shared.recordOutcome151(
+            provider: candidate.providerName, model: candidate.model,
+            taskKind: taskKind151, success: true,
+            toolSuccess: toolSuccess151, ttftMs: ttftMs,
+            totalMs: latencyMs, generation139: generation139)
         lastUsedCandidate = candidate
         lastUsedFreeModelID = candidate.id
         lastUsedFreeModelLabel = "\(candidate.providerName) · \(candidate.model)"
@@ -268,7 +344,12 @@ final class FreeModelRouter {
         UserDefaults.standard.set(lastUsedFreeModelAt, forKey: "free_router_last_used_at")
     }
 
-    private func recordFailure(for candidate: FreeModelCandidate, error: Error) {
+    private func recordFailure(for candidate: FreeModelCandidate, error: Error,
+                               taskKind151: String? = nil,
+                               toolSuccess151: Bool? = nil,
+                               probeMs: Int? = nil,
+                               totalMs: Int? = nil,
+                               generation139: Int? = nil) {
         // RONDE139_MODEL_RESTORE_GATE: sejajar recordSuccess.
         guard !Self.restoreBlocked139 else { return }
         var st = states[candidate.id] ?? CircuitState()
@@ -294,6 +375,13 @@ final class FreeModelRouter {
         }
         st.cooldownUntil = now.addingTimeInterval(cooldownSec)
         states[candidate.id] = st
+        if let taskKind151 {
+            ModelUsageStore.shared.recordOutcome151(
+                provider: candidate.providerName, model: candidate.model,
+                taskKind: taskKind151, success: false,
+                toolSuccess: toolSuccess151, probeMs: probeMs,
+                totalMs: totalMs, generation139: generation139)
+        }
     }
 
     /// Stream dengan TTFT watchdog 15 detik & fallback otomatis sebelum token pertama.
@@ -306,7 +394,8 @@ final class FreeModelRouter {
         onCandidateSelected: @escaping @MainActor (FreeModelCandidate, Bool) -> Void,
         onFailoverLog: @escaping @MainActor (String) -> Void,
         onDebugPayload: @escaping (String) -> Void,
-        onRawStreamLine: ((String) -> Void)?
+        onRawStreamLine: ((String) -> Void)?,
+        taskKind151: String? = nil
     ) -> AsyncThrowingStream<StreamEvent, Error> {
         // RONDE139_MODEL_RESTORE_GATE: pesan dunia lama tidak
         // dikirim ke gateway gratis selama fence restore.
@@ -331,10 +420,16 @@ final class FreeModelRouter {
         let hasActiveToolHistory = messages.contains { !$0.toolCalls.isEmpty || $0.role == .tool }
         // Ronde 22: maks 4 kandidat non-cooling per giliran; kandidat
         // cooling tidak memakan jatah percobaan.
+        // ronde151: taskKind eksplisit pemanggil menang; selain
+        // itu profil subagen dari SOUL beku di systemPrompt.
+        let kind151 = taskKind151 ?? Self.taskKindFromPrompt151(
+            systemPrompt, needsVision: needsVision,
+            needsTools: settings.toolsEnabled || hasActiveToolHistory)
         let candidates = Array(orderedCandidates(
             settings: settings,
             needsVision: needsVision,
-            needsTools: settings.toolsEnabled || hasActiveToolHistory
+            needsTools: settings.toolsEnabled || hasActiveToolHistory,
+            taskKind151: kind151
         ).filter { cooldownRemaining(for: $0.id) == 0 }
             .prefix(ModelEndpointPolicy.maxFallbackAttemptsPerTurn))
 
@@ -391,6 +486,7 @@ final class FreeModelRouter {
                             needsResetBeforeNextAttempt = false
                         }
                         let startTime = Date()
+                        let capture151 = StreamCapture151()
                         let result = await Self.runSingleCandidateAttempt(
                             candidate: candidate,
                             settings: settings,
@@ -410,6 +506,7 @@ final class FreeModelRouter {
                                         != PersistenceStore.currentRestoreGeneration {
                                     return
                                 }
+                                capture151.note(ev, since: startTime)
                                 continuation.yield(ev)
                             },
                             onDebugPayload: onDebugPayload,
@@ -448,7 +545,13 @@ final class FreeModelRouter {
                                 guard !self.restoreCrossed139(
                                     epoch: epoch139, generation: generation139)
                                 else { return }
-                                self.recordSuccess(for: candidate, latencyMs: ms)
+                                self.recordSuccess(
+                                    for: candidate, latencyMs: ms,
+                                    ttftMs: capture151.ttftMs,
+                                    taskKind151: kind151,
+                                    toolSuccess151: capture151.sawToolCall
+                                        ? true : nil,
+                                    generation139: generation139)
                             }
                             continuation.finish()
                             return
@@ -486,7 +589,11 @@ final class FreeModelRouter {
                                 guard !self.restoreCrossed139(
                                     epoch: epoch139, generation: generation139)
                                 else { return }
-                                self.recordFailure(for: candidate, error: err)
+                                self.recordFailure(
+                                    for: candidate, error: err,
+                                    taskKind151: kind151,
+                                    totalMs: Int(Date().timeIntervalSince(startTime) * 1000),
+                                    generation139: generation139)
                                 onFailoverLog("Failover dari \(candidate.providerName) \(candidate.shortName): \(err.localizedDescription)")
                             }
                         }
@@ -787,6 +894,19 @@ final class FreeModelRouter {
 
     // MARK: - Health Probe untuk Dashboard Kesehatan Provider (v3)
 
+    /// ronde151: profil subagen dari penanda SOUL beku.
+    nonisolated static func taskKindFromPrompt151(
+        _ systemPrompt: String, needsVision: Bool,
+        needsTools: Bool) -> String {
+        if needsVision { return "vision" }
+        for profile in ["coder", "browser", "researcher", "writer",
+                        "data", "security"]
+        where systemPrompt.contains("profil=\(profile)") {
+            return AdaptiveModelRouter.taskKind(profileID: profile)
+        }
+        return needsTools ? "research" : "chat"
+    }
+
     func probeProviderHealth(candidate: FreeModelCandidate) async -> (ok: Bool, latencyMs: Int, detail: String) {
         // RONDE139_MODEL_RESTORE_GATE: sejajar probeCandidate.
         guard !Self.restoreBlocked139 else {
@@ -820,11 +940,16 @@ final class FreeModelRouter {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if (200...299).contains(code) {
                 var st = states[candidate.id] ?? CircuitState()
-                st.lastLatencyMs = ms
+                st.lastProbeMs = ms
                 states[candidate.id] = st
+                ModelUsageStore.shared.recordOutcome151(
+                    provider: candidate.providerName,
+                    model: candidate.model, taskKind: "probe",
+                    success: true, probeMs: ms,
+                    generation139: generation139)
                 return (true, ms, "HTTP \(code) OK")
             } else {
-                recordFailure(for: candidate, error: LLMError(message: "HTTP \(code)", statusCode: code))
+                recordFailure(for: candidate, error: LLMError(message: "HTTP \(code)", statusCode: code), taskKind151: "probe", probeMs: ms, generation139: generation139)
                 return (false, ms, "HTTP \(code)")
             }
         } catch {
@@ -834,7 +959,9 @@ final class FreeModelRouter {
             if restoreCrossed139(epoch: epoch139, generation: generation139) {
                 return (false, ms, Self.restoreHeldText139)
             }
-            recordFailure(for: candidate, error: error)
+            recordFailure(for: candidate, error: error,
+                          taskKind151: "probe", probeMs: ms,
+                          generation139: generation139)
             return (false, ms, error.localizedDescription)
         }
     }

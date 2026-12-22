@@ -61,11 +61,10 @@ enum ScopedSubagentRunner {
     // ronde31-subagent-hard-deny-scope: shell/js/http/app_control dan
     // browser mutasi/chat_turn tidak pernah untuk sub-agen; browser
     // baca-saja (read_dom/snapshot/wait/find/screenshot/tabs) tetap boleh.
-    static let hardDeniedTools: Set<String> = [ "wallet", "wallet_sign", "send_message", "send_email",
-        "connector_call", "mcp_call", "payment", "transfer_funds", "file_delete", "delete_account",
-        "shell_exec", "pc_exec", "js_eval", "http_request", "app_control", "subagent_run",
-        "chat_turn", "vm_action", "vm_sandbox_exec",
-        "clipboard_read", "create_skill", "edit_skill", "create_js_tool", "edit_js_tool", "job_create", "job_delete", ]
+    // ronde151: satu tabel registry, bukan daftar divergen.
+    static var hardDeniedTools: Set<String> {
+        ToolCapabilityRegistry151.subagentDeniedTools
+    }
     static func isHardDenied(_ tool: String) -> Bool {
         // ronde149: hard-deny global hanya alwaysDenied; aksi browser
         // diputuskan CapabilityPolicy per profil (browser/researcher
@@ -113,6 +112,18 @@ enum ScopedSubagentRunner {
 
     static func scopedTools(profile: SpecialistProfile) -> [String] {
         scopedTools(profileID: profile.id, available: profile.allowedTools)
+    }
+
+    /// ronde151: override node hanya MENYEMPITKAN allowlist
+    /// profil (riset paralel tanpa browser_*); prompt beku dan
+    /// filter trace memakai daftar sempit yang sama.
+    static func scopedTools(profile: SpecialistProfile,
+                            toolOverride: [String]) -> [String] {
+        guard !toolOverride.isEmpty else {
+            return scopedTools(profile: profile)
+        }
+        let allowed = Set(toolOverride)
+        return scopedTools(profile: profile).filter { allowed.contains($0) }
     }
 
     static func isToolAllowed(profileID: String, tool: String) -> Bool {
@@ -443,7 +454,8 @@ enum ScopedSubagentRunner {
             return V3SubagentResult( profile: node.profile, status: "FAILED", toolsUsed: [],
                 evidence: "depth \(node.depth) melebihi batas scope \(maxDepth)", summary: "FAILED: delegasi terlalu dalam (depth \(node.depth))")
         }
-        let tools = scopedTools(profile: profile)
+        let tools = scopedTools(profile: profile,
+                                toolOverride: node.toolOverride)
         let prompt = frozenPrompt(node: node, profile: profile, tools: tools, dependencyArtifacts: dependencyArtifacts)
         var (raw, trace, executorError) = await executor(profile, prompt, tools)
         // M-Patch 26 think-budget retry: output think-only/kosong diulang sekali
@@ -516,7 +528,18 @@ enum ScopedSubagentRunner {
             PhysicalAndSecurityGovernor.shared.markTainted( source: "subagent:\(profile.id)")
         }
         if !crossed144 {
-            await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, generation: generation)
+            // ronde151: node FAILED/BLOCKED tidak di-remember
+            // sebagai fakta episodik (audit: kegagalan ikut
+            // ter-recall sebagai pengetahuan); artefak tetap
+            // dicatat untuk audit. Tag status dikecualikan dari
+            // recall lewat penanda failed151 di bawah.
+            if result.status == "SUCCEEDED" {
+                await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, generation: generation)
+            } else {
+                await MemoryPromptEngine.learn(
+                    domain: MemoryPromptEngine.domain(forGoal: node.task),
+                    lesson: "Node \(node.profile) gagal: \(String(result.summary.prefix(160)))")
+            }
             await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
                     + result.toolsUsed.joined(separator: ",")
                     + " evidence=" + result.evidence, generation: generation)

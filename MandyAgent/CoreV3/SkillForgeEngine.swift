@@ -392,6 +392,52 @@ enum SkillForgeEngine {
         settings.activeSkillIDs.removeAll { ids.contains($0) }
     }
 
+    // MARK: Outcome lifecycle ronde151
+
+    /// Kegagalan beruntun per skill (persisten UserDefaults,
+    /// statistik perangkat). N=3 gagal beruntun -> deactivate
+    /// (skill tetap ada untuk audit, tidak masuk prompt).
+    /// Sukses me-reset hitungan. Mengembalikan true bila
+    /// skill baru saja dinonaktifkan oleh outcome ini.
+    @discardableResult
+    static func recordOutcome151(name: String, success: Bool,
+                                 settings: inout AppSettings) -> Bool {
+        let key151 = "skillforge_outcomes151"
+        var counts = UserDefaults.standard
+            .dictionary(forKey: key151) as? [String: Int] ?? [:]
+        let id151 = name.lowercased()
+        if success {
+            counts[id151] = 0
+        } else {
+            counts[id151] = (counts[id151] ?? 0) + 1
+        }
+        UserDefaults.standard.set(counts, forKey: key151)
+        if !success && (counts[id151] ?? 0) >= 3 {
+            deactivate(name: name, settings: &settings)
+            return true
+        }
+        return false
+    }
+
+    /// Seleksi skill relevan untuk prompt (progressive
+    /// disclosure ronde151: overlap token nama/summary/
+    /// instruksi vs query; yang tidak relevan tidak membanjiri
+    /// prompt dengan instruksi penuh.
+    static func relevantSkills151(_ skills: [AgentSkill],
+                                  query: String,
+                                  limit: Int = 3) -> [AgentSkill] {
+        let q = CognitiveCore.tokens(query)
+        guard !q.isEmpty else { return Array(skills.prefix(limit)) }
+        return skills.map { skill -> (AgentSkill, Int) in
+            (skill, CognitiveCore.tokens(
+                skill.name + " " + skill.summary + " "
+                    + skill.instruction).intersection(q).count)
+        }
+        .filter { $0.1 > 0 }
+        .sorted { $0.1 > $1.1 }
+        .prefix(limit).map { $0.0 }
+    }
+
     // MARK: wakeGate untuk skill terjadwal
 
     /// Hasilkan wakeGate JS deterministik: LLM hanya bangun bila kondisi

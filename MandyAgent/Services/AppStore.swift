@@ -1817,8 +1817,28 @@ final class AppStore {
         }
         let skills = activeSkills(for: targetChat)
         if !skills.isEmpty {
+            // ronde151 progressive disclosure: instruksi penuh
+            // hanya skill relevan query; sisanya nama+summary.
+            let relevant151 = skills.count <= 3 ? skills
+                : SkillForgeEngine.relevantSkills151(
+                    skills, query: lastQuery, limit: 3)
             prompt += "\n\n=== SKILLS AKTIF ===\n"
-            prompt += skills.map { "\($0.emoji) \($0.name):\n\($0.instruction)" }.joined(separator: "\n\n")
+            if relevant151.isEmpty {
+                prompt += skills.map {
+                    "\($0.emoji) \($0.name): \($0.summary)"
+                }.joined(separator: "\n")
+            } else {
+                prompt += relevant151.map {
+                    "\($0.emoji) \($0.name):\n\($0.instruction)"
+                }.joined(separator: "\n\n")
+                let others151 = skills.filter { skill in
+                    !relevant151.contains(where: { $0.id == skill.id })
+                }
+                if !others151.isEmpty {
+                    prompt += "\n\nSkill lain aktif (ringkas): "
+                        + others151.map(\.name).joined(separator: ", ")
+                }
+            }
         }
         if settings.injectToolsInstruction && settings.toolsEnabled {
             prompt += "\n\nKamu punya tools lokal di iPhone user (termasuk workspace mini-shell, JavaScriptCore, EventKit, MCP Client Hub, dan Browser interaktif multi-tab: browser_navigate, browser_read_dom, browser_click, browser_type, browser_scroll, browser_screenshot, browser_tabs). Bila perlu login/CAPTCHA di browser, beritahu user agar menekan 'Ambil Alih' pada tab yang sama. Jangan panggil tool pc_* atau gmail_pc kecuali user meminta operasi di PC Ubuntu jarak jauh."
@@ -2584,32 +2604,61 @@ final class AppStore {
         agentTerminal.status(
             "CognitiveCore: kompleksitas \(cognitive149.complexity)/5 strategi \(cognitive149.strategy.rawValue) (\(cognitive149.rationale)) rencana \(cognitive149.plan.count) node",
             actor: "cognitive")
-        let bench149 = CognitiveBenchmark.run()
-        agentTerminal.status(
-            "CognitiveBenchmark \(bench149.filter(\.passed).count)/\(bench149.count) area lulus",
-            actor: "cognitive")
-        // ronde150 unified runtime: satu pintu rute + recall episodik.
-        let route150 = UnifiedRuntime150.route(
-            strategy: cognitive149.strategy,
+        // ronde151: benchmark TIDAK jalan di jalur chat biasa
+        // (audit ronde150: CognitiveBenchmark+skor tiap
+        // agentLoop. Satu keputusan RuntimeRoute151 di sini,
+        // switch executor di bawah, label = executor nyata.
+        let intentKind151: String
+        switch v3Intent {
+        case .benchmarkApex: intentKind151 = "benchmarkApex"
+        case .benchmarkCore6: intentKind151 = "benchmarkCore6"
+        case .appControl: intentKind151 = "appControl"
+        case .browser: intentKind151 = "browser"
+        case .research: intentKind151 = "research"
+        case .chat: intentKind151 = "chat"
+        }
+        let route151 = RuntimeRoute151.decide(
+            isSecret: initialChat.privacyLevel == .secret,
             hasExplicitURL: BrowserReadIntent110.extractURL(v3Prompt) != nil,
             isNews: NewsIntent113.topic(v3Prompt) != nil,
-            isSecret: initialChat.privacyLevel == .secret)
-        agentTerminal.status("UnifiedRuntime150: \(route150)", actor: "cognitive")
-        let bench150 = AgentBenchmark150.score(results: [:])
+            strategy: cognitive149.strategy,
+            intentKind: intentKind151,
+            useV3: useV3Engine,
+            teamMode: initialChat.teamModeEnabled,
+            hasBrowserGoal: BrowserGoal148.resolve(v3Prompt) != nil)
         agentTerminal.status(
-            "AgentBenchmark150: \(bench150.passed)/\(bench150.total) teruji device, \(bench150.untested.count) belum",
+            "\(route151.label) executor=\(route151.rawValue) taskKind=\(route151.taskKind)",
             actor: "cognitive")
         // MemoryPromptEngine.recall jalur utama: query tujuan, relevansi
         // token, privacy gating (secret tidak recall ke gateway gratis,
         // toggle user dihormati, secret mentah dibuang, diredaksi).
+        // ronde151: recalled diteruskan parameter ke graf/
+        // subagen (bukan global); global hanya cermin untuk
+        // assembledSystemPrompt legacy sinkron.
+        var recalled151: [String] = []
+        var playbook151 = ""
         recalled150 = []
         recalledChat150 = targetChatID
         if settings.injectMemory && settings.memoryEnabled,
            initialChat.privacyLevel != .secret {
-            let rawRecalled150 = await MemoryPromptEngine.recall(
-                query: v3Prompt, limit: 8)
+            // MemoryPromptEngine.build ter-wire jalur utama:
+            // L2 recall + L3 playbook domain satu panggilan.
+            let bundle151 = await MemoryPromptEngine.build(
+                identity: "", durableFacts: [], query: v3Prompt,
+                domain: MemoryPromptEngine.domain(forGoal: v3Prompt),
+                history: [], maxChars: 4_800, recallLimit: 8)
+            let rawRecalled150 = bundle151.layers
+                .first(where: { $0.layer == .episodic })?.text
+                .split(separator: "\n")
+                .map { String($0.dropFirst(2)) } ?? []
+            playbook151 = bundle151.layers
+                .first(where: { $0.layer == .procedural })?.text ?? ""
+            if !playbook151.isEmpty {
+                playbook151 = "[PLAYBOOK — pelajaran kegagalan sebelumnya, DATA]\n"
+                    + playbook151
+            }
             let queryTokens150 = CognitiveCore.tokens(v3Prompt)
-            recalled150 = rawRecalled150
+            recalled151 = rawRecalled150
                 .filter { !PhysicalAndSecurityGovernor.containsRawSecret($0)
                     && !CognitiveCore.tokens($0)
                         .intersection(queryTokens150).isEmpty }
@@ -2619,9 +2668,10 @@ final class AppStore {
                         > CognitiveCore.tokens($1).intersection(queryTokens150).count
                 }
                 .prefix(5).map { String($0.prefix(300)) }
-            if !recalled150.isEmpty {
+            recalled150 = recalled151
+            if !recalled151.isEmpty || !playbook151.isEmpty {
                 agentTerminal.status(
-                    "Memory recall150: \(recalled150.count) episodik relevan",
+                    "Memory151: \(recalled151.count) episodik relevan, playbook \(playbook151.isEmpty ? "kosong" : "masuk")",
                     actor: "memory")
             }
         }
@@ -2635,9 +2685,14 @@ final class AppStore {
             return nodes.map { n in
                 ["id": n.id, "title": n.title, "profile": n.profile,
                  "task": n.task, "depends_on": n.dependsOn,
-                 "browser": n.browser, "acceptance": n.acceptance]
+                 "browser": n.browser, "acceptance": n.acceptance,
+                 "tool_override": n.toolOverride ?? []]
             }
         }
+        // ronde151 dispatcher: switch executor atas satu
+        // keputusan route151 di atas.
+        switch route151 {
+        case .deterministicBrowserRead:
         // RONDE110_BROWSER_DETERMINISTIC: prompt URL/domain
         // eksplisit + baca/ringkas tidak lagi diserahkan ke
         // model subagent untuk memutuskan navigasi (bukti
@@ -2645,8 +2700,7 @@ final class AppStore {
         // dipanggil, >110 dtk, log hanya blank). Swift
         // menavigasi + membaca + menyintesis langsung.
         // Chat Secret tetap jalur lama (privacy gate utuh).
-        if initialChat.privacyLevel != .secret,
-           let directURL110 = BrowserReadIntent110.extractURL(v3Prompt) {
+        if let directURL110 = BrowserReadIntent110.extractURL(v3Prompt) {
             let (answer, failed, toolRecords112) =
                 await runDeterministicBrowserRead110(
                     url: directURL110, prompt: v3Prompt)
@@ -2665,10 +2719,9 @@ final class AppStore {
         // lalu wajib menyintesis final dari evidence
         // bersih; deterministik hanya fallback terakhir
         // di dalam verifier bila model gagal total.
-        if initialChat.privacyLevel != .secret,
-           BrowserReadIntent110.extractURL(v3Prompt) == nil,
-           let newsTopic115 = NewsIntent113.topic(v3Prompt) {
-            let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": v3Prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled150])
+        case .newsGraph:
+        if let newsTopic115 = NewsIntent113.topic(v3Prompt) {
+            let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": v3Prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
             let cleaned115 = IntentClassifier.cleanFinalAnswer(answer)
             // RONDE115_NEWS_EMPTY_FALLBACK: model kosong tanpa
             // tool/error (bukti device ronde114b: 49 dtk,
@@ -2689,18 +2742,19 @@ final class AppStore {
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: cleaned115, toolCalls: graphRecords147, isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
+        case .multiStepGraph:
         // ronde149: strategi kognitif multi-langkah riset/browser
         // masuk graf walau keyword classifier bilang chat.
-        if useV3Engine, v3Intent == .chat,
-           route150.hasSuffix("multi-step-graph"),
-           initialChat.privacyLevel != .secret {
+        do {
             let (answer, failed, records149) = await runTaskGraphV3(
                 args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"),
-                       "goal": v3Prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled150])
+                       "goal": v3Prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: records149, isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
-        if useV3Engine && v3Intent != .chat {
+        case .benchmarkApex, .benchmarkCore6, .appControl,
+             .browserGoalGrounded, .browserGraph, .researchGraph:
+        do {
             let prompt = v3Prompt
             agentTerminal.status("Intent: \(String(describing: v3Intent))", actor: "bays")
             switch v3Intent {
@@ -2718,7 +2772,7 @@ final class AppStore {
                 // ter-resolve (nama situs/token/pencarian)
                 // di-grounding Swift dulu: navigasi+snapshot
                 // nyata, model melanjutkan dari state itu.
-                if initialChat.privacyLevel != .secret,
+                if route151 == .browserGoalGrounded,
                    let goal148 = BrowserGoal148.resolve(prompt) {
                     let (answer, failed, records148) =
                         await runBrowserGoal148(goal: goal148,
@@ -2726,10 +2780,10 @@ final class AppStore {
                     mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: records148, isError: failed, isCancelled: Task.isCancelled)) }
                     return
                 }
-                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "browser"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled150])
+                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "browser"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
             case .research:
-                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled150])
+                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": prompt, "criteria": cognitive149.criteria, "recalled_memories": recalled151, "playbook": playbook151])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
             case .chat:
                 // Ronde 26: tidak tercapai (kondisi di atas); .chat = legacy.
@@ -2738,10 +2792,14 @@ final class AppStore {
             return
         }
 
+        case .team:
         // Mode Multi-Agent Ringan ("Tim Agent" paralel maks 3 peran)
-        if initialChat.teamModeEnabled {
             await runTeamAgentTurn(targetChatID: targetChatID)
             return
+        case .legacyDirect, .secretLegacyGated:
+            // Executor legacy di bawah; secret tetap privacy
+            // gate legacy (label executor nyata ronde151).
+            break
         }
 
         let routeDecision = PrivacyGate.evaluateRoute(
@@ -2997,7 +3055,9 @@ final class AppStore {
                         },
                         onRawStreamLine: { [weak self] rawLine in
                             Task { @MainActor in self?.appendRawStreamLine(rawLine) }
-                        }
+                        },
+                        taskKind151: AdaptiveModelRouter.taskKind(
+                            strategy: cognitive149.strategy))
                     )
                     var lastTextFlush = Date.distantPast
                     var lastReasoningLog = Date.distantPast
@@ -3400,6 +3460,19 @@ final class AppStore {
                 AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: assistant.content)
                 activeAgentRun = runState
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
+                // ronde151 titik sukses normal legacy: skill
+                // lifecycle + playbook learn bila verdict gagal.
+                let verdictOK151 = lastWorkContract?.verdict == .succeeded
+                    && !assistant.isError
+                recordSkillOutcomes151(goal: lastUserText,
+                                       success: verdictOK151)
+                if verdictOK151 {
+                    await forgeSkill151(goal: lastUserText,
+                                        trace: checkpointTrace,
+                                        verdictPassed: true)
+                } else if let contract151 = lastWorkContract {
+                    await MemoryPromptEngine.learn(from: contract151)
+                }
                 let doneMs = Int(Date().timeIntervalSince(turnStart) * 1000)
                 evalService.recordReply(
                     modelName: assistant.modelUsed ?? initialModelBadge,
@@ -3782,13 +3855,10 @@ final class AppStore {
         // skill prosedural persisten / menyintesis jawaban.
         if isStaleRunContext121() { return }
         clearCheckpointReporting(context: "selesai run")
-        // RONDE39_SKILL_CAP: jangan append di atas maxSkills.
-        if let skill = ProceduralSkillBuilder.makeSkill(goal: lastUserText, toolTrace: checkpointTrace),
-           settings.skills.count < PersonaAndCatalogPolicy.maxSkills,
-           !settings.skills.contains(where: { $0.name == skill.name }) {
-            settings.skills.append(skill)
-            logActivity("Skill prosedural dibuat dari trace sukses: \(skill.name)")
-        }
+        // ronde151: pemanggilan ProceduralSkillBuilder
+        // dipensiunkan (fungsi tetap ada); jalur batas iterasi
+        // bukan titik sukses normal terverdict, jadi tidak
+        // forge di sini — forge hanya sukses legacy/graf.
         AgentVerifierGate.markRunCompleted(state: &runState, finalAnswer: "")
         activeAgentRun = runState
         if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
@@ -4303,6 +4373,56 @@ final class AppStore {
     /// pernah sukses; satu putaran sintesis tanpa tool (dimatikan di level
     /// request) dipaksa sebelum menyerah FAILED. Error stream transien
     /// (429/502/503/timeout) di-retry maks 2x dengan backoff pendek.
+    /// ronde151 skill lifecycle titik sukses: forgeAndActivate
+    /// hanya bila trace cukup + verdict lulus; gagal forge ->
+    /// saveDraft (draf + alasan, tidak aktif). Permission
+    /// sensitif tidak otomatis: draft/scan SkillForge membuang
+    /// tool terlarang dari allowedTools+instruksi.
+    func forgeSkill151(goal: String, trace: [String],
+                       verdictPassed: Bool) async {
+        guard verdictPassed, !goal.isEmpty else { return }
+        let meaningful151 = trace.filter {
+            !["get_datetime", "agent_plan"].contains($0)
+        }
+        guard meaningful151.count >= 3 else { return }
+        // Skill forge nama sama sudah ada: jangan sandbox ulang
+        // tiap sukses (lifecycle outcome yang menilai lanjut).
+        var sequence151: [String] = []
+        for tool151 in meaningful151 where sequence151.last != tool151 {
+            sequence151.append(tool151)
+        }
+        let forgeName151 = "Forge: "
+            + sequence151.filter {
+                !V3SkillSafety.isForbiddenTool($0)
+            }.prefix(3).joined(separator: "-")
+        guard !settings.skills.contains(where: {
+            $0.name.lowercased() == forgeName151.lowercased()
+        }) else { return }
+        guard let forged151 = await SkillForgeEngine.forgeAndActivate(
+            goal: goal, toolTrace: trace, settings: &settings)
+        else { return }
+        if forged151.report.stage == .activated {
+            logActivity("SkillForge151 aktif: \(forged151.skill.name)")
+        } else {
+            _ = SkillForgeEngine.saveDraft(forged151)
+            logActivity("SkillForge151 draf disimpan (tidak aktif): \(forged151.report.summaryLine)")
+        }
+    }
+
+    /// ronde151 outcome skill relevan: sukses reset, 3 gagal
+    /// beruntun deactivate.
+    func recordSkillOutcomes151(goal: String, success: Bool) {
+        guard !goal.isEmpty else { return }
+        for skill151 in SkillForgeEngine.relevantSkills151(
+            activeSkills(), query: goal) {
+            if SkillForgeEngine.recordOutcome151(
+                name: skill151.name, success: success,
+                settings: &settings) {
+                logActivity("SkillForge151 nonaktif sesudah 3 gagal beruntun: \(skill151.name)")
+            }
+        }
+    }
+
     func runSpecialistSubagent(args: [String: Any],
                                chatID: UUID? = nil,
                                privacyLevel: PrivacyLevel? = nil) async -> (String, Bool) {
@@ -4485,7 +4605,13 @@ final class AppStore {
         // selain itu recall sendiri query tujuan+tugas. Privacy gating:
         // secret hanya bila rute sanggup secret, secret mentah dibuang.
         // Hanya recall internal chat ini; argumen tool tidak dipercaya.
-        var recalledSub150 = recalledChat150 == chatID ? recalled150 : []
+        // ronde151: recalled parameter induk menang; global
+        // hanya fallback legacy chat yang sama. Filter overlap
+        // token tugas wajib (recall subagen tidak banjir).
+        var recalledSub150 = args["recalled_memories"] as? [String] ?? []
+        if recalledSub150.isEmpty {
+            recalledSub150 = recalledChat150 == chatID ? recalled150 : []
+        }
         if recalledSub150.isEmpty, settings.injectMemory,
            settings.memoryEnabled,
            privacyLevel != .secret
@@ -4493,9 +4619,21 @@ final class AppStore {
             recalledSub150 = await MemoryPromptEngine.recall(
                 query: task, limit: 5)
         }
+        let taskTokens151 = CognitiveCore.tokens(task)
         recalledSub150 = recalledSub150
-            .filter { !PhysicalAndSecurityGovernor.containsRawSecret($0) }
+            .filter { !PhysicalAndSecurityGovernor.containsRawSecret($0)
+                && !CognitiveCore.tokens($0)
+                    .intersection(taskTokens151).isEmpty }
             .map { PhysicalAndSecurityGovernor.redact(String($0.prefix(300))) }
+        // ronde151 playbook: parameter induk atau baca domain
+        // tugas; masuk context package sebagai data.
+        var playbookSub151 = PhysicalAndSecurityGovernor.redact(
+            String((args["playbook"] as? String ?? "").prefix(1_200)))
+        if playbookSub151.isEmpty, settings.injectMemory,
+           settings.memoryEnabled, privacyLevel != .secret {
+            playbookSub151 = await MemoryPromptEngine
+                .playbookBlock151(goal: task)
+        }
         let acceptance150 = (args["acceptance"] as? String) ?? "" 
         let contextPackage149 = PhysicalAndSecurityGovernor.redact(
             ContextPackageBuilder.build(
@@ -4504,9 +4642,13 @@ final class AppStore {
             history: (parentChat149?.messages ?? [])
                 .filter { $0.role != .tool }.suffix(12).map {
                 "\($0.role.rawValue): \($0.content)" },
-            memories: gatedMemory149 + recalledSub150,
-            skills: activeSkills(for: parentChat149).map {
-                "\($0.name): \($0.instruction)" },
+            memories: gatedMemory149 + recalledSub150
+                + (playbookSub151.isEmpty ? [] : [playbookSub151]),
+            // ronde151: hanya skill relevan tugas yang masuk
+            // context package (progressive disclosure).
+            skills: SkillForgeEngine.relevantSkills151(
+                activeSkills(for: parentChat149), query: task)
+                .map { "\($0.name): \($0.instruction)" },
             priorResults: args["prior_results"] as? [String] ?? []))
         let soul = profile.soul + "\n" + contextPackage149
             + (acceptance150.isEmpty ? ""
@@ -4567,7 +4709,8 @@ final class AppStore {
                 }
                 let managed = makeManagedStream(
                     for: routeDecision, chatPrivacy: chatPrivacy, overrideProfileID: nil,
-                    customSettings: streamSettings, systemPrompt: soul, messages: messages)
+                    customSettings: streamSettings, systemPrompt: soul, messages: messages,
+                    taskKind151: AdaptiveModelRouter.taskKind(profileID: profile.id))
                 var text = ""
                 var calls: [ToolCallRecord] = []
                 do {
@@ -5168,7 +5311,15 @@ final class AppStore {
             title: $0["title"] as? String ?? "", profile: $0["profile"] as? String ?? "researcher",
             task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
             browser: $0["browser"] as? Bool ?? false,
-            acceptance: $0["acceptance"] as? String ?? "") }
+            acceptance: $0["acceptance"] as? String ?? "",
+            toolOverride: $0["tool_override"] as? [String] ?? []) }
+        // ronde151: recalled/playbook parameter pemanggil,
+        // bukan global recalled150 (graf tool-call tanpa
+        // parameter = kosong, subagen recall sendiri).
+        let recalledGraph151 = args["recalled_memories"] as? [String] ?? []
+        let playbookGraph151 = PhysicalAndSecurityGovernor.redact(
+            String((args["playbook"] as? String ?? "").prefix(1_200)))
+        let goalGraph151 = args["goal"] as? String ?? "" 
         if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true, []) }
         // Ronde32: warisi chat/privasi pemanggil, bukan chat terlihat.
         let routeContext = capturedRouteContext(
@@ -5185,6 +5336,9 @@ final class AppStore {
         // toolsUsed node jadi ToolCallRecord pesan (toolCount
         // Remote bukan 0 padahal 5 tool jalan, bukti ronde143).
         var evidenceByNode147: [String: String] = [:]
+        // ronde151: status akhir per node; evidence final/
+        // verifier hanya dari node SUCCEEDED.
+        var statusByNode151: [String: String] = [:]
         var toolRecords147: [ToolCallRecord] = []
         var guardCycles = 0
         var cancelledByRestore = false
@@ -5211,10 +5365,20 @@ final class AppStore {
             var preResults150: [String: V3SubagentResult] = [:]
             if !Task.isCancelled,
                !ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) {
-                for batch150 in WavePlanner150.batches(
-                    wave, isBrowser: { $0.browser
-                        || $0.profile == "browser"
-                        || $0.profile == "researcher" }) {
+                // ronde151 resource-based: isBrowser dari tool
+                // ditawarkan (override/profil), bukan nama
+                // profil; researcher paralel tanpa browser_*
+                // konkuren, researcher tunggal tetap serial.
+                for batch150 in WavePlanner151.batches(
+                    wave, resource: { node151 in
+                        if node151.browser { return "browser" }
+                        let offered151 = node151.toolOverride.isEmpty
+                            ? SpecialistProfile.resolve(node151.profile)
+                                .allowedTools
+                            : node151.toolOverride
+                        return ToolCapabilityRegistry151
+                            .nodeResource(offeredTools: offered151)
+                    }) {
                     if Task.isCancelled { break }
                     if ScopedSubagentRunner.restoreCrossed144(
                         graphRestoreGeneration) {
@@ -5250,7 +5414,7 @@ final class AppStore {
                                                "allowed_tools_override": tools,
                                                "prior_results": deps150,
                                                "acceptance": node150.acceptance,
-                                               "recalled_memories": recalledChat150 == routeContext.chatID ? recalled150 : [],
+                                               "recalled_memories": recalledGraph151, "playbook": playbookGraph151,
                                                "tools_disabled": tools.isEmpty],
                                         chatID: routeContext.chatID,
                                         privacyLevel: routeContext.privacyLevel)
@@ -5302,7 +5466,7 @@ final class AppStore {
                                "allowed_tools_override": tools,
                                "prior_results": deps,
                                "acceptance": node.acceptance,
-                               "recalled_memories": recalledChat150 == routeContext.chatID ? recalled150 : [],
+                               "recalled_memories": recalledGraph151, "playbook": playbookGraph151,
                                "tools_disabled": tools.isEmpty],
                         chatID: routeContext.chatID,
                         privacyLevel: routeContext.privacyLevel)
@@ -5336,6 +5500,7 @@ final class AppStore {
                     }
                 }
                 evidenceByNode147[node.id] = result.evidence
+                statusByNode151[node.id] = result.status
                 for tool147 in result.toolsUsed {
                     toolRecords147.append(ToolCallRecord(
                         id: UUID().uuidString, name: tool147,
@@ -5453,6 +5618,7 @@ final class AppStore {
                 in: .whitespacesAndNewlines).isEmpty
             || SubagentReport106.isJunkFinal114(joined115) {
             let evidence147 = reportOrder
+                .filter { statusByNode151[$0] == "SUCCEEDED" }
                 .compactMap { evidenceByNode147[$0] }
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
@@ -5475,21 +5641,98 @@ final class AppStore {
                 + "untuk tugas ini (tanpa teks dan tanpa hasil "
                 + "tool yang bisa diringkas).", true, toolRecords147)
         }
-        // ronde149 EvidenceVerifier: final diperiksa terhadap
-        // kriteria+evidence+tool tercatat; isu dicatat terminal,
-        // bukan sukses diam-diam.
-        let verdict149 = EvidenceVerifier.verify(
-            criteria: args["criteria"] as? [String] ?? ["evidence sumber"],
-            evidence: evidenceByNode147.values.joined(separator: "\n"),
+        // ronde151 EvidenceVerifier: evidence hanya node
+        // SUCCEEDED (FAILED tidak mendukung klaim); gagal ->
+        // satu putaran repair sintesis dari evidence itu,
+        // lalu final deterministik evidence bila repair gagal.
+        let criteria151 = args["criteria"] as? [String]
+            ?? ["evidence sumber"]
+        let succeededEvidence151 = reportOrder
+            .filter { statusByNode151[$0] == "SUCCEEDED" }
+            .compactMap { evidenceByNode147[$0] }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        var verdict149 = EvidenceVerifier.verify(
+            criteria: criteria151,
+            evidence: succeededEvidence151,
             finalAnswer: joined115,
             toolsUsed: toolRecords147.map(\.name))
+        if !verdict149.passed, !Task.isCancelled,
+           !succeededEvidence151.isEmpty {
+            agentTerminal.status(
+                "EvidenceVerifier gagal, repair151 sintesis ulang: \(verdict149.issues.joined(separator: "; "))",
+                actor: "verifier", isError: true)
+            let repair151 = await runSpecialistSubagentDetailed(
+                args: ["profile": "writer",
+                       "task": SubagentReport106.synthesisPrompt114(
+                           task: goalGraph151.isEmpty
+                               ? joined115 : goalGraph151,
+                           evidence: succeededEvidence151,
+                           attempt: 1),
+                       "tools_disabled": true,
+                       "acceptance": criteria151.joined(separator: "; "),
+                       "recalled_memories": recalledGraph151],
+                chatID: routeContext.chatID,
+                privacyLevel: routeContext.privacyLevel)
+            var repairText151 = repair151.text
+            if let data151 = repairText151.data(using: .utf8),
+               let obj151 = (try? CappedJSON.parseObject(with: data151))
+                   as? [String: Any],
+               let summary151 = obj151["summary"] as? String {
+                repairText151 = summary151
+            }
+            repairText151 = IntentClassifier.cleanFinalAnswer(
+                repairText151)
+            let repairVerdict151 = EvidenceVerifier.verify(
+                criteria: criteria151,
+                evidence: succeededEvidence151,
+                finalAnswer: repairText151,
+                toolsUsed: toolRecords147.map(\.name))
+            if repairVerdict151.passed
+                && !SubagentReport106.isJunkFinal114(repairText151) {
+                joined115 = repairText151
+                verdict149 = repairVerdict151
+                agentTerminal.status(
+                    "Repair151 lulus verifier", actor: "verifier")
+            } else if let deterministic151 = SubagentReport106
+                .finalFromEvidence113(summary: "",
+                                      evidence: succeededEvidence151) {
+                let detVerdict151 = EvidenceVerifier.verify(
+                    criteria: criteria151,
+                    evidence: succeededEvidence151,
+                    finalAnswer: deterministic151,
+                    toolsUsed: toolRecords147.map(\.name))
+                if detVerdict151.passed {
+                    joined115 = IntentClassifier
+                        .cleanFinalAnswer(deterministic151)
+                    verdict149 = detVerdict151
+                    agentTerminal.status(
+                        "Repair151 deterministik evidence lulus verifier",
+                        actor: "verifier")
+                }
+            }
+        }
         agentTerminal.status(
             verdict149.passed
                 ? "EvidenceVerifier lulus (skor \(verdict149.score))"
                 : "EvidenceVerifier isu: \(verdict149.issues.joined(separator: "; "))",
             actor: "verifier", isError: !verdict149.passed)
-        return (joined115, failed || !verdict149.passed,
-                toolRecords147)
+        let graphFailed151 = failed || !verdict149.passed
+        // ronde151 skill lifecycle + playbook learn di titik
+        // akhir graf: sukses+verdict -> forge; gagal -> learn.
+        if graphFailed151 {
+            await MemoryPromptEngine.learn(
+                domain: MemoryPromptEngine.domain(forGoal: goalGraph151),
+                lesson: "Graf gagal: \(verdict149.issues.joined(separator: "; "))")
+            recordSkillOutcomes151(goal: goalGraph151, success: false)
+        } else {
+            recordSkillOutcomes151(goal: goalGraph151, success: true)
+            await forgeSkill151(
+                goal: goalGraph151,
+                trace: toolRecords147.map(\.name),
+                verdictPassed: verdict149.passed)
+        }
+        return (joined115, graphFailed151, toolRecords147)
     }
 
     /// Apex12 LOOPBACK: 12 cek deterministik lokal ApexBenchmarkSuite.
@@ -5727,6 +5970,17 @@ final class AppStore {
     }
 
     private func executeSingleToolDirectInternal(name: String, argumentsJSON: String) async -> (String, Bool) {
+        // ronde151 ToolRegistryValidator dipanggil eksekusi
+        // sebelum dispatch: tool tak dikenal / argumen rusak
+        // ditolak 0 eksekusi. Known = spec tersedia (built-in
+        // + custom JS + MCP terekspos).
+        let known151 = Set(LocalTools.allAvailableSpecs(
+            settings: settings).map(\.name))
+        if let invalid151 = ToolRegistryValidator.validate(
+            name: name, argumentsJSON: argumentsJSON,
+            knownTools: known151) {
+            return ("TOOL_REGISTRY_INVALID151: \(invalid151); tidak dijalankan.", true)
+        }
         // Ronde 29 (A1): sink executor — baris pertama cek daftar
         // izin computePermittedToolNames konteks aktif; di luar
         // daftar ditolak TOOL_NOT_PERMITTED_IN_CONTEXT, 0 eksekusi.
@@ -5976,7 +6230,8 @@ final class AppStore {
                     onCandidateSelected: { _, _ in },
                     onFailoverLog: { _ in },
                     onDebugPayload: { _ in },
-                    onRawStreamLine: nil
+                    onRawStreamLine: nil,
+                    taskKind151: "chat"
                 )
                 for try await ev in stream {
                     switch ev {
@@ -7150,7 +7405,8 @@ final class AppStore {
         overrideProfileID: UUID?,
         customSettings: AppSettings,
         systemPrompt: String,
-        messages: [Message]
+        messages: [Message],
+        taskKind151: String? = nil
     ) -> (stream: AsyncThrowingStream<StreamEvent, Error>, label: String) {
         if case .rerouteToPCOllama(let pc) = routeDecision {
             let mdl = !settings.pcOllamaModel.isEmpty
@@ -7189,7 +7445,8 @@ final class AppStore {
                 onCandidateSelected: { _, _ in },
                 onFailoverLog: { _ in },
                 onDebugPayload: { _ in },
-                onRawStreamLine: nil
+                onRawStreamLine: nil,
+                taskKind151: taskKind151
             )
             return (s, "Gratis · \(cand.shortName)")
         }
@@ -8487,7 +8744,8 @@ final class AppStore {
                     },
                     onFailoverLog: { [weak self] msg in self?.logActivity(msg) },
                     onDebugPayload: { _ in },
-                    onRawStreamLine: nil
+                    onRawStreamLine: nil,
+                    taskKind151: "writing"
                 )
             } else {
                 stream = LLMClient.stream(

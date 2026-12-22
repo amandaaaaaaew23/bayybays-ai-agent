@@ -379,6 +379,16 @@ enum LocalTools {
         return list
     }
 
+    /// ronde151: metadata capability satu tabel registry
+    /// (resource/parallelSafe/egress/deny/approval) diekspos
+    /// dari LocalTools; sumber tunggal ToolCapabilityRegistry151.
+    static func capability151(_ name: String) -> ToolCapability151 {
+        ToolCapabilityRegistry151.capability(for: name)
+    }
+    static func knownToolNames151(settings: AppSettings) -> Set<String> {
+        Set(allAvailableSpecs(settings: settings).map(\.name))
+    }
+
     static func spec(_ name: String, settings: AppSettings? = nil) -> ToolSpec? {
         if let builtIn = all.first(where: { $0.name == name }) { return builtIn }
         if let custom = settings?.customJSTools.first(where: { $0.sanitizedName == name }) {

@@ -82,3 +82,6 @@ utama. CoreV3 = orchestrator/runner/verifier yang dipakai runtime utama.
 6. Benchmark 12 area lulus deterministik; emulator+full_audit hijau.
 7. README + 5 deliverables sesuai implementasi; tanpa IPA/compile/push
    sebelum izin Bayu. Device belum terbukti dinyatakan jujur.
+
+## Update ronde151 (22 Des 2026)
+Arsitektur hibrida: PORT konsep DeepSeek Harness (tool pipeline/batch exclusive/DAG validator/repair) + ADAPT Hermes (registry parallelSafe/delegate packet/bounded memory/skill lifecycle), implementasi Swift native satu dispatcher `RuntimeRoute151`, registry capability satu tabel, wave resource-based, verifier repair dari evidence SUCCEEDED, memory build/playbook ter-wire, SkillForge lifecycle outcome, router outcome persisten per taskKind. REJECT Node/Python/plugin dinamis/daemon/subprocess. Status uji: emulator 1215/1215, full_audit 22/22, model gratis VM lulus sebagian; compile/device belum terbukti. Detail README ronde151 + MIGRATION-REPORT.

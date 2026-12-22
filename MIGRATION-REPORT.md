@@ -76,3 +76,13 @@ Emulator tetap 1195/1195, full_audit 22/22. Compile/device belum.
 - UnifiedRuntime150 satu pintu rute; deterministik URL/berita = adapter grounding, legacy = direct executor. Tiga generasi belum dihapus, penyatuan bertahap.
 - Router: reasoning/coding/context BELUM TERUKUR, netral; terukur hanya tool/vision/latency/kegagalan aktual.
 - Summary subagen cap 1200. Compile/device ronde150 belum terbukti.
+
+## Ronde151 (22 Des 2026)
+- Dispatcher `RuntimeRoute151` satu keputusan + switch executor; benchmark keluar jalur chat.
+- Researcher paralel resource-based: klausa independen → node tanpa browser_* konkuren; researcher tunggal browser penuh.
+- EvidenceVerifier: evidence SUCCEEDED saja, repair satu putaran + deterministik, angka Indonesia, ≥1 baris tak didukung, acceptance overlap.
+- Registry capability satu tabel 72 tool; deny turunan; validator dipanggil sebelum dispatch; unknown serial+approval.
+- Memory dedupe hash, FAILED tak di-remember (learn playbook), double-FTS fix, build/playbook ter-wire, recalled parameter.
+- SkillForge forgeAndActivate titik sukses legacy+graf, saveDraft gagal, ProceduralSkillBuilder dipensiunkan dari legacy, outcome deactivate 3 gagal, progressive disclosure.
+- Router taskKind strategi/profil, latency probe/TTFT/total terpisah, outcome persisten per kandidat+taskKind, tool rate terukur/prior jujur.
+- Benchmark151 12 tugas per lapis. Emulator 1215/1215, full_audit 22/22, model gratis VM lulus web3/HN/calc/GitHub/paralel. Compile/device belum; tanpa IPA/push ronde ini.

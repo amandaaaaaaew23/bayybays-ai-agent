@@ -39,3 +39,9 @@ Acceptance IPA belum terpenuhi; minta izin Bayu untuk compile-check dulu.
 - E2E model gratis asli VM (Kilo Nemotron 3.5 VL, bukan device): sintesis evidence web3 lulus 4,9 dtk (8,21% + sumber utuh), hitungan 416 lulus 2,1 dtk, perintah GitHub memanggil browser_navigate 14,2 dtk.
 - AgentBenchmark150: 8 tugas E2E terdefinisi (riset, browsing, GitHub tanpa URL, memory, context, parallel, recovery, verifikasi). Skor hanya dari hasil eksekusi nyata; device belum diuji ronde150, jadi belum ada skor device.
 - Wave paralel: node non-browser maks 3 konkuren, browser serial. Belum terbukti device/compile.
+
+## Benchmark151 (22 Des 2026)
+- Definisi: `AgentBenchmark151` 12 tugas directive (kompleks, planning, dekomposisi, paralel, konteks, memory, tool, browser, recovery, koreksi, evidence, routing), lapis unit/integration/runtimeModel/e2e/device. Skor hanya eksekusi nyata per lapis; belum diuji ≠ lulus.
+- Unit/integration (emulator mirror predikat asli + wiring): 1215/1215 PASS, full_audit 22/22. Bukan device.
+- Runtime model asli VM (Kilo Nemotron 3.5 VL free, bukan device/E2E app): web3 sintesis 8,8 dtk lulus, HN 5/5 judul 15,2 dtk (retry sesudah 429), hitungan 416 2,9 dtk, GitHub `browser_navigate` ke halaman token 14,7 dtk, riset ganda paralel wall 8,3 dtk + gabung 7,0 dtk lulus angka/sumber.
+- E2E app/device: belum diuji ronde151 (tidak compile/IPA atas perintah ronde ini). Skor device = belum ada.

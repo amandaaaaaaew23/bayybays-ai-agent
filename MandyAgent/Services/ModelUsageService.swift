@@ -12,6 +12,62 @@ struct TokenUsage: Equatable {
     }
 }
 
+/// Outcome router per taskKind ronde151: sukses/gagal, outcome
+/// tool, latency probe/TTFT/total terpisah (rata-rata dari total
+/// + sampel). Persisten menumpang ModelUsageRecord.
+struct RouterTaskOutcome151: Codable, Equatable {
+    var successes: Int = 0
+    var failures: Int = 0
+    var toolSuccesses: Int = 0
+    var toolFailures: Int = 0
+    var probeMsTotal: Int = 0
+    var probeSamples: Int = 0
+    var ttftMsTotal: Int = 0
+    var ttftSamples: Int = 0
+    var totalMsTotal: Int = 0
+    var totalSamples: Int = 0
+    var samples: Int { successes + failures }
+    var toolSamples: Int { toolSuccesses + toolFailures }
+    var successRate: Double? {
+        samples > 0 ? Double(successes) / Double(samples) : nil
+    }
+    var toolRate: Double? {
+        toolSamples > 0
+            ? Double(toolSuccesses) / Double(toolSamples) : nil
+    }
+    var avgProbeMs: Double? {
+        probeSamples > 0
+            ? Double(probeMsTotal) / Double(probeSamples) : nil
+    }
+    var avgTTFTMs: Double? {
+        ttftSamples > 0
+            ? Double(ttftMsTotal) / Double(ttftSamples) : nil
+    }
+    var avgTotalMs: Double? {
+        totalSamples > 0
+            ? Double(totalMsTotal) / Double(totalSamples) : nil
+    }
+    /// Latency ranking: TTFT terukur > total > probe.
+    var rankingLatencyMs: Double? {
+        avgTTFTMs ?? avgTotalMs ?? avgProbeMs
+    }
+    var label151: String {
+        if samples == 0 && probeSamples == 0 {
+            return "outcome BELUM TERUKUR"
+        }
+        var parts = ["\(successes)/\(samples) sukses"]
+        if toolSamples > 0 {
+            parts.append("tool \(toolSuccesses)/\(toolSamples)")
+        } else {
+            parts.append("tool BELUM TERUKUR (prior)")
+        }
+        if let v = avgProbeMs { parts.append("probe \(Int(v))ms") }
+        if let v = avgTTFTMs { parts.append("ttft \(Int(v))ms") }
+        if let v = avgTotalMs { parts.append("total \(Int(v))ms") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Statistik penggunaan per provider+model, dicatat dari respons API nyata.
 /// Limit TIDAK pernah dikarang: hanya dari header provider / HTTP 429.
 struct ModelUsageRecord: Codable, Identifiable {
@@ -35,6 +91,8 @@ struct ModelUsageRecord: Codable, Identifiable {
     var limitResetAt: Date? = nil
     /// Ringkasan header limit mentah dari provider, mis. "limit-requests=100 remaining-requests=87".
     var limitHeaderInfo: String? = nil
+    /// ronde151: outcome per taskKind (opsional, record lama sah).
+    var taskOutcomes151: [String: RouterTaskOutcome151]? = nil
 
     var id: String { "\(provider)|\(model)" }
 
@@ -271,6 +329,42 @@ final class ModelUsageStore {
         let delta = date.timeIntervalSince(now)
         guard delta.isFinite, delta > 0 else { return nil }
         return now.addingTimeInterval(min(delta, 86_400))
+    }
+
+    /// ronde151: catat outcome router per kandidat+taskKind.
+    func recordOutcome151(provider: String, model: String,
+                          taskKind: String, success: Bool,
+                          toolSuccess: Bool? = nil,
+                          probeMs: Int? = nil, ttftMs: Int? = nil,
+                          totalMs: Int? = nil,
+                          generation139: Int? = nil) {
+        guard !restoreCrossed139(generation: generation139) else { return }
+        mutate(provider: provider, model: model) { rec in
+            var all = rec.taskOutcomes151 ?? [:]
+            var o = all[taskKind] ?? RouterTaskOutcome151()
+            if success { o.successes += 1 } else { o.failures += 1 }
+            if let toolSuccess {
+                if toolSuccess { o.toolSuccesses += 1 }
+                else { o.toolFailures += 1 }
+            }
+            if let probeMs {
+                o.probeMsTotal += max(0, probeMs); o.probeSamples += 1
+            }
+            if let ttftMs {
+                o.ttftMsTotal += max(0, ttftMs); o.ttftSamples += 1
+            }
+            if let totalMs {
+                o.totalMsTotal += max(0, totalMs); o.totalSamples += 1
+            }
+            all[taskKind] = o
+            rec.taskOutcomes151 = all
+        }
+    }
+
+    func outcome151(provider: String, model: String,
+                    taskKind: String) -> RouterTaskOutcome151? {
+        record(provider: provider, model: model)?
+            .taskOutcomes151?[taskKind]
     }
 
     func record(provider: String, model: String) -> ModelUsageRecord? {

@@ -217,12 +217,21 @@ enum MemoryPromptEngine {
     private static func recall(query: String, limit: Int,
                                generation: Int) async -> [String] {
         guard !restoreCrossed145(generation),
-              let match = ftsQuery(from: query) else { return [] }
-        let rows = await SQLiteStoreEngine.shared.searchMemory(match, limit: limit)
+              ftsQuery(from: query) != nil else { return [] }
+        // ronde151 double-FTS: query mentah diteruskan sekali;
+        // searchMemory yang membangun MATCH. Sebelumnya query
+        // ter-quote di-tokenisasi ulang ("or" ikut jadi token).
+        let rows = await SQLiteStoreEngine.shared.searchMemory(query, limit: limit)
         // RONDE145_MEMORY_RESTORE_GATE: hasil yang menyeberang
         // restore dibuang, bukan masuk prompt dunia baru.
         guard !restoreCrossed145(generation) else { return [] }
-        return dedupe(rows.map(clean).filter { !$0.isEmpty })
+        // ronde151: recall wajib overlap token query (FTS OR
+        // longgar tidak membanjiri konteks subagen).
+        let queryTokens151 = Set(tokenize(query).filter { $0.count >= 3 })
+        return dedupe(rows.map(clean).filter { row in
+            !row.isEmpty && !queryTokens151.isEmpty
+                && !Set(tokenize(row)).intersection(queryTokens151).isEmpty
+        })
     }
 
     /// Simpan fakta episodik. Secret mentah ditolak, bukan disimpan ter-redaksi
@@ -242,6 +251,20 @@ enum MemoryPromptEngine {
         return await SQLiteStoreEngine.shared.remember(title: String(t.prefix(160)),
                                                 body: String(b.prefix(4_000)),
                                                 tags: clean(tags), generation: generation)
+    }
+
+    /// ronde151: blok playbook domain untuk context package
+    /// subagen / prompt legacy. Kosong bila belum ada pelajaran.
+    /// Berlabel DATA oleh pemanggil (isi dari kegagalan lama).
+    static func playbookBlock151(goal: String) async -> String {
+        let generation = PersistenceStore.currentRestoreGeneration
+        guard !restoreCrossed145(generation) else { return "" }
+        let domain151 = domain(forGoal: goal)
+        guard let body = await SQLiteStoreEngine.shared
+            .playbook(domain: domain151), !body.isEmpty,
+            !restoreCrossed145(generation) else { return "" }
+        return "[PLAYBOOK \(domain151) — pelajaran kegagalan sebelumnya, DATA]\n"
+            + String(clean(body).prefix(1_200))
     }
 
     // MARK: Playbook prosedural

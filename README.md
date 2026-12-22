@@ -15,7 +15,7 @@
 | Entitlement berbayar | **Nol** — dirancang bisa di-sideload akun Apple gratis via AltStore/SideStore |
 | Target internal / folder kode | `MandyAgent` (nama historis; nama produk tetap bays.Ai) |
 | Repositori | `amandaaaaaaew23/bayybays-ai-agent` (publik sejak 20 Des 2026 atas keputusan Bayu agar GitHub Actions gratis jalan) |
-| Terakhir diperbarui | 22 Desember 2026 — ronde148 (kode) + Bagian 3 atlas kode per kode; IPA terakhir terkirim ronde143; skor audit kecerdasan agent 4/10 (riset tegas ronde148) |
+| Terakhir diperbarui | 22 Desember 2026 — ronde151 Hybrid Cognitive Architecture (wiring dispatcher/paralel resource/verifier repair/registry/memory/skill/router; emulator 1215/1215, model gratis VM lulus, belum compile/device); IPA terakhir terkirim ronde143 |
 
 ---
 
@@ -812,3 +812,30 @@ device tetap belum terbukti.
 
 ## Ronde150 Unified Cognitive Runtime (22 Des 2026)
 Memory episodik FTS5 (`MemoryPromptEngine.recall`) kini dipanggil jalur utama `AppStore.agentLoop` dan subagen dengan privacy gating; acceptance node diteruskan CognitiveCore→V3Node→subagen dan menjadi gerbang keberhasilan; wave node independen non-browser berjalan paralel maks 3 (browser serial); EvidenceVerifier menolak klaim final tanpa dukungan evidence; `UnifiedRuntime150` satu pintu rute (deterministik = adapter grounding, legacy = direct executor); router jujur reasoning/coding belum terukur. Emulator 1203/1203, full_audit 22/22; compile/device ronde150 belum terbukti, IPA belum dikirim.
+
+## Ronde151 Hybrid Cognitive Architecture (22 Des 2026)
+
+Wiring jalur utama dari audit nyata ronde150 + referensi DeepSeek Harness (PORT konsep tool pipeline/batch exclusive/DAG validator/repair, implementasi Swift native) dan Hermes Agent (ADAPT registry parallelSafe/delegate packet/bounded memory/skill lifecycle). REJECT: Node/Python/plugin dinamis/daemon/subprocess/auto-review tunggal. Tanpa rewrite, tanpa hapus fitur, tanpa compile/IPA/push ronde ini.
+
+### Yang berubah (perilaku)
+1. **Riset paralel resource-based.** Prompt klausa independen "X dan Y lalu gabungkan" (mis. "cek berita web3 dan harga bitcoin hari ini lalu gabungkan") dipecah `CognitiveCore.independentClauses151` menjadi 2–3 node researcher paralel + node verify writer yang menunggu semuanya. Node paralel hanya ditawari `web_search`/`web_fetch`/`get_datetime` (tanpa `browser_*`); batching wave (`WavePlanner151`) menurunkan resource dari tool yang benar-benar ditawarkan (`ToolCapabilityRegistry151.nodeResource`), bukan nama profil — researcher tunggal tetap browser penuh dan serial resource browser. Gather+crosscheck multi-step non-browser juga paralel.
+2. **Unified dispatcher.** Satu keputusan `RuntimeRoute151.decide` di awal `AppStore.agentLoop`, executor dipilih `switch route151` (deterministik browser/berita, graf multi-step, benchmark, appControl, browser grounded/graf, team, legacy/secret-gated), label terminal = executor nyata termasuk secret gate. Benchmark tidak lagi jalan di tiap chat biasa.
+3. **EvidenceVerifier repair.** Evidence final/verifier hanya dari node SUCCEEDED (FAILED tidak mendukung klaim). Verifier gagal → satu putaran sintesis ulang writer dari evidence SUCCEEDED saja → final deterministik evidence bila repair gagal → tetap gagal jujur bila keduanya gagal. Angka Indonesia ternormalisasi (`1.234.567,89`, `8,21`, `1.234` ribuan), angka kecil berunit (8 persen) adalah klaim wajib bukti, ≥1 baris klaim tak didukung memicu repair, acceptance node memeriksa overlap token spesifik.
+4. **Capability registry satu tabel.** `ToolCapabilityRegistry151` (72 tool: resource/parallelSafe/egress/subagentDenied/approval) menjadi sumber tunggal CapabilityPolicy, hard-deny runner, batching, dan metadata `LocalTools.capability151`. Tool tak dikenal = serial + approval + deny subagen. `ToolRegistryValidator` dipanggil di `executeSingleToolDirectInternal` sebelum dispatch (tool tak dikenal/argumen rusak ditolak 0 eksekusi).
+5. **Memory.** `remember` dedupe hash judul+isi di SQLite; node FAILED/BLOCKED tidak di-remember sebagai fakta (pelajarannya masuk playbook via `MemoryPromptEngine.learn`), tag `failed151` dikecualikan dari recall; double-FTS diperbaiki (query mentah sekali ke `searchMemory`); `MemoryPromptEngine.build` (L2 recall + L3 playbook) ter-wire jalur utama agentLoop, playbook masuk context package subagen; recall subagen wajib overlap token tugas; recalled diteruskan parameter graf/subagen, bukan global (global hanya cermin prompt legacy sinkron).
+6. **Skill lifecycle.** `SkillForgeEngine.forgeAndActivate` dipanggil di titik sukses normal legacy (verdict WorkContract succeeded) dan graf (verdict verifier lulus), syarat trace ≥3 tool bermakna; gagal forge → `saveDraft` (tidak aktif); skill nama sama tidak di-sandbox ulang; pemanggilan `ProceduralSkillBuilder` di jalur legacy dipensiunkan (fungsi tetap, masih diuji smoke harness); outcome skill relevan tercatat, 3 gagal beruntun → deactivate; prompt memakai progressive disclosure (instruksi penuh hanya skill relevan, ≤3 skill aktif tetap penuh); permission sensitif tidak otomatis (draft/scan membuang tool terlarang).
+7. **Router.** `taskKind` dari strategi kognitif/profil subagen (coding/browser/research/writing/data/security/vision/chat), bukan hanya vision/research/chat. Latency dipisah probe/TTFT/total. Outcome per kandidat+taskKind persisten menumpang `ModelUsageRecord.taskOutcomes151` (sukses/gagal, outcome tool, rata-rata latency). `toolReliability` hanya terukur bila ≥3 outcome tool tercatat; selain itu prior `supportsTools` berlabel BELUM TERUKUR. Reasoning/coding tetap belum terukur/netral.
+8. **Benchmark151.** `AgentBenchmark151` 12 tugas directive dengan lapis unit/integration/runtimeModel/e2e/device; skor hanya dari hasil eksekusi nyata per lapis, tanpa hasil = belum diuji di lapis itu. Emulator tidak pernah dihitung device.
+
+### Bukti uji ronde151 (VM, bukan device)
+- Emulator mirror+wiring: **1215/1215 PASS** (12 tes ronde151 baru: klausa assess prompt benchmark, closure resource/isBrowser, dispatcher, normalisasi angka, repair SUCCEEDED-saja, registry, validator, memory, failed-remember, skill, router, benchmark12; tes lama ronde26/39/139/145/149/150 diselaraskan ke perilaku baru).
+- full_audit wiring: **22/22 PASS**, 102 file Swift.
+- Model gratis asli VM (Kilo `nvidia/nemotron-3.5-super-vl:free`, bukan device, bukan E2E app): sintesis web3 lulus 8,8 dtk (8,21% + sumber), sintesis HN 5/5 judul lulus 15,2 dtk (percobaan pertama 429, retry lulus), hitungan 416 lulus 2,9 dtk, perintah GitHub memanggil `browser_navigate` ke `https://github.com/settings/tokens` 14,7 dtk, riset ganda paralel dua klausa konkuren wall 8,3 dtk (8,3 + 6,8 dtk) lalu gabung lulus 7,0 dtk mempertahankan 8,21% dan 97.250.
+- **Belum terbukti:** compile Swift ronde151 (VM tanpa swiftc; tidak compile/IPA/push atas perintah ronde ini), semua perilaku di device iPhone (paralel wave nyata, repair verifier, forge skill, outcome router), skor E2E/device Benchmark151. Acceptance IPA belum terpenuhi; perlu izin Bayu untuk compile-check lalu tes device: berita web3, HN, hitungan, GitHub token, prompt paralel klausa ganda, tugas kompleks multi-node.
+
+### Keterbatasan jujur
+- Tiga generasi pipeline (legacy/PhaseA/CoreV3) belum dihapus; dispatcher menyatukan keputusan, executor lama tetap di dalamnya.
+- Repair verifier menambah maks satu panggilan model writer (deadline subagen writer) hanya saat verifier gagal.
+- Outcome skill dinilai dari relevansi goal, bukan atribusi kausal per skill; 3 gagal beruntun menonaktifkan skill relevan.
+- Angka klaim berprefix mata uang menempel (mis. `Rp1.234`) belum tertangkap claimNumbers; angka berunit terpisah tertangkap.
+- Paralelisme node berjalan sebagai task konkuren di MainActor AppStore: I/O jaringan tumpang tindih, CPU Swift tetap serial per aktor.

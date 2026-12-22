@@ -369,6 +369,15 @@ actor SQLiteStoreEngine {
     @discardableResult
     func remember(title: String, body: String, tags: String, generation: Int) -> Bool {
         let t = clean(title, limit: 300); let b = clean(body, limit: 4000); let g = clean(tags, limit: 300)
+        // ronde151 dedupe hash: judul+isi identik tidak
+        // digandakan di FTS (audit: remember duplikat).
+        let hash151 = Self.payloadHash(t + "|" + b)
+        let existing151 = query(
+            "SELECT title, body FROM memory_fts WHERE title=? LIMIT 20",
+            [.text(t)])
+        if existing151.contains(where: {
+            $0.count >= 2 && Self.payloadHash($0[0] + "|" + $0[1]) == hash151
+        }) { return true }
         if hasMemoryCreatedColumn {
             return write("INSERT INTO memory_fts(title, body, tags, created) VALUES(?,?,?,?)", [.text(t), .text(b), .text(g), .double(now)], generation: generation) >= 0
         } else { return write("INSERT INTO memory_fts(title, body, tags) VALUES(?,?,?)", [.text(t), .text(b), .text(g)], generation: generation) >= 0 }
@@ -383,7 +392,12 @@ actor SQLiteStoreEngine {
     func searchMemory(_ queryText: String, limit: Int = 8) -> [String] {
         let fts = Self.ftsQuery(from: queryText)
         guard !fts.isEmpty else { return [] }
-        return query("SELECT title, body FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?", [.text(fts), .int(max(1, min(limit, 50)))]) .map { "\($0[0]): \($0[1])" }
+        // ronde151: baris bertag failed151 tidak ter-recall
+        // sebagai fakta; query masuk sini mentah satu kali
+        // (double-FTS diperbaiki di MemoryPromptEngine.recall).
+        return query("SELECT title, body, tags FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?", [.text(fts), .int(max(1, min(limit, 50)))])
+            .filter { $0.count < 3 || !$0[2].contains("failed151") }
+            .map { "\($0[0]): \($0[1])" }
     }
     func memoryCount() -> Int { scalarInt("SELECT COUNT(*) FROM memory_fts") }
 
