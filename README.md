@@ -839,3 +839,8 @@ Wiring jalur utama dari audit nyata ronde150 + referensi DeepSeek Harness (PORT 
 - Outcome skill dinilai dari relevansi goal, bukan atribusi kausal per skill; 3 gagal beruntun menonaktifkan skill relevan.
 - Angka klaim berprefix mata uang menempel (mis. `Rp1.234`) belum tertangkap claimNumbers; angka berunit terpisah tertangkap.
 - Paralelisme node berjalan sebagai task konkuren di MainActor AppStore: I/O jaringan tumpang tindih, CPU Swift tetap serial per aktor.
+
+
+## Ronde152 Native-First (koreksi 22 Des 2026 14:12 WIB)
+
+Bayu belum punya VM/PC sendiri: Bays.AI native Swift adalah otak+runtime utama mandiri tanpa Hermes/DeepSeek/VM/PC. Keduanya optional capability extensions adapter masa depan, bukan dependency wajib; tidak ada instalasi/pengujian upstream diklaim, kode pihak ketiga tidak dijalankan. `NativeRuntime152.swift`: NativeExecutionRuntime + adapter Hermes/DeepSeek/Remote opsional aktif/nonaktif independen, ExecutionPolicy (default native-only, hybrid/remote-vm masa depan, secret selalu lokal, unavailable fallback native jujur), UnifiedSync satu logical memory (versioning/idempotency/konflik LWW deterministik/tombstone), checkpoint/resume/migrasi, worker discovery + reconnection backoff protokol. Integration layer lama diaudit: tool integration_task default native, adapter belum tersedia tidak lagi error fatal. Emulator 1223/1223, full_audit 22/22. Belum compile/device.

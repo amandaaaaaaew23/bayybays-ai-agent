@@ -289,6 +289,9 @@ enum LocalTools {
         ToolSpec(name: "gmail_pc", label: "Gmail (via PC Daemon)",
                  description: "Akses Gmail lewat IMAP/SMTP di PC Ubuntu Daemon (App Password). op: recent | search | send.",
                  parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
+        ToolSpec(name: "integration_task", label: "Runtime native / adapter opsional",
+                 description: "Runtime native-first ronde152: adapter default native (status|echo|checkpoint, mandiri tanpa backend). hermes|deepseek|remote adalah adapter opsional masa depan; unavailable = fallback native jujur, bukan prasyarat. Wajib konfirmasi user.",
+                 parametersJSON: #"{"type":"object","properties":{"adapter":{"type":"string"},"operation":{"type":"string"},"prompt":{"type":"string"},"timeout_ms":{"type":"number"},"max_attempts":{"type":"number"}},"required":["prompt"]}"#, isMutating: true),
     ]
 
     /// Ronde 29 (A1): konteks izin tool satu pintu. Dipakai merakit
@@ -328,7 +331,8 @@ enum LocalTools {
         var names = context.registryNames
         names.subtract(context.disabledTools)
         if context.pcTargetMode == "phoneOnly" {
-            names = names.filter { !$0.hasPrefix("pc_") && !$0.hasPrefix("vm_") }
+            names = names.filter { !$0.hasPrefix("pc_") && !$0.hasPrefix("vm_")
+                && $0 != "integration_task" }
         }
         if let skillRestricted = context.skillRestrictedTools {
             names.formIntersection(skillRestricted)
@@ -465,6 +469,11 @@ enum LocalTools {
         // MCP tools/call (termasuk tool MCP terekspos mcp_*) adalah
         // mutasi keluar, wajib konfirmasi terlepas toggle umum.
         if name == "pc_screenshot" {
+            return true
+        }
+        // Ronde152 native-first: adapter opsional bisa mengirim prompt
+        // keluar perangkat; wajib konfirmasi user selalu.
+        if name == "integration_task" {
             return true
         }
         if name == "http_request" || name == "connector_request" {

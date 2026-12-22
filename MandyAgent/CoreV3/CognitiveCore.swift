@@ -352,6 +352,7 @@ enum ToolCapabilityRegistry151 {
         "vm_action": .init(resource: "pc", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
         "vm_sandbox_exec": .init(resource: "pc", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
         "gmail_pc": .init(resource: "pc", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
+        "integration_task": .init(resource: "integration", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
         "wallet": .init(resource: "wallet", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
         "wallet_sign": .init(resource: "wallet", parallelSafe: false, egress: true, subagentDenied: true, approval: true),
         "payment": .init(resource: "wallet", parallelSafe: false, egress: true, subagentDenied: true, approval: true),

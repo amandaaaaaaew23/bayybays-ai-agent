@@ -20,6 +20,7 @@ enum KeychainStore {
         "google-refresh-token", "google-access-token", "google-client-id",
         "search-api-key", "bays-web3-local-vault-seed",
         "mcp-inbound-server-token-v2", "remote-test-pairing-code",
+        "integration-layer-token",
     ]
     /// Yang boleh dipulihkan dari vault backup: persis yang diekspor
     /// makeFullBackupBundle/collectSecretsForEncryptedVault. Token Google,

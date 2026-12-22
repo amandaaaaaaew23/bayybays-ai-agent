@@ -2629,6 +2629,28 @@ final class AppStore {
         agentTerminal.status(
             "\(route151.label) executor=\(route151.rawValue) taskKind=\(route151.taskKind)",
             actor: "cognitive")
+        // Ronde152 native-first: policy core satu keputusan runtime.
+        // Default native-only mandiri; Hermes/DeepSeek/remote opsional
+        // unavailable -> fallback native, tidak pernah prasyarat.
+        let decision152 = ExecutionPolicy152.decide(
+            prompt: v3Prompt,
+            isSecret: initialChat.privacyLevel == .secret,
+            mode: ExecutionPolicy152.currentMode(), requested: nil,
+            capabilities: ExecutionPolicy152.currentCapabilities(),
+            complexity: cognitive149.complexity)
+        agentTerminal.status(
+            "Runtime152: \(decision152.runtime.rawValue) mode=\(decision152.mode.rawValue) paralel=\(decision152.parallel) lokalPrivasi=\(decision152.stayLocalPrivacy) (\(decision152.reason))",
+            actor: "cognitive")
+        // UnifiedSync ter-wire: task state satu logical memory,
+        // payload diredaksi, idempotency per chat+prompt hash.
+        UnifiedSync152.shared.apply(SyncRecord152(
+            id: "task-\(targetChatID.uuidString)", domain: "task",
+            version: initialChat.messages.count, origin: "native",
+            updatedAtMs: Int(Date().timeIntervalSince1970 * 1000),
+            payload: PhysicalAndSecurityGovernor.redact(
+                String(v3Prompt.prefix(300))),
+            idempotencyKey: "task-\(targetChatID.uuidString)-"
+                + "\(initialChat.messages.count)"))
         // MemoryPromptEngine.recall jalur utama: query tujuan, relevansi
         // token, privacy gating (secret tidak recall ke gateway gratis,
         // toggle user dihormati, secret mentah dibuang, diredaksi).
@@ -6109,6 +6131,12 @@ final class AppStore {
                 chatID: Self.toolExecutionContext?.chatID,
                 privacyLevel: Self.toolExecutionContext?.boundPrivacy)
         }
+        if name == "integration_task" {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
+                return ("Argumen integration_task bukan JSON valid.", true)
+            }
+            return await runIntegrationTask152(args: args)
+        }
         if name == "job_create" || name == "job_list" || name == "job_delete" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
                 return ("Argumen \(name) bukan JSON valid.", true)
@@ -6167,6 +6195,117 @@ final class AppStore {
         }
         if result.1 { failedCallBlocker.recordFailure(name, argumentsJSON) }
         return result
+    }
+
+    // MARK: - Integration layer lokal (ronde152)
+
+    /// Tool integration_task: satu pintu executor di atas (validator,
+    /// permitted, disabled, mandatory confirmation) tetap berlaku;
+    /// handler ini hanya menerjemahkan argumen -> typed request dan
+    /// record server -> teks tool. Belum dikonfigurasi = error
+    /// terstruktur fail-closed, bukan fallback karangan.
+    private func runIntegrationTask152(
+        args: [String: Any]
+    ) async -> (String, Bool) {
+        // Ronde152 native-first: adapter opsional, default native.
+        // Hermes/DeepSeek/remote belum tersedia -> fallback native
+        // jujur, BUKAN error fatal dan bukan klaim upstream jalan.
+        let adapterRaw = (args["adapter"] as? String ?? "native")
+            .lowercased().trimmingCharacters(in: .whitespaces)
+        let adapter = adapterRaw == "local" ? "native" : adapterRaw
+        let prompt = args["prompt"] as? String ?? ""
+        guard ["native", "hermes", "deepseek", "remote"]
+                .contains(adapter),
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty else {
+            return ("INTEGRATION_INVALID_ARGS: adapter harus "
+                + "native|hermes|deepseek|remote dan prompt "
+                + "tidak kosong.", true)
+        }
+        let operation152 = (args["operation"] as? String ?? "status")
+            .lowercased()
+        // Fail-closed: konteks nil/personal/secret-di-isi = lokal.
+        let bound152 = Self.toolExecutionContext?.boundPrivacy
+        let secret152 = bound152 == nil || bound152 == .secret
+            || bound152 == .personal
+            || PhysicalAndSecurityGovernor.containsRawSecret(prompt)
+        let decision152 = ExecutionPolicy152.decide(
+            prompt: prompt, isSecret: secret152,
+            mode: ExecutionPolicy152.currentMode(),
+            requested: RuntimeKind152(rawValue: adapter),
+            capabilities: ExecutionPolicy152.currentCapabilities(),
+            complexity: 1)
+        if decision152.runtime == .native {
+            let outcome = await NativeExecutionRuntime152().execute(
+                operation: operation152, prompt: prompt,
+                taskID: Self.toolExecutionContext?.chatID?.uuidString
+                    ?? "native")
+            let label = adapter == "native"
+                ? "[native runtime152]"
+                : "[native fallback152 adapter=\(adapter) "
+                    + "unavailable: \(decision152.reason)]"
+            // Fallback adapter untuk tugas nyata bukan sukses palsu.
+            let fallbackFailed = adapter != "native"
+                && !["status", "health", "discover", "echo"]
+                    .contains(operation152)
+            return (label + "\n" + outcome.text,
+                    !outcome.ok || fallbackFailed)
+        }
+        guard let client = IntegrationLayerClient
+            .fromStoredConfiguration() else {
+            let outcome = await NativeExecutionRuntime152().execute(
+                operation: "status", prompt: prompt, taskID: "native")
+            return ("[native fallback152 adapter=\(adapter) "
+                + "belum terkonfigurasi]\n" + outcome.text, true)
+        }
+        let rawTimeout = (args["timeout_ms"] as? NSNumber)?.doubleValue
+            ?? 60_000
+        let timeoutMs = rawTimeout.isFinite
+            ? Int(min(max(rawTimeout, 50), 600_000)) : 60_000
+        let rawAttempts = (args["max_attempts"] as? NSNumber)?.doubleValue
+            ?? 1
+        let maxAttempts = rawAttempts.isFinite
+            ? Int(min(max(rawAttempts, 1), 5)) : 1
+        var context = IntegrationContext()
+        context.conversationID = Self.toolExecutionContext?.chatID?
+            .uuidString ?? ""
+        context.origin = "bays"
+        let taskID152 = UUID().uuidString
+        let request = IntegrationTaskRequest(
+            taskID: taskID152, idempotencyKey: taskID152,
+            adapter: adapter == "remote" ? "local" : adapter,
+            operation: (args["operation"] as? String ?? "chat")
+                .lowercased(),
+            prompt: prompt,
+            context: context,
+            timeoutMs: timeoutMs,
+            retry: IntegrationRetryPolicy(maxAttempts: maxAttempts))
+        do {
+            let record = try await client.runAndWait(request)
+            let evidenceIDs = (record.evidence ?? [])
+                .map(\.evidenceID).joined(separator: ",")
+            if record.status == "succeeded" {
+                return ("[integration \(record.adapter) "
+                    + "task=\(record.taskID) "
+                    + "execution=\(record.executionID) "
+                    + "trace=\(record.context.traceID) "
+                    + "attempt=\(record.attempt) "
+                    + "evidence=\(evidenceIDs)]\n"
+                    + (record.result?.text ?? ""), false)
+            }
+            let detail = record.error.map {
+                "\($0.code): \($0.message) (retryable=\($0.retryable))"
+            } ?? "tanpa detail error"
+            return ("INTEGRATION_\(record.status.uppercased()) "
+                + "task=\(record.taskID) "
+                + "execution=\(record.executionID) "
+                + "trace=\(record.context.traceID): \(detail)", true)
+        } catch let error as IntegrationClientError {
+            return (error.message, true)
+        } catch {
+            return ("INTEGRATION_TRANSPORT: "
+                + error.localizedDescription, true)
+        }
     }
 
     // MARK: - Headless Ask (untuk Terminal `agent ask` & Automation)

@@ -1,0 +1,7 @@
+# Ronde152 Benchmark
+
+Integration layer 27/27 OK 13,3dtk (auth401/token0600/loopback/permission/timeout/cancel/retry3/evidence/context/idempotency/memory/recovery/audit). 20 skenario directive: research/paralel/coding/dependency/browser/GitHub/memory lintas sesi/skill creation/improvement/contradiction/hallucination/recovery/resume/routing/long-context/reasoning/tool failure/model failure/multi-runtime/E2E — TIDAK dijalankan sebagai perbandingan 4 sistem karena DeepSeek/Hermes belum terinstal blocker security; success/latency/token/biaya perbandingan tidak ada, tidak dikarang. Bays sebelum: ronde151 emulator1215/1215 model gratis VM5/5, device ronde143 HN+416 lulus web3 gagal. Integrasi sesudah: hanya layer lokal teruji, kecerdasan belum terbukti naik.
+
+## Koreksi Native-First (22 Des 2026 14:12 WIB)
+
+Bayu belum punya VM/PC sendiri. Hermes Agent dan DeepSeek Harness BUKAN arsitektur utama/dependency wajib, hanya optional capability extensions masa depan. Bays.AI native Swift adalah otak+runtime utama mandiri (`NativeRuntime152.swift`: NativeExecutionRuntime, ExecutionPolicy, UnifiedSync, checkpoint/resume/migrasi, worker discovery/reconnection protokol). Mode default native-only; remote-vm/hybrid hanya bila infrastruktur+konfigurasi ada, adapter unavailable fallback native jujur, secret selalu lokal. Tidak ada instalasi/pengujian upstream yang diklaim; kode pihak ketiga tidak dijalankan. Satu identitas, satu keputusan, satu logical memory.

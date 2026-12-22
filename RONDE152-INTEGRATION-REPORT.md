@@ -1,0 +1,7 @@
+# Ronde152 Integration Report
+
+Layer ~/workspace/ronde152/integration Python stdlib 1.378 baris +351 tes: auth bearer file0600, bind loopback, permission default local/evidence/memory:read, hermes/deepseek/memory:write grant operator, shell/payment/wallet tak bisa grant, idempotency409, timeout/cancel process-group, retry backoff, recovery interrupted, evidence ID+sha256, memory LWW tombstone0600, audit JSONL tanpa prompt/token. Adapter subprocess hanya bila binary+argv env ada; kini adapter_unavailable jujur. Swift IntegrationLayerClient.swift 299 baris + tool integration_task ke-58 mandatory confirmation registry egress/subagentDenied/approval dispatch AppStore conversationID Keychain. Belum compile/device/UI konfigurasi.
+
+## Koreksi Native-First (22 Des 2026 14:12 WIB)
+
+Bayu belum punya VM/PC sendiri. Hermes Agent dan DeepSeek Harness BUKAN arsitektur utama/dependency wajib, hanya optional capability extensions masa depan. Bays.AI native Swift adalah otak+runtime utama mandiri (`NativeRuntime152.swift`: NativeExecutionRuntime, ExecutionPolicy, UnifiedSync, checkpoint/resume/migrasi, worker discovery/reconnection protokol). Mode default native-only; remote-vm/hybrid hanya bila infrastruktur+konfigurasi ada, adapter unavailable fallback native jujur, secret selalu lokal. Tidak ada instalasi/pengujian upstream yang diklaim; kode pihak ketiga tidak dijalankan. Satu identitas, satu keputusan, satu logical memory.
