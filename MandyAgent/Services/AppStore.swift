@@ -2672,6 +2672,41 @@ final class AppStore {
         agentTerminal.status(
             "Runtime152: \(decision152.runtime.rawValue) mode=\(decision152.mode.rawValue) paralel=\(decision152.parallel) lokalPrivasi=\(decision152.stayLocalPrivacy) (\(decision152.reason))",
             actor: "cognitive")
+        // Ronde157: keputusan core benar-benar menentukan
+        // dispatch+label, bukan hanya log. Rantai engine per
+        // tugas (secret=native saja), enrichment engine terpilih
+        // dieksekusi di bawah dan hasilnya dipakai (recall/
+        // skill Hermes, orkestrasi Muse, pipeline Harness).
+        let engineTask157: EngineTaskKind157
+        switch route151 {
+        case .newsGraph, .researchGraph: engineTask157 = .research
+        case .multiStepGraph: engineTask157 = .orchestration
+        case .browserGraph, .browserGoalGrounded,
+             .deterministicBrowserRead: engineTask157 = .browser
+        case .team: engineTask157 = .delegation
+        case .benchmarkApex, .benchmarkCore6, .appControl,
+             .legacyDirect, .secretLegacyGated:
+            engineTask157 = .chat
+        }
+        let requestedEngine157: EngineKind157? =
+            decision152.runtime == .hermes ? .hermesMobile157
+            : decision152.runtime == .deepseek ? .harness157
+            : nil
+        let packet157 = EnginePacket157(
+            taskKind: engineTask157, goal: v3Prompt,
+            criteria: cognitive149.criteria,
+            privacy: initialChat.privacyLevel,
+            requestedCount: NewsCount157.explicitCount(
+                prompt: v3Prompt),
+            requestedEngine: requestedEngine157)
+        let chain157 = EngineRouter157.chain(
+            packet: packet157,
+            nowMs: Int(Date().timeIntervalSince1970 * 1_000))
+        agentTerminal.status(
+            "Engine157 dispatch: \(chain157.map(\.rawValue).joined(separator: " -> ")) "
+                + "tugas=\(engineTask157.rawValue) "
+                + "(native Swift pola upstream; upstream tidak terpasang)",
+            actor: "cognitive")
         // ronde153: NativeExecutionRuntime interface utama sesi
         // eksekusi (lifecycle+checkpoint kaya), CognitiveCore
         // tetap otak satu-satunya, dispatch executor di bawah.
@@ -2687,6 +2722,32 @@ final class AppStore {
         _ = session153.transition(.running)
         var legacyFailed155 = true
         defer { session153.finish154(failed: legacyFailed155, cancelled: Task.isCancelled) }
+        // Ronde157 defect3: ambigu tanpa referen di chat ini ->
+        // klarifikasi deterministik SEBELUM tool/model (bukti
+        // ronde156: "Perbaiki itu" melenceng 6 tool 64,8 dtk).
+        let priorTexts157 = initialChat.messages
+            .filter { !($0.role == .user && $0.content == v3Prompt) }
+            .map(\.content)
+        if let clarification157 = Ambiguity157.clarification(
+            prompt: v3Prompt, priorTexts: priorTexts157) {
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: clarification157)) }
+            session153.finish154(failed: false, toolNames: [], evidence: "klarifikasi ambigu157 tanpa tool")
+            legacyFailed155 = false
+            return
+        }
+        // Ronde157 defect1: recall eksplisit dijawab lokal dari
+        // memoriesV3 ke pemiliknya, tanpa model/egress, agar
+        // memori berlabel secret (chat default Secret) tetap
+        // terbaca di chat baru tanpa bocor ke gateway gratis.
+        if MemoryRecall157.isRecallIntent(v3Prompt),
+           IntentClassifier.tokens(v3Prompt.lowercased()).count <= 14 {
+            let recall157 = MemoryRecall157.compose(
+                items: memoriesV3, query: v3Prompt)
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: recall157.text, isError: !recall157.ok)) }
+            session153.finish154(failed: !recall157.ok, toolNames: ["memory"], evidence: recall157.text)
+            legacyFailed155 = !recall157.ok
+            return
+        }
         // UnifiedSync ter-wire: task state satu logical memory,
         // payload diredaksi, idempotency per chat+prompt hash.
         UnifiedSync152.shared.apply(SyncRecord152(
@@ -2750,6 +2811,82 @@ final class AppStore {
                     actor: "memory")
             }
         }
+        // Ronde157 enrichment engine terpilih core: hasil
+        // benar-benar dipakai jalur eksekusi di bawah, bukan
+        // log. HermesMobile157 (skill+recall+task) untuk rute
+        // graf/berita/browser/tim; MuseCoordination157
+        // (orkestrasi delegasi) untuk multi-step/tim;
+        // Harness157 mengeksekusi pipeline tool di fallback
+        // berita deterministik + integration_task.
+        if engineTask157 != .chat,
+           initialChat.privacyLevel != .secret {
+            let hermesPacket157 = EnginePacket157(
+                taskKind: .memory, goal: v3Prompt,
+                criteria: cognitive149.criteria,
+                privacy: initialChat.privacyLevel,
+                requestedEngine: requestedEngine157 == .hermesMobile157
+                    ? .hermesMobile157 : nil)
+            let hermesResult157 = await runEngine157(hermesPacket157)
+            agentTerminal.status(
+                "Engine157 \(hermesResult157.engine.rawValue) "
+                    + "\(hermesResult157.status.rawValue) "
+                    + "\(hermesResult157.durationMs)ms: "
+                    + String(hermesResult157.text.prefix(240)),
+                actor: "cognitive", isError: !hermesResult157.ok)
+            if hermesResult157.engine == .hermesMobile157,
+               hermesResult157.ok {
+                let extraRecall157 = hermesResult157.text
+                    .split(separator: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { $0.hasPrefix("- ") }
+                    .map { String($0.dropFirst(2)) }
+                    .filter { item in
+                        !recalled151.contains {
+                            $0.lowercased() == item.lowercased()
+                        }
+                    }
+                if !extraRecall157.isEmpty {
+                    recalled151 = Array(
+                        (recalled151 + extraRecall157).prefix(5))
+                    recalled150 = recalled151
+                    session153.updateRecall154(recalled151.count)
+                }
+            }
+            if engineTask157 == .orchestration
+                || engineTask157 == .delegation {
+                let museResult157 = await runEngine157(EnginePacket157(
+                    taskKind: .orchestration, goal: v3Prompt,
+                    criteria: cognitive149.criteria,
+                    context: recalled151.joined(separator: "\n"),
+                    privacy: initialChat.privacyLevel))
+                agentTerminal.status(
+                    "Engine157 \(museResult157.engine.rawValue) "
+                        + "\(museResult157.status.rawValue): "
+                        + String(museResult157.text.prefix(240)),
+                    actor: "cognitive", isError: !museResult157.ok)
+                if museResult157.ok {
+                    playbook151 += (playbook151.isEmpty ? "" : "\n")
+                        + "[ORKES157 delegasi MuseCoordination, "
+                        + "otoritas Native Core]\n"
+                        + String(museResult157.text.prefix(800))
+                }
+            }
+            if requestedEngine157 == .harness157 {
+                let harnessResult157 = await runEngine157(EnginePacket157(
+                    taskKind: .toolPipeline, goal: v3Prompt,
+                    criteria: cognitive149.criteria,
+                    privacy: initialChat.privacyLevel,
+                    profile: "researcher",
+                    allowedTools: ToolCapabilityRegistry151
+                        .parallelResearchTools,
+                    requestedEngine: .harness157))
+                agentTerminal.status(
+                    "Engine157 \(harnessResult157.engine.rawValue) "
+                        + "\(harnessResult157.status.rawValue): "
+                        + String(harnessResult157.text.prefix(240)),
+                    actor: "cognitive", isError: !harnessResult157.ok)
+            }
+        }
         func cognitiveNodes149(fallbackProfile: String) -> [[String: Any]] {
             let nodes = cognitive149.plan.isEmpty
                 ? [CognitivePlanNode(id: "main", title: "Tugas",
@@ -2804,11 +2941,23 @@ final class AppStore {
             // toolCount 0, jawaban kosong) tidak boleh jadi
             // terminal. Jatuh ke pencarian deterministik yang
             // sama; hasil nyata atau error jujur berisi sebab.
+            // Ronde157 defect4: jumlah item eksplisit adalah
+            // syarat verifier. Final graf berisi kandidat saja
+            // (< jumlah diminta) bukan sukses: fallback
+            // deterministik hasil pencarian nyata sampai cukup
+            // item bersumber atau parsial/gagal jujur.
+            let wantedNews157 = NewsCount157.explicitCount(
+                prompt: v3Prompt)
+            let countShort157 = wantedNews157.map {
+                !NewsCount157.satisfiesCount(
+                    final: cleaned115, wanted: $0)
+            } ?? false
             if !Task.isCancelled,
                cleaned115.trimmingCharacters(
                    in: .whitespacesAndNewlines).isEmpty
-                   || SubagentReport106.isJunkFinal114(cleaned115) {
-                logActivity("RONDE115: graf berita kosong/junk, fallback web_search deterministik")
+                   || SubagentReport106.isJunkFinal114(cleaned115)
+                   || countShort157 {
+                logActivity("RONDE157: graf berita kosong/junk/kurang item (\(NewsCount157.countNumberedItems(cleaned115))/\(wantedNews157 ?? 0)), fallback web_search deterministik Harness157")
                 let (fbAnswer, fbFailed, fbRecords) =
                     await runDeterministicNews113(
                         topic: newsTopic115, prompt: v3Prompt)
@@ -3485,9 +3634,18 @@ final class AppStore {
                 // RONDE106: final generik ("Selesai.") sesudah
                 // tool jalan ditolak verifier; dipaksa ringkas
                 // dari bukti tool terakhir chat ini.
-                if SubagentReport106.isJunkFinal114(assistant.content) {
-                    let toolMsgs106 = (chat(for: targetChatID)?.messages ?? [])
-                        .filter { $0.role == .tool }
+                // Ronde157 defect2: chat sederhana tanpa tool/
+                // aksi tidak dituntut evidence; jawaban pendek
+                // sah ("Tokyo.", "Anjing.") diterima, generik
+                // tetap ditolak.
+                let toolMsgsPre157 = (chat(for: targetChatID)?.messages ?? [])
+                    .filter { $0.role == .tool }
+                let requiresEvidence157 = intent.isActionTask
+                    || !toolMsgsPre157.isEmpty
+                if !FinalGate157.isAcceptableFinal(
+                    assistant.content,
+                    requiresEvidence: requiresEvidence157) {
+                    let toolMsgs106 = toolMsgsPre157
                     // RONDE114C: model wajib menulis final dari
                     // evidence bersih; retry sintesis maks 2x
                     // sebelum fallback deterministik di bawah.
@@ -3540,6 +3698,19 @@ final class AppStore {
                 }
                 assistant.content = IntentClassifier.cleanFinalAnswer(
                     AgentVerifierGate.redactElementRefs(assistant.content))
+                // Ronde157 defect5: AUTH_REQUIRED dari tool
+                // browser = belum selesai jujur + Ambil Alih,
+                // bukan sukses; resume sesudah login.
+                if checkpointTrace.contains(where: {
+                       $0.hasPrefix("browser_")
+                   }), AuthGate157.isAuthRequired(assistant.content),
+                   assistant.content.lowercased().contains("auth_")
+                       || assistant.content.lowercased()
+                           .contains("sign in to github") {
+                    assistant.content = AuthGate157.finalText(
+                        label: "Halaman tujuan", url: "")
+                    assistant.isError = true
+                }
                 updateStreamingMessage(assistant, in: targetChatID)
                 let criteria = runState.todos.map(\.title) + checkpointTrace.map { "tool \($0) berhasil" }
                 let outputs = (chat(for: targetChatID)?.messages ?? []).filter { $0.role == .tool }.map(\.content)
@@ -5221,7 +5392,8 @@ final class AppStore {
             if !body110.isEmpty {
                 header110 = SubagentReport106.meaningfulLines(
                     out.output, maxLines: 2).filter {
-                    $0.hasPrefix("Judul halaman:") || $0.hasPrefix("URL:")
+                    $0.hasPrefix("Judul halaman:")
+                        || $0.hasPrefix("URL:")
                 }
                 break
             }
@@ -5294,6 +5466,27 @@ final class AppStore {
                     .map { "\($0.offset + 1). \($0.element)" }
                     .joined(separator: "\n")
         }
+        // Ronde157 defect5: halaman Sign in terverifikasi dari
+        // isi DOM = AUTH_REQUIRED terminal jujur (belum
+        // selesai, Ambil Alih, resume sesudah login dari
+        // halaman sama), bukan ok palsu.
+        let pageText157 = (readErr ? navOut : readOut).lowercased()
+        let strongAuth157 = ["sign in to github", "auth_required",
+            "auth_wall", "login required", "verify you are human"]
+            .contains { pageText157.contains($0) }
+            || (goal.needsTakeover
+                && pageText157.contains("sign in")
+                && pageText157.contains("password"))
+        if strongAuth157 {
+            return (AuthGate157.finalText(
+                        label: goal.label, url: goal.url)
+                    + (lines148.isEmpty ? ""
+                        : "\n\nIsi halaman saat ini:\n"
+                            + lines148.enumerated()
+                                .map { "\($0.offset + 1). \($0.element)" }
+                                .joined(separator: "\n")),
+                    true, records148)
+        }
         if goal.needsTakeover {
             // Kredensial/token: agent membuka halamannya,
             // user menyelesaikan langkah rahasia di halaman
@@ -5343,7 +5536,8 @@ final class AppStore {
     /// web_search langsung, ringkas baris isi nyata hasil
     /// pencarian; hasil kosong/gagal dicoba sekali query
     /// lebih luas, lalu error jujur + sebab. Tidak pernah
-    /// menjawab generik.
+    /// menjawab generik. Ronde157: akumulasi sampai jumlah
+    /// item diminta, pipeline Harness157, ok jujur.
     func runDeterministicNews113(topic: String, prompt: String)
         async -> (String, Bool, [ToolCallRecord]) {
         agentTerminal.status(
@@ -5357,14 +5551,16 @@ final class AppStore {
                 result: String(LocalSentinel.censor(out).prefix(400)),
                 isError: err, status: "done"))
         }
-        let wanted = BrowserReadIntent110.requestedCount(prompt)
+        let wanted = NewsCount157.explicitCount(prompt: prompt)
+            ?? BrowserReadIntent110.requestedCount(prompt)
         var lastCause = "hasil pencarian kosong"
-        // RONDE114B_NEWS_EXTRACT: tiga query berurutan;
-        // ekstraksi terstruktur kosong -> query berikutnya,
-        // bukan menjawab UI Google.
+        var searchOutputs157: [String] = []
+        var items157: [String] = []
         for query in [NewsIntent113.query(topic),
                       "\(topic) news today",
-                      "\(topic) berita terbaru"] {
+                      "\(topic) berita terbaru",
+                      "\(topic) web3 crypto news"] {
+            if items157.count >= wanted { break }
             if Task.isCancelled {
                 return ("Dibatalkan sebelum berita selesai dicari.",
                         true, records113)
@@ -5373,28 +5569,43 @@ final class AppStore {
             let argsData = (try? SafeJSON103.data(
                 withJSONObject: argsObj)) ?? Data("{}".utf8)
             let args = String(decoding: argsData, as: UTF8.self)
-            let (out, err) = await executeSingleToolDirect(
-                name: "web_search", argumentsJSON: args)
-            record113("web_search", args, out, err)
-            if err {
-                lastCause = String(
-                    LocalSentinel.censor(out).prefix(300))
+            let harness157 = await runEngine157(EnginePacket157(
+                taskKind: .toolPipeline, goal: prompt,
+                criteria: ["berita \(topic) \(wanted) item bersumber"],
+                profile: "researcher",
+                allowedTools: ["web_search"],
+                toolCalls: [(name: "web_search",
+                             argumentsJSON: args)],
+                requestedCount: wanted,
+                requestedEngine: .harness157))
+            let out = harness157.evidence
+            // ok jujur berbasis bukti: HTTP error yang tetap
+            // memuat hasil terbaca bukan kegagalan pencarian;
+            // tanpa item terbaca = error apa adanya.
+            let found157 = NewsCount157.itemsFromSearchOutputs(
+                [LocalSentinel.censor(out)], wanted: wanted)
+            let err = !harness157.ok && found157.isEmpty
+            record113("web_search", args,
+                      harness157.text + "\n" + out, err)
+            if !found157.isEmpty {
+                searchOutputs157.append(LocalSentinel.censor(out))
+                items157 = NewsCount157.itemsFromSearchOutputs(
+                    searchOutputs157, wanted: wanted)
                 continue
             }
-            let lines = SubagentReport106.searchResultLines114(
-                LocalSentinel.censor(out), maxLines: wanted)
-            if !lines.isEmpty {
-                let answer = "Berita \(topic) hari ini:\n"
-                    + lines.prefix(wanted).enumerated()
-                        .map { "\($0.offset + 1). \($0.element)" }
-                        .joined(separator: "\n")
-                return (answer, false, records113)
-            }
-            lastCause = "pencarian jalan tetapi tidak ada "
-                + "judul/isi berita terbaca dari hasilnya"
+            lastCause = err
+                ? String(LocalSentinel.censor(
+                    harness157.text).prefix(300))
+                : "pencarian jalan tetapi tidak ada "
+                    + "judul/isi berita terbaca dari hasilnya"
         }
-        return ("Gagal mengambil berita \(topic) hari ini: "
-            + lastCause, true, records113)
+        if items157.isEmpty {
+            return ("Gagal mengambil berita \(topic) hari ini: "
+                + lastCause, true, records113)
+        }
+        let composed157 = NewsCount157.compose(
+            topic: topic, items: items157, wanted: wanted)
+        return (composed157.text, !composed157.ok, records113)
     }
 
     /// CoreV3: DynamicGraphOrchestrator + ScopedSubagentRunner (satu pintu AppStore).
@@ -5562,6 +5773,39 @@ final class AppStore {
                         agentTerminal.status(
                             "Node \(node.id) gagal acceptance150: \(acc150.issues.joined(separator: "; "))",
                             actor: "verifier", isError: true)
+                    }
+                }
+                // Ronde157: node sintesis dievaluasi
+                // MuseCoordination157 (delegasi-evaluasi tanpa
+                // otoritas); verdict gagal menurunkan node,
+                // keputusan akhir tetap Native Core/graf ini.
+                if result.status == "SUCCEEDED",
+                   node.profile == "writer"
+                       || !node.dependsOn.isEmpty {
+                    let eval157 = await runEngine157(EnginePacket157(
+                        taskKind: .evaluation, goal: result.summary,
+                        criteria: node.acceptance.isEmpty
+                            ? ["evidence sumber"] : [node.acceptance],
+                        context: result.evidence,
+                        privacy: routeContext.privacyLevel,
+                        nodeID: node.id, profile: node.profile,
+                        allowedTools: result.toolsUsed,
+                        operation: "evaluate"))
+                    agentTerminal.status(
+                        "Engine157 evaluasi node \(node.id): "
+                            + "\(eval157.engine.rawValue) "
+                            + "\(eval157.status.rawValue)",
+                        actor: "verifier", isError: !eval157.ok)
+                    // Turunkan hanya kegagalan evidence keras;
+                    // isu angka/parafrase dicatat terminal agar
+                    // sintesis sah tidak dibunuh evaluator.
+                    if !eval157.ok,
+                       eval157.engine == .museCoordination157,
+                       eval157.text.contains("evidence kosong")
+                           || eval157.text.contains("tanpa evidence") {
+                        result.status = "FAILED"
+                        result.evidence += " [evaluasi157: "
+                            + eval157.text + "]"
                     }
                 }
                 evidenceByNode147[node.id] = result.evidence
@@ -5778,12 +6022,39 @@ final class AppStore {
                 }
             }
         }
+        // Ronde157 defect4: jumlah item eksplisit syarat
+        // verifier graf; kurang item = gagal jujur (pemanggil
+        // berita fallback deterministik), bukan kandidat saja.
+        var countFailed157 = false
+        if let wanted157 = NewsCount157.explicitCount(
+            prompt: goalGraph151),
+           !NewsCount157.satisfiesCount(
+               final: joined115, wanted: wanted157) {
+            countFailed157 = true
+            agentTerminal.status(
+                "Verifier157 jumlah item kurang: "
+                    + "\(NewsCount157.countNumberedItems(joined115))"
+                    + "/\(wanted157)",
+                actor: "verifier", isError: true)
+        }
+        // Ronde157 defect5: BLOCKED_AUTH terminal jujur +
+        // Ambil Alih, tidak pernah ok palsu; resume sesudah
+        // login dari halaman browser yang sama.
+        let authBlocked157 = statusByNode151.values
+            .contains("BLOCKED_AUTH")
+        if authBlocked157 {
+            joined115 = AuthGate157.finalText(
+                label: "Halaman tujuan", url: "")
+                + "\n\nBukti halaman: "
+                + String(succeededEvidence151.prefix(400))
+        }
         agentTerminal.status(
             verdict149.passed
                 ? "EvidenceVerifier lulus (skor \(verdict149.score))"
                 : "EvidenceVerifier isu: \(verdict149.issues.joined(separator: "; "))",
             actor: "verifier", isError: !verdict149.passed)
         let graphFailed151 = failed || !verdict149.passed
+            || countFailed157 || authBlocked157
         // ronde151 skill lifecycle + playbook learn di titik
         // akhir graf: sukses+verdict -> forge; gagal -> learn.
         if graphFailed151 {
@@ -6243,65 +6514,147 @@ final class AppStore {
         return result
     }
 
-    // MARK: - Integration layer lokal (ronde152)
+    // MARK: - Multi-engine157 dispatch (Native Core memilih)
 
-    /// Tool integration_task: satu pintu executor di atas (validator,
-    /// permitted, disabled, mandatory confirmation) tetap berlaku;
-    /// handler ini hanya menerjemahkan argumen -> typed request dan
-    /// record server -> teks tool. Belum dikonfigurasi = error
-    /// terstruktur fail-closed, bukan fallback karangan.
+    /// Executor nyata tiap engine157: NativeCore157 =
+    /// CognitiveCore/verifier/runtime152; Harness157 = pipeline
+    /// tool lewat executeSingleToolDirect (semua gate existing);
+    /// HermesMobile157 = skill katalog+aktif/recall/task;
+    /// MuseCoordination157 = delegasi/evaluasi/orkestrasi.
+    /// EngineRouter157 yang memutuskan rantai + fallback +
+    /// health/circuit; secret hanya native.
+    func runEngine157(_ packet: EnginePacket157) async
+        -> EngineResult157 {
+        let skills157 = activeSkills()
+        let executors: [EngineKind157:
+            (EnginePacket157) async -> EngineResult157] = [
+            .nativeCore: { p in
+                await NativeCore157.execute(packet: p)
+            },
+            .harness157: { [weak self] p in
+                await Harness157.execute(packet: p) { name, args in
+                    guard let self else {
+                        return ("HARNESS157_UNAVAILABLE: AppStore tidak tersedia.", true)
+                    }
+                    return await self.executeSingleToolDirect(
+                        name: name, argumentsJSON: args)
+                }
+            },
+            .hermesMobile157: { p in
+                await HermesMobile157.execute(
+                    packet: p, activeSkills: skills157)
+            },
+            .museCoordination157: { p in
+                await MuseCoordination157.execute(packet: p)
+            },
+        ]
+        return await EngineRouter157.execute(
+            packet: packet, executors: executors)
+    }
+
+    // MARK: - Integration layer lokal (ronde152, engine157)
+
+    /// Tool integration_task: satu pintu executor di atas
+    /// (validator, permitted, disabled, mandatory confirmation)
+    /// tetap berlaku. Ronde157 adapter native|hermes|deepseek|
+    /// muse mengeksekusi engine native Swift pola upstream di
+    /// iPhone (upstream tidak terpasang, tanpa VM/PC); remote
+    /// upstream tetap opsional unavailable jujur. Operasi
+    /// health/status membaca health+circuit, toggle mengubah
+    /// toggle engine (native tidak bisa dimatikan).
     private func runIntegrationTask152(
         args: [String: Any]
     ) async -> (String, Bool) {
-        // Ronde152 native-first: adapter opsional, default native.
-        // Hermes/DeepSeek/remote belum tersedia -> fallback native
-        // jujur, BUKAN error fatal dan bukan klaim upstream jalan.
         let adapterRaw = (args["adapter"] as? String ?? "native")
             .lowercased().trimmingCharacters(in: .whitespaces)
         let adapter = adapterRaw == "local" ? "native" : adapterRaw
         let prompt = args["prompt"] as? String ?? ""
-        guard ["native", "hermes", "deepseek", "remote"]
-                .contains(adapter),
-              !prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty else {
-            return ("INTEGRATION_INVALID_ARGS: adapter harus "
-                + "native|hermes|deepseek|remote dan prompt "
-                + "tidak kosong.", true)
-        }
         let operation152 = (args["operation"] as? String ?? "status")
             .lowercased()
-        // Fail-closed: konteks nil/personal/secret-di-isi = lokal.
+        guard ["native", "hermes", "deepseek", "muse", "remote"]
+                .contains(adapter),
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+                || ["health", "status", "toggle"]
+                    .contains(operation152) else {
+            return ("INTEGRATION_INVALID_ARGS: adapter harus "
+                + "native|hermes|deepseek|muse|remote dan prompt "
+                + "tidak kosong.", true)
+        }
+        let engine157: EngineKind157? = adapter == "hermes"
+            ? .hermesMobile157
+            : adapter == "deepseek" ? .harness157
+            : adapter == "muse" ? .museCoordination157
+            : adapter == "native" ? .nativeCore : nil
+        if operation152 == "toggle", let engine157 {
+            guard engine157 != .nativeCore else {
+                return ("ENGINE157_TOGGLE_DENIED: NativeCore "
+                    + "pemegang otoritas + fallback, tidak bisa "
+                    + "dimatikan.", true)
+            }
+            let enabled157 = (args["enabled"] as? Bool)
+                ?? !prompt.lowercased().contains("off")
+            EngineHealthStore157.shared.setEnabled(
+                engine157, enabled157)
+            return ("[engine157 toggle] \(engine157.rawValue) "
+                + (enabled157 ? "aktif" : "nonaktif")
+                + "; engine lain tidak terpengaruh.", false)
+        }
+        // Secret hanya native: konteks nil/secret/raw-secret
+        // memaksa NativeCore; personal boleh engine pola
+        // dengan paket teredaksi.
         let bound152 = Self.toolExecutionContext?.boundPrivacy
         let secret152 = bound152 == nil || bound152 == .secret
-            || bound152 == .personal
             || PhysicalAndSecurityGovernor.containsRawSecret(prompt)
+        if let engine157 {
+            let taskKind157: EngineTaskKind157 =
+                engine157 == .hermesMobile157 ? .memory
+                : engine157 == .harness157 ? .toolPipeline
+                : engine157 == .museCoordination157
+                    ? .orchestration : .chat
+            let result157 = await runEngine157(EnginePacket157(
+                taskKind: taskKind157, goal: prompt,
+                privacy: secret152 ? .secret
+                    : (bound152 ?? .personal),
+                profile: "researcher",
+                allowedTools: ToolCapabilityRegistry151
+                    .parallelResearchTools,
+                requestedEngine: engine157,
+                operation: operation152))
+            let fallbackNote157 = result157.fellBackFrom.isEmpty
+                ? ""
+                : " fallback-dari="
+                    + result157.fellBackFrom.map(\.rawValue)
+                        .joined(separator: ",")
+            return ("[engine157 \(result157.engine.rawValue) "
+                + "\(result157.status.rawValue)\(fallbackNote157) "
+                + "\(result157.durationMs)ms]\n"
+                + result157.text
+                + (result157.evidence.isEmpty ? ""
+                    : "\nEvidence: " + result157.evidence),
+                !result157.ok)
+        }
+        // Remote upstream: belum terpasang tanpa server/PC.
         let decision152 = ExecutionPolicy152.decide(
             prompt: prompt, isSecret: secret152,
             mode: ExecutionPolicy152.currentMode(),
-            requested: RuntimeKind152(rawValue: adapter),
+            requested: .remote,
             capabilities: ExecutionPolicy152.currentCapabilities(),
             complexity: 1)
         if decision152.runtime == .native {
             let outcome = await NativeExecutionRuntime152().execute(
-                operation: operation152, prompt: prompt,
+                operation: "status", prompt: prompt,
                 taskID: Self.toolExecutionContext?.chatID?.uuidString
                     ?? "native")
-            let label = adapter == "native"
-                ? "[native runtime152]"
-                : "[native fallback152 adapter=\(adapter) "
-                    + "unavailable: \(decision152.reason)]"
-            // Fallback adapter untuk tugas nyata bukan sukses palsu.
-            let fallbackFailed = adapter != "native"
-                && !["status", "health", "discover", "echo"]
-                    .contains(operation152)
-            return (label + "\n" + outcome.text,
-                    !outcome.ok || fallbackFailed)
+            return ("[native fallback152 adapter=remote "
+                + "unavailable: \(decision152.reason)]\n"
+                + outcome.text, true)
         }
         guard let client = IntegrationLayerClient
             .fromStoredConfiguration() else {
             let outcome = await NativeExecutionRuntime152().execute(
                 operation: "status", prompt: prompt, taskID: "native")
-            return ("[native fallback152 adapter=\(adapter) "
+            return ("[native fallback152 adapter=remote "
                 + "belum terkonfigurasi]\n" + outcome.text, true)
         }
         let rawTimeout = (args["timeout_ms"] as? NSNumber)?.doubleValue

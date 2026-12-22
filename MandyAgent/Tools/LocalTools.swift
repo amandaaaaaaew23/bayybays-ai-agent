@@ -289,9 +289,9 @@ enum LocalTools {
         ToolSpec(name: "gmail_pc", label: "Gmail (via PC Daemon)",
                  description: "Akses Gmail lewat IMAP/SMTP di PC Ubuntu Daemon (App Password). op: recent | search | send.",
                  parametersJSON: #"{"type":"object","properties":{"pc":{"type":"string"},"op":{"type":"string"},"query":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["op"]}"#, isMutating: true),
-        ToolSpec(name: "integration_task", label: "Runtime native / adapter opsional",
-                 description: "Runtime native-first ronde152: adapter default native (status|echo|checkpoint, mandiri tanpa backend). hermes|deepseek|remote adalah adapter opsional masa depan; unavailable = fallback native jujur, bukan prasyarat. Wajib konfirmasi user.",
-                 parametersJSON: #"{"type":"object","properties":{"adapter":{"type":"string"},"operation":{"type":"string"},"prompt":{"type":"string"},"timeout_ms":{"type":"number"},"max_attempts":{"type":"number"}},"required":["prompt"]}"#, isMutating: true),
+        ToolSpec(name: "integration_task", label: "Multi-engine157 native",
+                 description: "Multi-engine157 native iOS tanpa VM/PC: adapter native (NativeCore otak/kendali)|hermes (HermesMobile157 skill-memory-task pola Hermes)|deepseek (Harness157 tool pipeline pola DeepSeek)|muse (MuseCoordination157 delegasi-evaluasi pola Muse); upstream TIDAK terpasang, kode pihak ketiga tidak dijalankan. remote upstream belum terpasang = unavailable jujur fallback native. operation status|health|toggle|execute|evaluate|checkpoint|echo; toggle pakai enabled boolean (native tidak bisa dimatikan). Secret hanya native. Wajib konfirmasi user.",
+                 parametersJSON: #"{"type":"object","properties":{"adapter":{"type":"string"},"operation":{"type":"string"},"prompt":{"type":"string"},"enabled":{"type":"boolean"},"timeout_ms":{"type":"number"},"max_attempts":{"type":"number"}},"required":[]}"#, isMutating: true),
     ]
 
     /// Ronde 29 (A1): konteks izin tool satu pintu. Dipakai merakit

@@ -4,10 +4,11 @@ import CryptoKit
 // MARK: - Native-first runtime (ronde152 koreksi)
 //
 // Bays.AI native Swift adalah otak + runtime utama, mandiri tanpa
-// Hermes/DeepSeek Harness/VM/PC. Keduanya OPTIONAL capability
-// extensions: adapter desain sekarang, runtime tambahan masa depan
-// bila infrastruktur tersedia. Bayu belum punya VM/PC sendiri;
-// tidak ada klaim instalasi/pengujian upstream di file ini.
+// VM/PC. Ronde157: HermesMobile157/Harness157/
+// MuseCoordination157 engine native Swift pola upstream yang
+// aktif mengeksekusi (MultiEngine157.swift); upstream Hermes/
+// DeepSeek/Muse TIDAK terpasang dan kode pihak ketiga tidak
+// dijalankan. Remote upstream tetap opsional unavailable.
 // Satu identitas agen, satu keputusan (ExecutionPolicy152), satu
 // logical memory (UnifiedSync152), beberapa execution runtime.
 
@@ -96,8 +97,9 @@ struct NativeExecutionRuntime152: ExecutionRuntime152 {
                 runtime: .native, ok: true,
                 text: "native-only aktif; kemampuan: "
                     + c.capabilities.joined(separator: ",")
-                    + "; hermes/deepseek/remote opsional, "
-                    + "tidak wajib dan belum tentu tersedia")
+                    + "; hermes157/harness157/muse157 engine "
+                    + "native pola upstream aktif, remote upstream "
+                    + "belum terpasang")
         case "checkpoint":
             let cp = UnifiedSync152.shared.checkpoint(
                 taskID: taskID, state: prompt)
@@ -113,8 +115,14 @@ struct NativeExecutionRuntime152: ExecutionRuntime152 {
     }
 }
 
-/// Adapter opsional masa depan. Tanpa konfigurasi = unavailable,
-/// bukan error fatal: policy fallback native.
+/// Ronde157: Hermes/DeepSeek BUKAN lagi typealias adapter
+/// unavailable. Keduanya engine native Swift aktif
+/// (HermesMobile157/Harness157 di MultiEngine157.swift, pola
+/// upstream, upstream tidak terpasang, tanpa VM/PC) dengan
+/// jalur eksekusi nyata masing-masing. Yang tersisa opsional
+/// unavailable hanya remote upstream (integration HTTP butuh
+/// server/PC): tanpa konfigurasi = unavailable jujur, bukan
+/// error fatal, policy fallback native.
 struct OptionalRuntimeAdapter152: ExecutionRuntime152 {
     let kind: RuntimeKind152
     var enabled: Bool
@@ -123,14 +131,10 @@ struct OptionalRuntimeAdapter152: ExecutionRuntime152 {
             .fromStoredConfiguration() != nil
         return RuntimeCapability152(
             kind: kind, enabled: enabled, configured: configured,
-            capabilities: kind == .hermes
-                ? ["skills", "subagents", "persistent-memory"]
-                : kind == .deepseek
-                    ? ["dag", "checkpoint", "tool-pipeline"]
-                    : ["remote-worker"],
-            reason: !enabled ? "adapter dinonaktifkan"
+            capabilities: ["remote-worker"],
+            reason: !enabled ? "adapter remote dinonaktifkan"
                 : configured ? "configured saja; belum reachable/authenticated/capability-verified/execution-ready"
-                : "belum ada infrastruktur/konfigurasi; opsional")
+                : "upstream remote belum terpasang/terkonfigurasi; opsional, tidak wajib")
     }
     func execute(operation: String, prompt: String,
                  taskID: String) async -> RuntimeOutcome152 {
@@ -138,13 +142,11 @@ struct OptionalRuntimeAdapter152: ExecutionRuntime152 {
         // di AppStore; adapter ini tidak menjalankan kode pihak ketiga.
         RuntimeOutcome152(
             runtime: kind, ok: false,
-            text: "ADAPTER_UNAVAILABLE: \(kind.rawValue) opsional "
-                + "belum tersedia; fallback native")
+            text: "ADAPTER_UNAVAILABLE: \(kind.rawValue) upstream "
+                + "belum terpasang; fallback native")
     }
 }
 
-typealias HermesRuntimeAdapter152 = OptionalRuntimeAdapter152
-typealias DeepSeekHarnessAdapter152 = OptionalRuntimeAdapter152
 typealias RemoteExecutionRuntime152 = OptionalRuntimeAdapter152
 
 struct ExecutionDecision152: Equatable {
@@ -177,41 +179,71 @@ enum ExecutionPolicy152 {
         let wantsExternal = requested != nil && requested != .native
             || lower.contains("hermes") || lower.contains("deepseek")
             || lower.contains("vm remote") || lower.contains("remote worker")
-        guard wantsExternal, mode != .nativeOnly else {
+        let wanted: RuntimeKind152 = requested
+            ?? (lower.contains("deepseek") ? .deepseek
+                : lower.contains("hermes") ? .hermes : .remote)
+        // Ronde157: hermes/deepseek adalah engine native iOS
+        // (pola upstream) sehingga mode native-only tetap boleh
+        // memilihnya; hanya remote upstream yang butuh mode
+        // hybrid/remote-vm + infrastruktur.
+        guard wantsExternal,
+              wanted != .remote || mode != .nativeOnly else {
             return ExecutionDecision152(
                 runtime: .native, mode: mode, parallel: parallel,
                 stayLocalPrivacy: false, resumeAfterDisconnect: true,
                 reason: "default native-first")
         }
-        let wanted: RuntimeKind152 = requested
-            ?? (lower.contains("deepseek") ? .deepseek
-                : lower.contains("hermes") ? .hermes : .remote)
         let cap = capabilities.first { $0.kind == wanted }
         if cap?.available == true && cap?.executionReady == true {
             return ExecutionDecision152(
                 runtime: wanted, mode: mode, parallel: parallel,
                 stayLocalPrivacy: false, resumeAfterDisconnect: true,
-                reason: "adapter opsional tersedia + mode mengizinkan")
+                reason: wanted == .remote
+                ? "adapter remote tersedia + mode mengizinkan"
+                : "engine157 \(wanted.rawValue) native aktif "
+                    + "(pola upstream, upstream tidak terpasang)")
         }
         return ExecutionDecision152(
             runtime: .native, mode: mode, parallel: parallel,
             stayLocalPrivacy: false, resumeAfterDisconnect: true,
-            reason: "adapter \(wanted.rawValue) unavailable; "
-                + "fallback native jujur")
+            reason: "engine \(wanted.rawValue) nonaktif/circuit "
+                + "terbuka/unavailable; fallback native jujur")
     }
 
     static func currentCapabilities() -> [RuntimeCapability152] {
         let d = UserDefaults.standard
+        let store157 = EngineHealthStore157.shared
+        let nowMs157 = Int(Date().timeIntervalSince1970 * 1_000)
+        // Ronde157 executionReady jujur: engine pola native
+        // benar-benar bisa dieksekusi di iPhone sekarang
+        // (toggle aktif + circuit tertutup); label menyebut
+        // upstream tidak terpasang agar tidak dikira Hermes/
+        // DeepSeek asli berjalan.
+        func engineCap157(_ kind: RuntimeKind152,
+                          _ engine: EngineKind157,
+                          _ caps: [String]) -> RuntimeCapability152 {
+            let enabled = store157.isEnabled(engine)
+            let ready = enabled
+                && !store157.circuitOpen(engine, nowMs: nowMs157)
+            return RuntimeCapability152(
+                kind: kind, enabled: enabled, configured: true,
+                reachable: true, authenticated: true,
+                capabilityVerified: true, executionReady: ready,
+                capabilities: caps,
+                reason: !enabled
+                    ? "\(engine.rawValue) dinonaktifkan toggle"
+                    : ready
+                        ? "\(engine.label157); eksekusi native siap"
+                        : "\(engine.rawValue) circuit terbuka; fallback native")
+        }
         return [
             NativeExecutionRuntime152().capability(),
-            OptionalRuntimeAdapter152(
-                kind: .hermes,
-                enabled: d.bool(forKey: "bays_adapter_hermes_enabled"))
-                .capability(),
-            OptionalRuntimeAdapter152(
-                kind: .deepseek,
-                enabled: d.bool(forKey: "bays_adapter_deepseek_enabled"))
-                .capability(),
+            engineCap157(.hermes, .hermesMobile157,
+                         ["skills", "memory", "task-lifecycle",
+                          "subagents"]),
+            engineCap157(.deepseek, .harness157,
+                         ["tool-pipeline", "dag", "checkpoint",
+                          "session-log"]),
             OptionalRuntimeAdapter152(
                 kind: .remote,
                 enabled: d.bool(forKey: "bays_adapter_remote_enabled"))
