@@ -202,6 +202,41 @@ final class FreeModelRouter {
             base.insert(pinned, at: 0)
         }
 
+        // ronde149 AdaptiveModelRouter: urutan dasar dari kemampuan
+        // teruji (tool/vision/latency tercatat/kegagalan), bukan statis.
+        // Pinned/privacy di atas dan cooldown di bawah tetap menang.
+        if settings.pinnedFreeModelID.isEmpty {
+            let kind149 = needsVision ? "vision"
+                : (needsTools || settings.toolsEnabled ? "research" : "chat")
+            let profiles149 = base.map { c in
+                ModelCapabilityProfile(
+                    id: c.id, reasoning: 0.5, coding: 0.5,
+                    toolReliability: c.supportsTools ? 0.8 : 0.1,
+                    contextK: 64, vision: c.supportsVision,
+                    latencyMs: Double(states[c.id]?.lastLatencyMs ?? 3000),
+                    cost: 0,
+                    reliability: max(0.1, 1 - Double(states[c.id]?.consecutiveFailures ?? 0) * 0.25),
+                    structuredOutput: c.supportsTools ? 0.7 : 0.3)
+            }
+            let ranked149 = AdaptiveModelRouter.rank(profiles149, taskKind: kind149)
+            let order149 = Dictionary(
+                ranked149.enumerated().map { ($0.element.id, $0.offset) },
+                uniquingKeysWith: { first, _ in first })
+            // Partisi privacy/vision/tool kunci primer, skor adaptif
+            // hanya di dalam partisi (ZDR tidak hancur).
+            func partition149(_ c: FreeModelCandidate) -> Int {
+                var rank = 0
+                if settings.freePrivacyFirst && !c.isZeroRetention { rank += 4 }
+                if needsVision && !c.supportsVision { rank += 2 }
+                if (needsTools || settings.toolsEnabled) && !c.supportsTools { rank += 1 }
+                return rank
+            }
+            base.sort {
+                let pa = partition149($0), pb = partition149($1)
+                if pa != pb { return pa < pb }
+                return (order149[$0.id] ?? 99) < (order149[$1.id] ?? 99)
+            }
+        }
         let now = Date()
         let healthy = base.filter { cooldownRemaining(for: $0.id, now: now) == 0 }
         let cooling = base

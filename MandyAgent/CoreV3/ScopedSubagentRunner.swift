@@ -27,17 +27,34 @@ enum ScopedSubagentRunner {
     static let schemaVersion = "v3.1"
     static let ronde31Marker = "ronde31-subagent-hard-deny-scope"
 
-    static let maxTools = 6
+    static let maxTools = 12 // ronde149 browser agent utuh
 
-    static let maxSummaryChars = 600
+    static let maxSummaryChars = 1200 // ronde149: evidence tidak dipotong agresif
 
-    static let maxEvidenceChars = 1200
+    static let maxEvidenceChars = 4000
 
-    static let maxArtifactChars = 600
+    static let maxArtifactChars = 1500
 
-    static let maxContextChars = 2400
+    static let maxContextChars = 6000
 
     static let maxDepth = 4
+
+    // RONDE144_SUBAGENT_RESTORE_GATE: gate tool ronde125 hanya
+    // fence+jurnal bundle dan jalur intent V3 memanggil graf
+    // langsung; node yang mulai/berlanjut di fase artefak
+    // staging/rollback/jurnal Drive menjalankan tool di dunia
+    // setengah-swap dan hasil dunia lama tercatat ke SQLite
+    // hasil restore. Gate = recovery ronde51 (sama
+    // ronde138-142) + generasi node.
+    nonisolated static var restoreBlocked144: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static func restoreCrossed144(_ generation: Int) -> Bool {
+        restoreBlocked144
+            || generation != PersistenceStore.currentRestoreGeneration
+    }
+    nonisolated static let restoreHeldText144 =
+        "RESTORE_IN_PROGRESS_RONDE144: restore berjalan; sub-agen ditahan, jalankan lagi sesudah restore selesai."
 
     /// Tool yang tidak pernah boleh masuk allowlist sub-agen, apa pun
     /// profilnya (aksi keluar/destruktif tetap milik induk + user).
@@ -47,12 +64,18 @@ enum ScopedSubagentRunner {
     static let hardDeniedTools: Set<String> = [ "wallet", "wallet_sign", "send_message", "send_email",
         "connector_call", "mcp_call", "payment", "transfer_funds", "file_delete", "delete_account",
         "shell_exec", "pc_exec", "js_eval", "http_request", "app_control", "subagent_run",
-        "browser_click", "browser_type", "browser_fill_form", "browser_select", "browser_chat_turn",
-        "browser_submit", "browser_navigate", "browser_open", "chat_turn", "vm_action", "vm_sandbox_exec",
+        "chat_turn", "vm_action", "vm_sandbox_exec",
         "clipboard_read", "create_skill", "edit_skill", "create_js_tool", "edit_js_tool", "job_create", "job_delete", ]
     static func isHardDenied(_ tool: String) -> Bool {
+        // ronde149: hard-deny global hanya alwaysDenied; aksi browser
+        // diputuskan CapabilityPolicy per profil (browser/researcher
+        // sah berapproval), bukan dilumpuhkan untuk semua.
         let key = tool.lowercased().trimmingCharacters(in: .whitespaces)
-        return hardDeniedTools.contains(key) || hardDeniedTools.contains { key.contains($0) }
+        return hardDeniedTools.contains(key)
+    }
+    static func isDenied(profileID: String, tool: String) -> Bool {
+        isHardDenied(tool)
+            || CapabilityPolicy.isDenied(profileID: profileID, tool: tool)
     }
     /// Cap + redaksi + buang penanda prompt beku dari teks tugas/kriteria.
     static func sanitizedTaskText(_ raw: String, cap: Int) -> String {
@@ -79,7 +102,7 @@ enum ScopedSubagentRunner {
         let availableSet = Set(available)
         var seen: Set<String> = []; var result: [String] = []
         for tool in profile.allowedTools
-        where availableSet.contains(tool) && !isHardDenied(tool) && seen.insert(tool).inserted {
+        where availableSet.contains(tool) && !isDenied(profileID: profileID, tool: tool) && seen.insert(tool).inserted {
             result.append(tool)
             if result.count >= maxTools { break }
         }
@@ -407,6 +430,14 @@ enum ScopedSubagentRunner {
         // pertama (setara parameter dari AppStore: run yang mulai
         // pra-restore membawa generasi lama sampai selesai).
         let generation = PersistenceStore.currentRestoreGeneration
+        // RONDE144_SUBAGENT_RESTORE_GATE: node tidak mulai di
+        // tengah restore; FAILED terang, tanpa executor/taint/
+        // remember/artefak dunia setengah-swap.
+        if Self.restoreBlocked144 {
+            return V3SubagentResult( profile: node.profile, status: "FAILED", toolsUsed: [],
+                evidence: Self.restoreHeldText144,
+                summary: "FAILED: sub-agen ditahan selama restore berjalan")
+        }
         let profile = SpecialistProfile.resolve(node.profile)
         guard node.depth <= maxDepth else {
             return V3SubagentResult( profile: node.profile, status: "FAILED", toolsUsed: [],
@@ -421,7 +452,10 @@ enum ScopedSubagentRunner {
             || (raw.contains("<think>") && !hasValidSchema(raw))
         // ronde31: retry hanya bila belum ada efek tool (trace kosong);
         // mengulang sesudah efek bisa menggandakan kiriman/mutasi.
-        if thinkOnly && !executorError && trace.isEmpty {
+        // RONDE144_SUBAGENT_RESTORE_GATE: retry executor hanya
+        // bila restore belum menyeberang di tengah node.
+        if thinkOnly && !executorError && trace.isEmpty
+            && !Self.restoreCrossed144(generation) {
             let (retryRaw, retryTrace, retryError) = await executor(profile,
                 prompt + "\n[THINK BUDGET: jawab langsung JSON skema, reasoning maks 200 token, wajib panggil tool.]", tools)
             if !retryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -433,7 +467,9 @@ enum ScopedSubagentRunner {
         var repairs = 0
         var repairUsedTools = false
         let repairCap = min(2, max(0, maxRepairAttempts)) // ronde31 cap repair <=2
-        while repairs < repairCap, !executorError, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasValidSchema(raw) { // RONDE45_BLOCKED_AUTH_STRUCTURED
+        // RONDE144_SUBAGENT_RESTORE_GATE: repair executor
+        // berhenti begitu restore menyeberang.
+        while repairs < repairCap, !executorError, !Self.restoreCrossed144(generation), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasValidSchema(raw) { // RONDE45_BLOCKED_AUTH_STRUCTURED
             repairs += 1
             // ronde31: repair tanpa tool sama sekali agar efek tak terulang.
             let (repairRaw, repairTrace, _) = await executor( profile, repairPrompt(profile: profile, previousRaw: raw), [])
@@ -462,15 +498,29 @@ enum ScopedSubagentRunner {
             result.status = "FAILED"
             result.evidence += " [artifact gate: toolCount=0, SUCCEEDED ditolak]"
         }
+        // RONDE144_SUBAGENT_RESTORE_GATE: hasil node yang
+        // menyeberang restore adalah dunia lama: SUCCEEDED
+        // ditahan FAILED terang dan remember/artefak tidak
+        // ditulis ke SQLite hasil restore (fase artefak tidak
+        // ter-gate fence SQLite). markTainted tetap jalan:
+        // konten web benar-benar terbaca, fail-closed, dan
+        // giliran user berikutnya membersihkannya (ronde115).
+        let crossed144 = Self.restoreCrossed144(generation)
+        if crossed144 && result.status == "SUCCEEDED" {
+            result.status = "FAILED"
+            result.evidence += " [restore menyeberang di tengah node, SUCCEEDED ditahan ronde144]"
+        }
         // Konten browser/web = tak tepercaya: sesi induk menjadi tainted
         // agar aksi keluar berikutnya butuh persetujuan user.
         if node.browser || profile.id == "browser" || profile.id == "researcher" {
             PhysicalAndSecurityGovernor.shared.markTainted( source: "subagent:\(profile.id)")
         }
-        await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, generation: generation)
-        await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
-                + result.toolsUsed.joined(separator: ",")
-                + " evidence=" + result.evidence, generation: generation)
+        if !crossed144 {
+            await SQLiteStoreEngine.shared.remember( title: "node \(node.id) \(node.title)", body: result.summary, tags: node.profile, generation: generation)
+            await SQLiteStoreEngine.shared.recordArtifact( id: UUID().uuidString, nodeID: node.id, kind: "subagent_result", summary: result.summary, body: "status=\(result.status) toolCount=\(result.toolsUsed.count) tools="
+                    + result.toolsUsed.joined(separator: ",")
+                    + " evidence=" + result.evidence, generation: generation)
+        }
         return result
     }
 }
@@ -898,9 +948,34 @@ enum SubagentReport106 {
     // RONDE114C_CORE_SYNTHESIS: verifier final inti.
     // Generik, dump, metadata snapshot, atau mayoritas
     // baris UI pencarian = junk, ditolak di semua jalur.
+    /// RONDE148_BROWSER_GOAL_GROUNDING: final yang menyuruh
+    /// user manual / mengarang tidak punya tool padahal tool
+    /// browser tersedia = junk, ditolak verifier semua jalur
+    /// (bukti device ronde143: "tidak punya tool buka tab
+    /// browser", "Buka Safari/Chrome", "manual 30 detik").
+    /// Instruksi Ambil Alih yang sah sesudah halaman dibuka
+    /// agent tidak kena: frasanya beda ("Ambil Alih", bukan
+    /// "buka Safari sendiri").
+    static func isManualHandoff148(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let markers = [
+            "tidak punya tool", "tidak memiliki tool",
+            "tidak punya akses browser", "tidak bisa membuka browser",
+            "tidak dapat membuka browser", "buka safari",
+            "buka chrome", "jalur paling cepat (manual",
+            "manual 30 detik", "lakukan sendiri",
+            "silakan buka sendiri", "buka sendiri di",
+            "tempel token", "copy token", "salin token",
+            "generate new token", "tool browser_*",
+            "cuma dipakai internal",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     static func isJunkFinal114(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty || isGenericReport(t) { return true }
+        if isManualHandoff148(t) { return true }
         if ["untrusted_page_content", "FIND_RESULTS",
             "ACTION_RESULT"].contains(where: { t.contains($0) }) {
             return true
@@ -1013,6 +1088,35 @@ enum SubagentReport106 {
                                      evidence: String) -> String? {
         let clean = summary.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        // RONDE147_GRAPH_FINAL_EVIDENCE: bukti device ronde143 —
+        // model menulis JSON skema sebagai teks final; JSON itu
+        // dibungkus jadi summary (terpotong 600) lalu dibuang
+        // cleanFinalAnswer -> final kosong padahal evidence
+        // node SUCCEEDED nyata. Summary JSON wajib di-unwrap:
+        // summary dalam dipakai, generik/kosong -> evidence
+        // dalam, lalu evidence node pemanggil.
+        if clean.unicodeScalars.first?.value == 123 {
+            if let data = clean.data(using: .utf8),
+               let obj = (try? CappedJSON.parseObject(with: data))
+                   as? [String: Any] {
+                let innerSummary = obj["summary"] as? String ?? ""
+                let innerEvidence = obj["evidence"] as? String ?? ""
+                if let unwrapped = finalFromEvidence113(
+                    summary: innerSummary,
+                    evidence: innerEvidence.isEmpty
+                        ? evidence : innerEvidence) {
+                    return unwrapped
+                }
+            }
+            // JSON terpotong (prefix 600): ambil nilai evidence/
+            // summary mentah dari teks, jangan buang isinya.
+            for key in ["evidence", "summary"] {
+                if let value = jsonStringField147(clean, key: key),
+                   !isGenericReport(value) {
+                    return value
+                }
+            }
+        }
         if !isGenericReport(clean) { return clean }
         let lines = evidenceLines113(evidence)
         guard !lines.isEmpty else { return nil }
@@ -1020,6 +1124,46 @@ enum SubagentReport106 {
         return lines.enumerated()
             .map { "\($0.offset + 1). \($0.element)" }
             .joined(separator: "\n")
+    }
+
+    /// RONDE147_GRAPH_FINAL_EVIDENCE: ekstrak nilai string
+    /// "key":"..." dari JSON terpotong (escape dasar dibuka).
+    /// nil bila field tidak ada/kosong.
+    static func jsonStringField147(_ text: String,
+                                   key: String) -> String? {
+        let marker = "\"" + key + "\""
+        guard let keyRange = text.range(of: marker),
+              let colon = text[keyRange.upperBound...]
+                  .firstIndex(of: ":") else { return nil }
+        var i = text.index(after: colon)
+        while i < text.endIndex, text[i] == " " || text[i] == "\n" {
+            i = text.index(after: i)
+        }
+        guard i < text.endIndex, text[i] == "\"" else { return nil }
+        i = text.index(after: i)
+        var out = ""
+        var escaped = false
+        while i < text.endIndex {
+            let ch = text[i]
+            if escaped {
+                switch ch {
+                case "n": out.append("\n")
+                case "t": out.append("\t")
+                default: out.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                break
+            } else {
+                out.append(ch)
+            }
+            i = text.index(after: i)
+        }
+        let value = out.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 
     /// Sintesis deterministik dari hasil tool terakhir yang

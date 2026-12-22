@@ -237,7 +237,10 @@ enum IntentClassifier {
                          anchors: ["buka", "browser", "diskusi", "cari", "riset"]) { continue }
             if toks.contains("browser") || clause.contains("buka situs")
                 || clause.contains("buka web")
-                || (toks.contains("gemini") && toks.contains("diskusi")) {
+                || (toks.contains("gemini") && toks.contains("diskusi"))
+                // RONDE148_BROWSER_GOAL_GROUNDING: "buka GitHub"
+                // tanpa URL/kata browser tetap tugas browser.
+                || BrowserGoal148.resolve(prompt) != nil {
                 return .browser
             }
             if ["cari", "riset", "berita", "terbaru", "harga", "siapa"]
@@ -501,5 +504,115 @@ enum NewsIntent113 {
     }
     static func query(_ topic: String) -> String {
         "berita \(topic) hari ini terbaru"
+    }
+}
+
+
+// RONDE148_BROWSER_GOAL_GROUNDING: bukti device ronde143 —
+// "buka GitHub di browser buat/ambil token" dijawab ceramah
+// manual + karangan "tidak punya tool buka tab browser",
+// padahal browser_navigate tersedia. Akar: tujuan browser
+// tanpa URL lengkap diserahkan utuh ke model gratis untuk
+// memutuskan navigasi pertama; model lemah tool-calling
+// memilih teks. Pola agent browser terbukti (browser-use,
+// Playwright MCP): observasi terstruktur dulu, aksi kecil
+// terverifikasi, model bernalar di atas state nyata — bukan
+// menebak dari nol. Di sini Swift me-resolve tujuan jadi URL
+// awal (grounding), menavigasi + snapshot, baru model
+// melanjutkan langkah berikutnya dari state itu. Resolver
+// umum: URL eksplisit, nama layanan dikenal, atau pencarian
+// web untuk nama tak dikenal; bukan tambalan satu situs.
+enum BrowserGoal148 {
+    struct Goal: Equatable {
+        var url: String
+        var label: String
+        /// Login/token/password/OTP: agent membuka halamannya,
+        /// langkah kredensialnya milik user (Ambil Alih).
+        var needsTakeover: Bool
+        /// Ada aksi di luar buka/baca (klik/isi/posting/dll).
+        var actionBeyondRead: Bool
+    }
+
+    static let siteAliases148: [(tokens: [String], url: String, label: String)] = [
+        (["github"], "https://github.com", "GitHub"),
+        (["gitlab"], "https://gitlab.com", "GitLab"),
+        (["youtube"], "https://www.youtube.com", "YouTube"),
+        (["gmail"], "https://mail.google.com", "Gmail"),
+        (["google", "drive"], "https://drive.google.com", "Google Drive"),
+        (["google"], "https://www.google.com", "Google"),
+        (["telegram"], "https://web.telegram.org", "Telegram"),
+        (["whatsapp"], "https://web.whatsapp.com", "WhatsApp"),
+        (["instagram"], "https://www.instagram.com", "Instagram"),
+        (["twitter"], "https://x.com", "X"),
+        (["facebook"], "https://www.facebook.com", "Facebook"),
+        (["tiktok"], "https://www.tiktok.com", "TikTok"),
+        (["linkedin"], "https://www.linkedin.com", "LinkedIn"),
+        (["reddit"], "https://www.reddit.com", "Reddit"),
+        (["wikipedia"], "https://id.wikipedia.org", "Wikipedia"),
+        (["hacker", "news"], "https://news.ycombinator.com", "Hacker News"),
+        (["gemini"], "https://gemini.google.com/app", "Gemini"),
+        (["chatgpt"], "https://chatgpt.com", "ChatGPT"),
+        (["tokopedia"], "https://www.tokopedia.com", "Tokopedia"),
+        (["shopee"], "https://shopee.co.id", "Shopee"),
+    ]
+
+    static let openVerbs148: Set<String> = [
+        "buka", "bukakan", "kunjungi", "masuk", "open", "visit",
+        "lihat", "cek", "ambil", "buat", "login",
+    ]
+    static let takeoverTokens148: Set<String> = [
+        "token", "password", "login", "otp", "captcha",
+        "passkey", "kredensial", "credential",
+    ]
+
+    static func resolve(_ prompt: String) -> Goal? {
+        let toks = IntentClassifier.tokens(prompt)
+        guard toks.contains(where: { openVerbs148.contains($0) })
+            || toks.contains("browser") else { return nil }
+        for clause in IntentClassifier.clauses(prompt) {
+            if IntentClassifier.isNegated(
+                clause: clause,
+                anchors: Array(openVerbs148) + ["browser"]) {
+                return nil
+            }
+        }
+        let needsTakeover = toks.contains {
+            takeoverTokens148.contains($0) }
+        let actionBeyond = BrowserReadIntent110.hasAction114(toks)
+        // Nama layanan dikenal menang atas pencarian generik.
+        for alias in siteAliases148
+        where alias.tokens.allSatisfy({ toks.contains($0) }) {
+            var url = alias.url
+            // Tujuan token GitHub adalah halaman tokennya
+            // sendiri, bukan beranda (user menyebut token).
+            if alias.label == "GitHub" && toks.contains("token") {
+                url = "https://github.com/settings/tokens"
+            }
+            return Goal(url: url, label: alias.label,
+                        needsTakeover: needsTakeover,
+                        actionBeyondRead: actionBeyond)
+        }
+        // "buka <nama> di browser" nama tak dikenal: cari web
+        // dulu, jangan ceramah. Nama = token sesudah kata buka
+        // yang bukan kata pengisi/browser.
+        if toks.contains("browser"),
+           let idx = toks.firstIndex(where: {
+               ["buka", "bukakan", "kunjungi", "open"].contains($0) }) {
+            let filler: Set<String> = ["di", "ke", "browser", "situs",
+                "web", "halaman", "tolong", "dong", "ya", "the"]
+            let name = toks.dropFirst(idx + 1)
+                .prefix(3).filter { !filler.contains($0) }
+            if let first = name.first, first.count >= 3 {
+                let query = name.joined(separator: " ")
+                let encoded = query.addingPercentEncoding(
+                    withAllowedCharacters: .urlQueryAllowed) ?? query
+                return Goal(
+                    url: "https://duckduckgo.com/?q=\(encoded)",
+                    label: "pencarian \(query)",
+                    needsTakeover: needsTakeover,
+                    actionBeyondRead: actionBeyond)
+            }
+        }
+        return nil
     }
 }

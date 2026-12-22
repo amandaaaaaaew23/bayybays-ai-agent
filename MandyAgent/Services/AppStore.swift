@@ -2562,6 +2562,32 @@ final class AppStore {
         let v3Prompt = promptOverride
             ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
         let v3Intent = IntentClassifier.classify(v3Prompt)
+        // ronde149 CognitiveCore: satu penilaian tujuan untuk semua
+        // jalur (deterministik/graf/legacy), bukan keyword classifier
+        // sebagai otak. Rencana+kriteria dipakai graf di bawah.
+        let cognitive149 = CognitiveCore.assess(
+            goal: v3Prompt, historyCount: initialChat.messages.count,
+            hasAttachment: initialChat.messages.last(where: { $0.role == .user })?.attachments.isEmpty == false)
+        agentTerminal.status(
+            "CognitiveCore: kompleksitas \(cognitive149.complexity)/5 strategi \(cognitive149.strategy.rawValue) (\(cognitive149.rationale)) rencana \(cognitive149.plan.count) node",
+            actor: "cognitive")
+        let bench149 = CognitiveBenchmark.run()
+        agentTerminal.status(
+            "CognitiveBenchmark \(bench149.filter(\.passed).count)/\(bench149.count) area lulus",
+            actor: "cognitive")
+        func cognitiveNodes149(fallbackProfile: String) -> [[String: Any]] {
+            let nodes = cognitive149.plan.isEmpty
+                ? [CognitivePlanNode(id: "main", title: "Tugas",
+                                     profile: fallbackProfile, task: v3Prompt,
+                                     browser: fallbackProfile == "browser",
+                                     acceptance: cognitive149.criteria.joined(separator: "; "))]
+                : cognitive149.plan
+            return nodes.map { n in
+                ["id": n.id, "title": n.title, "profile": n.profile,
+                 "task": n.task, "depends_on": n.dependsOn,
+                 "browser": n.browser, "acceptance": n.acceptance]
+            }
+        }
         // RONDE110_BROWSER_DETERMINISTIC: prompt URL/domain
         // eksplisit + baca/ringkas tidak lagi diserahkan ke
         // model subagent untuk memutuskan navigasi (bukti
@@ -2592,7 +2618,7 @@ final class AppStore {
         if initialChat.privacyLevel != .secret,
            BrowserReadIntent110.extractURL(v3Prompt) == nil,
            let newsTopic115 = NewsIntent113.topic(v3Prompt) {
-            let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": v3Prompt]]])
+            let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": v3Prompt, "criteria": cognitive149.criteria])
             let cleaned115 = IntentClassifier.cleanFinalAnswer(answer)
             // RONDE115_NEWS_EMPTY_FALLBACK: model kosong tanpa
             // tool/error (bukti device ronde114b: 49 dtk,
@@ -2610,7 +2636,18 @@ final class AppStore {
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: fbAnswer, toolCalls: fbRecords, isError: fbFailed, isCancelled: Task.isCancelled)) }
                 return
             }
-            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: cleaned115, isError: failed, isCancelled: Task.isCancelled)) }
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: cleaned115, toolCalls: graphRecords147, isError: failed, isCancelled: Task.isCancelled)) }
+            return
+        }
+        // ronde149: strategi kognitif multi-langkah riset/browser
+        // masuk graf walau keyword classifier bilang chat.
+        if useV3Engine, v3Intent == .chat,
+           cognitive149.strategy == .multiStepGraph,
+           initialChat.privacyLevel != .secret {
+            let (answer, failed, records149) = await runTaskGraphV3(
+                args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"),
+                       "goal": v3Prompt, "criteria": cognitive149.criteria])
+            mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: records149, isError: failed, isCancelled: Task.isCancelled)) }
             return
         }
         if useV3Engine && v3Intent != .chat {
@@ -2627,11 +2664,23 @@ final class AppStore {
                 let (answer, failed) = handleAppControl(args: ["action": action, "value": value, "preset": value])
                 mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
             case .browser:
-                let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Browser", "profile": "browser", "task": prompt, "browser": true]]])
-                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
+                // RONDE148_BROWSER_GOAL_GROUNDING: tujuan
+                // ter-resolve (nama situs/token/pencarian)
+                // di-grounding Swift dulu: navigasi+snapshot
+                // nyata, model melanjutkan dari state itu.
+                if initialChat.privacyLevel != .secret,
+                   let goal148 = BrowserGoal148.resolve(prompt) {
+                    let (answer, failed, records148) =
+                        await runBrowserGoal148(goal: goal148,
+                                                prompt: prompt)
+                    mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: answer, toolCalls: records148, isError: failed, isCancelled: Task.isCancelled)) }
+                    return
+                }
+                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "browser"), "goal": prompt, "criteria": cognitive149.criteria])
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
             case .research:
-                let (answer, failed) = await runTaskGraphV3(args: ["nodes": [["id": "main", "title": "Riset", "profile": "researcher", "task": prompt]]])
-                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), isError: failed)) }
+                let (answer, failed, graphRecords147) = await runTaskGraphV3(args: ["nodes": cognitiveNodes149(fallbackProfile: "researcher"), "goal": prompt, "criteria": cognitive149.criteria])
+                mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: IntentClassifier.cleanFinalAnswer(answer), toolCalls: graphRecords147, isError: failed)) }
             case .chat:
                 // Ronde 26: tidak tercapai (kondisi di atas); .chat = legacy.
                 break
@@ -4342,10 +4391,13 @@ final class AppStore {
             let overrideSet = Set(override)
             offeredTools = profile.allowedTools.filter {
                 $0 != "app_control" && overrideSet.contains($0)
-                    && !ScopedSubagentRunner.isHardDenied($0)
+                    && !ScopedSubagentRunner.isDenied(profileID: profile.id, tool: $0)
             }
         } else {
-            offeredTools = profile.allowedTools.filter { $0 != "app_control" }
+            offeredTools = profile.allowedTools.filter {
+                $0 != "app_control"
+                    && !ScopedSubagentRunner.isDenied(profileID: profile.id, tool: $0)
+            }
         }
         if toolsDisabled {
             workerSettings.toolsEnabled = false
@@ -4362,7 +4414,36 @@ final class AppStore {
             chatID: chatID, bound: privacyLevel,
             routeCanHandleSecret: subRouteCanHandleSecret)
         defer { unregisterPrivacyRun(subPrivacyRunID) }
-        let soul = profile.soul + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : offeredTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
+        // ronde149 context package: subagen menerima tujuan induk,
+        // riwayat relevan, memory relevan, skill aktif relevan —
+        // bukan task telanjang. Seleksi relevansi+budget di builder.
+        let parentChat149 = chat(for: chatID)
+        // ronde149 privasi: memory hanya lewat gate MemoryManager
+        // (secret tidak pernah ke gateway gratis), hormati toggle user.
+        let gatedMemory149: [String]
+        if settings.injectMemory && settings.memoryEnabled {
+            let (block149, _) = MemoryManager.assemblePromptBlock(
+                items: memoriesV3, recentUserQuery: task,
+                chatPrivacy: privacyLevel,
+                isSendingToFreeGateway: isFreeMode,
+                isZeroRetentionFree: false,
+                maxChars: settings.memoryMaxChars,
+                canHandleSecretChat: routeCanHandleSecret(decision: routeDecision))
+            gatedMemory149 = block149.isEmpty ? [] : [block149]
+        } else { gatedMemory149 = [] }
+        let contextPackage149 = PhysicalAndSecurityGovernor.redact(
+            ContextPackageBuilder.build(
+            goal: parentChat149?.messages.last(where: { $0.role == .user })?.content ?? task,
+            task: task,
+            history: (parentChat149?.messages ?? [])
+                .filter { $0.role != .tool }.suffix(12).map {
+                "\($0.role.rawValue): \($0.content)" },
+            memories: gatedMemory149,
+            skills: activeSkills(for: parentChat149).map {
+                "\($0.name): \($0.instruction)" },
+            priorResults: args["prior_results"] as? [String] ?? []))
+        let soul = profile.soul + "\n" + contextPackage149
+            + "\nTools yang boleh kamu pakai hanya: \(toolsDisabled ? "(tidak ada, tulis laporan saja)" : offeredTools.joined(separator: ", ")). Selesaikan tugas mandiri ini dan laporkan bukti hasil tool. Laporan akhir wajib ada; tanpa laporan = gagal."
         var msgs: [Message] = [Message(role: .user, content: task)]
         var trace: [String] = []
         var failedTrace: [String] = []
@@ -4611,7 +4692,7 @@ final class AppStore {
                                        output: String(LocalSentinel.censor(out).prefix(6000)),
                                        isError: isErr))
                 if toolOutputs106.count > 8 { toolOutputs106.removeFirst() }
-                evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(220)))")
+                evidenceParts.append("\(tc.name)\(isErr ? "(gagal)" : ""): \(String(LocalSentinel.censor(out).prefix(1000)))")
                 msgs.append(Message(role: .tool, content: LocalSentinel.censor(out),
                                     toolCallID: tc.id, toolName: tc.name, isError: isErr))
             }
@@ -4674,10 +4755,34 @@ final class AppStore {
                 logActivity("Subagent \(profile.name) laporan disintesis deterministik dari bukti tool (model kosong/generik)")
             }
         }
+        // RONDE147_GRAPH_FINAL_EVIDENCE: model menulis JSON
+        // skema sebagai teks final (bukti device ronde143:
+        // evidence Brian Armstrong/ZEC/Bitmax nyata, final
+        // chat gagal kosong). Unwrap SEKARANG: summary dalam
+        // jadi laporan, evidence dalam masuk evidenceParts;
+        // JSON mentah tidak pernah dibungkus jadi summary
+        // terpotong yang lalu dibuang cleanFinalAnswer.
+        if clean.unicodeScalars.first?.value == 123,
+           let data147 = clean.data(using: .utf8),
+           let obj147 = (try? CappedJSON.parseObject(with: data147))
+               as? [String: Any],
+           obj147["summary"] != nil || obj147["evidence"] != nil {
+            let innerSummary147 = obj147["summary"] as? String ?? ""
+            let innerEvidence147 = obj147["evidence"] as? String ?? ""
+            if !innerEvidence147.isEmpty {
+                evidenceParts.append(innerEvidence147)
+            }
+            if let unwrapped147 = SubagentReport106
+                .finalFromEvidence113(summary: innerSummary147,
+                                      evidence: innerEvidence147) {
+                clean = unwrapped147
+                logActivity("RONDE147: JSON final model di-unwrap jadi laporan berbukti")
+            }
+        }
         logActivity("Subagent \(profile.name) selesai, trace: \(trace.joined(separator: " → "))")
         let evidence = evidenceParts.isEmpty
             ? "laporan teks subagent (tanpa tool)"
-            : String(evidenceParts.joined(separator: " | ").prefix(1200))
+            : String(evidenceParts.joined(separator: " | ").prefix(4000))
         if clean.isEmpty || dumpMarkers.contains(where: { clean.contains($0) }) {
             return jsonOutcome(status: "FAILED",
                                summary: "Subagent \(profile.name) selesai tanpa laporan teks. Trace tool: \(trace.joined(separator: " → "))",
@@ -4710,7 +4815,8 @@ final class AppStore {
         let nodes = raw.map { TaskNode(id: $0["id"] as? String ?? UUID().uuidString,
             title: $0["title"] as? String ?? "", profile: $0["profile"] as? String ?? "researcher",
             task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
-            browser: $0["browser"] as? Bool ?? false) }
+            browser: $0["browser"] as? Bool ?? false,
+            acceptance: $0["acceptance"] as? String ?? "") }
         if let err = TaskGraphEngine.validate(nodes) { return ("TASK_GRAPH_INVALID: \(err)", true) }
         // Ronde32: warisi chat/privasi pemanggil, bukan chat terlihat.
         let routeContext = capturedRouteContext(
@@ -4816,6 +4922,102 @@ final class AppStore {
         return (answer, false, records112)
     }
 
+    /// RONDE148_BROWSER_GOAL_GROUNDING: grounding tujuan
+    /// browser. Swift menavigasi URL ter-resolve + membaca
+    /// DOM (observasi terstruktur, pola Playwright MCP /
+    /// browser-use / Hermes snapshot-ref), menampilkan
+    /// browser ke user, lalu:
+    /// - buka/baca saja -> laporan dari isi nyata halaman;
+    /// - login/token/password -> halaman sudah terbuka,
+    ///   langkah kredensial milik user via Ambil Alih
+    ///   (agent tidak mengotomatisasi kredensial);
+    /// - aksi lain -> subagen browser melanjutkan DARI
+    ///   state ter-grounding ini; hasil manual/junk ditolak
+    ///   verifier dan diganti laporan grounding berbukti.
+    /// Tidak pernah ceramah manual / karangan tidak punya tool.
+    func runBrowserGoal148(goal: BrowserGoal148.Goal,
+                           prompt: String)
+        async -> (String, Bool, [ToolCallRecord]) {
+        agentTerminal.status(
+            "Browser grounding: \(goal.label) -> \(goal.url)",
+            actor: "browser")
+        showBrowserSheet = true
+        var records148: [ToolCallRecord] = []
+        func record148(_ name: String, _ args: String,
+                       _ out: String, _ err: Bool) {
+            records148.append(ToolCallRecord(
+                id: UUID().uuidString, name: name,
+                argumentsJSON: args,
+                result: String(LocalSentinel.censor(out).prefix(400)),
+                isError: err, status: "done"))
+        }
+        let navArgs = "{\"url\":\"\(goal.url)\",\"wait_ms\":15000}"
+        let (navOut, navErr) = await executeSingleToolDirect(
+            name: "browser_navigate", argumentsJSON: navArgs)
+        record148("browser_navigate", navArgs, navOut, navErr)
+        if navErr {
+            return ("Gagal membuka \(goal.label) (\(goal.url)): "
+                + String(LocalSentinel.censor(navOut).prefix(400)),
+                true, records148)
+        }
+        let readArgs = "{\"mode\":\"interactive\",\"max_chars\":12000}"
+        let (readOut, readErr) = await executeSingleToolDirect(
+            name: "browser_read_dom", argumentsJSON: readArgs)
+        record148("browser_read_dom", readArgs, readOut, readErr)
+        let lines148 = SubagentReport106.contentLines112(
+            readErr ? navOut : readOut, maxLines: 5)
+        var grounded = "Browser sudah kubuka ke \(goal.label): \(goal.url)"
+        if !lines148.isEmpty {
+            grounded += "\nIsi halaman saat ini:\n"
+                + lines148.enumerated()
+                    .map { "\($0.offset + 1). \($0.element)" }
+                    .joined(separator: "\n")
+        }
+        if goal.needsTakeover {
+            // Kredensial/token: agent membuka halamannya,
+            // user menyelesaikan langkah rahasia di halaman
+            // yang sama, lalu Serahkan untuk lanjut.
+            grounded += "\n\nHalaman \(goal.label) sudah terbuka di browser bays.Ai. "
+                + "Langkah login/token/password adalah langkah kredensialmu: "
+                + "ketuk Ambil Alih di kartu browser, selesaikan di halaman ini, "
+                + "lalu ketuk Serahkan — aku lanjutkan dari titik yang sama. "
+                + "Token yang kamu buat jangan ditempel di chat; simpan di "
+                + "Atur > Connections."
+            return (grounded, false, records148)
+        }
+        if !goal.actionBeyondRead {
+            return (grounded, false, records148)
+        }
+        // Aksi di luar baca: model melanjutkan dari state
+        // nyata, bukan dari nol.
+        let groundedTask = """
+        Tugas user: \(prompt)
+        Browser SUDAH dibuka agent ke \(goal.url) dan snapshot \
+        halaman sudah dibaca. Isi halaman saat ini:
+        \(lines148.joined(separator: "\n"))
+        Lanjutkan langkah berikutnya dengan tool browser dari \
+        state ini. DILARANG menyuruh user manual, DILARANG \
+        mengklaim tidak punya tool browser. Login/OTP/CAPTCHA \
+        saja yang boleh minta Ambil Alih.
+        """
+        let (answer, failed, graphRecords) = await runTaskGraphV3(
+            args: ["nodes": [["id": "main", "title": "Browser",
+                              "profile": "browser",
+                              "task": groundedTask,
+                              "browser": true]]])
+        records148.append(contentsOf: graphRecords)
+        let cleaned = IntentClassifier.cleanFinalAnswer(answer)
+        if failed || cleaned.isEmpty
+            || SubagentReport106.isJunkFinal114(cleaned) {
+            return (grounded + "\n\nLangkah lanjutan belum "
+                + "selesai diverifikasi dari halaman ini; "
+                + "browser tetap terbuka di \(goal.url) untuk "
+                + "dilanjutkan, bukan diserahkan manual.",
+                true, records148)
+        }
+        return (cleaned, false, records148)
+    }
+
     /// RONDE113_FINAL_EVIDENCE: berita deterministik —
     /// web_search langsung, ringkas baris isi nyata hasil
     /// pencarian; hasil kosong/gagal dicoba sekali query
@@ -4875,19 +5077,25 @@ final class AppStore {
     }
 
     /// CoreV3: DynamicGraphOrchestrator + ScopedSubagentRunner (satu pintu AppStore).
-    func runTaskGraphV3(args: [String: Any]) async -> (String, Bool) {
+    func runTaskGraphV3(args: [String: Any]) async -> (String, Bool, [ToolCallRecord]) {
         // RONDE40_GRAPH_EPOCH: tangkap generation restore sinkron saat
         // graf dimulai; restore di tengah jalan membatalkan graf agar
         // hasil node pra-restore tidak dicatat ke state hasil restore.
         let graphRestoreGeneration = PersistenceStore.currentRestoreGeneration
+        // RONDE144_SUBAGENT_RESTORE_GATE: graf tidak mulai di
+        // tengah restore (jalur intent berita/browser/riset
+        // sampai sini tanpa gate tool ronde125 yang sempit).
+        if ScopedSubagentRunner.restoreBlocked144 {
+            return (ScopedSubagentRunner.restoreHeldText144, true, [])
+        }
         let raw = args["nodes"] as? [[String: Any]] ?? []
-        guard !raw.isEmpty else { return ("task_graph_v3: nodes wajib diisi.", true) }
+        guard !raw.isEmpty else { return ("task_graph_v3: nodes wajib diisi.", true, []) }
         let orchestrator = DynamicGraphOrchestrator()
         let nodes = raw.map { V3Node(id: $0["id"] as? String ?? UUID().uuidString,
             title: $0["title"] as? String ?? "", profile: $0["profile"] as? String ?? "researcher",
             task: $0["task"] as? String ?? "", dependsOn: $0["depends_on"] as? [String] ?? [],
             browser: $0["browser"] as? Bool ?? false) }
-        if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true) }
+        if let err = orchestrator.load(nodes) { return ("TASK_GRAPH_V3_INVALID: \(err)", true, []) }
         // Ronde32: warisi chat/privasi pemanggil, bukan chat terlihat.
         let routeContext = capturedRouteContext(
             chatID: Self.toolExecutionContext?.chatID,
@@ -4897,11 +5105,24 @@ final class AppStore {
         // append duplikat); urutan node pertama kali tampil dipertahankan.
         var reportByNode: [String: String] = [:]
         var reportOrder: [String] = []
+        // RONDE147_GRAPH_FINAL_EVIDENCE: evidence + tool nyata
+        // per node disimpan terpisah dari laporan ringkas;
+        // final kosong wajib jatuh ke evidence ini, dan
+        // toolsUsed node jadi ToolCallRecord pesan (toolCount
+        // Remote bukan 0 padahal 5 tool jalan, bukti ronde143).
+        var evidenceByNode147: [String: String] = [:]
+        var toolRecords147: [ToolCallRecord] = []
         var guardCycles = 0
         var cancelledByRestore = false
+        // ronde149 dynamic replan: node gagal terminal memicu satu
+        // node recovery beda strategi via addNode orchestrator.
+        var recoveryAdded149: Set<String> = []
+        var recovered149: Set<String> = []
         graphLoop: while !orchestrator.isComplete && guardCycles < 64 {
             // RONDE40_GRAPH_EPOCH: cek tiap gelombang sebelum node baru.
-            if PersistenceStore.currentRestoreGeneration != graphRestoreGeneration {
+            // RONDE144_SUBAGENT_RESTORE_GATE: fase artefak restore
+            // (generasi belum bump) ikut membatalkan graf.
+            if ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) {
                 cancelledByRestore = true
                 break graphLoop
             }
@@ -4913,6 +5134,13 @@ final class AppStore {
                 // node berikutnya tidak spawn sub-agen sesudah Stop.
                 if Task.isCancelled {
                     agentTerminal.status("Graf dibatalkan user antar-node", actor: "graph", isError: true)
+                    break graphLoop
+                }
+                // RONDE144_SUBAGENT_RESTORE_GATE: node berikutnya
+                // dalam gelombang yang sama tidak spawn sub-agen
+                // sesudah restore mulai menyeberang.
+                if ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) {
+                    cancelledByRestore = true
                     break graphLoop
                 }
                 agentTerminal.status("Node \(node.id) [\(node.profile)] mulai: \(node.title.isEmpty ? node.task : node.title)", actor: "graph")
@@ -4927,6 +5155,7 @@ final class AppStore {
                     let outcome = await self.runSpecialistSubagentDetailed(
                         args: ["profile": profile.id, "task": prompt,
                                "allowed_tools_override": tools,
+                               "prior_results": deps,
                                "tools_disabled": tools.isEmpty],
                         chatID: routeContext.chatID,
                         privacyLevel: routeContext.privacyLevel)
@@ -4934,9 +5163,19 @@ final class AppStore {
                 }
                 // RONDE40_GRAPH_EPOCH: restore terjadi selama await node;
                 // hasil node ini dari state pra-restore, jangan dicatat.
-                if PersistenceStore.currentRestoreGeneration != graphRestoreGeneration {
+                // RONDE144_SUBAGENT_RESTORE_GATE: termasuk fase
+                // artefak yang generasinya belum bump.
+                if ScopedSubagentRunner.restoreCrossed144(graphRestoreGeneration) {
                     cancelledByRestore = true
                     break graphLoop
+                }
+                evidenceByNode147[node.id] = result.evidence
+                for tool147 in result.toolsUsed {
+                    toolRecords147.append(ToolCallRecord(
+                        id: UUID().uuidString, name: tool147,
+                        argumentsJSON: "{}",
+                        result: String(result.evidence.prefix(400)),
+                        isError: false, status: "done"))
                 }
                 let ok = result.status == "SUCCEEDED"
                 agentTerminal.status("Node \(node.id) \(result.status): \(result.summary)", actor: "graph", isError: !ok)
@@ -4967,6 +5206,42 @@ final class AppStore {
                                         deltaE: result.evidence.isEmpty ? 0 : 0.5,
                                         summary: result.summary)
                 }
+                // ronde149: gagal terminal (bukan auth, bukan recovery
+                // sendiri) -> addNode recovery profil/strategi berbeda.
+                if !ok, result.status != "BLOCKED_AUTH",
+                   !node.id.hasSuffix("-recovery"),
+                   recoveryAdded149.insert(node.id).inserted,
+                   orchestrator.nodes.first(where: { $0.id == node.id })?.isTerminal == true {
+                    let failedNode149 = CognitivePlanNode(
+                        id: node.id, title: node.title, profile: node.profile,
+                        task: node.task, dependsOn: node.dependsOn,
+                        browser: node.browser, acceptance: node.acceptance)
+                    let rec149 = CognitiveCore.recoveryNode(
+                        failed: failedNode149, failureSummary: result.summary)
+                    let recErr149 = orchestrator.addNode(
+                        V3Node(id: rec149.id, title: rec149.title,
+                               profile: rec149.profile, task: rec149.task,
+                               browser: rec149.browser),
+                        acceptance: rec149.acceptance.isEmpty
+                            ? "Evidence nyata untuk tujuan" : rec149.acceptance)
+                    if recErr149 == nil {
+                        let revived149 = orchestrator.reviveDependents149(
+                            of: node.id, recoveryID: rec149.id)
+                        if !revived149.isEmpty {
+                            agentTerminal.status(
+                                "Dependen dihidupkan: \(revived149.joined(separator: ", "))",
+                                actor: "cognitive")
+                        }
+                    }
+                    agentTerminal.status(
+                        recErr149 == nil
+                            ? "Replan dinamis: node recovery \(rec149.id) [\(rec149.profile)] ditambahkan"
+                            : "Replan ditolak orchestrator: \(recErr149 ?? "")",
+                        actor: "cognitive", isError: recErr149 != nil)
+                }
+                if ok, node.id.hasSuffix("-recovery") {
+                    recovered149.insert(String(node.id.dropLast("-recovery".count)))
+                }
                 // Laporan sub-agen wajib; final hanya ringkasan manusia.
                 // RONDE113_FINAL_EVIDENCE: laporan final node
                 // tidak pernah generik bila evidence berisi isi.
@@ -4976,7 +5251,7 @@ final class AppStore {
                 if reportByNode[node.id] == nil { reportOrder.append(node.id) }
                 reportByNode[node.id] = summary.isEmpty
                     ? "Tugas belum menghasilkan laporan berbukti."
-                    : String(summary.prefix(1200))
+                    : String(summary.prefix(2400))
             }
         }
         // RONDE40_GRAPH_EPOCH: laporan jujur dibatalkan restore; node
@@ -4985,17 +5260,46 @@ final class AppStore {
             agentTerminal.status("Graf dibatalkan: restore mengubah data di tengah jalan", actor: "graph", isError: true)
             let partial = reportOrder.compactMap { reportByNode[$0] }
             let note = "TASK_GRAPH_V3_DIBATALKAN_RESTORE: restore mengubah data di tengah graf; node berikutnya tidak dijalankan dan hasil node yang sedang berjalan tidak dicatat. Jalankan ulang sesudah restore selesai."
-            return (partial.isEmpty ? note : note + "\n\n" + partial.joined(separator: "\n\n"), true)
+            return (partial.isEmpty ? note : note + "\n\n" + partial.joined(separator: "\n\n"), true, toolRecords147)
         }
         // Ronde 26: node non-terminal sesudah loop (guard gelombang habis/
         // wave kosong) adalah gagal, bukan sukses diam-diam.
         let failed = orchestrator.nodes.contains { !$0.isTerminal }
             || orchestrator.nodes.contains {
                 ["FAILED", "FROZEN", "BLOCKED_AUTH"].contains($0.status)
+                    && !recovered149.contains($0.id)
             }
-        let report = reportOrder.compactMap { reportByNode[$0] }
-        let joined115 = IntentClassifier.cleanFinalAnswer(
+        // ronde149 final sintesis: node verify/recovery sukses adalah
+        // jawaban final, bukan tempelan semua laporan node.
+        let terminal149 = ["verify", "main-recovery", "gather-recovery"]
+            .first { id in
+                orchestrator.nodes.first(where: { $0.id == id })?.status == "SUCCEEDED"
+                    && reportByNode[id] != nil
+            }
+        let report = terminal149.map { [reportByNode[$0] ?? ""] }
+            ?? reportOrder.compactMap { reportByNode[$0] }
+        var joined115 = IntentClassifier.cleanFinalAnswer(
             report.joined(separator: "\n\n"))
+        // RONDE147_GRAPH_FINAL_EVIDENCE: laporan ringkas kosong/
+        // junk padahal node SUCCEEDED ber-evidence nyata ->
+        // final WAJIB dari evidence node, bukan error kosong.
+        if joined115.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+            || SubagentReport106.isJunkFinal114(joined115) {
+            let evidence147 = reportOrder
+                .compactMap { evidenceByNode147[$0] }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if let fromEvidence147 = SubagentReport106
+                .finalFromEvidence113(summary: "",
+                                      evidence: evidence147) {
+                joined115 = IntentClassifier
+                    .cleanFinalAnswer(fromEvidence147)
+                if !joined115.isEmpty {
+                    logActivity("RONDE147: final graf dari evidence node SUCCEEDED")
+                }
+            }
+        }
         // RONDE115_GRAPH_NEVER_EMPTY: laporan graf kosong
         // (model kosong tanpa tool) diganti error jujur agar
         // pemanggil bisa fallback, bukan jawaban kosong.
@@ -5003,9 +5307,23 @@ final class AppStore {
             in: .whitespacesAndNewlines).isEmpty {
             return ("Model tidak mengembalikan laporan berbukti "
                 + "untuk tugas ini (tanpa teks dan tanpa hasil "
-                + "tool yang bisa diringkas).", true)
+                + "tool yang bisa diringkas).", true, toolRecords147)
         }
-        return (joined115, failed)
+        // ronde149 EvidenceVerifier: final diperiksa terhadap
+        // kriteria+evidence+tool tercatat; isu dicatat terminal,
+        // bukan sukses diam-diam.
+        let verdict149 = EvidenceVerifier.verify(
+            criteria: args["criteria"] as? [String] ?? ["evidence sumber"],
+            evidence: evidenceByNode147.values.joined(separator: "\n"),
+            finalAnswer: joined115,
+            toolsUsed: toolRecords147.map(\.name))
+        agentTerminal.status(
+            verdict149.passed
+                ? "EvidenceVerifier lulus (skor \(verdict149.score))"
+                : "EvidenceVerifier isu: \(verdict149.issues.joined(separator: "; "))",
+            actor: "verifier", isError: !verdict149.passed)
+        return (joined115, failed || !verdict149.passed,
+                toolRecords147)
     }
 
     /// Apex12 LOOPBACK: 12 cek deterministik lokal ApexBenchmarkSuite.
@@ -5351,7 +5669,9 @@ final class AppStore {
         }
         if name == "task_graph_v3" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else { return ("Argumen task_graph_v3 bukan JSON valid.", true) }
-            return await runTaskGraphV3(args: args)
+            let (graphAnswer147, graphFailed147, _) =
+                await runTaskGraphV3(args: args)
+            return (graphAnswer147, graphFailed147)
         }
         if failedCallBlocker.shouldBlock(name, argumentsJSON) {
             return ("DUPLICATE_FAILED_BLOCKED: panggilan identik sudah gagal; ubah strategi/argumen.", true)

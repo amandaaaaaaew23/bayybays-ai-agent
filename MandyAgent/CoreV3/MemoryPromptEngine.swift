@@ -70,6 +70,24 @@ enum MemoryPromptEngine {
     static let ronde31Marker = "ronde31-memory-data-labels"
     static var summary: String { "5 lapis · FTS5 · playbook" }
 
+    // RONDE145_MEMORY_RESTORE_GATE: build/recall membaca
+    // L2/L3 SQLite tanpa gate dan remember/learn hanya
+    // ter-gate fence+generasi di tulis SQLite, jadi fase
+    // artefak staging/rollback/jurnal Drive (generasi belum
+    // bump) mencampur memori dunia lama/setengah-swap ke
+    // prompt dan menulis fakta/playbook dunia lama ke DB
+    // hasil restore. Gate = recovery ronde51 (sama
+    // ronde138-144) + generasi yang diikat di pintu masuk.
+    nonisolated static var restoreBlocked145: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    nonisolated static func restoreCrossed145(_ generation: Int) -> Bool {
+        restoreBlocked145
+            || generation != PersistenceStore.currentRestoreGeneration
+    }
+    nonisolated static let restoreHeldText145 =
+        "RESTORE_IN_PROGRESS_RONDE145: restore berjalan; memori episodik/playbook ditahan, coba lagi sesudah restore selesai."
+
     // MARK: Bangun bundle
 
     /// Susun system prompt dari 5 lapis dalam anggaran `maxChars`.
@@ -84,6 +102,10 @@ enum MemoryPromptEngine {
                       history: [V3HistoryTurn] = [],
                       maxChars: Int = 9_600,
                       recallLimit: Int = 8) async -> V3PromptBundle {
+        // RONDE145_MEMORY_RESTORE_GATE: generasi bundle diikat
+        // di pintu; L2/L3 SQLite dunia lain tidak dicampur ke
+        // snapshot L0/L1/L4 pemanggil.
+        let generation145 = PersistenceStore.currentRestoreGeneration
         let budget = max(1_200, maxChars)
         func cap(_ layer: V3MemoryLayer) -> Int {
             max(240, Int(Double(budget) * layer.budgetShare))
@@ -104,7 +126,10 @@ enum MemoryPromptEngine {
                             sourceCount: facts.count, droppedCount: l1.dropped))
 
         // L2 — episodik: recall FTS5 lokal; kosong bila query tak bermakna.
-        let recalled = await recall(query: query, limit: recallLimit)
+        // RONDE145_MEMORY_RESTORE_GATE: recall memakai generasi
+        // bundle, bukan menangkap generasi baru sesudah swap.
+        let recalled = await recall(query: query, limit: recallLimit,
+                                    generation: generation145)
         let l2 = fit(recalled.map { "- \($0)" }, cap: cap(.episodic))
         layers.append(.init(layer: .episodic, text: l2.text,
                             sourceCount: recalled.count, droppedCount: l2.dropped))
@@ -112,9 +137,11 @@ enum MemoryPromptEngine {
         // L3 — playbook domain: pelajaran dari kegagalan sebelumnya.
         var playbookText = ""
         var playbookCount = 0
-        if let domain, !domain.isEmpty,
+        // RONDE145_MEMORY_RESTORE_GATE: playbook hanya dibaca
+        // dan dipakai bila belum menyeberang restore.
+        if let domain, !domain.isEmpty, !restoreCrossed145(generation145),
            let body = await SQLiteStoreEngine.shared.playbook(domain: domain),
-           !body.isEmpty {
+           !body.isEmpty, !restoreCrossed145(generation145) {
             playbookCount = 1
             playbookText = truncate(clean(body), to: cap(.procedural)).text
         }
@@ -127,6 +154,19 @@ enum MemoryPromptEngine {
                             sourceCount: history.count,
                             droppedCount: compressed.droppedTurns))
 
+        // RONDE145_MEMORY_RESTORE_GATE: penyeberangan di await
+        // terakhir tetap mengosongkan L2/L3 (fail-closed);
+        // L0/L1/L4 snapshot pemanggil murni teks, bebas.
+        if restoreCrossed145(generation145) {
+            layers = layers.map { layer in
+                (layer.layer == .episodic || layer.layer == .procedural)
+                    ? V3PromptLayer(layer: layer.layer, text: "",
+                                    sourceCount: 0,
+                                    droppedCount: layer.sourceCount
+                                        + layer.droppedCount)
+                    : layer
+            }
+        }
         return V3PromptBundle(systemPrompt: render(layers), layers: layers)
     }
 
@@ -169,8 +209,19 @@ enum MemoryPromptEngine {
     }
 
     static func recall(query: String, limit: Int = 8) async -> [String] {
-        guard let match = ftsQuery(from: query) else { return [] }
+        // RONDE145_MEMORY_RESTORE_GATE: generasi diikat di pintu
+        // recall publik; jalur build meneruskan generasinya.
+        return await recall(query: query, limit: limit,
+                     generation: PersistenceStore.currentRestoreGeneration)
+    }
+    private static func recall(query: String, limit: Int,
+                               generation: Int) async -> [String] {
+        guard !restoreCrossed145(generation),
+              let match = ftsQuery(from: query) else { return [] }
         let rows = await SQLiteStoreEngine.shared.searchMemory(match, limit: limit)
+        // RONDE145_MEMORY_RESTORE_GATE: hasil yang menyeberang
+        // restore dibuang, bukan masuk prompt dunia baru.
+        guard !restoreCrossed145(generation) else { return [] }
         return dedupe(rows.map(clean).filter { !$0.isEmpty })
     }
 
@@ -184,6 +235,10 @@ enum MemoryPromptEngine {
               !PhysicalAndSecurityGovernor.containsRawSecret(title) else { return false }
         let t = clean(title), b = clean(body)
         guard !t.isEmpty, !b.isEmpty else { return false }
+        // RONDE145_MEMORY_RESTORE_GATE: fase artefak lolos gate
+        // fence+generasi SQLite; tahan terang (false) di sini
+        // sebelum dispatch tulis agar pemanggil tahu gagal.
+        guard !restoreCrossed145(generation) else { return false }
         return await SQLiteStoreEngine.shared.remember(title: String(t.prefix(160)),
                                                 body: String(b.prefix(4_000)),
                                                 tags: clean(tags), generation: generation)
@@ -209,7 +264,13 @@ enum MemoryPromptEngine {
         let cleanLesson = clean(lesson)
         guard !cleanLesson.isEmpty,
               !PhysicalAndSecurityGovernor.containsRawSecret(cleanLesson) else { return }
+        // RONDE145_MEMORY_RESTORE_GATE: RMW playbook tidak
+        // mulai di tengah restore/fase artefak.
+        guard !restoreCrossed145(generation) else { return }
         let existing = await SQLiteStoreEngine.shared.playbook(domain: domain) ?? ""
+        // RONDE145_MEMORY_RESTORE_GATE: existing dunia lama
+        // tidak di-merge ke playbook hasil restore.
+        guard !restoreCrossed145(generation) else { return }
         var lines = existing.split(separator: "\n").map(String.init)
         let entry = "- \(String(cleanLesson.prefix(240)))"
         guard !lines.contains(entry) else { return }
@@ -217,6 +278,9 @@ enum MemoryPromptEngine {
         while lines.joined(separator: "\n").count > 1_200, lines.count > 1 {
             lines.removeFirst()
         }
+        // RONDE145_MEMORY_RESTORE_GATE: cek terakhir sebelum
+        // dispatch simpan (restore bisa mulai saat merge sinkron).
+        guard !restoreCrossed145(generation) else { return }
         await SQLiteStoreEngine.shared.savePlaybook(
             domain: domain, body: lines.joined(separator: "\n"), generation: generation)
     }

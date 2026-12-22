@@ -22,12 +22,12 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
         SpecialistProfile(
             id: "researcher", name: "Riset", emoji: "🔎",
             soul: "Kamu subagent RISET bays.Ai. Cari sumber nyata via web_search/web_fetch/browser, bedakan fakta/inferensi/dugaan, sebut URL sumber.",
-            allowedTools: ["web_search", "web_fetch", "browser_navigate", "browser_read_dom", "get_datetime"],
+            allowedTools: ["web_search", "web_fetch", "browser_navigate", "browser_read_dom", "browser_click", "browser_type", "get_datetime"],
             maxSteps: 6),
         SpecialistProfile(
             id: "browser", name: "Browser", emoji: "🌐",
             soul: "Kamu subagent BROWSER bays.Ai. Operasikan browser sampai tugas selesai: buka, ketik, kirim, tunggu, baca balasan. Jangan berhenti di halaman terbuka dan jangan menyuruh user mengetik. Login/OTP/CAPTCHA = minta Ambil Alih.",
-            allowedTools: ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_wait", "browser_chat_turn"],
+            allowedTools: ["browser_navigate", "browser_snapshot", "browser_read_dom", "browser_click", "browser_type", "browser_fill_form", "browser_select", "browser_scroll", "browser_find", "browser_wait", "browser_tabs", "browser_chat_turn"],
             maxSteps: 8),
         SpecialistProfile(
             id: "data", name: "Data", emoji: "📊",

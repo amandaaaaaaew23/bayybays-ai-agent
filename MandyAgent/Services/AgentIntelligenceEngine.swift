@@ -452,7 +452,12 @@ enum AgentVerifierGate {
         "tidak punya akses real-time",
         "sebagai ai, saya tidak bisa",
         "sebagai asisten teks",
-        "silakan buka menu pengaturan secara manual"
+        "silakan buka menu pengaturan secara manual",
+        // RONDE148_BROWSER_GOAL_GROUNDING: frasa persis
+        // kegagalan device ronde143.
+        "tidak punya tool", "tidak memiliki tool",
+        "buka safari", "buka chrome", "manual 30 detik",
+        "jalur paling cepat (manual", "tempel token"
     ]
 
     /// Evaluasi apakah giliran tanpa tool call boleh diterima sebagai jawaban selesai, atau harus ditolak & dikoreksi.

@@ -781,3 +781,31 @@ Berlaku untuk semua yang mengubah bays.Ai (Mandy, subagent, jadwal otonom, manus
 ## Lisensi & kepemilikan
 
 Proyek pribadi Bayu Setyawan (BAYYBAYS). Repositori publik atas keputusan Bayu demi GitHub Actions gratis; itu bukan undangan kontribusi publik dan bukan lisensi terbuka, kecuali Bayu menyatakan lain. Jangan memasukkan secret, kode pairing, API key, atau data pribadi ke repo/README.
+
+## Ronde149 — Cognitive Architecture Reset (22 Des 2026)
+
+Aturan project: `DIRECTIVE-COGNITIVE-RESET.md` (di luar repo app).
+Deliverables: `ARCHITECTURE-AUDIT.md`, `BAYS-COGNITIVE-ARCHITECTURE.md`,
+`ROOT-CAUSE-REPORT.md`, `AGENT-BENCHMARK.md`, `MIGRATION-REPORT.md`.
+
+Non-teknis: agent sekarang menilai tujuan/kompleksitas dulu, menyusun
+rencana, subagen menerima konteks relevan (tujuan induk, riwayat, memory,
+skill), Browser Agent benar-benar boleh navigasi/klik/ketik dengan
+approval mutasi, node gagal memicu rencana pemulihan beda strategi,
+jawaban final diperiksa terhadap evidence, model gratis dipilih dari
+kemampuan teruji. Batasan jujur: compile dan device ronde149 BELUM
+terbukti; IPA tidak dikirim sebelum acceptance + izin Bayu.
+
+Teknis: modul baru `MandyAgent/CoreV3/CognitiveCore.swift`
+(CognitiveCore/ContextPackageBuilder/CapabilityPolicy/
+AdaptiveModelRouter/EvidenceVerifier/ToolRegistryValidator/
+CognitiveBenchmark) terintegrasi `AppStore.agentLoop`,
+`runTaskGraphV3` (addNode recovery + verifier),
+`runSpecialistSubagentDetailedInternal` (context package),
+`ScopedSubagentRunner` (capability policy, cap evidence naik),
+`FreeModelRouter` (router adaptif). Emulator 1195/1195, full_audit
+22/22, Apex12 simulasi 12/12 — bukan bukti compile/device.
+Review independen ronde149 menemukan fatal privasi context package,
+crash router id duplikat/partisi ZDR, recovery multi-step verify beku;
+semuanya diperbaiki ronde149b (detail MIGRATION-REPORT.md). Compile dan
+device tetap belum terbukti.

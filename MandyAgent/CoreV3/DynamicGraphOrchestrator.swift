@@ -77,6 +77,24 @@ final class DynamicGraphOrchestrator {
     // ter-drop sesudah swap, bukan menulis node lama ke DB baru.
     private var generation = PersistenceStore.currentRestoreGeneration
     var restoreGeneration: Int { generation }
+    // RONDE146_GRAPH_RESTORE_GATE: mutator graf tidak punya
+    // gate sendiri (pemanggil AppStore ter-gate ronde144 di
+    // level loop, heartbeatTask otonom tidak); fase artefak
+    // staging/rollback/jurnal Drive (generasi belum bump)
+    // dan generasi basi sesudah swap tetap memutasi graf,
+    // readyWave tetap melepas node dunia lama untuk
+    // di-dispatch, persist saja yang ter-drop gate SQLite.
+    // Gate = recovery ronde51 (sama ronde138-145) + generasi
+    // instance yang diikat load/restore (ronde40).
+    nonisolated static var restoreBlocked146: Bool {
+        PersistenceStore.launchRecoveryPending51
+    }
+    private var restoreCrossed146: Bool {
+        Self.restoreBlocked146
+            || generation != PersistenceStore.currentRestoreGeneration
+    }
+    nonisolated static let restoreHeldText146 =
+        "RESTORE_IN_PROGRESS_RONDE146: restore berjalan; graf ditahan, coba lagi sesudah restore selesai."
     static let statuses = ["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "FROZEN", "BLOCKED_AUTH"]
     /// Siklus nol progres berturut sebelum cabang dibekukan.
     static let freezeAfterZeroCycles = 3
@@ -85,6 +103,8 @@ final class DynamicGraphOrchestrator {
     /// Validasi: id unik & terisi, dependensi dikenal, tanpa siklus.
     /// Tidak ada batas jumlah node/depth (fisika governor yang membatasi).
     func load(_ newNodes: [V3Node]) -> String? {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !Self.restoreBlocked146 else { return Self.restoreHeldText146 }
         if let error = Self.validate(newNodes) { return error }
         generation = PersistenceStore.currentRestoreGeneration // RONDE40_GRAPH_EPOCH
         let t = Date().timeIntervalSince1970
@@ -139,6 +159,8 @@ final class DynamicGraphOrchestrator {
     /// kemiripan token tugas (Jaccard); anak yang meniru tugas leluhur
     /// hampir persis ditolak walau kata-katanya digeser sedikit.
     func spawnChild(parentID: String, child: V3Node, acceptance: String) -> String? {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return Self.restoreHeldText146 }
         guard !acceptance.trimmingCharacters(in: .whitespaces).isEmpty else { return "Kriteria penerimaan wajib" }
         guard let parent = nodes.first(where: { $0.id == parentID }) else { return "Induk tidak ditemukan: \(parentID)" }
         guard !nodes.contains(where: { $0.id == child.id }) else { return "Id node duplikat: \(child.id)" }
@@ -162,6 +184,8 @@ final class DynamicGraphOrchestrator {
     }
     /// Tambah node bebas (ekspansi graf dari temuan nyata), tetap tervalidasi.
     func addNode(_ node: V3Node, acceptance: String) -> String? {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return Self.restoreHeldText146 }
         guard !acceptance.trimmingCharacters(in: .whitespaces).isEmpty else { return "Kriteria penerimaan wajib" }
         guard PhysicalAndSecurityGovernor.shared.canSpawn else { return "Governor fisik: spawn ditunda" }
         var inserted = node; inserted.acceptance = acceptance
@@ -193,6 +217,8 @@ final class DynamicGraphOrchestrator {
     /// heartbeat agar tidak ter-dispatch dua kali. Paralelisme mengikuti
     /// governor; node browser dibatasi jumlah WebView yang aman.
     func readyWave() -> [V3Node] {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return [] }
         let selected = selectReady(); let t = Date().timeIntervalSince1970
         for node in selected {
             guard let i = nodes.firstIndex(where: { $0.id == node.id }) else { continue }
@@ -243,12 +269,16 @@ final class DynamicGraphOrchestrator {
     /// hasil basi/terminal tidak menimpa. Overload attempt untuk pemanggil
     /// yang memegang nomor attempt dari readyWave().
     func record(nodeID: String, succeeded: Bool, deltaE: Double, summary: String, attempt: Int) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].attempts == attempt else {
             logEvent(nodeID: nodeID, kind: "record-basi-ditolak", detail: "attempt \(attempt) bukan terkini"); return
         }
         record(nodeID: nodeID, succeeded: succeeded, deltaE: deltaE, summary: summary)
     }
     func record(nodeID: String, succeeded: Bool, deltaE: Double, summary: String) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
         guard nodes[i].status == "RUNNING" else {
             logEvent(nodeID: nodeID, kind: "record-basi-ditolak", detail: "status \(nodes[i].status) bukan RUNNING"); return
@@ -278,6 +308,8 @@ final class DynamicGraphOrchestrator {
     /// auth; pemanggil wajib memegang status terstruktur
     /// V3SubagentResult, bukan substring ringkasan/kutipan halaman.
     func recordBlockedAuth(nodeID: String, summary: String) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }),
               nodes[i].status == "RUNNING" else { return }
         nodes[i].status = "BLOCKED_AUTH"
@@ -289,6 +321,8 @@ final class DynamicGraphOrchestrator {
         persist(nodes[i]); propagateBlocked()
     }
     func recordFailed(nodeID: String, summary: String) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].status == "RUNNING" else { return }
         nodes[i].status = "FAILED"
         nodes[i].artifactSummary = String( PhysicalAndSecurityGovernor.redact(summary).prefix(600))
@@ -312,8 +346,27 @@ final class DynamicGraphOrchestrator {
             }
         }
     }
+    /// ronde149: hidupkan dependen FROZEN sesudah recovery ditambah:
+    /// dependensi diganti node recovery, status kembali PENDING.
+    @discardableResult
+    func reviveDependents149(of failedID: String, recoveryID: String) -> [String] {
+        var revived: [String] = []
+        for i in nodes.indices
+        where nodes[i].status == "FROZEN" && nodes[i].dependsOn.contains(failedID) {
+            nodes[i].dependsOn = nodes[i].dependsOn.map {
+                $0 == failedID ? recoveryID : $0 }
+            nodes[i].status = "PENDING"; nodes[i].zeroCycles = 0
+            nodes[i].artifactSummary = ""
+            logEvent(nodeID: nodes[i].id, kind: "revive149",
+                     detail: "dependensi \(failedID) -> \(recoveryID)")
+            persist(nodes[i]); revived.append(nodes[i].id)
+        }
+        return revived
+    }
     /// Re-plan node beku/gagal-auth dengan tugas baru yang lebih sempit.
     func replan(nodeID: String, newTask: String, acceptance: String) -> String? {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return Self.restoreHeldText146 }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }) else { return "Node tidak ditemukan: \(nodeID)" }
         guard ["FROZEN", "FAILED", "BLOCKED_AUTH"].contains(nodes[i].status) else { return "Hanya node FROZEN/FAILED/BLOCKED_AUTH yang bisa di-re-plan" }
         guard !newTask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !acceptance.trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -327,6 +380,8 @@ final class DynamicGraphOrchestrator {
 
     // MARK: - Heartbeat & node basi
     func heartbeat(nodeID: String) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return }
         guard let i = nodes.firstIndex(where: { $0.id == nodeID }), nodes[i].status == "RUNNING" else { return }
         nodes[i].heartbeatAt = Date().timeIntervalSince1970; let id = nodeID
         let gen = generation // RONDE40_GRAPH_EPOCH
@@ -337,6 +392,8 @@ final class DynamicGraphOrchestrator {
     /// bisa FROZEN). Kembalikan deskripsi kejadian untuk log/UI.
     @discardableResult
     func tick(now: Double = Date().timeIntervalSince1970, staleAfter seconds: Double = 900) -> [String] {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { return [] }
         var notes: [String] = []
         for i in nodes.indices where nodes[i].status == "RUNNING" {
             let last = nodes[i].heartbeatAt
@@ -351,6 +408,8 @@ final class DynamicGraphOrchestrator {
     }
     /// Heartbeat berkala selama graf berjalan (hentikan saat selesai).
     func startHeartbeat(intervalSeconds: Double = 60, staleAfter seconds: Double = 900) {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !restoreCrossed146 else { stopHeartbeat(); return }
         stopHeartbeat()
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -408,6 +467,8 @@ final class DynamicGraphOrchestrator {
     func snapshot() -> V3GraphSnapshot { V3GraphSnapshot(runID: runID, nodes: nodes, totalDeltaE: totalDeltaE, savedAt: Date().timeIntervalSince1970) }
     /// Pulihkan snapshot; node RUNNING saat crash kembali PENDING.
     func restore(_ snapshot: V3GraphSnapshot) -> String? {
+        // RONDE146_GRAPH_RESTORE_GATE
+        guard !Self.restoreBlocked146 else { return Self.restoreHeldText146 }
         if let error = Self.validate(snapshot.nodes) { return error }
         generation = PersistenceStore.currentRestoreGeneration // RONDE40_GRAPH_EPOCH
         runID = snapshot.runID
