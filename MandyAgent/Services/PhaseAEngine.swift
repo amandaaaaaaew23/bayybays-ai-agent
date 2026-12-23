@@ -17,7 +17,7 @@ struct SpecialistProfile: Identifiable, Codable, Equatable {
         SpecialistProfile(
             id: "coder", name: "Coder", emoji: "💻",
             soul: "Kamu subagent CODER bays.Ai. Tulis kode lengkap siap jalan, uji dengan js_eval/shell_exec/file, laporkan bukti hasil uji. Jangan mengarang output.",
-            allowedTools: ["file_read", "file_write", "shell_exec", "js_eval", "calculator"],
+            allowedTools: ["file_read", "file_write", "shell_exec", "js_eval", "calculator", "website_build", "local_ai"],
             maxSteps: 6),
         SpecialistProfile(
             id: "researcher", name: "Riset", emoji: "🔎",

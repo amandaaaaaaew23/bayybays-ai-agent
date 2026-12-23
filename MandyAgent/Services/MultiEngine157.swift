@@ -2079,6 +2079,9 @@ enum SecretEgressGate159 {
         "app_knowledge", "agent_plan",
         "file_list", "file_read", "file_write", "file_delete",
         "job_list", "job_delete",
+        // Ronde168: murni lokal (file workspace / NaturalLanguage
+        // on-device), tanpa egress jaringan.
+        "website_build", "local_ai",
     ]
     /// Klasifikasi egress eksplisit di luar registry:
     /// orkestrasi (model keluar), shell/js (bisa jaringan),
@@ -2095,6 +2098,8 @@ enum SecretEgressGate159 {
         "clipboard_read", "notify", "location_current",
         "contacts_search", "calendar_events",
         "calendar_create", "reminder_create",
+        // Ronde168: provider gambar eksternal = egress.
+        "image_generate",
     ]
     static func isEgress159(tool name: String) -> Bool {
         let key = name.lowercased()

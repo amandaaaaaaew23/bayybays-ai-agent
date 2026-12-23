@@ -212,6 +212,16 @@ struct MandyAgentApp: App {
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: Binding(
+                get: { store.showWebsiteLocalAISheet },
+                set: { store.showWebsiteLocalAISheet = $0 }
+            )) {
+                WebsiteLocalAIView()
+                    .environment(store)
+                    .preferredColorScheme(store.colorScheme)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
             .sheet(item: Binding(
                 get: { store.mcpServer.pendingApproval },
                 set: { _ in } // penolakan swipe terikat id via onDisappear

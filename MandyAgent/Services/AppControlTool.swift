@@ -443,6 +443,7 @@ extension AppStore {
             case _ where page.contains("browser"): showBrowserSheet = true
             case _ where page.contains("aktivitas") || page.contains("activity"): showActivitySheet = true
             case _ where page.contains("memori") || page.contains("memory"): showMemorySheet = true
+            case _ where page.contains("website") || page.contains("lokal") || page.contains("preview"): showWebsiteLocalAISheet = true
             case _ where page.contains("model"): showModelSelectorSheet = true
             case _ where page.contains("suara") || page.contains("voice") || page.contains("telepon"): showVoiceCallSheet = true
             case _ where page.contains("jobs") || page.contains("jadwal"): showJobsSheet = true
