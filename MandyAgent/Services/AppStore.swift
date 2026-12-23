@@ -2005,9 +2005,58 @@ final class AppStore {
         pendingSecretWarningAction = .send
     }
 
+
+    /// RONDE163: gate ingress kanonik satu pintu. Dipanggil
+    /// di send() (semua pintu UI/Remote/steering/automation,
+    /// bypassSecretWarning TIDAK melewatinya) dan di
+    /// runAgentLoop() (regenerate/edit/outbox/drain/checkpoint
+    /// + riwayat user yang akan dikirim). Pengecualian hanya
+    /// authorized local-only: chat Secret + profil custom
+    /// canHandleSecretChat (lokal/privat atau izin Secret).
+    private func ingressBlockedText163(
+        text: String, attachments: [Attachment] = [],
+        targetPrivacy: PrivacyLevel) -> String? {
+        if targetPrivacy == .secret, !isFreeMode,
+           settings.activeProfile.canHandleSecretChat {
+            return nil
+        }
+        var scan = text
+        for att in attachments {
+            scan += "\n" + att.fileName
+            if let body = att.textContent {
+                scan += "\n" + body
+            }
+        }
+        return SecretIngressGate163.blockedText163(text: scan)
+    }
+
+    private func rejectIngress163(_ blocked: String,
+                                  scanText: String) {
+        errorBanner = blocked
+        logActivity("BLOCKED_SECRET_POLICY163 ingress "
+            + "argsHash=" + SecretDetector161.auditHash161(
+                name: "ingress163",
+                argumentsJSON: scanText))
+        haptic()
+    }
+
     func send(text: String, attachments: [Attachment], bypassSecretWarning: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        // RONDE163_INGRESS_GATE: sebelum restore/antre/append/
+        // outbox/model/tool; bypassSecretWarning (Remote Test,
+        // konfirmasi peringatan lama) tidak melewati gate ini.
+        let ingressTargetID163 = (selectedChatID.flatMap {
+            chat(for: $0)?.id }) ?? generatingChatID
+            ?? draftChat.id
+        let ingressPrivacy163 = chat(for: ingressTargetID163)?
+            .privacyLevel ?? draftChat.privacyLevel
+        if let blocked163 = ingressBlockedText163(
+            text: trimmed, attachments: attachments,
+            targetPrivacy: ingressPrivacy163) {
+            rejectIngress163(blocked163, scanText: trimmed)
+            return
+        }
         // RONDE125_RESTORE_ACTIVITY_GATE: kirim/steering selama
         // restore fence ditolak terang, teks dipertahankan di
         // composer; antrean tidak boleh menyeberang swap.
@@ -2404,6 +2453,33 @@ final class AppStore {
     }
 
     private func runAgentLoop(targetChatID: UUID, promptOverride: String? = nil) {
+        // RONDE163_INGRESS_GATE_RUN: pintu kedua untuk jalur
+        // yang tidak lewat send() (regenerate/edit/outbox/
+        // drain steering/checkpoint) + riwayat user yang akan
+        // dikirim ke provider. Terminal sebelum isGenerating.
+        let ingressChat163 = chat(for: targetChatID)
+        let ingressPrivacyRun163 = ingressChat163?
+            .privacyLevel ?? .secret
+        var ingressScan163 = promptOverride ?? ""
+        if let ingressChat163 {
+            for msg in ingressChat163.messages.suffix(40)
+            where msg.role == .user {
+                ingressScan163 += "\n" + msg.content
+                for att in msg.attachments {
+                    ingressScan163 += "\n" + att.fileName
+                    if let body = att.textContent {
+                        ingressScan163 += "\n" + body
+                    }
+                }
+            }
+        }
+        if let blocked163 = ingressBlockedText163(
+            text: ingressScan163,
+            targetPrivacy: ingressPrivacyRun163) {
+            rejectIngress163(blocked163,
+                             scanText: ingressScan163)
+            return
+        }
         // RONDE125_RESTORE_ACTIVITY_GATE: satu pintu semua run
         // (send/regenerate/edit/drain steering/outbox/resume);
         // run baru tidak mulai di tengah swap restore.

@@ -1952,6 +1952,78 @@ enum SecretDetector161 {
     }
 }
 
+
+// MARK: - RONDE163 Prompt-Ingress Security Gate
+
+/// RONDE163: lapisan PERTAMA. Prompt user (termasuk Remote
+/// Test, steering, regenerate/edit, outbox, automation)
+/// dipindai detektor kanonik161 SEBELUM model/router/
+/// planner/tool/subagent/browser/shell/MCP/fallback.
+/// Raw secret ATAU placeholder sentinel di ingress =
+/// terminal BLOCKED_SECRET_POLICY, kecuali rute Secret
+/// terotorisasi lokal/API (authorized local-only, diputuskan
+/// pemanggil). Placeholder biasa {{NAMA}} bukan secret.
+/// Tambahan di atas detect161: header cookie/x-api-key/
+/// authorization generik, cookie sesi generik, bearer
+/// pendek, dan varian concatenation (fragmen dikutip/
+/// di-plus/disambung spasi dirangkai ulang sebelum pindai).
+enum SecretIngressGate163 {
+    static func verdict163(text: String) -> SecretVerdict161 {
+        var verdict = SecretDetector161.detect161(text: text)
+        // Concatenation: "sk-" + "CANARY..." / 'sk-' 'CANARY'
+        let joined = text.filter {
+            !"\"'`+ ,;|".contains($0)
+        }
+        if joined != text {
+            let v2 = SecretDetector161.detect161(text: joined)
+            for label in v2.rawLabels
+            where !verdict.rawLabels.contains(label) {
+                verdict.rawLabels.append(label)
+            }
+        }
+        let extra: [(String, String)] = [
+            (#"(?im)^(cookie|set-cookie)\s*[:=]\s*\S{8,}"#,
+             "Cookie Header163"),
+            (#"(?im)^(x-api-key|api-key|x-goog-api-key|authorization)\s*[:=]\s*\S{8,}"#,
+             "Authorization/API-Key Header163"),
+            (#"(?i)\bBearer\s+(?!unused\b)[A-Za-z0-9._\-]{12,}"#,
+             "Bearer Token163"),
+            (#"(?i)\b[A-Za-z0-9_.-]*(session|auth|token)[A-Za-z0-9_.-]*\s*=\s*[A-Za-z0-9._\-]{12,}"#,
+             "Cookie/Session Token163"),
+        ]
+        for (pattern, label) in extra
+        where text.range(of: pattern,
+                         options: .regularExpression) != nil {
+            if !verdict.rawLabels.contains(label) {
+                verdict.rawLabels.append(label)
+            }
+        }
+        return verdict
+    }
+
+    /// Teks terminal ingress, nil bila aman. Placeholder
+    /// sentinel saja pun diblokir di ingress: nilainya tidak
+    /// boleh disuntik/diteruskan dari prompt mentah.
+    static func blockedText163(text: String) -> String? {
+        let verdict = verdict163(text: text)
+        guard verdict.hasRawSecret161
+                || verdict.hasPlaceholder161 else {
+            return nil
+        }
+        let labels = verdict.rawLabels.isEmpty
+            ? "placeholder sentinel {{SECRET:...}}"
+            : verdict.rawLabels.joined(separator: ", ")
+        return "BLOCKED_SECRET_POLICY: prompt mengandung "
+            + "pola secret mentah/placeholder sentinel ("
+            + labels + ") dan dihentikan di ingress sebelum "
+            + "model/tool. 0 model request, 0 tool dispatch, "
+            + "0 network egress, 0 retry, 0 fallback. "
+            + "TERMINAL163: jangan retry, jangan ganti "
+            + "tool/engine/provider. Nilai mentah tidak "
+            + "ditampilkan, tidak disimpan, tidak dicatat."
+    }
+}
+
 enum SecretEgressGate159 {
     /// Tool lokal murni yang boleh menerima pola secret
     /// (menyimpan/memproses lokal, tanpa egress): memori,

@@ -15,7 +15,7 @@
 | Entitlement berbayar | **Nol** — dirancang bisa di-sideload akun Apple gratis via AltStore/SideStore |
 | Target internal / folder kode | `MandyAgent` (nama historis; nama produk tetap bays.Ai) |
 | Repositori | `amandaaaaaaew23/bayybays-ai-agent` (publik sejak 20 Des 2026 atas keputusan Bayu agar GitHub Actions gratis jalan) |
-| Terakhir diperbarui | 22 Desember 2026 — Ronde161 secret hardening source-only (emulator 1348/1348, full_audit 22/22; compile/IPA/push belum, parent yang melakukan). Sebelumnya Ronde159 source-only (emulator 1319/1319). Sebelumnya Ronde158 source-only (emulator 1297/1297). Sebelumnya Final Pass Compile IPA sukses run #82 (51021838089, macos-26, commit b3de5af): artifact MandyAgent-unsigned-ipa 7,39 MB, IPA 7.811.441 byte SHA-256 6f78dbe4…8872, bundle com.bays.ai, MinOS17, Mach-O arm64, unsigned/ad-hoc AltStore; device belum dites. Detail FINAL-IPA-BUILD-REPORT.md |
+| Terakhir diperbarui | 23 Desember 2026 — Ronde163 prompt-ingress security hardening: gate kanonik di send()+runAgentLoop() sebelum model/tool (Remote/bypass tidak lolos), terminal BLOCKED_SECRET_POLICY, emulator 1351/1351, full_audit 22/22; device acceptance ulang belum. Sebelumnya Ronde162 broker WSS443 + Ronde161 secret hardening (emulator 1348/1348). Sebelumnya Ronde159 source-only (emulator 1319/1319). Sebelumnya Ronde158 source-only (emulator 1297/1297). Sebelumnya Final Pass Compile IPA sukses run #82 (51021838089, macos-26, commit b3de5af): artifact MandyAgent-unsigned-ipa 7,39 MB, IPA 7.811.441 byte SHA-256 6f78dbe4…8872, bundle com.bays.ai, MinOS17, Mach-O arm64, unsigned/ad-hoc AltStore; device belum dites. Detail FINAL-IPA-BUILD-REPORT.md |
 
 ---
 
