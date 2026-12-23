@@ -494,7 +494,11 @@ final class FreeModelRouter {
                             messages: messages,
                             activeSkills: activeSkills,
                             forceDisableTools: disableTools,
-                            ttftTimeoutSeconds: 15,
+                            // Ronde164 V4: 45 dtk agar model reasoning
+                            // tidak dibunuh watchdog sebelum token
+                            // bermakna pertama (sebelumnya 15).
+                            ttftTimeoutSeconds: settings.agentLoopV4Enabled
+                                ? AgentLoopV4.ttftTimeoutSeconds : 15,
                             onEvent: { ev in
                                 // RONDE139_MODEL_RESTORE_GATE: event
                                 // stream lama gugur sesudah fence/
@@ -636,8 +640,11 @@ final class FreeModelRouter {
             private let lock = NSLock()
             private var _timedOut = false
             private var _meaningful = false
+            private var _alive = false
             private var _invalidToolCall = false
             var meaningful: Bool { lock.lock(); defer { lock.unlock() }; return _meaningful }
+            var alive: Bool { lock.lock(); defer { lock.unlock() }; return _alive }
+            func markAlive() { lock.lock(); _alive = true; lock.unlock() }
             var invalidToolCall: Bool { lock.lock(); defer { lock.unlock() }; return _invalidToolCall }
             func markMeaningful() { lock.lock(); _meaningful = true; lock.unlock() }
             func markInvalidToolCall() { lock.lock(); _invalidToolCall = true; lock.unlock() }
@@ -685,6 +692,12 @@ final class FreeModelRouter {
                 // Reasoning saja, teks kosong, atau tool call rusak = respons
                 // kosong -> fallback ke model gratis berikutnya.
                 switch ev {
+                case .reasoning(let chunk):
+                    // Ronde164: reasoning = model hidup dan berpikir.
+                    // Bukan token bermakna (respons reasoning-saja
+                    // tetap gagal), tapi watchdog memberi satu
+                    // perpanjangan, bukan membunuh model reasoning.
+                    if !chunk.isEmpty { flag.markAlive() }
                 case .text(let chunk):
                     if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         flag.markMeaningful()
@@ -711,6 +724,11 @@ final class FreeModelRouter {
         let watchdogTask = Task {
             let ns = UInt64(max(ttftTimeoutSeconds, 3) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
+            // Ronde164: model yang sudah mengirim reasoning diberi
+            // satu periode tambahan untuk token bermakna pertama.
+            if !Task.isCancelled && !flag.meaningful && flag.alive {
+                try? await Task.sleep(nanoseconds: ns)
+            }
             if !Task.isCancelled && flag.markTimedOutIfNotMeaningful() {
                 streamTask.cancel()
             }

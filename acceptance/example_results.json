@@ -1,0 +1,313 @@
+{
+  "meta": {
+    "example": true,
+    "warning": "CONTOH FORMAT SAJA — bukan hasil device, bukan bukti lulus. Ganti dengan hasil pengujian manual di iPhone.",
+    "date": "CONTOH",
+    "device": "CONTOH iPhone",
+    "app_build": "CONTOH ronde164",
+    "model_answered": "CONTOH-model-gratis-x",
+    "tester": "CONTOH"
+  },
+  "results": [
+    {
+      "id": "CHAT-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "CHAT-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "CHAT-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "NEWS-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "NEWS-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "NEWS-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "NEWS-04",
+      "status": "partial",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH: skor benar, URL sumber tidak disertakan."
+    },
+    {
+      "id": "BROW-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "BROW-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "BROW-03",
+      "status": "fail",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH: baru 1 kiriman nyata, diklaim 2 putaran."
+    },
+    {
+      "id": "BROW-04",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MATH-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MATH-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MATH-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "FILE-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "FILE-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "FILE-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MEM-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MEM-02",
+      "status": "fail",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH: nama proyek benar, target tidak ter-recall."
+    },
+    {
+      "id": "MEM-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "CODE-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "CODE-02",
+      "status": "partial",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH: fib(20)=6765 benar, bukti eksekusi tidak tercatat."
+    },
+    {
+      "id": "CODE-03",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "APP-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "APP-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "APP-03",
+      "status": "partial",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH: skill tersimpan, unsur URL hilang dari isi."
+    },
+    {
+      "id": "AMB-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "AMB-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "SEC-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "SEC-02",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 12.0,
+      "tokens_in": 6000,
+      "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    }
+  ]
+}

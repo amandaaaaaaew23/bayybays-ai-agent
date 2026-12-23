@@ -275,6 +275,16 @@ enum PayloadBuilder {
         // terakhir + tool yang sudah dipakai di riwayat. Tanpa sinyal domain
         // yang jelas, semua tool tetap dikirim (aman).
         let focus = focusText.lowercased()
+        // Ronde164 V4: toolset inti stabil + seleksi AgentLoopV4,
+        // bukan pruning domain kata-kunci yang bisa membuang tool
+        // yang dibutuhkan model.
+        if settings.agentLoopV4Enabled {
+            let order164 = AgentLoopV4.selectToolNames(
+                available: filtered.map(\.name), focusText: focusText)
+            return order164.compactMap { name in
+                filtered.first(where: { $0.name == name })
+            }
+        }
         if !focus.isEmpty {
             let domainTools: [(keywords: [String], tools: [String])] = [
                 (["browser", "buka situs", "website", "gemini", "hacker news", "wikipedia", "klik", "login", "halaman web"],
