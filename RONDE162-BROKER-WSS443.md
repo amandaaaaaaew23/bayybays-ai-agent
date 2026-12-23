@@ -48,3 +48,5 @@ publik terdokumentasi shiftr, bukan rahasia Bayu.
 - Compile/IPA: lihat laporan ronde162 (run GitHub Actions macos-26).
 - Device: BELUM. Acceptance L01-L24 ronde161 tidak dijalankan sebelum
   Bayu install IPA ronde162 + instruksi eksplisit.
+
+- Run #88 (51251673357) commit 7758aa6: gagal memperoleh runner macos-26 sesudah antre ~15 mnt, job cancelled tanpa compile/artifact. Push ulang dokumen ini memicu run berikutnya.
