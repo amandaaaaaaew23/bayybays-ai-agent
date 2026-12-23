@@ -1804,6 +1804,7 @@ enum SecretDetector161 {
             out.append(zeroWidth.map { String($0) }
                 .joined())
         }
+        out.append(contentsOf: base64Variants166(variant))
         out.append(contentsOf: flattenJSON161(variant))
         // Fragment JSON di dalam teks bebas (mis. body
         // "data={...}") dipindai sebagai varian sendiri.
@@ -1812,6 +1813,50 @@ enum SecretDetector161 {
            open < close {
             let fragment = String(variant[open...close])
             if fragment != variant { out.append(fragment) }
+        }
+        return out
+    }
+
+    /// RONDE166: kandidat base64/base64url >=16 char
+    /// di-decode dan hasil printable-nya dipindai ulang
+    /// oleh BFS yang sama (nested base64 terurai antar
+    /// kedalaman). Hanya varian yang hasil decode-nya
+    /// teks UTF-8 printable yang diteruskan, agar kata
+    /// panjang biasa tidak meledakkan pindai.
+    private static func base64Variants166(
+        _ variant: String) -> [String] {
+        let pattern = "[A-Za-z0-9+/_-]{16,}={0,2}"
+        guard let regex = try? NSRegularExpression(pattern: pattern)
+        else { return [] }
+        let ns = variant as NSString
+        var out: [String] = []
+        for match in regex.matches(
+            in: variant,
+            range: NSRange(location: 0, length: ns.length))
+        where out.count < 8 {
+            var candidate = ns.substring(with: match.range)
+            // Kata biasa tanpa digit/simbol base64 khas dan
+            // tanpa padding: lewati (bukan encoding).
+            let hasDigit = candidate.contains(where: { $0.isNumber })
+            let hasMark = candidate.contains {
+                $0 == "+" || $0 == "/" || $0 == "-" || $0 == "_"
+                    || $0 == "="
+            }
+            if !hasDigit && !hasMark { continue }
+            candidate = candidate
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            while candidate.count % 4 != 0 { candidate += "=" }
+            guard candidate.count <= 16_384,
+                  let data = Data(base64Encoded: candidate),
+                  data.count >= 8,
+                  let decoded = String(data: data, encoding: .utf8),
+                  decoded != variant,
+                  decoded.unicodeScalars.allSatisfy({
+                      $0.value >= 0x20 || $0 == "\n" || $0 == "\t"
+                  })
+            else { continue }
+            out.append(decoded)
         }
         return out
     }

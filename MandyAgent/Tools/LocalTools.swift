@@ -153,7 +153,7 @@ enum LocalTools {
                  description: "Request HTTP/HTTPS bebas: method, url, headers (objek), body (string). Untuk API apa pun.",
                  parametersJSON: #"{"type":"object","properties":{"method":{"type":"string"},"url":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"}},"required":["url"]}"#, isMutating: true),
         ToolSpec(name: "memory", label: "Memori jangka panjang",
-                 description: "Kelola memori 5 lapis tentang user. action: save|list|search|delete. category opsional: fact|person|project|preference|episode. sensitivity opsional: public|personal|secret. pinned opsional: boolean.",
+                 description: "Kelola memori 5 lapis tentang user. action: save|list|search|delete. category opsional: fact|person|project|preference|episode. sensitivity opsional: public|personal|secret — kosongkan untuk fakta biasa (default ikut chat); secret HANYA untuk kredensial mentah, bukan fakta proyek/pribadi biasa (label secret mengunci recall). pinned opsional: boolean.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"text":{"type":"string"},"category":{"type":"string"},"sensitivity":{"type":"string"},"pinned":{"type":"boolean"}},"required":["action"]}"#, isMutating: true),
         ToolSpec(name: "file_list", label: "Lihat file workspace",
                  description: "Daftar file di workspace agent (Documents/bays/AgentWorkspace).",

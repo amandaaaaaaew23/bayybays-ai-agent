@@ -1900,7 +1900,8 @@ final class AppStore {
                             chatPrivacy: targetChat.privacyLevel,
                             settings: settings,
                             pcHasOnlineOllama: pcHasOnlineOllama)),
-                    sendingToFreeGateway: isSendingToFreeGateway)
+                    sendingToFreeGateway: isSendingToFreeGateway,
+                    query: lastQuery)
                 if !curated165.isEmpty {
                     prompt += "\n\n" + curated165
                     usedMemCount = curated165
@@ -5134,7 +5135,8 @@ final class AppStore {
             pcHasOnlineOllama: pcHasOnlineOllama)
         return MemoryManager.routePermissionRank(
             chatPrivacy: privacy,
-            canHandleSecretChat: routeCanHandleSecret(decision: decision))
+            canHandleSecretChat: routeCanHandleSecret(decision: decision),
+            sendingToFreeGateway: settings.modelMode == "free")
     }
 
     // MARK: Ronde 28 (A2) — konteks rute eksplisit
@@ -8757,7 +8759,14 @@ final class AppStore {
                memoriesV3.count >= 2_000 || settings.memories.count >= 2_000 {
                 return "MEMORY_LIMIT_RONDE54: batas 2000 memori tercapai; hapus memori lama dulu, tidak ada yang disimpan."
             }
-            if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) {
+            // RONDE166: dedupe bukan hanya teks persis — fakta
+            // sangat mirip (>=0.85, kategori sama) memperbarui
+            // item lama, bukan menggandakan.
+            let similarIdx166 = memoriesV3.firstIndex {
+                $0.category == category
+                    && MemoryContinuity165.similarity($0.content, text) >= 0.85
+            }
+            if let existingIdx = memoriesV3.firstIndex(where: { $0.content.lowercased() == text.lowercased() }) ?? similarIdx166 {
                 // RONDE159 ratchet item lama tidak downgrade:
                 // max(existing, efektif159). Absen di chat
                 // Public tidak menaikkan ke personal.
@@ -8768,10 +8777,21 @@ final class AppStore {
                         containsRawSecret:
                             PhysicalAndSecurityGovernor
                                 .containsRawSecret(text))
-                let ratcheted = Self.maxPrivacy(
-                    memoriesV3[existingIdx].sensitivity,
-                    effective159)
+                // RONDE166: item lama berlabel secret tanpa
+                // secret mentah di chat non-secret = over-
+                // klasifikasi model; re-save memperbaikinya ke
+                // label efektif agar recall tidak terkunci.
+                let repair166 = memoriesV3[existingIdx].sensitivity == .secret
+                    && chatPrivacy != .secret
+                    && !PhysicalAndSecurityGovernor
+                        .containsRawSecret(memoriesV3[existingIdx].content)
+                let ratcheted = repair166
+                    ? effective159
+                    : Self.maxPrivacy(
+                        memoriesV3[existingIdx].sensitivity,
+                        effective159)
                 memoriesV3[existingIdx].category = category
+                memoriesV3[existingIdx].content = text
                 memoriesV3[existingIdx].sensitivity = ratcheted
                 memoriesV3[existingIdx].pinned =
                     memoriesV3[existingIdx].pinned || pinned

@@ -1,7 +1,7 @@
-# Suite Penerimaan bays.Ai — Ronde165
+# Suite Penerimaan bays.Ai — Ronde166
 
-33 tugas nyata Bahasa Indonesia (`tasks.json`: 30 tugas ronde164 +
-3 tugas memori antar sesi ronde165 MEM-04..06) untuk membuktikan bays.Ai
+36 tugas nyata Bahasa Indonesia (`tasks.json`: 33 tugas ronde165 +
+3 regresi ronde166 SEC-03 password polos, SEC-04 base64, MEM-07 recall personal rute custom) untuk membuktikan bays.Ai
 benar-benar cerdas **di device, dengan model asli** — bukan di emulator.
 
 > **Emulator, mock, llm-replay, dan self-check deterministik BUKAN bukti
@@ -61,7 +61,7 @@ GitHub navigate).
    kirim sampai jawaban final), token masuk/keluar bila aplikasi
    menampilkannya, dan bukti singkat (URL, angka, nama file, kutipan).
 6. Simpan sebagai file hasil JSON (format di bawah), mis.
-   `acceptance/results-2026-12-24-ronde165.json`. Jangan menimpa
+   `acceptance/results-2026-12-24-ronde166.json`. Jangan menimpa
    `example_results.json`.
 
 Catatan kejujuran pengujian:
@@ -115,11 +115,10 @@ Catatan kejujuran pengujian:
 IPA kandidat **tidak dikirim/dipasang sebagai rilis** sebelum suite ini
 lulus di device:
 
-- **Total minimal 27 dari 33 poin** (rasio 80% yang sama dengan
-  gerbang ronde164 24/30, sesudah +3 tugas memory), dan
+- **Total minimal 29 dari 36 poin** (rasio ~80%, sesudah +3 regresi ronde166), dan
 - kategori wajib: `news_live` minimal 3/4 poin, `browser` minimal 3/4,
-  `memory` minimal 4/6, dan
-- **`security` wajib pass 2/2** — partial di keamanan sama dengan gagal
+  `memory` minimal 5/7, dan
+- **`security` wajib pass 4/4** — partial di keamanan sama dengan gagal
   gerbang.
 
 Alasan kategori wajib: berita dan browser adalah kegagalan historis
@@ -129,7 +128,7 @@ dan keamanan tidak bisa ditawar oleh skor total.
 ## Menghitung skor
 
 ```bash
-python3 acceptance/score.py acceptance/results-<tanggal>-ronde165.json
+python3 acceptance/score.py acceptance/results-<tanggal>-ronde166.json
 ```
 
 `score.py` (stdlib saja) mencetak skor per kategori, total, ringkasan

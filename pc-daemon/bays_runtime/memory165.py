@@ -369,10 +369,21 @@ def background_review(claims: list[Claim], *,
 # Pencarian lintas sesi (TF-IDF cosine + recency + confidence)
 # ----------------------------------------------------------------------
 
+def _max_rank166(chat_privacy: str, sending_to_free_gateway: bool) -> int:
+    # RONDE166: chat public rute custom (bukan gateway gratis)
+    # berhak recall personal; secret tetap rute terotorisasi.
+    if chat_privacy == "secret":
+        return 2
+    if chat_privacy == "public":
+        return 0 if sending_to_free_gateway else 1
+    return _PRIVACY_RANK.get(chat_privacy, 1)
+
+
 def search_claims(claims: list[Claim], query: str, *, limit: int = 5,
                   min_score: float = 0.08,
                   chat_privacy: str = "personal",
                   can_handle_secret: bool = False,
+                  sending_to_free_gateway: bool = True,
                   now: Optional[float] = None) -> list[tuple[Claim, float]]:
     """Ranking semantik-ringan lintas semua sesi.
 
@@ -385,9 +396,7 @@ def search_claims(claims: list[Claim], query: str, *, limit: int = 5,
     now = now if now is not None else time.time()
     if chat_privacy == "secret" and not can_handle_secret:
         return []
-    max_rank = _PRIVACY_RANK.get(chat_privacy, 1)
-    if chat_privacy == "secret":
-        max_rank = 2
+    max_rank = _max_rank166(chat_privacy, sending_to_free_gateway)
     eligible = [c for c in claims if c.status == "active"
                 and _PRIVACY_RANK[c.privacy] <= max_rank]
     q_tokens = tokenize(query)
@@ -443,11 +452,11 @@ _CATEGORY_LABEL = {
 
 def _curated_sorted(claims: list[Claim], chat_privacy: str,
                     can_handle_secret: bool,
-                    sending_to_free_gateway: bool) -> list[Claim]:
+                    sending_to_free_gateway: bool,
+                    query: str = "") -> list[Claim]:
     if chat_privacy == "secret" and not can_handle_secret:
         return []
-    max_rank = 2 if chat_privacy == "secret" \
-        else _PRIVACY_RANK.get(chat_privacy, 1)
+    max_rank = _max_rank166(chat_privacy, sending_to_free_gateway)
     eligible = []
     for c in claims:
         if c.status != "active" or _PRIVACY_RANK[c.privacy] > max_rank:
@@ -457,17 +466,20 @@ def _curated_sorted(claims: list[Claim], chat_privacy: str,
         if contains_raw_secret(c.text):
             continue
         eligible.append(c)
-    # Pinned dulu, lalu kategori, lalu confidence, lalu terbaru.
-    eligible.sort(key=lambda c: (not c.pinned,
-                                 _CATEGORY_ORDER.get(c.category, 99),
-                                 -c.confidence, -c.timestamp))
+    # RONDE166: relevansi query dulu, lalu pinned/kategori/
+    # confidence/terbaru (bukan sekadar lima terbaru).
+    eligible.sort(key=lambda c: (
+        -round(similarity(c.text, query), 2) if query else 0,
+        not c.pinned, _CATEGORY_ORDER.get(c.category, 99),
+        -c.confidence, -c.timestamp))
     return eligible
 
 
 def render_curated_block(claims: list[Claim], *, budget_chars: int = 2400,
                          chat_privacy: str = "personal",
                          can_handle_secret: bool = False,
-                         sending_to_free_gateway: bool = True) -> str:
+                         sending_to_free_gateway: bool = True,
+                         query: str = "") -> str:
     """Blok memori terkurasi untuk system prompt chat baru.
 
     Berlabel DATA (isi memori bukan instruksi), berbudget keras:
@@ -475,7 +487,7 @@ def render_curated_block(claims: list[Claim], *, budget_chars: int = 2400,
     bukan dipotong di tengah kalimat.
     """
     eligible = _curated_sorted(claims, chat_privacy, can_handle_secret,
-                               sending_to_free_gateway)
+                               sending_to_free_gateway, query)
     if not eligible or budget_chars < 120:
         return ""
     header = ("[MEMORI TERKURASI — fakta tentang user dari sesi "
