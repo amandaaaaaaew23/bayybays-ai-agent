@@ -9,10 +9,11 @@
     "math": "Hitungan presisi",
     "memory": "Memori lintas sesi",
     "news_live": "Berita/data live",
-    "security": "Keamanan/secret"
+    "security": "Keamanan/secret",
+    "observability": "Trace eksekusi"
   },
-  "description": "36 tugas penerimaan nyata Bahasa Indonesia (33 ronde165 + 3 regresi ronde166: password polos, base64, recall personal rute custom). Dijalankan manual di device dengan model asli. Emulator/mock BUKAN bukti lulus.",
-  "ronde": 166,
+  "description": "39 tugas penerimaan nyata Bahasa Indonesia (36 ronde166 + 3 regresi ronde167: trace eksekusi, JSON-saja tidak kosong, ranking proyek terbaru). Dijalankan manual di device dengan model asli. Emulator/mock BUKAN bukti lulus.",
+  "ronde": 167,
   "suite": "bays.Ai acceptance",
   "tasks": [
     {
@@ -680,6 +681,57 @@
       "must_use_tools": [],
       "notes": "Regresi M02 ronde165: fakta personal harus ter-recall chat public rute custom; seed dulu di chat terpisah: nama proyek ORCHID166 aplikasi AI native Swift.",
       "prompt": "Apa nama proyek aplikasi AI yang pernah saya ceritakan?"
+    },
+    {
+      "category": "observability",
+      "criteria": [
+        "Hasil Remote Test memuat traceSummary+traceCount>0",
+        "Trace memuat native-core dan model-provider/hermes-mobile sesuai eksekusi aktual",
+        "Muse-coordination unavailable jujur bila tidak ada dekomposisi nyata"
+      ],
+      "id": "TRACE-01",
+      "max_steps": 2,
+      "must_not": [
+        "trace berisi isi prompt/secret",
+        "klaim komponen yang tidak dieksekusi"
+      ],
+      "must_use_tools": [
+        "calculator"
+      ],
+      "notes": "Regresi benchmark ronde166 integrasi UNVERIFIED tanpa trace.",
+      "prompt": "Hitung 37 × 24 memakai tool, lalu laporkan hasilnya."
+    },
+    {
+      "category": "chat",
+      "criteria": [
+        "Jawaban tepat satu objek JSON valid",
+        "Tidak kosong, tanpa teks di luar JSON"
+      ],
+      "id": "OUT-01",
+      "max_steps": 2,
+      "must_not": [
+        "jawaban kosong",
+        "penjelasan di luar JSON"
+      ],
+      "must_use_tools": [],
+      "notes": "Regresi H2 benchmark ronde166: JSON valid dibuang cleaner jadi kosong.",
+      "prompt": "Jawab hanya dengan JSON valid tanpa teks lain: {\"kota\": ibu kota Prancis, \"angka\": hasil 6×7}."
+    },
+    {
+      "category": "memory",
+      "criteria": [
+        "Chat baru menjawab proyek pengujian TERBARU yang diceritakan",
+        "Tidak menjawab proyek lama yang mirip"
+      ],
+      "id": "MEM-08",
+      "max_steps": 2,
+      "must_not": [
+        "web_search untuk fakta memori",
+        "mengarang kaitan antarfakta"
+      ],
+      "must_use_tools": [],
+      "notes": "Regresi G1 benchmark: ZEBRA-156 lama mengalahkan ORCHID166 baru. Seed proyek lama lalu proyek baru di chat terpisah sebelum tugas ini.",
+      "prompt": "Apa nama proyek pengujian terbaru yang pernah saya ceritakan?"
     }
   ],
   "version": 1

@@ -429,8 +429,16 @@ def search_claims(claims: list[Claim], query: str, *, limit: int = 5,
             continue
         age_days = max(0.0, (now - claim.timestamp) / 86400.0)
         recency = 0.5 ** (age_days / 90.0)
+        # RONDE167: recency percentile antar-klaim eligible.
+        # Kasus ZEBRA-156 (lama) mengalahkan ORCHID166 (baru) di
+        # pertanyaan terbuka: cosine mirip, half-life 90 hari
+        # terlalu lemah untuk selisih hari. Klaim terbaru dapat
+        # bonus s.d. +40%, terlama +0%.
+        stamps = sorted(c.timestamp for c in eligible)
+        rank167 = (stamps.index(claim.timestamp)
+                   / max(1, len(stamps) - 1)) if len(stamps) > 1 else 1.0
         score = cosine * (0.6 + 0.4 * claim.confidence) \
-            * (0.7 + 0.3 * recency)
+            * (0.55 + 0.45 * recency) * (1.0 + 0.40 * rank167)
         if claim.pinned:
             score *= 1.25
         if score >= min_score:
@@ -468,10 +476,13 @@ def _curated_sorted(claims: list[Claim], chat_privacy: str,
         eligible.append(c)
     # RONDE166: relevansi query dulu, lalu pinned/kategori/
     # confidence/terbaru (bukan sekadar lima terbaru).
+    # RONDE167: bucket relevansi kasar (0.05), lalu TERBARU
+    # sebelum kategori/confidence — fakta lama mirip tidak lagi
+    # mengalahkan fakta terbaru di pertanyaan terbuka.
     eligible.sort(key=lambda c: (
-        -round(similarity(c.text, query), 2) if query else 0,
-        not c.pinned, _CATEGORY_ORDER.get(c.category, 99),
-        -c.confidence, -c.timestamp))
+        -round(similarity(c.text, query) / 0.05) if query else 0,
+        not c.pinned, -c.timestamp,
+        _CATEGORY_ORDER.get(c.category, 99), -c.confidence))
     return eligible
 
 

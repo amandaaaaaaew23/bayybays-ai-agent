@@ -476,8 +476,15 @@ enum MemoryContinuity165 {
             if cosine <= 0 { continue }
             let ageDays = max(0, (now - claim.timestamp) / 86_400)
             let recency = pow(0.5, ageDays / 90)
+            // RONDE167 recency percentile: terbaru +40%, terlama
+            // +0% (ZEBRA-156 lama vs ORCHID166 baru, cosine mirip).
+            let stamps167 = eligible.map(\.timestamp).sorted()
+            let rank167: Double = stamps167.count > 1
+                ? Double(stamps167.firstIndex(of: claim.timestamp) ?? 0)
+                    / Double(stamps167.count - 1)
+                : 1
             var score = cosine * (0.6 + 0.4 * claim.confidence)
-                * (0.7 + 0.3 * recency)
+                * (0.55 + 0.45 * recency) * (1 + 0.40 * rank167)
             if claim.pinned { score *= 1.25 }
             if score >= minScore {
                 scored.append(ScoredClaim(claim: claim, score: score))
@@ -536,18 +543,21 @@ enum MemoryContinuity165 {
             // kategori/terbaru) agar fakta yang ditanyakan
             // tidak terdesak keluar budget oleh fakta lain.
             if !query.isEmpty {
-                let sa = similarity(a.text, query)
-                let sb = similarity(b.text, query)
-                if abs(sa - sb) > 0.01 { return sa > sb }
+                // RONDE167 bucket relevansi 0.05: di dalam bucket
+                // yang sama fakta TERBARU menang (bukan kategori/
+                // confidence fakta lama).
+                let ba = (similarity(a.text, query) / 0.05).rounded()
+                let bb = (similarity(b.text, query) / 0.05).rounded()
+                if ba != bb { return ba > bb }
             }
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
+            if a.timestamp != b.timestamp {
+                return a.timestamp > b.timestamp
+            }
             if a.category.order != b.category.order {
                 return a.category.order < b.category.order
             }
-            if a.confidence != b.confidence {
-                return a.confidence > b.confidence
-            }
-            return a.timestamp > b.timestamp
+            return a.confidence > b.confidence
         }
         if eligible.isEmpty || budgetChars < 120 { return "" }
         let header = "[MEMORI TERKURASI — fakta tentang user dari sesi "
