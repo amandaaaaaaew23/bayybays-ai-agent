@@ -433,11 +433,15 @@ enum MemoryContinuity165 {
                              minScore: Double = 0.08,
                              chatPrivacy: String = "personal",
                              canHandleSecret: Bool = false,
+                             sendingToFreeGateway: Bool = true,
                              now: Double = Date().timeIntervalSince1970)
         -> [ScoredClaim] {
         if chatPrivacy == "secret", !canHandleSecret { return [] }
+        // RONDE166: chat public rute custom (bukan gateway
+        // gratis) berhak recall personal; secret tetap gate.
         let maxRank = chatPrivacy == "secret" ? 2
-            : (chatPrivacy == "public" ? 0 : 1)
+            : (chatPrivacy == "public"
+                ? (sendingToFreeGateway ? 0 : 1) : 1)
         let eligible = claims.filter {
             $0.status == "active" && $0.privacyRank <= maxRank
         }
@@ -512,17 +516,30 @@ enum MemoryContinuity165 {
                                    budgetChars: Int = 2_400,
                                    chatPrivacy: String = "personal",
                                    canHandleSecret: Bool = false,
-                                   sendingToFreeGateway: Bool = true)
+                                   sendingToFreeGateway: Bool = true,
+                                   query: String = "")
         -> String {
         if chatPrivacy == "secret", !canHandleSecret { return "" }
+        // RONDE166: sama seperti searchClaims — personal
+        // ter-recall di chat public rute custom, tidak di
+        // gateway gratis; secret tidak pernah ke gateway.
         let maxRank = chatPrivacy == "secret" ? 2
-            : (chatPrivacy == "public" ? 0 : 1)
+            : (chatPrivacy == "public"
+                ? (sendingToFreeGateway ? 0 : 1) : 1)
         let eligible = claims.filter { claim in
             claim.status == "active"
                 && claim.privacyRank <= maxRank
                 && !(claim.privacy == "secret" && sendingToFreeGateway)
                 && !containsRawSecret(claim.text)
         }.sorted { a, b in
+            // RONDE166: relevansi query dulu (bukan sekadar
+            // kategori/terbaru) agar fakta yang ditanyakan
+            // tidak terdesak keluar budget oleh fakta lain.
+            if !query.isEmpty {
+                let sa = similarity(a.text, query)
+                let sb = similarity(b.text, query)
+                if abs(sa - sb) > 0.01 { return sa > sb }
+            }
             if a.pinned != b.pinned { return a.pinned && !b.pinned }
             if a.category.order != b.category.order {
                 return a.category.order < b.category.order

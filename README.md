@@ -15,7 +15,7 @@
 | Entitlement berbayar | **Nol** — dirancang bisa di-sideload akun Apple gratis via AltStore/SideStore |
 | Target internal / folder kode | `MandyAgent` (nama historis; nama produk tetap bays.Ai) |
 | Repositori | `amandaaaaaaew23/bayybays-ai-agent` (publik sejak 20 Des 2026 atas keputusan Bayu agar GitHub Actions gratis jalan) |
-| Terakhir diperbarui | 23 Desember 2026 — Ronde165 memori antar sesi ala Muse (di atas ronde164 loop V4 model-led yang sudah merge ke main): ekstraksi fakta otomatis review-pass model latar sesudah tiap turn bersih (watermark per chat, jeda 30 dtk, chat Secret tidak diekstrak) + parser fail-closed, blok memori terkurasi berbudget selalu dibawa ke chat baru, pencarian lintas sesi stemming Indonesia + sinonim + ambang relevansi (bukan kata persis, bukan embedding), dedupe/supersede dengan riwayat dipertahankan, flag `memoryContinuity165Enabled` (OFF = ronde164). Daemon `bays_runtime` dapat modul `memory165` + claim store append-only; test Python 62/62 lulus (29 lama + 33 baru). Suite penerimaan 33 tugas, gerbang 27/33 + memory 4/6. **Belum compile Swift, belum device** — detail `RONDE165-MEMORY-CONTINUITY.md`. Sebelumnya ronde164 (merge 93bb86c) dan ronde163 prompt-ingress secret gate |
+| Terakhir diperbarui | 23 Desember 2026 — Ronde166 perbaikan memory+security dari acceptance device ronde165 yang REJECTED (PASS 11/PARTIAL 30/FAIL 6): akar memory = mismatch label save vs recall (fakta personal/secret-label model terkunci di chat public); fix clamp label secret model ke personal untuk fakta biasa, recall personal di chat public rute custom (gateway gratis tetap hanya public, secret tetap gate), repair label lama saat re-save, dedupe fakta mirip, curated relevansi query. Security: deteksi password polos + decode base64 di detektor kanonik161 (ingress+sink). Test Python 72/72, acceptance 36 tugas gerbang 29/36. **Device ronde166 UNVERIFIED** — detail `RONDE166-MEMORY-SECURITY-REPAIR.md`. Sebelumnya ronde165 (merge 30d8d6c + fix b3c864b, compile run #93 hijau), ronde164 loop V4, ronde163 prompt-ingress gate |
 
 ---
 
@@ -67,7 +67,7 @@ Target kecerdasannya eksplisit: setara kombinasi **Muse + Hermes Agent**, lalu d
 
 ### Memori, skill, plugin, konektor
 - **Memori 5 lapis** (fakta, orang, proyek, preferensi, episode + playbook prosedural): tambah/edit/pin/cari, sensitivitas per memori, impor Markdown (`MEMORY.md`/`USER.md`) dengan penyaring secret, ekspor JSON/Markdown.
-- **Memori antar sesi ala Muse (ronde165):** buka chat baru, blok fakta terkurasi tentangmu ikut sendiri tanpa disuruh; pencarian ingatan memahami parafrasa ("project" ketemu "proyek", "tujuan" ketemu "target"), koreksi fakta menggantikan yang lama tanpa menghapus riwayat, dan memori secret tetap tidak pernah dikirim ke gateway gratis. Batas jujur: belum terbukti compile/device (MEM-04 membuktikan ekstraksi tanpa disuruh di iPhone); ekstraksi tergantung model dan menambah satu panggilan model per turn bersih.
+- **Memori antar sesi ala Muse (ronde165, diperbaiki ronde166):** buka chat baru, blok fakta terkurasi tentangmu ikut sendiri tanpa disuruh; pencarian ingatan memahami parafrasa ("project" ketemu "proyek", "tujuan" ketemu "target"), koreksi fakta menggantikan yang lama tanpa menghapus riwayat, dan memori secret tetap tidak pernah dikirim ke gateway gratis. Acceptance device ronde165 membuktikan recall fakta personal gagal (label simpan vs izin recall tidak cocok); ronde166 memperbaikinya: fakta biasa tidak lagi terkunci label secret model, dan memori personal ter-recall di rute provider custom milikmu (gateway gratis tetap hanya fakta public). Batas jujur: ronde166 belum terbukti di device; ekstraksi tergantung model dan menambah satu panggilan model per turn bersih.
 - **Skill:** katalog 40 skill bawaan, pasang/nyalakan dari halaman Skills; skill baru bisa dibuat **hanya lewat prompt** ("buatkan skill untuk…") dan langsung aktif. Skill prosedural bisa lahir otomatis dari jejak tugas yang berhasil (nonaktif sampai kamu setujui).
 - **Plugin:** 16 plugin bawaan dengan toggle yang benar-benar mengubah tool yang tersedia; tool JavaScript custom dengan izin per-tool/domain.
 - **Konektor:** katalog satu-klik (GitHub, Telegram Bot, Notion, Discord, Kalender/Reminder Apple, Gmail via PC daemon, webhook/HTTP/MCP custom). Token di Keychain.
@@ -423,7 +423,7 @@ Riwayat lengkap per ronde ada di evaluasi folder hidden goal (`emulator-evaluasi
 - Backup/restore Drive end-to-end di device (satu generasi backup + restore), jadwal 07.00 catch-up.
 - MCP eksternal/relay/LAN, PC daemon/VM/Ollama di PC Ubuntu Bayu.
 - Latar belakang terkunci 3 menit, swipe-kill resume tepat sekali, Dynamic Island tampil/hilang benar.
-- Ronde164/165 di device: loop V4 + memori antar sesi (suite penerimaan 33 tugas, gerbang 27/33 + memory 4/6 + security 2/2) belum dijalankan di iPhone; compile Swift ronde165 belum terbukti.
+- Ronde166 di device: perbaikan recall personal + password polos + base64 belum diuji di iPhone (acceptance ronde165: agent loop 9/10 PASS, memory M02-M04/M09 FAIL, security L03/L23 FAIL). Suite penerimaan kini 36 tugas, gerbang 29/36 + memory 5/7 + security 4/4.
 - Paritas/kecerdasan setara Muse+Hermes. Skor jujur terakhir: fungsional ±82/100 sebelum CoreV3; arsitektur 72,8 vs Muse 87,8 / Hermes 86,7 (18 Des); progres emulator/compile ±98% **bukan** paritas device.
 
 

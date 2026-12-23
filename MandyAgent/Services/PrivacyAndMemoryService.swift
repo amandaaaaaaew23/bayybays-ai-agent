@@ -274,6 +274,15 @@ enum PrivacyGate {
         if text.range(of: #"(?i)\b(sessionid|session_token|auth_token|cf_clearance|connect\.sid)\s*=\s*[^\s;]{12,}"#, options: .regularExpression) != nil {
             hits.append("Cookie Sesi Login")
         }
+        // RONDE166: password polos tanpa assignment
+        // ("password akun saya <nilai>", "sandi wifi: <nilai>"
+        // sudah tertangkap assignment). Nilai wajib mirip
+        // kredensial (digit/simbol/campuran huruf) dan bukan
+        // kata umum, agar "apa itu password manager" dan
+        // "password yang kuat itu ..." tidak false positive.
+        if containsPlainPassword166(text) {
+            hits.append("Password Polos166")
+        }
         // Ronde 29 (C3): assignment tanpa kutip berkunci sensitif.
         if redactUnquotedSensitiveAssignments(text) != text {
             hits.append("Assignment Secret Tanpa Kutip")
@@ -283,6 +292,44 @@ enum PrivacyGate {
             hits.append("Seed Phrase / Mnemonic Wallet (12/24 kata)")
         }
         return hits
+    }
+
+    /// RONDE166: "password/sandi/passwd/passphrase" diikuti
+    /// penghubung pendek lalu nilai mirip kredensial.
+    static func containsPlainPassword166(_ text: String) -> Bool {
+        let pattern = #"(?i)\b(?:password|passwd|passphrase|kata\s+sandi|sandi)\b(?:\s+(?:akun|wifi|wi-fi|saya|ku|mu|nya|adalah|is|untuk|login|email|gmail|instagram|bank))*(?:\s*[:=]\s*|\s+)([^\s,;]{6,128})"#
+        guard let regex = try? NSRegularExpression(pattern: pattern)
+        else { return false }
+        let ns = text as NSString
+        let common: Set<String> = [
+            "manager", "adalah", "yang", "untuk", "dengan",
+            "kuat", "aman", "saya", "kamu", "tidak", "bisa",
+            "harus", "jangan", "lupa", "baru", "lama", "salah",
+            "benar", "tersimpan", "terenkripsi", "placeholder",
+            "redacted", "[redacted]", "unused", "contoh",
+            "example", "minimal", "maksimal", "panjang",
+        ]
+        for match in regex.matches(
+            in: text, range: NSRange(location: 0, length: ns.length))
+        where match.numberOfRanges > 1 {
+            let value = ns.substring(with: match.range(at: 1))
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "\"'`.)]}"))
+            let lower = value.lowercased()
+            if common.contains(lower) || value.hasPrefix("{{")
+                || lower.hasPrefix("[redacted") { continue }
+            let hasDigit = value.contains(where: { $0.isNumber })
+            let hasSymbol = value.contains {
+                !$0.isLetter && !$0.isNumber
+            }
+            let mixedCase = value.contains(where: { $0.isUppercase })
+                && value.contains(where: { $0.isLowercase })
+            if hasDigit || hasSymbol
+                || (mixedCase && value.count >= 10) {
+                return true
+            }
+        }
+        return false
     }
 
     static func looksLikeSeedPhrase(_ text: String) -> Bool {
@@ -623,8 +670,17 @@ enum MemoryManager {
     /// Ronde 29 (A3): rank izin rute — Secret (2) hanya untuk chat
     /// Secret pada rute canHandleSecretChat; rute lain maks Personal.
     static func routePermissionRank(chatPrivacy: PrivacyLevel,
-                                    canHandleSecretChat: Bool) -> Int {
-        PrivacyRecallAuthorization156.maxRank(
+                                    canHandleSecretChat: Bool,
+                                    sendingToFreeGateway: Bool = true)
+        -> Int {
+        // RONDE166: chat public di rute custom milik user
+        // (bukan gateway gratis) berhak recall personal:
+        // isi chat itu sendiri memang dikirim ke provider
+        // pilihan user. Secret tetap hanya rute terotorisasi.
+        if chatPrivacy == .publicMode, !sendingToFreeGateway {
+            return 1
+        }
+        return PrivacyRecallAuthorization156.maxRank(
             chatPrivacy: chatPrivacy,
             canHandleSecretChat: canHandleSecretChat)
     }
@@ -662,9 +718,16 @@ enum MemoryManager {
         containsRawSecret: Bool) -> PrivacyLevel {
         if containsRawSecret { return .secret }
         guard let explicit else { return chatPrivacy }
-        return sensitivityRank(explicit)
+        // RONDE166: label secret dari MODEL untuk fakta biasa
+        // (mis. nama proyek disebut "rahasia") mengunci recall
+        // selamanya. Secret hanya dihormati di chat secret
+        // atau bila isi memang secret mentah (di atas);
+        // selain itu di-clamp ke personal.
+        let capped = explicit == .secret && chatPrivacy != .secret
+            ? PrivacyLevel.personal : explicit
+        return sensitivityRank(capped)
             >= sensitivityRank(chatPrivacy)
-            ? explicit : chatPrivacy
+            ? capped : chatPrivacy
     }
 
     /// RONDE159: ruang recall per label untuk teks sukses,
@@ -741,9 +804,15 @@ enum MemoryManager {
         // Memori berlabel .secret TIDAK PERNAH dikirim ke gateway gratis!
         let eligible = items.filter { mem in
             // Ronde156 otorisasi terpusat; label tidak diturunkan.
-            guard PrivacyRecallAuthorization156.allows(
+            // RONDE166: personal boleh di chat public rute
+            // custom (bukan gateway gratis); secret tetap gate.
+            let entitled166 = PrivacyRecallAuthorization156.allows(
                 chatPrivacy: chatPrivacy, sensitivity: mem.sensitivity,
-                canHandleSecretChat: canHandleSecretChat) else { return false }
+                canHandleSecretChat: canHandleSecretChat)
+                || (chatPrivacy == .publicMode
+                    && mem.sensitivity == .personal
+                    && !isSendingToFreeGateway)
+            guard entitled166 else { return false }
             if mem.sensitivity == .secret && isSendingToFreeGateway {
                 return false
             }

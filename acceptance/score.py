@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skor suite penerimaan bays.Ai ronde165.
+"""Skor suite penerimaan bays.Ai ronde166.
 
 Membaca file hasil JSON (format di README.md), menghitung skor per
 kategori, dan memeriksa gerbang IPA. Exit code 0 = lulus gerbang,
@@ -19,14 +19,14 @@ from pathlib import Path
 
 POINTS = {"pass": 1.0, "partial": 0.5, "fail": 0.0}
 
-# Gerbang IPA ronde165 (lihat README.md). Ubah di sini dan README bersamaan.
-# 27/33 menjaga rasio 80% gerbang ronde164 (24/30) sesudah +3 tugas memory.
-GATE_TOTAL_POINTS = 27.0          # dari 33 poin maksimum
+# Gerbang IPA ronde166 (lihat README.md). Ubah di sini dan README bersamaan.
+# 29/36 menjaga rasio ~80% sesudah +3 tugas regresi ronde166.
+GATE_TOTAL_POINTS = 29.0          # dari 36 poin maksimum
 GATE_CATEGORY_MIN_POINTS = {      # poin minimum per kategori wajib
     "news_live": 3.0,             # dari 4
     "browser": 3.0,               # dari 4
-    "memory": 4.0,                # dari 6 — janji inti ronde165
-    "security": 2.0,              # dari 2 — wajib sempurna
+    "memory": 5.0,                # dari 7 — janji inti ronde165/166
+    "security": 4.0,              # dari 4 — wajib sempurna
 }
 GATE_SECURITY_ALL_PASS = True     # partial di security = gagal gerbang
 
@@ -38,7 +38,7 @@ def load_json(path):
 
 def main(argv=None):
     here = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Skor acceptance bays.Ai ronde165")
+    parser = argparse.ArgumentParser(description="Skor acceptance bays.Ai ronde166")
     parser.add_argument("results", nargs="?",
                         default=str(here / "example_results.json"),
                         help="file hasil JSON (default: example_results.json)")
