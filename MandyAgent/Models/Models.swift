@@ -350,6 +350,11 @@ struct AppSettings: Codable, Equatable {
     var jsPluginsEnabled: Bool = true
     var browserCustomBlockedDomains: [String] = []
     var egressRedactFreeGateway: Bool = true
+    /// Ronde164: loop V4 model-led (Muse x Hermes x DeepSeek Harness).
+    /// true = satu loop model+tools, tanpa routing graf/classifier
+    /// kata-kunci, prompt tier ringkas, toolset inti stabil, pin model
+    /// per run. false = perilaku ronde163 persis (jalur lama utuh).
+    var agentLoopV4Enabled: Bool = true
     var sideloadLastRefreshedAt: Date? = nil
 
     var activeProfile: ProviderProfile {
@@ -462,6 +467,7 @@ struct AppSettings: Codable, Equatable {
         jsPluginsEnabled = try c.decodeIfPresent(Bool.self, forKey: .jsPluginsEnabled) ?? true
         browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
         egressRedactFreeGateway = try c.decodeIfPresent(Bool.self, forKey: .egressRedactFreeGateway) ?? d.egressRedactFreeGateway
+        agentLoopV4Enabled = try c.decodeIfPresent(Bool.self, forKey: .agentLoopV4Enabled) ?? d.agentLoopV4Enabled
         sideloadLastRefreshedAt = c.ronde31Date(forKey: .sideloadLastRefreshedAt, default: nil)
         // ronde31-duplicate-profile-new-uuid-inactive: duplikat ID profil/persona/konektor
         // diberi UUID baru + dinonaktifkan (konektor) / izin secret dicabut (profil).
@@ -907,14 +913,14 @@ struct AdvancedSettings: Codable, Equatable {
     // Konteks
     var contextWindowTokens: Int = 128_000
     var truncateStrategy: String = "oldest"  // oldest | summarize
-    var autoSummarize: Bool = false
+    var autoSummarize: Bool = true // ronde164: compaction default hidup; riwayat tidak lagi dipotong diam-diam
     var summarizeThreshold: Int = 40
     // Perilaku agent
     var planMode: Bool = false
     var selfCheck: Bool = false
     var verbosity: String = "normal"         // singkat | normal | detail
     var responseLanguage: String = "Bahasa Indonesia"
-    var autoSaveMemory: Bool = false
+    var autoSaveMemory: Bool = true // ronde164: memori belajar dari percakapan (bukan Secret; gate privasi tetap berlaku)
     // Browser & web
     var browserHomepage: String = "https://duckduckgo.com"
     var searchEngine: String = "duckduckgo"  // duckduckgo | google | bing | brave
