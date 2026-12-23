@@ -4,3 +4,6 @@ Payload/
 MandyAgent.xcodeproj/
 .DS_Store
 xcuserdata/
+
+__pycache__/
+*.pyc

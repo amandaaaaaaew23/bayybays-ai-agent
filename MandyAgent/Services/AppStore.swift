@@ -1856,10 +1856,17 @@ final class AppStore {
         let lastQuery = targetChat.messages.last(where: { $0.role == .user })?.content ?? ""
 
         if settings.injectAppKnowledge {
-            prompt += BaysAppKnowledgeBase.assemblePromptBlock(
-                modeRaw: settings.appKnowledgeMode,
-                recentUserQuery: lastQuery
-            )
+            if settings.agentLoopV4Enabled {
+                // Ronde164: indeks ringkas, isi on-demand via tool
+                // app_knowledge. Manual 9.600 char yang selalu
+                // terpotong di tengah kalimat tidak lagi disuntik.
+                prompt += "\n\n" + AgentLoopV4.knowledgeIndexLine
+            } else {
+                prompt += BaysAppKnowledgeBase.assemblePromptBlock(
+                    modeRaw: settings.appKnowledgeMode,
+                    recentUserQuery: lastQuery
+                )
+            }
         }
 
         if settings.injectDateTime {
@@ -1929,7 +1936,10 @@ final class AppStore {
                 }
             }
         }
-        if settings.injectToolsInstruction && settings.toolsEnabled {
+        if settings.injectToolsInstruction && settings.toolsEnabled
+            && !settings.agentLoopV4Enabled {
+            // Ronde164 V4: skema tool sudah menjelaskan dirinya;
+            // paragraf duplikat ini tidak disuntik lagi.
             prompt += "\n\nKamu punya tools lokal di iPhone user (termasuk workspace mini-shell, JavaScriptCore, EventKit, MCP Client Hub, dan Browser interaktif multi-tab: browser_navigate, browser_read_dom, browser_click, browser_type, browser_scroll, browser_screenshot, browser_tabs). Bila perlu login/CAPTCHA di browser, beritahu user agar menekan 'Ambil Alih' pada tab yang sama. Jangan panggil tool pc_* atau gmail_pc kecuali user meminta operasi di PC Ubuntu jarak jauh."
             if !settings.pcProfiles.isEmpty && settings.pcTargetMode != "phoneOnly" {
                 let pcNames = settings.pcProfiles.map(\.name).joined(separator: ", ")
@@ -2977,7 +2987,10 @@ final class AppStore {
             legacyFailed155 = false
             return
         }
-        if let clarification157 = Ambiguity157.clarification(
+        // Ronde164 V4: model yang menilai ambiguitas dengan konteks
+        // penuh; klarifikasi deterministik hanya jalur lama.
+        if !settings.agentLoopV4Enabled,
+           let clarification157 = Ambiguity157.clarification(
             prompt: v3Prompt, prior: prior157) {
             mutateChat(id: targetChatID) { $0.messages.append(Message(role: .assistant, content: clarification157)) }
             session153.finish154(failed: false, toolNames: [], evidence: "klarifikasi ambigu157 tanpa tool")
@@ -3246,7 +3259,19 @@ final class AppStore {
         }
         // ronde151 dispatcher: switch executor atas satu
         // keputusan route151 di atas.
-        switch route151 {
+        // Ronde164 V4 model-led: satu loop model+tools untuk semua
+        // tugas. Graf/classifier tidak lagi membajak prompt; model
+        // memilih tool (termasuk subagent_run/task_graph bila perlu)
+        // dan strategi sendiri. Privacy gate legacy di bawah tetap
+        // berlaku penuh, termasuk chat Secret.
+        let route164: RuntimeRoute151 = settings.agentLoopV4Enabled
+            ? .legacyDirect : route151
+        if settings.agentLoopV4Enabled {
+            agentTerminal.status(
+                "AgentLoopV4 model-led: route151=\(route151.rawValue) dilewati, satu loop model+tools",
+                actor: "cognitive")
+        }
+        switch route164 {
         case .deterministicBrowserRead:
         // RONDE110_BROWSER_DETERMINISTIC: prompt URL/domain
         // eksplisit + baca/ringkas tidak lagi diserahkan ke
@@ -3436,6 +3461,19 @@ final class AppStore {
         case .blockedSecret:
             return
         }
+        // Ronde164 V4: pin model untuk seluruh run. Router tetap
+        // boleh fallback bila kandidat terpin gagal (diumumkan via
+        // onCandidateSelected), tapi otak tidak berganti diam-diam
+        // antar-iterasi karena ranking latency berubah.
+        if settings.agentLoopV4Enabled, useFree,
+           effectiveSettings.pinnedFreeModelID.isEmpty {
+            let pinned164 = freeRouter.primaryDisplayCandidate(
+                settings: effectiveSettings)
+            effectiveSettings.pinnedFreeModelID = AgentLoopV4
+                .pinnedCandidateID(currentPin: "",
+                                   rankedCandidateIDs: [pinned164.id])
+            logActivity("AgentLoopV4 pin model run ini: \(pinned164.providerName) · \(pinned164.shortName)")
+        }
         // Ronde 27: apiKey didaftarkan sebelum request keluar agar
         // echo provider tersensor dari output.
         LocalSentinel.registerSecretValue(apiKey)
@@ -3577,7 +3615,9 @@ final class AppStore {
             )
             runState.iteration = iteration
             var sysPrompt = baseSysPrompt
-                + AgentSystemPromptBuilder.buildAgentExecutionDirective(intent: intent, isFreeModel: useFree)
+                + (settings.agentLoopV4Enabled
+                    ? AgentLoopV4.directive(isActionTask: intent.isActionTask)
+                    : AgentSystemPromptBuilder.buildAgentExecutionDirective(intent: intent, isFreeModel: useFree))
             let liveBlock = AgentSystemPromptBuilder.buildLiveStateContextBlock(
                 state: runState,
                 browserURL: browser.activeTab.urlString,
