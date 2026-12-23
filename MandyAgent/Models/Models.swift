@@ -355,6 +355,11 @@ struct AppSettings: Codable, Equatable {
     /// kata-kunci, prompt tier ringkas, toolset inti stabil, pin model
     /// per run. false = perilaku ronde163 persis (jalur lama utuh).
     var agentLoopV4Enabled: Bool = true
+    /// Ronde165: memori antar sesi ala Muse di atas loop V4.
+    /// true = blok memori terkurasi berbudget selalu dibawa ke chat
+    /// baru + recall lintas sesi stemming/sinonim berambang relevansi
+    /// + dedupe/supersede. false = perilaku ronde164 persis.
+    var memoryContinuity165Enabled: Bool = true
     var sideloadLastRefreshedAt: Date? = nil
 
     var activeProfile: ProviderProfile {
@@ -468,6 +473,7 @@ struct AppSettings: Codable, Equatable {
         browserCustomBlockedDomains = try c.decodeIfPresent([String].self, forKey: .browserCustomBlockedDomains) ?? d.browserCustomBlockedDomains
         egressRedactFreeGateway = try c.decodeIfPresent(Bool.self, forKey: .egressRedactFreeGateway) ?? d.egressRedactFreeGateway
         agentLoopV4Enabled = try c.decodeIfPresent(Bool.self, forKey: .agentLoopV4Enabled) ?? d.agentLoopV4Enabled
+        memoryContinuity165Enabled = try c.decodeIfPresent(Bool.self, forKey: .memoryContinuity165Enabled) ?? d.memoryContinuity165Enabled
         sideloadLastRefreshedAt = c.ronde31Date(forKey: .sideloadLastRefreshedAt, default: nil)
         // ronde31-duplicate-profile-new-uuid-inactive: duplikat ID profil/persona/konektor
         // diberi UUID baru + dinonaktifkan (konektor) / izin secret dicabut (profil).
@@ -684,12 +690,18 @@ struct Chat: Identifiable, Codable, Equatable {
     var skillIDs: [UUID]? = nil
     var privacyLevel: PrivacyLevel = .publicMode
     var teamModeEnabled: Bool = false
+    /// Ronde165: watermark ekstraksi memori otomatis — jumlah pesan
+    /// awal chat yang sudah diekstrak review pass + waktu ekstraksi
+    /// terakhir (epoch detik) untuk jeda minimum antar panggilan.
+    var memoryExtractedCount165: Int = 0
+    var memoryExtractedAt165: Double = 0
 
     init(id: UUID = UUID(), title: String = "Chat baru", createdAt: Date = Date(),
          updatedAt: Date = Date(), messages: [Message] = [], personaID: UUID? = nil,
          pinned: Bool = false, contextSummary: String? = nil, summarizedCount: Int = 0,
          skillIDs: [UUID]? = nil, privacyLevel: PrivacyLevel = .publicMode,
-         teamModeEnabled: Bool = false) {
+         teamModeEnabled: Bool = false,
+         memoryExtractedCount165: Int = 0, memoryExtractedAt165: Double = 0) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -702,6 +714,8 @@ struct Chat: Identifiable, Codable, Equatable {
         self.skillIDs = skillIDs
         self.privacyLevel = privacyLevel
         self.teamModeEnabled = teamModeEnabled
+        self.memoryExtractedCount165 = memoryExtractedCount165
+        self.memoryExtractedAt165 = memoryExtractedAt165
     }
 
     init(from decoder: Decoder) throws {
@@ -718,6 +732,8 @@ struct Chat: Identifiable, Codable, Equatable {
         skillIDs = try c.decodeIfPresent([UUID].self, forKey: .skillIDs)
         privacyLevel = c.ronde31Enum(PrivacyLevel.self, forKey: .privacyLevel, default: .secret) // ronde31-chat-privacy-secret
         teamModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .teamModeEnabled) ?? false
+        memoryExtractedCount165 = c.ronde31Int(forKey: .memoryExtractedCount165, default: 0, range: 0...1000000)
+        memoryExtractedAt165 = try c.decodeIfPresent(Double.self, forKey: .memoryExtractedAt165) ?? 0
     }
 }
 

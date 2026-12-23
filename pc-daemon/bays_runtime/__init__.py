@@ -14,6 +14,18 @@ from .loop import (
     load_skill,
     load_skill_index,
 )
+from .memory165 import (
+    Claim,
+    ClaimStore,
+    background_review,
+    extraction_prompt,
+    merge_claims,
+    parse_extraction,
+    render_curated_block,
+    render_memory_md,
+    render_user_md,
+    search_claims,
+)
 from .mock import MockLLM
 from .prompt import build_system_prompt
 from .session_log import SessionLog
@@ -21,6 +33,16 @@ from .tools import ToolPipeline, ToolRegistry, register_builtin_tools
 
 __all__ = [
     "AgentLoop",
+    "Claim",
+    "ClaimStore",
+    "background_review",
+    "extraction_prompt",
+    "merge_claims",
+    "parse_extraction",
+    "render_curated_block",
+    "render_memory_md",
+    "render_user_md",
+    "search_claims",
     "MockLLM",
     "ProviderError",
     "SessionLog",
