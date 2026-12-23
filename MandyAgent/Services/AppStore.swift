@@ -8264,7 +8264,7 @@ final class AppStore {
             }
             // Privasi bisa naik ke Secret selama panggilan berjalan;
             // hasil dibuang fail-closed, tidak disimpan.
-            guard let live = chat(for: chatID),
+            guard let live = self.chat(for: chatID),
                   live.privacyLevel != .secret
             else { return }
             let incoming = MemoryContinuity165.parseExtraction(
@@ -8289,7 +8289,7 @@ final class AppStore {
             }
             // Putaran berikutnya hanya bila ada pesan user baru
             // sesudah watermark yang baru saja dimajukan.
-            guard let after = chat(for: chatID),
+            guard let after = self.chat(for: chatID),
                   after.messages.count > after.memoryExtractedCount165
             else { return }
         }
