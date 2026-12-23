@@ -93,7 +93,41 @@ final class RemoteTestService {
     private var reconnectScheduled = false
     private var socketDelegate: RemoteSocketDelegate?
 
-    private let brokerURL = URL(string: "wss://broker.hivemq.com:8884/mqtt")!
+    // RONDE162_BROKER_WSS443: proxy egress VM penguji hanya
+    // meloloskan port 443; HiveMQ 8884 timeout dari VM walau
+    // iPhone terhubung. Primer shiftr.io public WSS 443
+    // (kredensial publik terdokumentasi public/public, payload
+    // maks 64KB cukup untuk envelope hasil <=6000 char),
+    // fallback iotbhai WSS 443 anonim, terakhir HiveMQ 8884.
+    // Keamanan tidak bergantung broker: topik SHA-256 kode,
+    // perintah HMAC+nonce+ts, hasil AES-256-GCM (ronde32).
+    // Kegagalan koneksi memajukan endpoint berikutnya
+    // (scheduleReconnect), CONNACK sukses mereset backoff.
+    private struct BrokerEndpoint162 {
+        let url: URL
+        let username: String?
+        let password: String?
+        let label: String
+    }
+    private static let brokerEndpoints162: [BrokerEndpoint162] = [
+        BrokerEndpoint162(
+            url: URL(string: "wss://public.cloud.shiftr.io:443/")!,
+            username: "public", password: "public",
+            label: "shiftr 443"),
+        BrokerEndpoint162(
+            url: URL(string: "wss://mqtt.iotbhai.io:443/mqtt")!,
+            username: nil, password: nil,
+            label: "iotbhai 443"),
+        BrokerEndpoint162(
+            url: URL(string: "wss://broker.hivemq.com:8884/mqtt")!,
+            username: nil, password: nil,
+            label: "HiveMQ 8884"),
+    ]
+    private var brokerIndex162 = 0
+    private var brokerEndpoint162: BrokerEndpoint162 {
+        Self.brokerEndpoints162[brokerIndex162 % Self.brokerEndpoints162.count]
+    }
+    private var brokerURL: URL { brokerEndpoint162.url }
 
     /// Ronde 27: kode baru (termasuk migrasi legacy) HANYA bila
     /// .notFound. Terkunci -> false, tanpa generate/save/hapus legacy.
@@ -161,6 +195,7 @@ final class RemoteTestService {
         UserDefaults.standard.set(on, forKey: "remote_test_enabled")
         if on {
             reconnectAttempt = 0
+            brokerIndex162 = 0
             if refreshPairingCode() { connect(); store?.background.acquire(reason: "Remote Test") }
             else { statusLabel = pairingUnavailableLabel }
         }
@@ -326,7 +361,7 @@ final class RemoteTestService {
             statusLabel = "BROKER_DNS_BLOCKED: broker me-resolve non-publik, coba lagi otomatis"
             return
         }
-        statusLabel = "Menghubungkan ke broker…"
+        statusLabel = "Menghubungkan ke broker (\(brokerEndpoint162.label))…"
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -392,7 +427,7 @@ final class RemoteTestService {
     private func socketDidOpen(gen: Int) {
         guard gen == generation, isEnabled, task != nil, !isSocketOpen else { return }
         isSocketOpen = true
-        sendRaw(Self.connectPacket(clientID: "baysai-\(topicID.prefix(8))-\(Int.random(in: 1000...9999))"), gen: gen)
+        sendRaw(Self.connectPacket(clientID: "baysai-\(topicID.prefix(8))-\(Int.random(in: 1000...9999))", username: brokerEndpoint162.username, password: brokerEndpoint162.password), gen: gen)
         receiveLoop(gen: gen)
         startPing(gen: gen)
     }
@@ -435,6 +470,9 @@ final class RemoteTestService {
         isSocketOpen = false
         isConnected = false
         reconnectAttempt += 1
+        // RONDE162: kegagalan memajukan endpoint berikutnya
+        // (shiftr443 -> iotbhai443 -> HiveMQ8884 -> ulang).
+        brokerIndex162 = (brokerIndex162 + 1) % Self.brokerEndpoints162.count
         let delay = min(60.0, pow(2.0, Double(min(reconnectAttempt, 6))))
         statusLabel = "Terputus, coba lagi \(Int(delay)) dtk…"
         reconnectTask = Task { [weak self] in
@@ -525,10 +563,20 @@ final class RemoteTestService {
         return out
     }
 
-    private static func connectPacket(clientID: String) -> Data {
+    private static func connectPacket(clientID: String,
+                                      username: String? = nil,
+                                      password: String? = nil) -> Data {
         var body = utf8Field("MQTT")
-        body.append(contentsOf: [0x04, 0x02, 0x00, 0x1E]) // v3.1.1, clean session, keepalive 30
+        // v3.1.1, clean session, keepalive 30; flag username+
+        // password (0xC2) hanya bila endpoint memerlukannya
+        // (shiftr public/public ronde162), anonim tetap 0x02.
+        let flags: UInt8 = (username != nil && password != nil) ? 0xC2 : 0x02
+        body.append(contentsOf: [0x04, flags, 0x00, 0x1E])
         body.append(utf8Field(clientID))
+        if flags == 0xC2, let username, let password {
+            body.append(utf8Field(username))
+            body.append(utf8Field(password))
+        }
         return packet(type: 0x10, body: body)
     }
 
@@ -633,9 +681,9 @@ final class RemoteTestService {
                 guard !isConnected else { return }
                 isConnected = true
                 reconnectAttempt = 0
-                statusLabel = "Terhubung, menunggu perintah penguji"
+                statusLabel = "Terhubung (\(brokerEndpoint162.label)), menunggu perintah penguji"
                 sendRaw(subscribePacket(topic: cmdTopic))
-                log("Terhubung ke broker")
+                log("Terhubung ke broker \(brokerEndpoint162.label)")
             } else {
                 log("Broker menolak koneksi kode \(body.count >= 2 ? Int(body[1]) : -1)")
                 statusLabel = "Broker menolak koneksi"
