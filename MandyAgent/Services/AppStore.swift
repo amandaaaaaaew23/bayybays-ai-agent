@@ -423,6 +423,9 @@ final class AppStore {
     private var outboxPreparedTargetIDs: [UUID: UUID] = [:]
 
     private var generationTask: Task<Void, Never>?
+    /// Ronde165: chat yang review pass ekstraksi memorinya sedang
+    /// berjalan di latar; mencegah panggilan model ganda per chat.
+    private var memoryExtractionInFlight165: Set<UUID> = []
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     // RONDE105_BG_TASK_GENERATION: penanda generasi begin agar
     // handler expiration basi tidak meng-end task run baru.
@@ -1876,7 +1879,34 @@ final class AppStore {
             prompt += "\n\nWaktu saat ini: \(f.string(from: Date())) (\(TimeZone.current.identifier))."
         }
         if settings.injectMemory && settings.memoryEnabled {
-            if !memoriesV3.isEmpty {
+            if settings.agentLoopV4Enabled
+                && settings.memoryContinuity165Enabled
+                && !memoriesV3.isEmpty {
+                // Ronde165: memori antar sesi ala Muse. Klaim
+                // diturunkan dari memoriesV3 yang sudah ada (tanpa
+                // store baru), dirapikan background review
+                // (dedupe/supersede), lalu blok terkurasi berbudget
+                // selalu dibawa ke chat baru. Gate privasi sama
+                // kerasnya: secret tidak ke gateway gratis.
+                let claims165 = Self.claims165(from: memoriesV3)
+                let reviewed165 = MemoryContinuity165
+                    .backgroundReview(claims165).claims
+                let curated165 = MemoryContinuity165.renderCuratedBlock(
+                    reviewed165,
+                    budgetChars: max(0, settings.memoryMaxChars),
+                    chatPrivacy: targetChat.privacyLevel.rawValue,
+                    canHandleSecret: routeCanHandleSecret(
+                        decision: PrivacyGate.evaluateRoute(
+                            chatPrivacy: targetChat.privacyLevel,
+                            settings: settings,
+                            pcHasOnlineOllama: pcHasOnlineOllama)),
+                    sendingToFreeGateway: isSendingToFreeGateway)
+                if !curated165.isEmpty {
+                    prompt += "\n\n" + curated165
+                    usedMemCount = curated165
+                        .components(separatedBy: "\n").count - 1
+                }
+            } else if !memoriesV3.isEmpty {
                 let (memBlock, count) = MemoryManager.assemblePromptBlock(
                     items: memoriesV3,
                     recentUserQuery: lastQuery,
@@ -2758,6 +2788,12 @@ final class AppStore {
                     await self.flushOfflineOutbox()
                 }
             }
+            // Ronde165: turn selesai bersih dan tidak ada run
+            // susulan -> review pass ekstraksi memori di latar.
+            // Tidak pernah memblokir jawaban/UI; gagal diam-diam.
+            if !wasCancelled, !runFailed117, !self.isGenerating {
+                self.scheduleMemoryExtraction165(chatID: targetChatID)
+            }
         }
     }
 
@@ -3054,16 +3090,29 @@ final class AppStore {
                     + playbook151
             }
             let queryTokens150 = CognitiveCore.tokens(v3Prompt)
-            recalled151 = rawRecalled150
-                .filter { !PhysicalAndSecurityGovernor.containsRawSecret($0)
-                    && !CognitiveCore.tokens($0)
-                        .intersection(queryTokens150).isEmpty }
+            let cleanRecalled165 = rawRecalled150
+                .filter { !PhysicalAndSecurityGovernor.containsRawSecret($0) }
                 .map { PhysicalAndSecurityGovernor.redact($0) }
-                .sorted {
-                    CognitiveCore.tokens($0).intersection(queryTokens150).count
-                        > CognitiveCore.tokens($1).intersection(queryTokens150).count
-                }
-                .prefix(5).map { String($0.prefix(300)) }
+            if settings.agentLoopV4Enabled
+                && settings.memoryContinuity165Enabled {
+                // Ronde165: ranking lintas sesi stemming+sinonim
+                // berambang relevansi — parafrasa ketemu, sampah
+                // tidak ikut disuntik (pengganti overlap kata persis).
+                recalled151 = MemoryContinuity165.rankRecallTexts(
+                    cleanRecalled165, query: v3Prompt, limit: 5)
+                    .map { String($0.prefix(300)) }
+            } else {
+                recalled151 = cleanRecalled165
+                    .filter { !CognitiveCore.tokens($0)
+                        .intersection(queryTokens150).isEmpty }
+                    .sorted {
+                        CognitiveCore.tokens($0)
+                            .intersection(queryTokens150).count
+                            > CognitiveCore.tokens($1)
+                                .intersection(queryTokens150).count
+                    }
+                    .prefix(5).map { String($0.prefix(300)) }
+            }
             // ronde154 recall gabungan satu logical memory:
             // episodik + sync record hidup, dedupe, secret keluar.
             let syncRecall154 = UnifiedSync152.shared.recallMemory154(
@@ -8076,6 +8125,229 @@ final class AppStore {
             return nil
         }
         return detailed.output
+    }
+
+    // MARK: - Ronde165 ekstraksi memori otomatis (review pass latar)
+
+    /// Pemetaan tunggal memoriesV3 -> klaim 165, dipakai blok
+    /// terkurasi dan ekstraksi. Kategori keputusan tidak punya
+    /// MemoryCategory; ia disimpan sebagai .fact dengan penanda
+    /// sourceRef "ronde165:keputusan:<chatID>" dan dibaca balik
+    /// di sini agar labelnya tidak hilang.
+    private static func claims165(from items: [MemoryItem])
+        -> [MemoryContinuity165.Claim] {
+        items.map { item in
+            var category: MemoryContinuity165.Category =
+                item.category == .preference ? .preferensi
+                : item.category == .project ? .proyek
+                : item.category == .person ? .orang
+                : item.category == .episode ? .episode
+                : .profil
+            if item.sourceRef.hasPrefix("ronde165:") {
+                let parts = item.sourceRef.split(separator: ":")
+                if parts.count >= 2,
+                   let marked = MemoryContinuity165.Category(
+                       rawValue: String(parts[1])) {
+                    category = marked
+                }
+            }
+            return MemoryContinuity165.Claim(
+                id: item.id.uuidString,
+                text: item.content,
+                category: category,
+                sourceChat: item.sourceRef,
+                timestamp: item.updatedAt.timeIntervalSince1970,
+                privacy: item.sensitivity.rawValue,
+                confidence: item.pinned ? 0.95 : 0.8,
+                pinned: item.pinned)
+        }
+    }
+
+    /// Pemicu sesudah turn asisten selesai bersih. Task latar
+    /// terpisah dari generationTask: tidak memblokir UI/turn,
+    /// tidak dibatalkan tombol stop turn utama, gagal diam-diam.
+    private func scheduleMemoryExtraction165(chatID: UUID) {
+        guard settings.agentLoopV4Enabled,
+              settings.memoryContinuity165Enabled,
+              settings.memoryEnabled,
+              !memoryExtractionInFlight165.contains(chatID)
+        else { return }
+        memoryExtractionInFlight165.insert(chatID)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.memoryExtractionInFlight165.remove(chatID) }
+            await self.runMemoryExtraction165(chatID: chatID)
+        }
+    }
+
+    /// Review pass: ekstrak fakta durable dari pesan sesudah
+    /// watermark chat, merge (dedupe/supersede) ke memoriesV3.
+    /// Panggilan model memakai jalur headless yang sama persis
+    /// dengan autoSummarize (quickHeadlessAskDetailed: tools mati,
+    /// retry 0, gate secret/eskalasi fail-closed di dalamnya).
+    /// Chat Secret tidak diekstrak sama sekali; pesan berisi
+    /// secret mentah dan klaim di atas level chat tidak pernah
+    /// masuk prompt ekstraksi.
+    private func runMemoryExtraction165(chatID: UUID) async {
+        // Maks 3 putaran: pesan yang masuk selama ekstraksi
+        // berjalan ikut diekstrak tanpa menunggu turn berikutnya.
+        for _ in 0..<3 {
+            if Task.isCancelled { return }
+            guard settings.agentLoopV4Enabled,
+                  settings.memoryContinuity165Enabled,
+                  settings.memoryEnabled,
+                  let chat = chat(for: chatID),
+                  chat.privacyLevel != .secret
+            else { return }
+            // Gate rute yang sama dengan wiring blok terkurasi 165.
+            if case .blockedSecret(_) = PrivacyGate.evaluateRoute(
+                chatPrivacy: chat.privacyLevel, settings: settings,
+                pcHasOnlineOllama: pcHasOnlineOllama) {
+                return
+            }
+            let watermark = min(max(chat.memoryExtractedCount165, 0),
+                                chat.messages.count)
+            let fresh = Array(chat.messages.dropFirst(watermark))
+            guard fresh.contains(where: {
+                $0.role == .user
+                    && !$0.content.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+            }) else { return }
+            // Jeda minimum 30 dtk antar panggilan ekstraksi per
+            // chat; menunggu (bukan membuang) agar fakta turn
+            // cepat tetap terekstrak di putaran ini.
+            let wait = chat.memoryExtractedAt165 + 30
+                - Date().timeIntervalSince1970
+            if wait > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(wait * 1_000_000_000))
+                if Task.isCancelled { return }
+                continue
+            }
+            let lines = fresh.compactMap { m -> String? in
+                guard m.role == .user
+                        || (m.role == .assistant && !m.isError)
+                else { return nil }
+                let snippet = String(m.content.prefix(600))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !snippet.isEmpty,
+                      PrivacyGate.detectSecrets(in: snippet).isEmpty,
+                      !MemoryContinuity165.containsRawSecret(snippet)
+                else { return nil }
+                return "\(m.role == .user ? "User" : "Asisten"): \(snippet)"
+            }
+            guard !lines.isEmpty else {
+                // Semua pesan baru tersaring secret/kosong: majukan
+                // watermark agar tidak dicoba ulang tiap turn.
+                mutateChat(id: chatID) {
+                    $0.memoryExtractedCount165 = chat.messages.count
+                }
+                persistChat(id: chatID)
+                return
+            }
+            let chatRank = chat.privacyLevel == .publicMode ? 0 : 1
+            let visibleClaims = Self.claims165(from: memoriesV3)
+                .filter {
+                    $0.privacyRank <= chatRank
+                        && !MemoryContinuity165.containsRawSecret($0.text)
+                }
+            let prompt = MemoryContinuity165.extractionPrompt(
+                transcript: lines.joined(separator: "\n"),
+                existingClaims: visibleClaims)
+            let detailed = await quickHeadlessAskDetailed(
+                prompt: prompt, chatID: chatID,
+                privacyLevel: chat.privacyLevel)
+            if Task.isCancelled || detailed.isError {
+                // Gagal model: watermark tidak maju, dicoba lagi
+                // sesudah turn berikutnya. Diam-diam, tanpa banner.
+                return
+            }
+            // Privasi bisa naik ke Secret selama panggilan berjalan;
+            // hasil dibuang fail-closed, tidak disimpan.
+            guard let live = chat(for: chatID),
+                  live.privacyLevel != .secret
+            else { return }
+            let incoming = MemoryContinuity165.parseExtraction(
+                detailed.output,
+                sourceChat: chatID.uuidString,
+                privacyFloor: live.privacyLevel.rawValue)
+            let merged = MemoryContinuity165.mergeClaims(
+                existing: Self.claims165(from: memoriesV3),
+                incoming: incoming)
+            applyMergedClaims165(merged.claims, stats: merged.stats)
+            mutateChat(id: chatID) {
+                $0.memoryExtractedCount165 = live.messages.count
+                $0.memoryExtractedAt165 = Date().timeIntervalSince1970
+            }
+            persistChat(id: chatID)
+            if merged.stats.added + merged.stats.superseded
+                + merged.stats.duplicates > 0 {
+                logActivity("Ronde165 ekstraksi memori: "
+                    + "+\(merged.stats.added) baru, "
+                    + "\(merged.stats.superseded) digantikan, "
+                    + "\(merged.stats.duplicates) duplikat")
+            }
+            // Putaran berikutnya hanya bila ada pesan user baru
+            // sesudah watermark yang baru saja dimajukan.
+            guard let after = chat(for: chatID),
+                  after.messages.count > after.memoryExtractedCount165
+            else { return }
+        }
+    }
+
+    /// Terapkan hasil merge ke memoriesV3 (store yang ada, tanpa
+    /// store baru): klaim baru jadi MemoryItem, klaim superseded
+    /// dikeluarkan (MemoryItem tidak punya field status; riwayat
+    /// penuh hidup di claim store daemon), duplikat menyegarkan
+    /// updatedAt item lama. Cap 2.000 sama dengan tool memory.
+    private func applyMergedClaims165(
+        _ claims: [MemoryContinuity165.Claim],
+        stats: MemoryContinuity165.MergeStats) {
+        guard stats.added + stats.superseded + stats.duplicates > 0
+        else { return }
+        let supersededIDs = Set(claims
+            .filter { $0.status == "superseded" }
+            .map(\.id))
+        var items = memoriesV3.filter {
+            !supersededIDs.contains($0.id.uuidString)
+        }
+        let existingIDs = Set(items.map { $0.id.uuidString })
+        for claim in claims where claim.status == "active" {
+            if existingIDs.contains(claim.id) {
+                if let idx = items.firstIndex(where: {
+                    $0.id.uuidString == claim.id
+                }), claim.timestamp
+                    > items[idx].updatedAt.timeIntervalSince1970 {
+                    items[idx].updatedAt = Date(
+                        timeIntervalSince1970: claim.timestamp)
+                }
+                continue
+            }
+            guard items.count < 2_000,
+                  claim.privacy != "secret",
+                  !MemoryContinuity165.containsRawSecret(claim.text)
+            else { continue }
+            let category: MemoryCategory =
+                claim.category == .preferensi ? .preference
+                : claim.category == .proyek ? .project
+                : claim.category == .orang ? .person
+                : claim.category == .episode ? .episode
+                : .fact
+            items.insert(MemoryItem(
+                category: category,
+                content: claim.text,
+                sensitivity: PrivacyLevel(rawValue: claim.privacy)
+                    ?? .personal,
+                pinned: claim.pinned,
+                sourceRef: "ronde165:\(claim.category.rawValue):"
+                    + claim.sourceChat,
+                createdAt: Date(timeIntervalSince1970: claim.timestamp),
+                updatedAt: Date(timeIntervalSince1970: claim.timestamp)),
+                at: 0)
+        }
+        if items != memoriesV3 {
+            memoriesV3 = items
+        }
     }
 
     private static func estimatedCharCount(of m: Message) -> Int {

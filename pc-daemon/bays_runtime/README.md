@@ -74,4 +74,12 @@ python3 -m unittest discover -s tests -v
   dibunuh paksa, tapi loop tidak ikut menggantung.
 - Compaction bersifat ekstraktif sederhana (bukan ringkasan model),
   dan estimasi token adalah char/4.
-- `memory_search` masih keyword; belum ada embedding/semantic.
+- `memory_search` ronde165: klaim antar sesi (`memory/claims.jsonl`)
+  dicari dengan stemming Indonesia + sinonim + TF-IDF berambang
+  relevansi; belum embedding sejati (keputusan sadar, lihat
+  `RONDE165-MEMORY-CONTINUITY.md` di root repo).
+- Memori antar sesi: beri `AgentLoop` parameter `memory_store=
+  ClaimStore(workspace/"memory"/"claims.jsonl")` dan
+  `extractor_llm=llm` agar blok terkurasi ikut chat baru dan review
+  pass ekstraksi fakta jalan sesudah tiap run (chat secret tidak
+  diekstrak; gagal ekstraksi tidak menggagalkan jawaban).

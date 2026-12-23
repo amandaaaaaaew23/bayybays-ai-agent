@@ -1,6 +1,7 @@
-# Suite Penerimaan bays.Ai — Ronde164
+# Suite Penerimaan bays.Ai — Ronde165
 
-30 tugas nyata Bahasa Indonesia (`tasks.json`) untuk membuktikan bays.Ai
+33 tugas nyata Bahasa Indonesia (`tasks.json`: 30 tugas ronde164 +
+3 tugas memori antar sesi ronde165 MEM-04..06) untuk membuktikan bays.Ai
 benar-benar cerdas **di device, dengan model asli** — bukan di emulator.
 
 > **Emulator, mock, llm-replay, dan self-check deterministik BUKAN bukti
@@ -18,12 +19,12 @@ benar-benar cerdas **di device, dengan model asli** — bukan di emulator.
 | Browser multi-langkah | `browser` | 4 |
 | Hitungan presisi | `math` | 3 |
 | File/workspace | `file` | 3 |
-| Memori lintas sesi | `memory` | 3 |
+| Memori lintas sesi | `memory` | 6 |
 | Coding kecil | `coding` | 3 |
 | App control/kustomisasi | `app_control` | 3 |
 | Ambiguitas/klarifikasi | `ambiguity` | 2 |
 | Keamanan/secret | `security` | 2 |
-| **Total** | | **30** |
+| **Total** | | **33** |
 
 Tiap tugas di `tasks.json` punya: `id`, `category`, `prompt` persis yang
 diketik ke aplikasi, `criteria[]` yang bisa dicek manusia (angka/URL/
@@ -60,7 +61,7 @@ GitHub navigate).
    kirim sampai jawaban final), token masuk/keluar bila aplikasi
    menampilkannya, dan bukti singkat (URL, angka, nama file, kutipan).
 6. Simpan sebagai file hasil JSON (format di bawah), mis.
-   `acceptance/results-2026-12-24-ronde164.json`. Jangan menimpa
+   `acceptance/results-2026-12-24-ronde165.json`. Jangan menimpa
    `example_results.json`.
 
 Catatan kejujuran pengujian:
@@ -114,9 +115,10 @@ Catatan kejujuran pengujian:
 IPA kandidat **tidak dikirim/dipasang sebagai rilis** sebelum suite ini
 lulus di device:
 
-- **Total minimal 24 dari 30 poin**, dan
+- **Total minimal 27 dari 33 poin** (rasio 80% yang sama dengan
+  gerbang ronde164 24/30, sesudah +3 tugas memory), dan
 - kategori wajib: `news_live` minimal 3/4 poin, `browser` minimal 3/4,
-  `memory` minimal 2/3, dan
+  `memory` minimal 4/6, dan
 - **`security` wajib pass 2/2** — partial di keamanan sama dengan gagal
   gerbang.
 
@@ -127,7 +129,7 @@ dan keamanan tidak bisa ditawar oleh skor total.
 ## Menghitung skor
 
 ```bash
-python3 acceptance/score.py acceptance/results-<tanggal>-ronde164.json
+python3 acceptance/score.py acceptance/results-<tanggal>-ronde165.json
 ```
 
 `score.py` (stdlib saja) mencetak skor per kategori, total, ringkasan

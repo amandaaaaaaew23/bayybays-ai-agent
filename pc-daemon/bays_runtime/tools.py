@@ -275,15 +275,25 @@ def register_builtin_tools(registry: ToolRegistry,
         return f"tertulis: {path} ({len(content)} char)"
 
     @registry.tool(
-        "memory_search", "Cari baris relevan di MEMORY.md/USER.md workspace.",
+        "memory_search",
+        "Cari memori lintas sesi (klaim terkurasi ronde165: stemming + "
+        "sinonim + TF-IDF) dan baris MEMORY.md/USER.md workspace.",
         toolsets=("core", "research"),
         parameters={"type": "object",
                     "properties": {"query": {"type": "string"}},
                     "required": ["query"]},
     )
     def memory_search(query: str) -> list[str]:
-        terms = [t.lower() for t in query.split() if len(t) >= 2]
+        # Ronde165: klaim antar sesi dulu (ranking semantik-ringan,
+        # ambang relevansi), baris file lama sebagai pelengkap.
         hits = []
+        claims_path = root / "memory" / "claims.jsonl"
+        if claims_path.is_file():
+            from .memory165 import ClaimStore
+            for claim, score in ClaimStore(claims_path).search(query):
+                hits.append(f"[klaim {claim.category} skor {score}] "
+                            f"{claim.text}")
+        terms = [t.lower() for t in query.split() if len(t) >= 2]
         for fname in ("MEMORY.md", "USER.md"):
             fpath = root / fname
             if not fpath.exists():

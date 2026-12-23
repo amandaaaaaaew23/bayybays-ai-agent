@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Callable, Optional, Union
 
+from .memory165 import ClaimStore, extraction_prompt, parse_extraction
 from .session_log import SessionLog, format_tool_result
 from .tools import ToolPipeline, ToolRegistry
 
@@ -131,6 +132,10 @@ class AgentLoop:
         system_prompt: str = "",
         toolset: Optional[str] = "core",
         max_context_tokens: Optional[int] = None,
+        memory_store: Optional[ClaimStore] = None,
+        extractor_llm: Optional[Callable] = None,
+        chat_id: str = "",
+        chat_privacy: str = "personal",
     ):
         self.llm = llm
         self.pipeline = pipeline
@@ -142,6 +147,12 @@ class AgentLoop:
         self.system_prompt = system_prompt
         self.toolset = toolset
         self.max_context_tokens = max_context_tokens
+        # Ronde165: memori antar sesi. Blok terkurasi dibawa ke chat
+        # baru; review pass ekstraksi jalan sesudah run selesai.
+        self.memory_store = memory_store
+        self.extractor_llm = extractor_llm
+        self.chat_id = chat_id
+        self.chat_privacy = chat_privacy
 
     @property
     def registry(self) -> ToolRegistry:
@@ -185,6 +196,7 @@ class AgentLoop:
                 self.log.append("run/end", {"model_id": active_model,
                                             "iterations": iterations,
                                             "fallback_used": fallback_used})
+                self._memory_review165(user_message, content)
                 return {"content": content, "iterations": iterations,
                         "tool_results": tool_results, "model_id": active_model,
                         "fallback_used": fallback_used,
@@ -207,12 +219,46 @@ class AgentLoop:
                 "tool_results": tool_results, "model_id": active_model,
                 "fallback_used": fallback_used, "stopped_reason": "budget"}
 
+    def _memory_review165(self, user_message: str, answer: str) -> None:
+        """Review pass ekstraksi fakta (ronde165), sesudah jawaban final.
+
+        Gagal ekstraksi tidak pernah menggagalkan jawaban user: error
+        dicatat ke session log, bukan dilempar. Tanpa extractor/store,
+        tidak ada apa-apa yang jalan (perilaku ronde164 persis).
+        """
+        if self.memory_store is None or self.extractor_llm is None:
+            return
+        if self.chat_privacy == "secret":
+            return  # isi chat secret tidak diekstrak ke store umum
+        try:
+            transcript = f"user: {user_message}\nassistant: {answer}"
+            prompt = extraction_prompt(
+                transcript, self.memory_store.load())
+            raw = self.extractor_llm(
+                [{"role": "user", "content": prompt}], [])
+            text = raw.get("content", "") if isinstance(raw, dict) else str(raw)
+            incoming = parse_extraction(
+                text, source_chat=self.chat_id,
+                privacy_floor=self.chat_privacy)
+            stats = self.memory_store.ingest(incoming) if incoming else {}
+            self.log.append("memory/review165",
+                            {"extracted": len(incoming), **stats})
+        except Exception as exc:  # review tidak boleh merusak run
+            self.log.append("memory/review165-error",
+                            {"error": f"{type(exc).__name__}: {exc}"})
+
     def _build_messages(self) -> list[dict]:
         derived = self.log.derive_messages()
         # Invarian dsh: yang dilihat model harus ada di log.
         self.log.assert_reconstructable(derived)
-        messages = ([{"role": "system", "content": self.system_prompt}]
-                    if self.system_prompt else []) + derived
+        system = self.system_prompt
+        if self.memory_store is not None:
+            block = self.memory_store.curated_block(
+                chat_privacy=self.chat_privacy)
+            if block:
+                system = (system + "\n\n" + block) if system else block
+        messages = ([{"role": "system", "content": system}]
+                    if system else []) + derived
         if self.max_context_tokens:
             messages = compact_messages(messages, self.max_context_tokens)
         return messages
