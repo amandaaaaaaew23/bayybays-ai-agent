@@ -125,9 +125,18 @@ enum LocalTools {
         ToolSpec(name: "app_control", label: "Kontrol aplikasi bays.Ai",
                  description: "Kontrol & custom aplikasi bays.Ai sendiri. action: get_state|set_theme|set_navbar|set_model|set_persona|set_system_prompt|set_privacy|set_agent_limits|toggle_tool|create_skill|edit_skill|create_js_tool|edit_js_tool|set_voice|set_avatar|mcp_enable|mcp_disable|mcp_status|open_page|self_analyze. get_state juga mengekspos suara (STT/TTS engine, bahasa) + avatar + status MCP. set_voice: stt_mode onDevice|groqWhisper|geminiAudio, tts_mode onDevice|geminiTTS|openAITTS, language, number=rate, pitch, enabled=autoSpeak. set_avatar: enabled=tampil di header, preset orb|visor|minimal, hex, number=ukuran. mcp_enable menyalakan MCP Server Inbound loopback (token Keychain dibuat bila belum ada, tidak ditampilkan; LAN tetap opt-in manual user). Setelah create_js_tool, panggil tool baru itu sendiri untuk mengujinya. API key/token tidak pernah dibaca.",
                  parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"value":{"type":"string"},"name":{"type":"string"},"hex":{"type":"string"},"preset":{"type":"string"},"instruction":{"type":"string"},"code":{"type":"string"},"description":{"type":"string"},"emoji":{"type":"string"},"enabled":{"type":"boolean"},"number":{"type":"number"},"stt_mode":{"type":"string"},"tts_mode":{"type":"string"},"language":{"type":"string"},"pitch":{"type":"number"},"voice":{"type":"string"}},"required":["action"]}"#, isMutating: true),
-        ToolSpec(name: "agent_plan", label: "Rencana tugas agent",
-                 description: "Buat/perbarui rencana todo tugas multi-langkah. action: plan|update|handoff. todos array string untuk plan; todo_id+status untuk update; reason untuk handoff ambil alih.",
-                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+        ToolSpec(name: "agent_plan", label: "Koordinasi & rencana agent",
+                 description: "action: plan|update|handoff|execute. execute = Muse Coordination NYATA: subtasks [{id,title,task,profile,depends_on:[id]}] atau [{id,title,tool,tool_args}] maks 5, dijalankan runtime per gelombang dependensi (paralel hanya tool read-only), hasil digabung termasuk kegagalan parsial. Pakai execute untuk tugas kompleks multi-bagian, bukan sekadar daftar rencana. profile: coder|researcher|browser|data|security|writer.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"goal":{"type":"string"},"subtasks":{"type":"array","items":{"type":"object"}},"todos":{"type":"array","items":{"type":"string"}},"todo_id":{"type":"string"},"status":{"type":"string"},"note":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}"#, isMutating: false),
+        ToolSpec(name: "website_build", label: "Website builder + live preview",
+                 description: "Buat/edit website NYATA multi-file di workspace websites/<project>/ lalu preview dibuka. action: build|export|list. build: project (slug), files [{path,content}] wajib index.html, boleh style.css/script.js/file lain (html/css/js/json/svg/txt/md, maks 20 file). Atau shortcut html+css+js string. export: zip proyek. Pakai tool ini setiap user minta website/landing page, jangan hanya menampilkan kode di chat.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"project":{"type":"string"},"files":{"type":"array","items":{"type":"object"}},"html":{"type":"string"},"css":{"type":"string"},"js":{"type":"string"}},"required":["action"]}"#, isMutating: true),
+        ToolSpec(name: "local_ai", label: "AI lokal on-device",
+                 description: "Inferensi lokal offline NaturalLanguage Apple, tanpa jaringan/model eksternal. action: summarize|keywords|similarity|sentiment|status. text untuk summarize/keywords/sentiment; text+text_b untuk similarity. Routing hybrid: privasi/offline/ringkas-cepat pakai ini; tugas kompleks generatif pakai model eksternal.",
+                 parametersJSON: #"{"type":"object","properties":{"action":{"type":"string"},"text":{"type":"string"},"text_b":{"type":"string"},"max_sentences":{"type":"number"}},"required":["action"]}"#, isMutating: false),
+        ToolSpec(name: "image_generate", label: "Generate gambar (provider)",
+                 description: "Generate gambar via provider OpenAI-compatible yang API key-nya diatur user (Keychain). Tanpa API key hasilnya unavailable jujur, jangan klaim gambar dibuat. prompt wajib, size opsional mis 1024x1024.",
+                 parametersJSON: #"{"type":"object","properties":{"prompt":{"type":"string"},"size":{"type":"string"}},"required":["prompt"]}"#, isMutating: true),
         ToolSpec(name: "subagent_run", label: "Subagent spesialis",
                  description: "Jalankan subagent spesialis ringan dengan SOUL + subset tools sendiri. profile: coder|researcher|browser|data|security|writer|benchmark. task = tugas lengkap mandiri. Hasil subagent kembali sebagai laporan; verifikasi sebelum dipakai.",
                  parametersJSON: #"{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"}},\"required\":[\"task\"]}"#, isMutating: false),
@@ -779,6 +788,14 @@ enum LocalTools {
                     return ("Layanan PC belum terhubung.", true)
                 }
                 result = try await pcHandler(name, args)
+            case "website_build":
+                result = try websiteBuild168(args: args)
+            case "local_ai":
+                result = localAI168(args: args)
+            case "image_generate":
+                let (out, isErr) = await ImageProvider168.generate(
+                    prompt: str("prompt"), size: str("size"))
+                return (String(out.prefix(context.outputLimit)), isErr)
             default:
                 if let customTool = context.customJSTools.first(where: { $0.enabled && $0.sanitizedName == name }) {
                     let evalRes = await JSRuntimeEngine.shared.evaluateIsolated(
@@ -1373,6 +1390,158 @@ enum LocalTools {
             try content.write(to: url, atomically: true, encoding: .utf8)
         }
         return "Tertulis: \(path) (\(content.count) karakter). File bisa dibuka di aplikasi Files > bays > AgentWorkspace."
+    }
+
+    // MARK: - Ronde168 website builder + AI lokal
+
+    private static func websiteBuild168(
+        args: [String: Any]) throws -> String {
+        let action = (args["action"] as? String ?? "build")
+            .lowercased()
+        switch action {
+        case "list":
+            let projects = WebsiteBuilder168.listProjects()
+            return projects.isEmpty
+                ? "Belum ada proyek website di workspace."
+                : "Proyek website: " + projects.joined(separator: ", ")
+        case "export":
+            let project = args["project"] as? String
+                ?? WebsiteBuilder168.lastProject()?.slug ?? ""
+            guard !project.isEmpty else {
+                throw WebsiteBuilder168.err(
+                    "project wajib untuk export.")
+            }
+            let zip = try WebsiteBuilder168.exportZip(slug: project)
+            return "ZIP proyek diekspor: websites/"
+                + "\(WebsiteBuilder168.slugify(project)).zip "
+                + "(\(zip.lastPathComponent)). Bagikan dari "
+                + "sheet Website & AI Lokal > Preview."
+        case "build", "edit":
+            let project = (args["project"] as? String)
+                .flatMap { $0.isEmpty ? nil : $0 } ?? "website"
+            var files: [String: String] = [:]
+            if let raw = args["files"] as? [[String: Any]] {
+                for item in raw {
+                    if let path = item["path"] as? String,
+                       let content = item["content"] as? String {
+                        files[path] = content
+                    }
+                }
+            }
+            if files.isEmpty {
+                if let html = args["html"] as? String, !html.isEmpty {
+                    files["index.html"] = html
+                }
+                if let css = args["css"] as? String, !css.isEmpty {
+                    files["style.css"] = css
+                }
+                if let js = args["js"] as? String, !js.isEmpty {
+                    files["script.js"] = js
+                }
+            }
+            guard !files.isEmpty else {
+                throw WebsiteBuilder168.err(
+                    "files/html kosong: kirim isi website nyata.")
+            }
+            // Shortcut html tanpa referensi css/js: tautkan
+            // otomatis agar preview utuh.
+            if var html = files["index.html"] {
+                if files["style.css"] != nil,
+                   !html.contains("style.css"),
+                   let head = html.range(of: "</head>") {
+                    html.insert(
+                        contentsOf: "<link rel=\"stylesheet\" "
+                            + "href=\"style.css\">",
+                        at: head.lowerBound)
+                }
+                if files["script.js"] != nil,
+                   !html.contains("script.js"),
+                   let body = html.range(of: "</body>") {
+                    html.insert(
+                        contentsOf: "<script src=\"script.js\">"
+                            + "</script>",
+                        at: body.lowerBound)
+                }
+                files["index.html"] = html
+            }
+            let built = try WebsiteBuilder168.build(
+                slug: project, files: files)
+            return "Website terbangun NYATA: \(built.relativePath)/ "
+                + "file \(built.files.joined(separator: ", ")) "
+                + "(\(built.totalBytes) byte). Live preview "
+                + "dibuka di sheet Website & AI Lokal. "
+                + "Iterasi: panggil website_build lagi dengan "
+                + "project sama dan file yang diubah."
+        default:
+            throw WebsiteBuilder168.err(
+                "action website_build tidak dikenal: \(action). "
+                + "Pakai build|export|list.")
+        }
+    }
+
+    private static func localAI168(args: [String: Any]) -> String {
+        let action = (args["action"] as? String ?? "status")
+            .lowercased()
+        let text = args["text"] as? String ?? ""
+        switch action {
+        case "status":
+            let selected = LocalModelCatalog168.selectedModelID
+            var lines = [
+                "AI lokal aktif: NaturalLanguage Apple on-device "
+                    + "(summarize/keywords/similarity/sentiment), "
+                    + "offline, 0 egress.",
+            ]
+            if let model = LocalModelCatalog168.model(id: selected) {
+                let info = LocalModelCatalog168
+                    .installedInfo(model)
+                lines.append("Model SLM dipilih: \(model.name) — "
+                    + (info.installed && info.valid
+                        ? "terunduh valid, runtime GGUF BLOCKED "
+                            + "(belum bisa chat offline)."
+                        : "belum terunduh valid."))
+            } else {
+                lines.append("Belum ada model SLM dipilih; "
+                    + "unduh di sheet Website & AI Lokal > "
+                    + "Model Lokal (terpisah dari IPA).")
+            }
+            return lines.joined(separator: "\n")
+        case "summarize":
+            guard text.count >= 40 else {
+                return "text terlalu pendek untuk diringkas."
+            }
+            let maxSentences = (args["max_sentences"] as? NSNumber)
+                .map { min(max($0.intValue, 1), 10) } ?? 3
+            return "Ringkasan lokal (ekstraktif on-device):\n"
+                + LocalIntelligence168.extractiveSummary(
+                    text, maxSentences: maxSentences)
+        case "keywords":
+            guard !text.isEmpty else { return "text kosong." }
+            return "Kata kunci lokal: "
+                + LocalIntelligence168.keywords(text)
+                    .joined(separator: ", ")
+        case "similarity":
+            let other = args["text_b"] as? String ?? ""
+            guard !text.isEmpty, !other.isEmpty else {
+                return "similarity butuh text dan text_b."
+            }
+            let result = LocalIntelligence168.similarity(text, other)
+            return "Kemiripan lokal: "
+                + String(format: "%.3f", result.score)
+                + " (\(result.method), offline)."
+        case "sentiment":
+            guard !text.isEmpty else { return "text kosong." }
+            if let score = LocalIntelligence168.sentiment(text) {
+                return "Sentimen lokal: "
+                    + String(format: "%.3f", score)
+                    + " (-1 negatif .. 1 positif, on-device)."
+            }
+            return "Sentimen on-device tidak tersedia untuk "
+                + "teks/bahasa ini di perangkat."
+        default:
+            return "action local_ai tidak dikenal: \(action). "
+                + "Pakai summarize|keywords|similarity|"
+                + "sentiment|status."
+        }
     }
 
     // MARK: - Misc

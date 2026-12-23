@@ -258,6 +258,7 @@ struct ChatSplitNavigationView: View {
                             }
                             quickActionPill("Suara", icon: "phone") { store.showVoiceCallSheet = true }
                             quickActionPill("Memori (\(store.memoriesV3.count))", icon: "brain.head.profile") { store.showMemorySheet = true }
+                            quickActionPill("Website & AI Lokal", icon: "macwindow") { store.showWebsiteLocalAISheet = true }
                             quickActionPill("Jobs 24/7", icon: "clock.badge.checkmark") { store.showJobsSheet = true }
                             quickActionPill("Market", icon: "shippingbox") { store.showMarketplaceSheet = true }
                             quickActionPill("Evaluasi", icon: "chart.bar.doc.horizontal") { store.showEvaluationSheet = true }

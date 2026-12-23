@@ -55,6 +55,7 @@ final class AppStore {
     var showBrowserSheet = false
     var showChatModeSheet = false
     var showActivitySheet = false
+    var showWebsiteLocalAISheet = false
     var pendingSecretWarningText: String?
     var pendingSecretWarningAttachments: [Attachment] = []
     var detectedSecretsInDraft: [String] = []
@@ -2089,6 +2090,13 @@ final class AppStore {
 
     private func rejectIngress163(_ blocked: String,
                                   scanText: String) {
+        // Ronde168: blokir security = trace run INI, bukan
+        // trace run sebelumnya yang basi.
+        trace167.reset()
+        recordTrace167(component: .nativeCore, note: "accept")
+        recordTrace167(component: .nativeCore,
+                       status: "blocked",
+                       note: "security-ingress")
         errorBanner = blocked
         logActivity("BLOCKED_SECRET_POLICY163 ingress "
             + "argsHash=" + SecretDetector161.auditHash161(
@@ -2822,9 +2830,9 @@ final class AppStore {
         // model tercatat sebagai koordinasi nyata di batch tool).
         trace167.reset()
         recordTrace167(component: .nativeCore, note: "accept")
-        recordTrace167(component: .museCoordination,
-                       status: "unavailable",
-                       note: "no-decomposition-path")
+        // Ronde168: muse-coordination hanya tercatat bila
+        // agent_plan execute benar menjalankan subtask;
+        // tidak ada lagi status unavailable dekoratif.
         guard let initialChat = chat(for: targetChatID) else { return }
         // Ronde 26: V3 hanya mencegat benchmark/appControl/browser/research.
         // Intent .chat (termasuk prompt tool-task file/job/memory/coder yang
@@ -4771,6 +4779,10 @@ final class AppStore {
             // agent_plan = koordinasi nyata oleh model.
             for result167 in results {
                 let name167 = result167.toolName ?? "tool"
+                // Ronde168: website terbangun -> live preview.
+                if name167 == "website_build", !result167.isError {
+                    showWebsiteLocalAISheet = true
+                }
                 toolBreaker167.record(toolName: name167,
                                       isError: result167.isError)
                 recordTrace167(
@@ -7348,6 +7360,11 @@ final class AppStore {
         if name == "app_control" || name == "agent_plan" {
             guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
                 return ("Argumen \(name) bukan JSON valid.", true)
+            }
+            if name == "agent_plan",
+               (args["action"] as? String ?? "").lowercased()
+                   == "execute" {
+                return await runCoordination168(args: args)
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
         }

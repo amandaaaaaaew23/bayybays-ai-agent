@@ -32,7 +32,8 @@ enum AgentLoopV4 {
     static let coreToolNames: [String] = [
         "get_datetime", "web_search", "web_fetch", "memory",
         "calculator", "app_control", "app_knowledge", "agent_plan",
-        "file_list", "file_read", "file_write",
+        "file_list", "file_read", "file_write", "website_build",
+        "local_ai",
     ]
 
     /// Tool yang tidak boleh diprivilegikan pruning: benchmark dan
@@ -113,8 +114,15 @@ enum AgentLoopV4 {
         bisa kamu kerjakan ke user.
         2. Jangan mengarang judul/harga/URL/isi halaman. Klaim live wajib \
         dari output tool sesi ini; tanggal/jam dari get_datetime.
-        3. Tugas multi-langkah: buat rencana singkat (agent_plan), \
-        kerjakan, verifikasi dari bukti tool sebelum final.
+        3. Tugas kompleks multi-bagian: pakai agent_plan \
+        action=execute dengan subtasks terstruktur (maks 5, \
+        depends_on bila berurutan) agar runtime benar \
+        mengeksekusinya; verifikasi dari bukti hasil subtask. \
+        User minta website/landing page: WAJIB tool \
+        website_build (proyek multi-file + live preview), \
+        bukan hanya kode di chat. Routing hybrid: \
+        privasi/offline/ringkas-cepat pakai local_ai \
+        on-device; generatif kompleks pakai model eksternal.
         4. Browser: pakai ref dari snapshot terbaru; bila gagal, ganti \
         strategi (ref baru, teks persis, selector, scroll, reload, \
         web_search/web_fetch), jangan ulangi panggilan identik.
