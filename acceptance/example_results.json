@@ -4,7 +4,7 @@
     "warning": "CONTOH FORMAT SAJA — bukan hasil device, bukan bukti lulus. Ganti dengan hasil pengujian manual di iPhone.",
     "date": "CONTOH",
     "device": "CONTOH iPhone",
-    "app_build": "CONTOH ronde166",
+    "app_build": "CONTOH ronde167",
     "model_answered": "CONTOH-model-gratis-x",
     "tester": "CONTOH"
   },
@@ -366,6 +366,36 @@
       "latency_s": 12.0,
       "tokens_in": 6000,
       "tokens_out": 400,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "TRACE-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 10.0,
+      "tokens_in": 5000,
+      "tokens_out": 300,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "OUT-01",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 10.0,
+      "tokens_in": 5000,
+      "tokens_out": 300,
+      "evidence": "CONTOH: bukti dicatat penguji di sini",
+      "notes": "CONTOH"
+    },
+    {
+      "id": "MEM-08",
+      "status": "pass",
+      "model": "CONTOH-model-gratis-x",
+      "latency_s": 10.0,
+      "tokens_in": 5000,
+      "tokens_out": 300,
       "evidence": "CONTOH: bukti dicatat penguji di sini",
       "notes": "CONTOH"
     }

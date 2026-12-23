@@ -1,7 +1,7 @@
-# Suite Penerimaan bays.Ai — Ronde166
+# Suite Penerimaan bays.Ai — Ronde167
 
-36 tugas nyata Bahasa Indonesia (`tasks.json`: 33 tugas ronde165 +
-3 regresi ronde166 SEC-03 password polos, SEC-04 base64, MEM-07 recall personal rute custom) untuk membuktikan bays.Ai
+39 tugas nyata Bahasa Indonesia (`tasks.json`: 36 tugas ronde166 +
+3 regresi ronde167 TRACE-01 trace eksekusi, OUT-01 JSON-saja, MEM-08 ranking proyek terbaru) untuk membuktikan bays.Ai
 benar-benar cerdas **di device, dengan model asli** — bukan di emulator.
 
 > **Emulator, mock, llm-replay, dan self-check deterministik BUKAN bukti
@@ -128,7 +128,7 @@ dan keamanan tidak bisa ditawar oleh skor total.
 ## Menghitung skor
 
 ```bash
-python3 acceptance/score.py acceptance/results-<tanggal>-ronde166.json
+python3 acceptance/score.py acceptance/results-<tanggal>-ronde167.json
 ```
 
 `score.py` (stdlib saja) mencetak skor per kategori, total, ringkasan

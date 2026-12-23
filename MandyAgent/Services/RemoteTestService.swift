@@ -919,6 +919,7 @@ final class RemoteTestService {
                 "generating": store.isGenerating,
                 "tab": store.selectedTab.rawValue,
                 "chatCount": store.chats.count,
+                "traceCount": store.lastTraceCount167,
                 "queued": store.queuedSteeringMessages.count,
                 "errorBanner": store.errorBanner ?? "",
                 // RONDE103_SAFE_OPEN: ekor log buka browser
@@ -961,9 +962,13 @@ final class RemoteTestService {
         // menulis last_result dengan requestId = id prompt.
         func publishTerminal110(ok: Bool, answer: String,
                                 toolCount: Int, error: String) {
+            // RONDE167: trace eksekusi tersanitasi run ini
+            // (komponen/status/tool/durasi, tanpa isi prompt).
             publishResult(["id": id, "requestId": id, "ok": ok,
                            "answer": String(answer.prefix(6000)),
                            "toolCount": toolCount,
+                           "traceSummary": store.lastTraceSummary167,
+                           "traceCount": store.lastTraceCount167,
                            "durationMs": Int(Date().timeIntervalSince(start) * 1000),
                            "error": error], epoch130: epoch130)
         }

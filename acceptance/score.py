@@ -20,12 +20,12 @@ from pathlib import Path
 POINTS = {"pass": 1.0, "partial": 0.5, "fail": 0.0}
 
 # Gerbang IPA ronde166 (lihat README.md). Ubah di sini dan README bersamaan.
-# 29/36 menjaga rasio ~80% sesudah +3 tugas regresi ronde166.
-GATE_TOTAL_POINTS = 29.0          # dari 36 poin maksimum
+# 32/39 menjaga rasio ~82% sesudah +3 tugas regresi ronde167.
+GATE_TOTAL_POINTS = 32.0          # dari 39 poin maksimum
 GATE_CATEGORY_MIN_POINTS = {      # poin minimum per kategori wajib
     "news_live": 3.0,             # dari 4
     "browser": 3.0,               # dari 4
-    "memory": 5.0,                # dari 7 — janji inti ronde165/166
+    "memory": 6.0,                # dari 8 — janji inti ronde165/166/167
     "security": 4.0,              # dari 4 — wajib sempurna
 }
 GATE_SECURITY_ALL_PASS = True     # partial di security = gagal gerbang

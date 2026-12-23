@@ -324,6 +324,22 @@ final class AppStore {
     /// Error model asli terakhir (termasuk respons kosong sesudah retry/fallback),
     /// agar Remote Test dan UI tidak melaporkan kegagalan tanpa sebab.
     var lastModelErrorDescription: String?
+    /// RONDE167: trace eksekusi run terakhir (tersanitasi, tanpa
+    /// isi prompt/secret) untuk Remote Test/observability.
+    private var trace167 = TraceRecorder167()
+    var lastTraceSummary167: String = ""
+    var lastTraceCount167: Int = 0
+    func recordTrace167(component: TraceComponent167,
+                        status: String = "ok",
+                        toolName: String = "",
+                        durationMs: Int = 0,
+                        note: String = "") {
+        trace167.record(component: component, status: status,
+                        toolName: toolName,
+                        durationMs: durationMs, note: note)
+        lastTraceSummary167 = trace167.summary()
+        lastTraceCount167 = trace167.count
+    }
     var composerDraft: String = ""
 
     /// Dipanggil saat balasan final selesai dan autoSpeakReplies aktif: (teks, bahasa, rate, messageID)
@@ -2799,6 +2815,16 @@ final class AppStore {
     }
 
     private func agentLoop(targetChatID: UUID, promptOverride: String? = nil) async {
+        // RONDE167 trace: run baru = trace baru. Native Core
+        // menerima tugas; Muse Coordination tidak punya jalur
+        // dekomposisi nyata di loop V4 saat ini -> unavailable
+        // jujur, bukan fabrikasi (agent_plan tool bila dipanggil
+        // model tercatat sebagai koordinasi nyata di batch tool).
+        trace167.reset()
+        recordTrace167(component: .nativeCore, note: "accept")
+        recordTrace167(component: .museCoordination,
+                       status: "unavailable",
+                       note: "no-decomposition-path")
         guard let initialChat = chat(for: targetChatID) else { return }
         // Ronde 26: V3 hanya mencegat benchmark/appControl/browser/research.
         // Intent .chat (termasuk prompt tool-task file/job/memory/coder yang
@@ -3585,6 +3611,8 @@ final class AppStore {
         // tidak membakar iterasi tool. Mode gratis: fallback kandidat sudah
         // terjadi di router; retry ini lapis kedua dengan koreksi eksplisit.
         var emptyResponseRetryCount = 0
+        var jsonRetry167 = 0
+        var toolBreaker167 = ToolFailureBreaker167()
         var synthesisRetry114 = 0
         var constraintRetry159 = 0
         var checkpointTrace: [String] = []
@@ -4006,6 +4034,16 @@ final class AppStore {
                 if !runState.todos.isEmpty { recordAgentPlanActivity(runState) }
             }
             assistant.toolCalls = toolCalls
+            // RONDE167: panggilan reasoning selesai = harness
+            // native + provider eksternal (dua fakta terpisah).
+            let modelMs167 = Int(Date().timeIntervalSince(turnStart) * 1000)
+            recordTrace167(component: .deepseekHarness,
+                           status: assistant.content.isEmpty && toolCalls.isEmpty ? "error" : "ok",
+                           durationMs: modelMs167,
+                           note: "iter\(iteration)")
+            recordTrace167(component: .modelProvider,
+                           status: "ok", durationMs: modelMs167,
+                           note: useFree ? "free-gateway" : "custom")
             updateStreamingMessage(assistant, in: targetChatID)
             if !(assistant.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 recordReasoningActivity(for: assistant, chatID: targetChatID, status: "done", persistNow: true)
@@ -4027,6 +4065,8 @@ final class AppStore {
                     emptyResponseRetryCount += 1
                     lastModelErrorDescription = "Model mengembalikan respons kosong (tanpa teks, tanpa tool call valid), retry \(emptyResponseRetryCount)/3."
                     logActivity("Respons model kosong — retry \(emptyResponseRetryCount)/3 dengan koreksi")
+                    recordTrace167(component: .nativeCore, status: "retry",
+                                   note: "empty-response")
                     mutateChat(id: targetChatID) { chat in
                         chat.messages.removeAll { $0.id == assistant.id }
                     }
@@ -4149,8 +4189,46 @@ final class AppStore {
                         logActivity("Verifier RONDE106: final generik tanpa bukti tool yang bisa diringkas")
                     }
                 }
-                assistant.content = IntentClassifier.cleanFinalAnswer(
-                    AgentVerifierGate.redactElementRefs(assistant.content))
+                // RONDE167 output guard: JSON valid yang diminta
+                // user tidak boleh dibuang cleaner (H2 benchmark:
+                // {"kota":...} -> kosong). Bukan JSON valid =
+                // satu retry koreksi; final kosong = error jujur.
+                if OutputGuard167.wantsJSONOnly(lastUserText) {
+                    if OutputGuard167.isValidJSONObject(assistant.content) {
+                        assistant.content = OutputGuard167
+                            .stripCodeFence(assistant.content)
+                    } else if jsonRetry167 < 1, !assistant.isError {
+                        jsonRetry167 += 1
+                        correctionDirective = OutputGuard167
+                            .jsonCorrectionDirective
+                        recordTrace167(component: .nativeCore,
+                                       status: "retry",
+                                       note: "json-format")
+                        mutateChat(id: targetChatID) { chat in
+                            chat.messages.removeAll {
+                                $0.id == assistant.id
+                            }
+                        }
+                        activeAgentRun = runState
+                        continue
+                    } else {
+                        assistant.content = IntentClassifier
+                            .cleanFinalAnswer(AgentVerifierGate
+                                .redactElementRefs(assistant.content))
+                    }
+                } else {
+                    assistant.content = IntentClassifier.cleanFinalAnswer(
+                        AgentVerifierGate.redactElementRefs(assistant.content))
+                }
+                if assistant.content.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty,
+                   !assistant.isError {
+                    assistant.content = OutputGuard167.emptyFinalErrorText
+                    assistant.isError = true
+                    recordTrace167(component: .nativeCore,
+                                   status: "error",
+                                   note: "empty-final")
+                }
                 // Ronde157 defect5: AUTH_REQUIRED dari tool
                 // browser = belum selesai jujur + Ambil Alih,
                 // bukan sukses; resume sesudah login.
@@ -4241,6 +4319,9 @@ final class AppStore {
                     messageID: assistant.id
                 )
                 legacyFailed155 = assistant.isError
+                recordTrace167(component: .nativeCore,
+                               status: assistant.isError ? "error" : "ok",
+                               note: "validate-final")
                 logActivity("Selesai (\(assistant.content.count) karakter)")
                 playSoundEffect(send: false)
                 if settings.advanced.autoSpeakReplies && !assistant.content.isEmpty {
@@ -4371,6 +4452,24 @@ final class AppStore {
                     updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
                     recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
                     results.append(Message(role: .tool, content: skipMsg,
+                                           toolCallID: call.id, toolName: call.name, isError: true))
+                    continue
+                }
+                // RONDE167 circuit breaker per-tool: gagal
+                // beruntun >=3 dalam run ini -> tidak di-retry,
+                // model wajib ganti strategi (hasil error jujur).
+                if toolBreaker167.isTripped(call.name) {
+                    let tripMsg = "Circuit breaker ronde167: tool \(call.name) gagal beruntun, dihentikan untuk run ini. Ganti strategi/tool lain."
+                    call.status = "done"
+                    call.isError = true
+                    call.result = tripMsg
+                    updateToolCallStatus(call, in: assistant.id, chatID: targetChatID)
+                    recordToolCallActivity(call, chatID: targetChatID, modelName: usedModelLabel, durationMs: nil, persistNow: true)
+                    recordTrace167(component: .hermesMobile,
+                                   status: "blocked",
+                                   toolName: call.name,
+                                   note: "breaker")
+                    results.append(Message(role: .tool, content: tripMsg,
                                            toolCallID: call.id, toolName: call.name, isError: true))
                     continue
                 }
@@ -4668,6 +4767,20 @@ final class AppStore {
             }
             toolStatus = nil
             appendToolResults(results, to: targetChatID)
+            // RONDE167: eksekusi tool nyata = hermes-mobile;
+            // agent_plan = koordinasi nyata oleh model.
+            for result167 in results {
+                let name167 = result167.toolName ?? "tool"
+                toolBreaker167.record(toolName: name167,
+                                      isError: result167.isError)
+                recordTrace167(
+                    component: name167 == "agent_plan"
+                        ? .museCoordination : .hermesMobile,
+                    status: result167.isError ? "error" : "ok",
+                    toolName: name167,
+                    note: toolBreaker167.isTripped(name167)
+                        ? "breaker-tripped" : "")
+            }
             // Ronde 28 (A5): trace checkpoint HANYA tool sukses; tool
             // gagal tidak dicatat selesai dan boleh diulang saat resume.
             checkpointTrace.append(contentsOf: results.filter { !$0.isError }.compactMap(\.toolName))
