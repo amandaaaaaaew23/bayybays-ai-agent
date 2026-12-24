@@ -34,8 +34,17 @@ struct MandyAgentApp: App {
         }
     }
 
-    @ViewBuilder
+    // Ronde168 fix compile: rootContent dipecah jadi
+    // base + lifecycle + grup sheet terpisah bertipe
+    // AnyView agar type-checker tidak timeout pada satu
+    // ekspresi raksasa. Perilaku/modifier tidak berubah.
     private var rootContent: some View {
+        AnyView(withApprovalSheet(
+            withSheetsB(withSheetsA(withLifecycle(baseContent)))))
+    }
+
+    @ViewBuilder
+    private var baseContent: some View {
             ZStack {
                 RootSplitView()
                     .environment(store)
@@ -62,6 +71,11 @@ struct MandyAgentApp: App {
                     }
                 }
             }
+    }
+
+    private func withLifecycle<V: View>(_ content: V) -> AnyView {
+        AnyView(
+            content
             // RONDE96_EFFECTIVE_APPEARANCE: skema efektif di akar agar
             // sheet yang dipresent dari sini ikut tema, bukan sistem.
             .preferredColorScheme(store.colorScheme)
@@ -121,6 +135,12 @@ struct MandyAgentApp: App {
             .onOpenURL { url in
                 store.handleIncomingURL(url)
             }
+        )
+    }
+
+    private func withSheetsA<V: View>(_ content: V) -> AnyView {
+        AnyView(
+            content
             .sheet(isPresented: Binding(
                 get: { store.showModelSelectorSheet },
                 set: { store.showModelSelectorSheet = $0 }
@@ -174,6 +194,12 @@ struct MandyAgentApp: App {
                     .environment(speech)
                     .preferredColorScheme(store.colorScheme)
             }
+        )
+    }
+
+    private func withSheetsB<V: View>(_ content: V) -> AnyView {
+        AnyView(
+            content
             .sheet(isPresented: Binding(
                 get: { store.showMarketplaceSheet },
                 set: { store.showMarketplaceSheet = $0 }
@@ -222,6 +248,12 @@ struct MandyAgentApp: App {
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
+        )
+    }
+
+    private func withApprovalSheet<V: View>(_ content: V) -> AnyView {
+        AnyView(
+            content
             .sheet(item: Binding(
                 get: { store.mcpServer.pendingApproval },
                 set: { _ in } // penolakan swipe terikat id via onDisappear
@@ -234,6 +266,7 @@ struct MandyAgentApp: App {
                         store.mcpServer.resolvePendingApproval(false, requestID: approval.id)
                     }
             }
+        )
     }
 
     @State private var lastShortcutConsumeAt: Date?
