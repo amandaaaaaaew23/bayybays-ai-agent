@@ -49,9 +49,26 @@ struct WebsitePreviewView: View {
     @State private var shareURL: URL?
     @State private var exportError: String?
 
+    // Ronde168 fix compile: body dipecah sub-view agar
+    // type-checker tidak timeout. Perilaku tidak berubah.
     var body: some View {
         VStack(spacing: 10) {
             if let project {
+                headerView(project)
+                actionsView(project)
+                exportErrorView
+                previewView(project)
+            } else {
+                emptyView
+            }
+        }
+        .onAppear {
+            project = WebsiteBuilder168.lastProject()
+        }
+    }
+
+    @ViewBuilder
+    private func headerView(_ project: (slug: String, indexURL: URL, dirURL: URL)) -> some View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(project.slug).font(.headline)
@@ -68,6 +85,10 @@ struct WebsitePreviewView: View {
                 }
                 .padding(.horizontal, 12)
 
+    }
+
+    @ViewBuilder
+    private func actionsView(_ project: (slug: String, indexURL: URL, dirURL: URL)) -> some View {
                 HStack {
                     Button {
                         reloadToken += 1
@@ -96,12 +117,20 @@ struct WebsitePreviewView: View {
                 .font(.subheadline)
                 .padding(.horizontal, 12)
 
+    }
+
+    @ViewBuilder
+    private var exportErrorView: some View {
                 if let exportError {
                     Text(exportError)
                         .font(.caption).foregroundStyle(.red)
                         .padding(.horizontal, 12)
                 }
 
+    }
+
+    @ViewBuilder
+    private func previewView(_ project: (slug: String, indexURL: URL, dirURL: URL)) -> some View {
                 GeometryReader { geo in
                     let width = mobileWidth
                         ? min(geo.size.width, 390) : geo.size.width
@@ -118,7 +147,9 @@ struct WebsitePreviewView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
-            } else {
+    }
+
+    private var emptyView: some View {
                 ContentUnavailableView(
                     "Belum ada website",
                     systemImage: "globe",
@@ -127,11 +158,6 @@ struct WebsitePreviewView: View {
                         + "mis. \"buatkan website portofolio\". "
                         + "Proyek nyata ditulis ke workspace dan "
                         + "preview-nya muncul di sini."))
-            }
-        }
-        .onAppear {
-            project = WebsiteBuilder168.lastProject()
-        }
     }
 }
 
@@ -344,10 +370,21 @@ struct LocalModelManagerView: View {
         .id(refreshToken)
     }
 
+    // Ronde168 fix compile: modelRow dipecah sub-view.
     @ViewBuilder
     private func modelRow(_ model: LocalModel168) -> some View {
         let info = LocalModelCatalog168.installedInfo(model)
         VStack(alignment: .leading, spacing: 6) {
+            modelHeaderView(model, info: info)
+            modelStatusView(model, info: info)
+            modelActionsView(model, info: info)
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func modelHeaderView(
+        _ model: LocalModel168, info: (installed: Bool, bytes: Int64, valid: Bool)) -> some View {
             HStack {
                 Text(model.name).font(.headline)
                 Spacer()
@@ -362,6 +399,11 @@ struct LocalModelManagerView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Text(model.note)
                 .font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func modelStatusView(
+        _ model: LocalModel168, info: (installed: Bool, bytes: Int64, valid: Bool)) -> some View {
             if info.installed {
                 Text(info.valid
                     ? "Terpasang: \(info.bytes / 1_000_000) MB, "
@@ -377,6 +419,11 @@ struct LocalModelManagerView: View {
             if let status = downloader.statusText[model.id] {
                 Text(status).font(.caption)
             }
+    }
+
+    @ViewBuilder
+    private func modelActionsView(
+        _ model: LocalModel168, info: (installed: Bool, bytes: Int64, valid: Bool)) -> some View {
             HStack(spacing: 12) {
                 Button(info.installed ? "Perbarui" : "Unduh") {
                     downloader.download(model)
@@ -393,8 +440,6 @@ struct LocalModelManagerView: View {
                 }
             }
             .font(.subheadline.weight(.semibold))
-        }
-        .padding(.vertical, 4)
     }
 
     private func deleteModel(_ model: LocalModel168) {
