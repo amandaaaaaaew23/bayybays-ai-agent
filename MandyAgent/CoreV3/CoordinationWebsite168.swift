@@ -34,6 +34,8 @@ struct Subtask168: Equatable {
     }
 }
 
+struct CoordinationError168: Error { let message: String }
+
 enum Coordination168 {
     static let maxSubtasks = 5
     static let subtaskTimeoutSeconds: Double = 240
@@ -45,7 +47,7 @@ enum Coordination168 {
     /// Parse argumen agent_plan execute: subtasks terstruktur
     /// atau todos string (tiap todo = tugas subagent writer).
     static func parseSubtasks(args: [String: Any])
-        -> Result<[Subtask168], String> {
+        -> Result<[Subtask168], CoordinationError168> {
         var out: [Subtask168] = []
         if let raw = args["subtasks"] as? [[String: Any]], !raw.isEmpty {
             for (i, dict) in raw.enumerated() {
@@ -54,7 +56,7 @@ enum Coordination168 {
                 let tool = (dict["tool"] as? String ?? "")
                     .trimmingCharacters(in: .whitespaces)
                 guard !task.isEmpty || !tool.isEmpty else {
-                    return .failure("subtask \(i + 1) kosong: isi task atau tool.")
+                    return .failure(CoordinationError168(message: "subtask \(i + 1) kosong: isi task atau tool."))
                 }
                 var toolArgs = "{}"
                 if let obj = dict["tool_args"] as? [String: Any],
@@ -90,23 +92,23 @@ enum Coordination168 {
             }
         }
         guard !out.isEmpty else {
-            return .failure("subtasks/todos kosong untuk action=execute.")
+            return .failure(CoordinationError168(message: "subtasks/todos kosong untuk action=execute."))
         }
         guard out.count <= maxSubtasks else {
-            return .failure("maks \(maxSubtasks) subtask per koordinasi "
-                + "(diberikan \(out.count)); pecah jadi dua panggilan.")
+            return .failure(CoordinationError168(message: "maks \(maxSubtasks) subtask per koordinasi "
+                + "(diberikan \(out.count))); pecah jadi dua panggilan."))
         }
         let ids = Set(out.map(\.id))
         guard ids.count == out.count else {
-            return .failure("id subtask duplikat.")
+            return .failure(CoordinationError168(message: "id subtask duplikat."))
         }
         for s in out {
             for dep in s.dependsOn where !ids.contains(dep) || dep == s.id {
-                return .failure("depends_on tidak valid: \(s.id) -> \(dep).")
+                return .failure(CoordinationError168(message: "depends_on tidak valid: \(s.id) -> \(dep)."))
             }
         }
         if waves(out) == nil {
-            return .failure("dependensi subtask membentuk siklus.")
+            return .failure(CoordinationError168(message: "dependensi subtask membentuk siklus."))
         }
         return .success(out)
     }
