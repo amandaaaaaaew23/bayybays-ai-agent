@@ -222,7 +222,7 @@ enum LocalTools {
                  description: "Buka URL di browser bawaan aplikasi agar user bisa melihatnya langsung.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#, isMutating: false),
         ToolSpec(name: "browser_navigate", label: "Browser: Buka URL / Cari",
-                 description: "Navigasi tab browser ke URL/pencarian, tunggu siap, kembalikan snapshot DOM terstruktur dengan ref elemen e1,e2.. pada revisi rN. Pakai ref itu untuk klik/ketik.",
+                 description: "Navigasi tab browser ke URL/pencarian, tunggu siap, kembalikan snapshot DOM terstruktur dengan ref elemen e1,e2.. pada revisi rN. Pakai ref itu untuk klik/ketik. LOGIN: navigasi ke URL login resmi situs dengan show_browser=true agar browser tampil, lalu minta user Ambil Alih mengisi kredensial sendiri; jangan isi/minta password. Sesi cookie persisten antar tugas.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"show_browser":{"type":"boolean"},"wait_ms":{"type":"number"}},"required":["url"]}"#, isMutating: false),
         ToolSpec(name: "browser_read_dom", label: "Browser: Baca DOM & Elemen",
                  description: "Snapshot halaman aktif: CHAT_MESSAGES/MAIN_CONTENT berisi teks konten utama & blok pesan chat terakhir (untuk membaca balasan AI/artikel), plus elemen interaktif ber-ref e1,e2.. revisi rN. mode=read untuk teks penuh. Panggil ulang setelah halaman berubah.",

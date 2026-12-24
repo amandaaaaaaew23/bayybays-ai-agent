@@ -3526,6 +3526,17 @@ final class AppStore {
         let apiKey: String
         var effectiveSettings = settings
 
+        // Ronde170: intent dihitung sebelum routing model.
+        let lastUserText = promptOverride
+            ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
+        let intent = AgentIntentClassifier.classify(
+            userText: lastUserText,
+            hasAttachments: !(initialChat.messages.last(where: { $0.role == .user })?.attachments.isEmpty ?? true),
+            isBrowserActive: browser.controlMode == .agentWorking || showBrowserSheet,
+            toolsEnabled: settings.toolsEnabled)
+        let complex170 = ActionGate170.isComplexAction(
+            domains: intent.domainsList, userText: lastUserText)
+
         switch routeDecision {
         case .rerouteToPCOllama(let pc):
             useFree = false
@@ -3536,8 +3547,29 @@ final class AppStore {
             apiKey = pcService.token(for: pc)
             logActivity("Privacy Gate SECRET -> Rute Ollama PC (\(pc.name) · \(chosenModel))")
         case .allowStandard:
-            useFree = isFreeMode
             profile = settings.activeProfile
+            // Ronde170 routing: tugas aksi/kompleks memakai profil
+            // custom terkuat bila tersedia, bukan model gratis
+            // mini. Pin gratis eksplisit user dihormati; custom
+            // tanpa key (endpoint publik) = tidak tersedia.
+            let customKey170 = KeychainStore.loadStatus(
+                account: profile.keychainAccount).value ?? ""
+            let customAvailable170 = !profile.model.isEmpty
+                && (!customKey170.isEmpty
+                    || profile.isLocalOrPrivateEndpoint)
+            switch ActionGate170.modelRoute(
+                isComplex: complex170,
+                customAvailable: customAvailable170,
+                explicitFreePin: !settings.pinnedFreeModelID.isEmpty) {
+            case .custom where isFreeMode:
+                useFree = false
+                logActivity("Ronde170 routing: tugas kompleks memakai profil custom \(profile.name) · \(profile.model), bukan model gratis mini")
+            case .free(let reason170) where isFreeMode && complex170:
+                useFree = true
+                logActivity("Ronde170 routing: tugas kompleks tetap model gratis (\(reason170))")
+            default:
+                useFree = isFreeMode
+            }
             apiKey = useFree ? "" : KeychainStore.loadStatus(account: profile.keychainAccount).value ?? ""
             if useFree && initialChat.privacyLevel == .personal {
                 effectiveSettings.freePrivacyFirst = true
@@ -3583,13 +3615,6 @@ final class AppStore {
             }
         }
 
-        let lastUserText = promptOverride
-            ?? initialChat.messages.last(where: { $0.role == .user })?.content ?? ""
-        let intent = AgentIntentClassifier.classify(
-            userText: lastUserText,
-            hasAttachments: !(initialChat.messages.last(where: { $0.role == .user })?.attachments.isEmpty ?? true),
-            isBrowserActive: browser.controlMode == .agentWorking || showBrowserSheet,
-            toolsEnabled: settings.toolsEnabled)
         var runState = AgentRunState(
             chatID: targetChatID, goal: lastUserText,
             isActionTask: intent.isActionTask, taskDomains: intent.domainsList,
@@ -4124,7 +4149,8 @@ final class AppStore {
                     context: toolPermissionContext(chatID: targetChatID))
                 let decision = AgentVerifierGate.evaluatePlainTextTurn(
                     assistantText: assistant.content, state: &runState,
-                    availableToolNames: validNames)
+                    availableToolNames: validNames,
+                    executedToolNames: checkpointTrace)
                 if decision.rejectAndRetry {
                     correctionDirective = decision.correctionPrompt
                     logActivity("Verifier: \(decision.reasonLog)")
@@ -4294,6 +4320,21 @@ final class AppStore {
                                 violations: violations159)
                         assistant.isError = true
                     }
+                }
+                // Ronde170: klaim aksi tanpa tool yang tetap
+                // lolos sesudah retry koreksi habis ditandai
+                // jujur, tidak dibiarkan bersih.
+                if !assistant.isError,
+                   let claimKind170 = ActionGate170
+                    .unsupportedActionClaim(
+                        answer: assistant.content,
+                        executedToolNames: checkpointTrace) {
+                    assistant.content += ActionGate170
+                        .honestMarker(kind: claimKind170)
+                    recordTrace167(component: .nativeCore,
+                                   status: "blocked",
+                                   note: "false-action-claim-\(claimKind170)")
+                    logActivity("Ronde170: klaim aksi \(claimKind170) tanpa tool ditandai belum terbukti")
                 }
                 // RONDE159 label atribusi sistem engine
                 // eksplisit di final chat.
