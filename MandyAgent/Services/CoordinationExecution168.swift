@@ -27,6 +27,32 @@ extension AppStore {
             return ("COORDINATION_INVALID168: siklus dependensi.", true)
         }
         let goal = (args["goal"] as? String) ?? ""
+        // Ronde169: checkpoint persisten sebelum eksekusi;
+        // resume memakai id yang sama agar tidak dobel.
+        let checkpointID = (args["checkpoint_id"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? "cp-\(Int(Date().timeIntervalSince1970))"
+        var checkpoint = Checkpoint169(
+            id: checkpointID, goal: goal,
+            createdAt: Date().timeIntervalSince1970,
+            updatedAt: Date().timeIntervalSince1970,
+            subtasks: subtasks.map(CheckpointSubtask169.init))
+        // Pertahankan status done dari checkpoint lama (resume).
+        if let old = AgentRuntime169.loadCheckpoints()
+            .first(where: { $0.id == checkpointID }) {
+            for i in checkpoint.subtasks.indices {
+                if let prev = old.subtasks.first(where: {
+                    $0.id == checkpoint.subtasks[i].id }),
+                   prev.status == "done" {
+                    checkpoint.subtasks[i] = prev
+                }
+            }
+            checkpoint.createdAt = old.createdAt
+        }
+        checkpoint = AgentRuntime169.saveCheckpoint(checkpoint)
+        recordTrace167(component: .museCoordination,
+                       status: "ok", toolName: "agent_plan",
+                       note: "checkpoint-save")
         recordTrace167(component: .museCoordination, status: "ok",
                        toolName: "agent_plan",
                        note: "decompose-\(subtasks.count)-subtasks")
@@ -89,6 +115,18 @@ extension AppStore {
                 }
             }
             updateCoordinationTodos168(results: results)
+            for i in checkpoint.subtasks.indices {
+                if let r = results[checkpoint.subtasks[i].id] {
+                    checkpoint.subtasks[i].status =
+                        r.isError ? "failed" : "done"
+                    checkpoint.subtasks[i].resultSummary =
+                        String(r.output.prefix(800))
+                    checkpoint.subtasks[i].durationMs =
+                        r.durationMs
+                }
+            }
+            checkpoint = AgentRuntime169
+                .saveCheckpoint(checkpoint)
         }
 
         let ordered = subtasks.compactMap { results[$0.id] }
@@ -113,6 +151,52 @@ extension AppStore {
             lines.append("CATATAN: \(subtasks.count - ordered.count) "
                 + "subtask tidak dijalankan (dibatalkan).")
         }
+        // Ronde169 cross-agent verification: verifikator
+        // spesialis memeriksa hasil terhadap goal; bukan
+        // token-overlap, dan tidak menulis ulang jawaban.
+        if (args["verify"] as? Bool) == true, okCount > 0 {
+            let evidence = ordered.map {
+                "[\($0.subtask.id)] "
+                    + "\($0.isError ? "GAGAL" : "SUKSES") "
+                    + String($0.output.prefix(600))
+            }.joined(separator: "\n")
+            let verifyTask = "Verifikasi hasil koordinasi "
+                + "terhadap tujuan: \(goal)\nKriteria: "
+                + "\((args["criteria"] as? String) ?? "tujuan tercapai berdasarkan bukti hasil, bukan klaim.")"
+                + "\nHasil subtask:\n\(evidence)\n"
+                + "Jawab format: VERDICT: LULUS atau "
+                + "PERLU_PERBAIKAN, lalu alasan berbasis "
+                + "bukti dan perbaikan spesifik bila perlu."
+            let (vOut, vErr) = await withSubtaskTimeout168 {
+                await self.runSpecialistSubagent(
+                    args: ["profile": "security",
+                           "task": verifyTask],
+                    chatID: Self.toolExecutionContext?.chatID,
+                    privacyLevel: Self.toolExecutionContext?
+                        .boundPrivacy)
+            }
+            recordTrace167(
+                component: .museCoordination,
+                status: vErr ? "error" : "ok",
+                toolName: "agent_plan",
+                note: "cross-verify")
+            lines.append("[verifikasi] "
+                + (vErr ? "GAGAL dijalankan: " : "")
+                + String(vOut.prefix(1200)))
+        }
+        AgentRuntime169.recordHistory(
+            goal: goal,
+            tools: ordered.map {
+                $0.subtask.isDirectTool
+                    ? $0.subtask.toolName : "subagent"
+            },
+            okCount: okCount, failCount: failCount,
+            errorSummary: ordered.first {
+                $0.isError
+            }.map { String($0.output.prefix(200)) } ?? "")
+        lines.append("Checkpoint: \(checkpoint.id) "
+            + "(agent_checkpoint action=resume untuk "
+            + "melanjutkan yang belum selesai).")
         lines.append("Gabungkan hasil di atas jadi jawaban akhir; "
             + "sebut kegagalan parsial apa adanya, jangan klaim "
             + "subtask gagal sebagai sukses.")

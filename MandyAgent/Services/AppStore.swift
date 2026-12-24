@@ -3704,6 +3704,12 @@ final class AppStore {
                 + (settings.agentLoopV4Enabled
                     ? AgentLoopV4.directive(isActionTask: intent.isActionTask)
                     : AgentSystemPromptBuilder.buildAgentExecutionDirective(intent: intent, isFreeModel: useFree))
+            if settings.agentLoopV4Enabled, intent.isActionTask {
+                let lessons169 = AgentRuntime169.lessonsBlock()
+                if !lessons169.isEmpty {
+                    sysPrompt += "\n\n" + lessons169
+                }
+            }
             let liveBlock = AgentSystemPromptBuilder.buildLiveStateContextBlock(
                 state: runState,
                 browserURL: browser.activeTab.urlString,
@@ -7367,6 +7373,14 @@ final class AppStore {
                 return await runCoordination168(args: args)
             }
             return name == "app_control" ? handleAppControl(args: args) : handleAgentPlan(args: args)
+        }
+        if ["agent_checkpoint", "agent_history",
+            "agent_skill", "tool_catalog"].contains(name) {
+            guard case .success(let args) = LocalTools.parseArguments(argumentsJSON) else {
+                return ("Argumen \(name) bukan JSON valid.", true)
+            }
+            return await handleAgentRuntimeTool169(
+                name: name, args: args)
         }
         if name == "benchmark_core6" {
             // Ronde32: wrapper benchmark menurunkan konteks
