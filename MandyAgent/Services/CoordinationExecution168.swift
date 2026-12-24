@@ -20,8 +20,8 @@ extension AppStore {
         let subtasks: [Subtask168]
         switch Coordination168.parseSubtasks(args: args) {
         case .success(let parsed): subtasks = parsed
-        case .failure(let message):
-            return ("COORDINATION_INVALID168: \(message)", true)
+        case .failure(let error):
+            return ("COORDINATION_INVALID168: \(error.message)", true)
         }
         guard let waves = Coordination168.waves(subtasks) else {
             return ("COORDINATION_INVALID168: siklus dependensi.", true)
