@@ -4542,6 +4542,40 @@ final class AppStore {
                     continue
                 }
 
+                // Ronde171: pencarian web untuk identitas
+                // diri dicegah sebelum dispatch; model
+                // diarahkan menjawab dari pengetahuan diri
+                // kanonis, bukan website bernama bays.
+                if SelfIdentity171.shouldBlockExternalLookup(
+                    userText: lastUserText,
+                    toolName: call.name,
+                    argumentsJSON: call.argumentsJSON) {
+                    call.status = "done"
+                    call.isError = true
+                    call.result = SelfIdentity171
+                        .blockedLookupResult
+                    updateToolCallStatus(
+                        call, in: assistant.id,
+                        chatID: targetChatID)
+                    recordToolCallActivity(
+                        call, chatID: targetChatID,
+                        modelName: usedModelLabel,
+                        durationMs: nil, persistNow: true)
+                    recordTrace167(
+                        component: .nativeCore,
+                        status: "blocked",
+                        toolName: call.name,
+                        note: "identity-self-knowledge")
+                    results.append(Message(
+                        role: .tool,
+                        content: SelfIdentity171
+                            .blockedLookupResult,
+                        toolCallID: call.id,
+                        toolName: call.name, isError: true))
+                    logActivity("Ronde171: pencarian web identitas diri dicegah, jawab dari pengetahuan diri")
+                    continue
+                }
+
                 // RONDE161 gate SEBELUM dispatch/konfirmasi:
                 // secret egress tidak pernah sampai sheet
                 // izin atau executor; terminal, sisa batch

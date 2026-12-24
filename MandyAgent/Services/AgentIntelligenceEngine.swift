@@ -71,6 +71,14 @@ enum AgentIntentClassifier {
             return .casualChat
         }
 
+        // Ronde171: pertanyaan identitas diri murni dijawab
+        // dari pengetahuan diri, bukan tugas browser/riset.
+        // Tanpa ini, "siapa bays.ai" terbaca pola domain
+        // bays.ai dan menjadi pencarian website bernama bays.
+        if SelfIdentity171.isPureIdentityQuestion(lower) {
+            return .casualChat
+        }
+
         var domains: Set<String> = []
 
         // 1. Deteksi URL eksplisit atau nama domain populer + kata aksi
@@ -191,8 +199,11 @@ enum AgentIntentClassifier {
 enum AgentSystemPromptBuilder {
     /// Blok aturan keras agent yang hemat token (~480 token) namun memaksa perilaku eksekutor otonom pada model gratis & API.
     static func buildAgentExecutionDirective(intent: AgentTaskIntent, isFreeModel: Bool) -> String {
+        // Ronde171: pengetahuan diri kanonis selalu dibawa
+        // juga di jalur legacy, konsisten antar model.
+        let identity171 = "\n\n" + SelfIdentity171.canonicalBlock
         if !intent.isActionTask {
-            return """
+            return identity171 + """
 
             === MODE AGENT CERDAS bays.Ai ===
             - Untuk obrolan ringan atau penjelasan konsep, jawab langsung, hangat, ringkas, dan akurat tanpa memanggil tool yang tidak perlu.
@@ -201,7 +212,7 @@ enum AgentSystemPromptBuilder {
             """
         }
 
-        return """
+        return identity171 + """
 
         === PROTOKOL INTI AGENT EKSEKUTOR OTONOM bays.Ai ===
         Kamu adalah AI Agent Eksekutor otonom di iPhone, BUKAN chatbot pasif. Tugas saat ini adalah TUGAS AKSI (\(intent.domainsList.joined(separator: ", "))).

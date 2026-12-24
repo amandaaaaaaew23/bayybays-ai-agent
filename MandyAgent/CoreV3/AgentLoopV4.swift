@@ -93,8 +93,12 @@ enum AgentLoopV4 {
     /// spesifik domain (browser, diskusi AI lain) hidup di skill,
     /// bukan di semua tugas aksi.
     static func directive(isActionTask: Bool) -> String {
+        // Ronde171: pengetahuan diri kanonis selalu dibawa,
+        // model gratis maupun custom, agar pertanyaan
+        // identitas dijawab dari diri sendiri, bukan web.
+        let identity171 = "\n\n" + SelfIdentity171.canonicalBlock
         if !isActionTask {
-            return """
+            return identity171 + """
 
             === bays.Ai ===
             Jawab langsung, hangat, ringkas, akurat. Bila butuh data live, \
@@ -112,7 +116,7 @@ enum AgentLoopV4 {
             bila butuh fakta eksternal terkini yang tidak kamu ketahui.
             """
         }
-        return """
+        return identity171 + """
 
         === bays.Ai — AGENT EKSEKUTOR ===
         Kamu agent otonom di iPhone Bayu, bukan chatbot pasif. Kamu yang \
