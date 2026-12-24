@@ -9,7 +9,12 @@ enum AgentIntentClassifier {
         "klik ", "isi form", "login ke", "masuk ke situs", "cek situs", "cek website",
         "cek halaman", "baca halaman", "baca topik", "topik teratas", "bandingkan harga",
         "cari produk", "scrape", "ambil data dari", "buka tab", "buka browser",
-        "lihat di browser", "cari di google", "cari di duckduckgo", "cari di web"
+        "lihat di browser", "cari di google", "cari di duckduckgo", "cari di web",
+        // Ronde170: bukti device "login github dengan browser"
+        // lolos jadi chat ringan. Login/browser = tugas aksi.
+        "login", "sign in", "log in", "masuk akun",
+        "dengan browser", "pakai browser", "di browser",
+        "lewat browser", "buka situs", "buka halaman"
     ]
 
     private static let appControlKeywords: [String] = [
@@ -103,6 +108,26 @@ enum AgentIntentClassifier {
         if discussionSignals.contains(where: { lower.contains($0) }) {
             domains.insert("browser")
             domains.insert("discussion")
+        }
+
+        // 5c. Ronde170 domain kompleks: website/coding/riset/
+        // koordinasi adalah tugas aksi berotak kuat.
+        let complexDomainSignals: [(String, [String])] = [
+            ("website", ["buat website", "bangun website",
+                         "landing page", "website bisnis"]),
+            ("coding", ["perbaiki bug", "tulis kode",
+                        "buat aplikasi", "repository ini",
+                        "repo ini", "periksa kode"]),
+            ("research", ["teliti", "riset mendalam",
+                          "bandingkan sumber", "buat laporan",
+                          "riset topik"]),
+            ("coordination", ["delegasikan", "subagent",
+                              "koordinasikan", "rencana proyek",
+                              "pecah tugas"]),
+        ]
+        for (domain, signals) in complexDomainSignals
+        where signals.contains(where: { lower.contains($0) }) {
+            domains.insert(domain)
         }
 
         // 6. Konteks kelanjutan saat sesi browser sedang terbuka / habis Ambil Alih
@@ -464,7 +489,8 @@ enum AgentVerifierGate {
     static func evaluatePlainTextTurn(
         assistantText: String,
         state: inout AgentRunState,
-        availableToolNames: Set<String>
+        availableToolNames: Set<String>,
+        executedToolNames: [String] = []
     ) -> NoToolGateDecision {
         guard state.isActionTask, !state.isWaitingUserTakeover else {
             return NoToolGateDecision(rejectAndRetry: false, correctionPrompt: "", reasonLog: "")
@@ -621,6 +647,22 @@ enum AgentVerifierGate {
                 correctionPrompt: correction,
                 reasonLog: "Anti-serah-tangan memicu retry #\(state.handoffRejectionCount)"
             )
+        }
+
+        // 1e. Ronde170 Gate Klaim Aksi Palsu: mengklaim halaman
+        // terbuka/login/file/website selesai tanpa eksekusi tool
+        // terkait di run ini = ditolak, wajib tool nyata. Bukti
+        // device: "halaman login sudah terbuka" tanpa browser.
+        if let claimKind = ActionGate170.unsupportedActionClaim(
+            answer: assistantText,
+            executedToolNames: executedToolNames),
+           state.handoffRejectionCount < 4,
+           state.iteration < state.maxIterations - 1 {
+            state.handoffRejectionCount += 1
+            return NoToolGateDecision(
+                rejectAndRetry: true,
+                correctionPrompt: "DITOLAK OLEH VERIFIER: Klaim aksi (\(claimKind)) selesai itu TIDAK TERBUKTI — tidak ada eksekusi tool terkait pada run ini. DILARANG mengklaim halaman terbuka/login berhasil/file atau website jadi tanpa hasil tool. SEKARANG panggil tool yang relevan (login/buka halaman: browser_navigate URL resmi show_browser=true lalu minta user Ambil Alih isi kredensial sendiri; website: website_build; file: file_write), baca hasil nyatanya, baru laporkan. Bila tool gagal, laporkan blokirnya jujur, jangan mengarang sukses.",
+                reasonLog: "Klaim aksi palsu (\(claimKind)) ditolak ronde170")
         }
 
         // 2. Gate Aksi Wajib: Tugas aksi tapi belum memanggil 1 tool pun!
