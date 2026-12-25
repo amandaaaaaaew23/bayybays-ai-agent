@@ -5083,7 +5083,7 @@ final class BrowserSessionStore {
         // terbuka (takeover/handback, atau blockPrivateHosts baru
         // dinyalakan) tidak boleh dibaca/diklik agent. Jalan keluar:
         // browser_navigate ke publik, tabs list/close/new.
-        if blockPrivateHosts, name != "browser_navigate" {
+        if blockPrivateHosts, name != "browser_navigate", name != "browser_login" {
             let tabsAction44 = name == "browser_tabs"
                 ? (args["action"] as? String ?? "list").lowercased() : ""
             if !(name == "browser_tabs" && ["list", "close", "new"].contains(tabsAction44)) {
@@ -5105,12 +5105,14 @@ final class BrowserSessionStore {
                 refreshAllLiveTabScripts()
             }
         }
-        if ["browser_wait", "browser_type", "browser_navigate", "browser_click", "browser_chat_turn"].contains(name) {
+        if ["browser_wait", "browser_type", "browser_navigate", "browser_click", "browser_chat_turn", "browser_login"].contains(name) {
             beginLongBrowserTaskIdleGuard()
             idleGuardStarted = true
         }
 
         switch name {
+        case "browser_login":
+            return await executeBrowserLogin172(args: args)
         case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
              "browser_click", "browser_type", "browser_select",
              "browser_fill_form", "browser_scroll", "browser_chat_turn":

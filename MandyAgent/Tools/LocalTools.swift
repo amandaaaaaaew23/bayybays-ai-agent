@@ -222,8 +222,11 @@ enum LocalTools {
                  description: "Buka URL di browser bawaan aplikasi agar user bisa melihatnya langsung.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#, isMutating: false),
         ToolSpec(name: "browser_navigate", label: "Browser: Buka URL / Cari",
-                 description: "Navigasi tab browser ke URL/pencarian, tunggu siap, kembalikan snapshot DOM terstruktur dengan ref elemen e1,e2.. pada revisi rN. Pakai ref itu untuk klik/ketik. LOGIN: navigasi ke URL login resmi situs dengan show_browser=true agar browser tampil, lalu minta user Ambil Alih mengisi kredensial sendiri; jangan isi/minta password. Sesi cookie persisten antar tugas.",
+                 description: "Navigasi tab browser ke URL/pencarian, tunggu siap, kembalikan snapshot DOM terstruktur dengan ref elemen e1,e2.. pada revisi rN. Pakai ref itu untuk klik/ketik. LOGIN: pakai browser_login (Vault Login) agar agent login sendiri; navigasi manual+Ambil Alih hanya bila vault kosong/2FA/CAPTCHA. Jangan minta password di chat. Sesi cookie persisten antar tugas.",
                  parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"show_browser":{"type":"boolean"},"wait_ms":{"type":"number"}},"required":["url"]}"#, isMutating: false),
+        ToolSpec(name: "browser_login", label: "Browser: Login otomatis (Vault)",
+                 description: "Login otomatis ke situs memakai kredensial yang user simpan sekali di Vault Login (Keychain). Isi domain persis (mis. github.com) atau url login https host yang sama. Agent tidak pernah melihat/menerima password; autofill native sesudah persetujuan user (atau aturan auto-approve eksplisit user). Bila vault kosong, arahkan user menyimpan di Website & AI Lokal > Vault Login, jangan minta password di chat. 2FA/CAPTCHA berhenti minta Ambil Alih hanya langkah itu. Sesudah LOGIN_OK lanjutkan tugas asal otomatis.",
+                 parametersJSON: #"{\"type\":\"object\",\"properties\":{\"domain\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"string\"}}}"#, isMutating: true),
         ToolSpec(name: "browser_read_dom", label: "Browser: Baca DOM & Elemen",
                  description: "Snapshot halaman aktif: CHAT_MESSAGES/MAIN_CONTENT berisi teks konten utama & blok pesan chat terakhir (untuk membaca balasan AI/artikel), plus elemen interaktif ber-ref e1,e2.. revisi rN. mode=read untuk teks penuh. Panggil ulang setelah halaman berubah.",
                  parametersJSON: #"{"type":"object","properties":{"mode":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"},"max_chars":{"type":"number"}}}"#, isMutating: false),
@@ -445,6 +448,19 @@ enum LocalTools {
         }
         if name == "job_create" || name == "job_delete" {
             return true
+        }
+        // Ronde172: autofill kredensial vault wajib persetujuan
+        // user per login, kecuali aturan autoApprove eksplisit
+        // yang user buat sendiri di UI vault untuk domain itu.
+        if name == "browser_login" {
+            guard case .success(let dict) = parseArguments(argumentsJSON),
+                  let target = (dict["url"] as? String)
+                    ?? (dict["domain"] as? String),
+                  let domain = BrowserVault172.normalizeDomain(target),
+                  let cred = BrowserVault172.credential(forDomain: domain)
+            else { return false }
+            return BrowserVault172.approvalDecision(credential: cred)
+                == .needsUserApproval
         }
         // Ronde 19 (Carbon): clipboard sering berisi OTP/password dan
         // hasil bacanya masuk konteks LLM ke provider model, jadi
@@ -750,7 +766,7 @@ enum LocalTools {
                     NotificationCenter.default.post(name: .mandyOpenBrowser, object: urlString)
                 }
                 result = "Membuka \(urlString) di browser dalam aplikasi."
-            case "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
+            case "browser_login", "browser_navigate", "browser_read_dom", "browser_snapshot", "browser_wait", "browser_find",
                  "browser_click", "browser_type", "browser_select", "browser_fill_form",
                  "browser_scroll", "browser_screenshot", "browser_tabs", "browser_chat_turn":
                 guard let bHandler = context.browserToolHandler else {
