@@ -4927,6 +4927,16 @@ final class AppStore {
     }
 
     private func buildTargetBanner(for call: ToolCallRecord) -> String? {
+        if call.name == "browser_login",
+           case .success(let args) = LocalTools.parseArguments(call.argumentsJSON),
+           let target = (args["url"] as? String) ?? (args["domain"] as? String),
+           let domain = BrowserVault172.normalizeDomain(target),
+           let cred = BrowserVault172.credential(forDomain: domain) {
+            return "LOGIN OTOMATIS: \(domain) sebagai "
+                + "\(BrowserVault172.maskedUsername(cred.username)) "
+                + "dari Vault Login. Password tidak ditampilkan "
+                + "ke agent/model."
+        }
         if call.name.hasPrefix("pc_") || call.name.hasPrefix("vm_") {
             var pcLabel = settings.activePC?.name ?? "PC Ubuntu"
             if case .success(let args) = LocalTools.parseArguments(call.argumentsJSON),
@@ -7379,6 +7389,9 @@ final class AppStore {
             ]
             if orchestrationDeny32.contains(name) {
                 return ("AUTOMATION_BLOCKED_ORCHESTRATION_RONDE32: automation tidak boleh menjalankan orkestrasi/benchmark/job \(name).", true)
+            }
+            if name == "browser_login" {
+                return ("AUTOMATION_BLOCKED172: login vault hanya dari perintah user langsung, bukan automation.", true)
             }
             if LocalTools.requiresMandatoryConfirmation(
                 name: name, argumentsJSON: argumentsJSON) {

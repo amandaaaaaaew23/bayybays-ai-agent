@@ -20,12 +20,14 @@ struct WebsiteLocalAIView: View {
                     Text("Preview Website").tag(0)
                     Text("Model Lokal").tag(1)
                     Text("Provider Gambar").tag(2)
+                    Text("Vault Login").tag(3)
                 }
                 .pickerStyle(.segmented)
                 .padding(12)
                 switch tab {
                 case 1: LocalModelManagerView()
                 case 2: ImageProviderSettingsView()
+                case 3: BrowserVaultView172()
                 default: WebsitePreviewView()
                 }
             }
